@@ -1423,7 +1423,7 @@ static status_t drc_clear_converting_q(knl_session_t *session, claim_info_t *cla
          */
     } else {
         // mismatch converting requester should restart and pick up the hot page in gbp
-        drc_gbp_distribute_unlock(session, lock_ptr, *remote_page_id, converting_req->req_mode);
+        drc_gbp_distribute_unlock(session, lock_ptr, *remote_page_id, LATCH_MODE_X);
         if (converting_req->inst_id != OG_INVALID_ID8) {
             drc_notify_convert_waiter(session, converting_req, claim_info, page_id);
         }

@@ -34,6 +34,7 @@
 #include "knl_page.h"
 #include "knl_session.h"
 #include "knl_buffer_persistent.h"
+#include "ub_rw_lock_local.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -194,8 +195,8 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     volatile uint8 in_ckpt;
     volatile uint8 lock_mode;  // used only in DTC, 0: Null, 1: Shared lock, 2: Exclusive lock
     volatile uint8 gbp_lock_mode;
-    volatile uint16 gbp_lock_count; /* outstanding GBP locks on this page (multi-session S) */
     volatile uint8 gbp_store_pending; /* leave(changed) raised writeWaiters, cleared after store commit */
+    ub_rw_lock_local_t gbp_lock_local; /* node-local S/WW ref counts + edge spinlocks for the GBP lock */
     volatile uint8 gbp_reload_in_progress; /* GBP->LBP reload in progress, readers must wait */
     volatile uint16 gbp_reload_sid; /* session id that owns reload, OG_INVALID_ID16 if none */
     volatile uint32 gbp_reload_generation; /* incremented after each successful GBP reload */
