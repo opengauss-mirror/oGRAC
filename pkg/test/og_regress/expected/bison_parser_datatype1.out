@@ -1086,6 +1086,121 @@ SQL> drop table t_ora_long_raw;
 Succeed.
 
 SQL> 
+SQL> -- Oracle dialect A: DEC(p) column type and numeric literal forms (gap250)
+SQL> DROP TABLE IF EXISTS c_ora_DEC_1;
+
+Succeed.
+
+SQL> CREATE TABLE c_ora_DEC_1(c1 DEC(4));
+
+Succeed.
+
+SQL> SHOW CREATE TABLE c_ora_DEC_1;
+
+CREATE TABLE "C_ORA_DEC_1"
+(
+  "C1" NUMBER(4)
+)
+TABLESPACE "SYSTEM"
+INITRANS 0
+MAXTRANS 255
+PCTFREE 0
+FORMAT ASF;
+
+
+
+SQL> DROP TABLE c_ora_DEC_1;
+
+Succeed.
+
+SQL> 
+SQL> DROP TABLE IF EXISTS c_ora_DEC_2;
+
+Succeed.
+
+SQL> CREATE TABLE c_ora_DEC_2(c1 DEC);
+
+Succeed.
+
+SQL> SHOW CREATE TABLE c_ora_DEC_2;
+
+CREATE TABLE "C_ORA_DEC_2"
+(
+  "C1" NUMBER
+)
+TABLESPACE "SYSTEM"
+INITRANS 0
+MAXTRANS 255
+PCTFREE 0
+FORMAT ASF;
+
+
+
+SQL> DROP TABLE c_ora_DEC_2;
+
+Succeed.
+
+SQL> 
+SQL> DROP TABLE IF EXISTS gap250_t2;
+
+Succeed.
+
+SQL> CREATE TABLE gap250_t2(c1 number);
+
+Succeed.
+
+SQL> INSERT INTO gap250_t2 VALUES (1.23E+5);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (-5E-3);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (1.23f);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (4.56d);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (12345.6789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (123456789.0123456789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (1234567890123456.789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (12345678901234567890.123456789);
+
+1 rows affected.
+
+SQL> SELECT * FROM gap250_t2 ORDER BY c1;
+
+C1                                      
+----------------------------------------
+-.005                                   
+1.23                                    
+4.56                                    
+12345.6789                              
+123000                                  
+123456789.0123456789                    
+1234567890123456.789                    
+12345678901234567890.123456789          
+
+8 rows fetched.
+
+SQL> DROP TABLE gap250_t2;
+
+Succeed.
+
+SQL> 
 SQL> alter system set use_bison_parser = false;
 
 Succeed.
