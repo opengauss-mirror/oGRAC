@@ -442,6 +442,7 @@ static datatype_word_t g_datatype_words_bison[] = {
     { { (char *)"interval year to month" }, DTYP_INTERVAL_YM, OG_TRUE, OG_FALSE },
     { { (char *)"jsonb" }, DTYP_JSONB, OG_TRUE, OG_FALSE },
     { { (char *)"long" }, DTYP_CLOB, OG_TRUE, OG_FALSE },
+    { { (char *)"long raw" }, DTYP_LONG_RAW, OG_TRUE, OG_FALSE },
     { { (char *)"longblob" }, DTYP_IMAGE, OG_TRUE, OG_FALSE },
     { { (char *)"longtext" }, DTYP_CLOB, OG_TRUE, OG_FALSE },
     { { (char *)"mediumblob" }, DTYP_IMAGE, OG_TRUE, OG_FALSE },
@@ -501,6 +502,7 @@ static datatype_word_t g_datatype_words[] = {
     { { (char *)"interval" }, DTYP_INTERVAL, OG_TRUE, OG_FALSE },
     { { (char *)"jsonb" }, DTYP_JSONB, OG_TRUE, OG_FALSE },
     { { (char *)"long" }, DTYP_CLOB, OG_TRUE, OG_FALSE },
+    { { (char *)"long raw" }, DTYP_LONG_RAW, OG_TRUE, OG_FALSE },
     { { (char *)"longblob" }, DTYP_IMAGE, OG_TRUE, OG_FALSE },
     { { (char *)"longtext" }, DTYP_CLOB, OG_TRUE, OG_FALSE },
     { { (char *)"mediumblob" }, DTYP_IMAGE, OG_TRUE, OG_FALSE },
@@ -758,6 +760,15 @@ static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word)
             break;
         case DTYP_DOUBLE:
             return lex_try_fetch(lex, "precision", &result);
+
+        case DTYP_CLOB:
+            if (lex_try_fetch(lex, "raw", &result) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (result) {  // Oracle LONG RAW maps to a distinct datatype
+                word->id = DTYP_LONG_RAW;
+            }
+            break;
 
         case DTYP_TINYINT:
             return lex_match_if_unsigned_type(lex, word, DTYP_UTINYINT);

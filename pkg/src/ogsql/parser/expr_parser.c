@@ -1248,6 +1248,14 @@ static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typ
             typmode->is_rowid_type = OG_TRUE;
             return OG_SUCCESS;
 
+        case DTYP_LONG_RAW:
+            if (dbcompatibility != 'A') {
+                OG_SRC_THROW_ERROR(typword->loc, ERR_SQL_SYNTAX_ERROR, "LONG RAW is only supported in dialect A");
+                return OG_ERROR;
+            }
+            typmode->datatype = OG_TYPE_BLOB;
+            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
+
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod_bison(type, typmode, pmod, typword);
 
@@ -1386,6 +1394,10 @@ static status_t sql_parse_orcl_typmod(lex_t *lex, pmode_t pmod, typmode_t *typmo
             typmode->size = sizeof(char) * ROWID_LENGTH;
             typmode->is_rowid_type = OG_TRUE;
             return OG_SUCCESS;
+
+        case DTYP_LONG_RAW:
+            typmode->datatype = OG_TYPE_BLOB;
+            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
 
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod(lex, typmode, pmod, typword);
@@ -1542,6 +1554,10 @@ static status_t sql_parse_native_typmod(lex_t *lex, pmode_t pmod, typmode_t *typ
             typmode->size = sizeof(char) * ROWID_LENGTH;
             typmode->is_rowid_type = OG_TRUE;
             return OG_SUCCESS;
+
+        case DTYP_LONG_RAW:
+            typmode->datatype = OG_TYPE_BLOB;
+            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
 
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod(lex, typmode, pmod, typword);
@@ -1701,6 +1717,14 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
             typmode->size = sizeof(char) * ROWID_LENGTH;
             typmode->is_rowid_type = OG_TRUE;
             return OG_SUCCESS;
+
+        case DTYP_LONG_RAW:
+            if (dbcompatibility != 'A') {
+                OG_SRC_THROW_ERROR(typword->loc, ERR_SQL_SYNTAX_ERROR, "LONG RAW is only supported in dialect A");
+                return OG_ERROR;
+            }
+            typmode->datatype = OG_TYPE_BLOB;
+            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
 
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod_bison(type, typmode, pmod, typword);

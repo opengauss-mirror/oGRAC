@@ -1058,6 +1058,34 @@ SQL> drop table t_float_precision;
 Succeed.
 
 SQL> 
+SQL> -- Oracle dialect A: LONG RAW column type
+SQL> drop table if exists t_ora_long_raw;
+
+Succeed.
+
+SQL> create table t_ora_long_raw(c1 LONG RAW);
+
+Succeed.
+
+SQL> show create table t_ora_long_raw;
+
+CREATE TABLE "T_ORA_LONG_RAW"
+(
+  "C1" BLOB
+)
+TABLESPACE "SYSTEM"
+INITRANS 0
+MAXTRANS 255
+PCTFREE 0
+FORMAT ASF;
+
+
+
+SQL> drop table t_ora_long_raw;
+
+Succeed.
+
+SQL> 
 SQL> alter system set use_bison_parser = false;
 
 Succeed.

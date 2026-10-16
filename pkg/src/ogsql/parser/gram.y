@@ -388,7 +388,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <del_obj> delete_target
 %type <cond_node> cond_node
 %type <cond_tree> where_clause cond_tree_expr having_clause opt_merge_where_condition
-%type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength
+%type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength OracleType
                   ConstDatetime ConstInterval JsonType SignedInteger func_type
 %type <type_word> opt_column_type
 %type <timezone_type> opt_timezone
@@ -543,7 +543,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 
     LABEL LANGUAGE LARGE_P LAST_P LATERAL_P LC_COLLATE_P LC_CTYPE_P LEADING LEAKPROOF LIBRARY LINES LINK
     LEAST LESS LEFT LEVEL LFN LIKE LIMIT LIST LISTEN LNNVL LOAD LOADER_P LOB LSNR_ADDR LOCAL LOCALTIME LOCALTIMESTAMP
-    LOCATION LOCK_P LOCKED LOG_P LOGFILE LOGGING LOGIN_ANY LOGIN_FAILURE LOGIN_SUCCESS LOGOUT LZ4 LOOP
+    LOCATION LOCK_P LOCKED LOG_P LOGFILE LOGGING LOGIN_ANY LOGIN_FAILURE LOGIN_SUCCESS LOGOUT LONG_P LOOP LZ4
     MAPPING MANAGE MASKING MASTER MATCH MATERIALIZED MATCHED MAXEXTENTS MAXINSTANCES MAXSIZE MAXTRANS MAXVALUE MERGE MESSAGE_TEXT METHOD MINUS_P MINUTE_P MINUTE_SECOND_P MINVALUE MINEXTENTS MODE
     MODEL MODIFY_P MONTH_P MOVE MOVEMENT MYSQL_ERRNO
     // DB4AI
@@ -6880,6 +6880,7 @@ SimpleTypename:
             GenericType                 { $$ = $1; }
             | Numeric                   { $$ = $1; }
             | Character                 { $$ = $1; }
+            | OracleType                { $$ = $1; }
             | ConstDatetime             { $$ = $1; }
             | ConstInterval             { $$ = $1; }
             | JsonType                  { $$ = $1; }
@@ -7194,6 +7195,20 @@ CharacterWithoutLength:     character
                     type_word_t *type = NULL;
                     if (make_type_word(yyscanner, &type, "rowid", NULL, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("make type failed");
+                    }
+                    $$ = type;
+                }
+        ;
+
+/*
+ * Oracle-specific type names used in dialect A compatibility mode.
+ */
+OracleType:
+            LONG_P RAW
+                {
+                    type_word_t *type = NULL;
+                    if (make_type_word(yyscanner, &type, "long raw", NULL, @1.loc) != OG_SUCCESS) {
+                        parser_yyerror("make type failed");
                     }
                     $$ = type;
                 }

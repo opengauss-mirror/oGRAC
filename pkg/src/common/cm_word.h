@@ -143,6 +143,7 @@ typedef enum en_datatype_wid {
     DTYP_ARRAY,           /* array, only used for procedure or self defined function's argument type definition */
     DTYP_JSONB,           /* blob,binary json with tree struct ,which is covered by character json with tree struct */
     DTYP_NUMBER2,          /* number_dec2 */
+    DTYP_LONG_RAW,        /* Oracle LONG RAW */
     DTYP__SIZE_           /* do not use, representing the number of datatype words */
 } datatype_wid_t;
 

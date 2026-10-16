@@ -263,4 +263,10 @@ select * from t_float_precision;
 show create table t_float_precision;
 drop table t_float_precision;
 
+-- Oracle dialect A: LONG RAW column type
+drop table if exists t_ora_long_raw;
+create table t_ora_long_raw(c1 LONG RAW);
+show create table t_ora_long_raw;
+drop table t_ora_long_raw;
+
 alter system set use_bison_parser = false;
