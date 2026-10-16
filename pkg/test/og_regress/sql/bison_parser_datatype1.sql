@@ -255,4 +255,12 @@ insert into t_float_special values(1);
 select v from t_float_special where v < BINARY_FLOAT_INFINITY;
 drop table t_float_special;
 
+-- Oracle dialect A: FLOAT binary precision
+drop table if exists t_float_precision;
+create table t_float_precision(c1 FLOAT(53));
+insert into t_float_precision values(100);
+select * from t_float_precision;
+show create table t_float_precision;
+drop table t_float_precision;
+
 alter system set use_bison_parser = false;

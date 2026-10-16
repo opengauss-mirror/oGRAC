@@ -2458,7 +2458,8 @@ static status_t plc_bison_compile_collection_member(pl_compiler_t *compiler, plv
 
     decl->typdef.collection.attr_type = UDT_SCALAR;
     OG_RETURN_IFERR(sql_parse_datatype_typemode_bison(compiler->stmt->session->db_user, member_type,
-        &decl->typdef.collection.type_mode));
+                                                      &decl->typdef.collection.type_mode,
+                                                      compiler->stmt->session->dbcompatibility));
     if (decl->typdef.collection.type_mode.is_array) {
         OG_SRC_THROW_ERROR(member_type->loc, ERR_UNSUPPORT_DATATYPE, "ARRAY");
         return OG_ERROR;
@@ -2496,7 +2497,8 @@ static status_t plc_bison_compile_collection_index(pl_compiler_t *compiler, plv_
             }
         }
         OG_RETURN_IFERR(sql_parse_datatype_typemode_bison(compiler->stmt->session->db_user, index_type,
-            &decl->typdef.collection.index_typmod));
+                                                          &decl->typdef.collection.index_typmod,
+                                                          compiler->stmt->session->dbcompatibility));
     }
 
     if (decl->typdef.collection.index_typmod.datatype != OG_TYPE_INTEGER &&
@@ -2579,7 +2581,8 @@ static status_t plc_bison_compile_scalar_record_attr(pl_compiler_t *compiler, pl
     attr->type = UDT_SCALAR;
     OG_RETURN_IFERR(pl_alloc_mem(pl_entity, sizeof(field_scalar_info_t), (void **)&attr->scalar_field));
     OG_RETURN_IFERR(sql_parse_datatype_typemode_bison(compiler->stmt->session->db_user, attr_def->type,
-        &attr->scalar_field->type_mode));
+                                                      &attr->scalar_field->type_mode,
+                                                      compiler->stmt->session->dbcompatibility));
     return plc_bison_check_record_attr_array(attr, attr_def->loc);
 }
 

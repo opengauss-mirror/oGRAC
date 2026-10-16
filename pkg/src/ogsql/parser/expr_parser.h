@@ -329,7 +329,8 @@ status_t sql_generate_expr(expr_tree_t *expr);
 status_t sql_parse_typmode(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword);
 status_t sql_parse_datatype(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword);
 status_t sql_parse_datatype_typemode(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword, word_t *tword);
-status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword);
+status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword,
+                                 char dbcompatibility);
 status_t sql_parse_case_expr(sql_stmt_t *stmt, word_t *word, expr_node_t *node);
 status_t sql_parse_datetime_precision_bison(galist_t *typemode, source_location_t loc, int32 *val_int32,
     int32 def_prec, int32 min_prec, int32 max_prec, const char *field_name);
@@ -340,7 +341,7 @@ status_t sql_build_column_expr(sql_stmt_t *stmt, knl_column_t *column, expr_tree
 status_t sql_copy_text_remove_quotes(sql_context_t *context, text_t *src, text_t *dst);
 status_t sql_word2text(sql_stmt_t *stmt, word_t *word, expr_node_t *node);
 status_t sql_word2number(word_t *word, expr_node_t *node);
-status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmode_t *v_type);
+status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmode_t *v_type, char dbcompatibility);
 
 #define EXPR_VAR_WORDS                                                                                        \
     (WORD_TYPE_VARIANT | WORD_TYPE_FUNCTION | WORD_TYPE_STRING | WORD_TYPE_PARAM | WORD_TYPE_NUMBER |         \

@@ -26,6 +26,7 @@
 
 #define MIN_TYPEMODE_COUNT 1
 #define MAX_TYPEMODE_COUNT 2
+#define OG_MAX_FLOAT_PRECISION_ORACLE 126
 
 #ifdef __cplusplus
 extern "C" {
@@ -297,11 +298,13 @@ static status_t sql_get_precision_typemode(expr_node_t *expr_node, int32 *precis
     }
 }
 
-static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *type)
+static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *type, char dbcompatibility)
 {
     expr_tree_t *expr = NULL;
     int32 precision = 1; /* set default value to 1 not 0, incase we get negative number */
     int32 scale = 1; /* set default value to 1 not 0, incase we get negative number */
+    bool32 is_float_or_double = OG_FALSE;
+    int32 max_num_precision = OG_MAX_NUM_PRECISION;
 
     if (type_word->typemode == NULL || type_word->typemode->count == 0)  { // both precision and scale are not specified
         type->precision = OG_UNSPECIFIED_NUM_PREC; /* *< 0 stands for precision is not defined when create table */
@@ -323,10 +326,19 @@ static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *typ
         return OG_ERROR;
     }
 
-    if (precision < OG_MIN_NUM_PRECISION || precision > OG_MAX_NUM_PRECISION) {
+    is_float_or_double = (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", 5) == 0 ||
+                                                     cm_strcmpni(type_word->str, "double", 6) == 0));
+    if (dbcompatibility == 'A' && is_float_or_double) {
+        max_num_precision = OG_MAX_FLOAT_PRECISION_ORACLE;
+    }
+    if (precision < OG_MIN_NUM_PRECISION || precision > max_num_precision) {
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
-            OG_MIN_NUM_PRECISION, OG_MAX_NUM_PRECISION);
+                              OG_MIN_NUM_PRECISION, max_num_precision);
         return OG_ERROR;
+    }
+    /* In Oracle-compatible mode, FLOAT/DOUBLE precision is binary digits; cap the stored decimal precision at 38. */
+    if (dbcompatibility == 'A' && is_float_or_double && precision > OG_MAX_NUM_PRECISION) {
+        precision = OG_MAX_NUM_PRECISION;
     }
     type->precision = (uint8)precision;
     type->size = OG_IS_NUMBER2_TYPE(type->datatype) ? (uint16)MAX_DEC2_BYTE_BY_PREC(type->precision) :
@@ -414,10 +426,11 @@ static status_t sql_parse_precision(lex_t *lex, typmode_t *type)
     return OG_SUCCESS;
 }
 
-static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, typmode_t *type)
+static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, typmode_t *type, char dbcompatibility)
 {
     int32 precision = 1; /* set default value to 1 not 0, incase we get negative number */
     int32 scale = 1; /* set default value to 1 not 0, incase we get negative number */
+    int32 max_real_precision = (dbcompatibility == 'A') ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
     type->size = sizeof(double);
 
     // both precision and scale are not specified
@@ -439,9 +452,9 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "int const modifiers expected");
         return OG_ERROR;
     }
-    if (precision < OG_MIN_REAL_PRECISION || precision > OG_MAX_REAL_PRECISION) {
+    if (precision < OG_MIN_REAL_PRECISION || precision > max_real_precision) {
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
-            OG_MIN_NUM_PRECISION, OG_MAX_NUM_PRECISION);
+                              OG_MIN_REAL_PRECISION, max_real_precision);
         return OG_ERROR;
     }
     type->precision = (uint8)precision;
@@ -1160,7 +1173,8 @@ static inline status_t sql_parse_varchar_mode_bison(type_word_t *type_word, pmod
         OG_TRUE, typmod, dword_id);
 }
 
-static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typmode_t *typmode, word_t *typword)
+static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typmode_t *typmode, word_t *typword,
+                                            char dbcompatibility)
 {
     datatype_wid_t dword_id = (datatype_wid_t)typword->id;
     switch (dword_id) {
@@ -1188,12 +1202,12 @@ static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typ
         case DTYP_NUMBER:
         case DTYP_DECIMAL:
             typmode->datatype = OG_TYPE_NUMBER;
-            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode) :
-                sql_parse_rough_precision(NULL, typmode);
+            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode, dbcompatibility)
+                                       : sql_parse_rough_precision(NULL, typmode);
         case DTYP_NUMBER2:
             typmode->datatype = OG_TYPE_NUMBER2;
-            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode) :
-                sql_parse_rough_precision(NULL, typmode);
+            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode, dbcompatibility)
+                                       : sql_parse_rough_precision(NULL, typmode);
 
         case DTYP_BINARY:
             typmode->datatype = g_instance->sql.string_as_hex_binary ? OG_TYPE_RAW : OG_TYPE_BINARY;
@@ -1600,8 +1614,8 @@ static status_t sql_parse_native_typmod(lex_t *lex, pmode_t pmod, typmode_t *typ
     }
 }
 
-static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmode_t pmod,
-    typmode_t *typmode, word_t *typword)
+static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmode,
+                                              word_t *typword, char dbcompatibility)
 {
     text_t curr_user;
     status_t status;
@@ -1630,8 +1644,8 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
 
         case DTYP_NUMBER:
             typmode->datatype = OG_TYPE_NUMBER;
-            status = (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode) :
-                sql_parse_rough_precision(NULL, typmode);
+            status = (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode, dbcompatibility)
+                                         : sql_parse_rough_precision(NULL, typmode);
             OG_RETURN_IFERR(status);
             curr_user.str = user;
             curr_user.len = (uint32)strlen(user);
@@ -1640,13 +1654,13 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
 
         case DTYP_NUMBER2:
             typmode->datatype = OG_TYPE_NUMBER2;
-            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode) :
-                sql_parse_rough_precision(NULL, typmode);
+            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode, dbcompatibility)
+                                       : sql_parse_rough_precision(NULL, typmode);
 
         case DTYP_DECIMAL:
             typmode->datatype = OG_TYPE_NUMBER;
-            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode) :
-                sql_parse_rough_precision(NULL, typmode);
+            return (pmod != PM_PL_ARG) ? sql_parse_precision_bison(type, typmode, dbcompatibility)
+                                       : sql_parse_rough_precision(NULL, typmode);
 
         case DTYP_BINARY:
             typmode->datatype = g_instance->sql.string_as_hex_binary ? OG_TYPE_RAW : OG_TYPE_BINARY;
@@ -1699,7 +1713,7 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
         case DTYP_DOUBLE:
         case DTYP_FLOAT:
             typmode->datatype = OG_TYPE_REAL;
-            return sql_parse_real_mode_bison(type, pmod, typmode);
+            return sql_parse_real_mode_bison(type, pmod, typmode, dbcompatibility);
 
         case DTYP_BINARY_DOUBLE:
         case DTYP_BINARY_FLOAT:
@@ -1760,16 +1774,17 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
     }
 }
 
-status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword)
+status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword,
+                                 char dbcompatibility)
 {
     status_t status;
     typmode_t tmode = { 0 };
 
     if (USE_NATIVE_DATATYPE) {
-        status = sql_parse_native_typmod_bison(user, type, pmod, &tmode, typword);
+        status = sql_parse_native_typmod_bison(user, type, pmod, &tmode, typword, dbcompatibility);
         OG_RETURN_IFERR(status);
     } else {
-        status = sql_parse_orcl_typmod_bison(type, pmod, &tmode, typword);
+        status = sql_parse_orcl_typmod_bison(type, pmod, &tmode, typword, dbcompatibility);
         OG_RETURN_IFERR(status);
     }
     if (OG_IS_STRING_TYPE(tmode.datatype)) {
@@ -4146,7 +4161,7 @@ status_t sql_create_select_expr(sql_stmt_t *stmt, expr_tree_t **expr, sql_select
     return OG_SUCCESS;
 }
 
-status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmode_t *v_type)
+status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmode_t *v_type, char dbcompatibility)
 {
     word_t typword;
     typword.text.str = type->str;
@@ -4155,7 +4170,7 @@ status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmod
         OG_SRC_THROW_ERROR(type->loc, ERR_SQL_SYNTAX_ERROR, "Invalid datatype");
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(sql_parse_typmode_bison(user, type, PM_NORMAL, v_type, &typword));
+    OG_RETURN_IFERR(sql_parse_typmode_bison(user, type, PM_NORMAL, v_type, &typword, dbcompatibility));
 
     /* array size is useless in this case */
     v_type->is_array = type->is_array;
@@ -4169,7 +4184,8 @@ status_t sql_parse_datatype_typemode_bison(char *user, type_word_t *type, typmod
 status_t sql_build_type_expr(sql_stmt_t *stmt, type_word_t *type, expr_tree_t *type_expr)
 {
     typmode_t *v_type = &type_expr->root->value.v_type;
-    if (sql_parse_datatype_typemode_bison(stmt->session->db_user, type, v_type) != OG_SUCCESS) {
+    if (sql_parse_datatype_typemode_bison(stmt->session->db_user, type, v_type, stmt->session->dbcompatibility) !=
+        OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -4278,7 +4294,7 @@ status_t sql_create_array_expr(sql_stmt_t *stmt, expr_tree_t **expr, expr_tree_t
     var_array_t *val = &node->value.v_array;
     uint32 subscript = 1;
     val->count = 0;
-    
+
     // Count the number of elements
     expr_tree_t *curr_expr = array_elements;
     while (curr_expr != NULL) {
@@ -4286,7 +4302,7 @@ status_t sql_create_array_expr(sql_stmt_t *stmt, expr_tree_t **expr, expr_tree_t
         curr_expr->subscript = subscript++;
         curr_expr = curr_expr->next;
     }
-    
+
     APPEND_CHAIN(&((*expr)->chain), node);
     sql_generate_expr(*expr);
 

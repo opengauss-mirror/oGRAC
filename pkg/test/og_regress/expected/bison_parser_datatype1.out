@@ -1018,6 +1018,46 @@ SQL> drop table t_float_special;
 Succeed.
 
 SQL> 
+SQL> -- Oracle dialect A: FLOAT binary precision
+SQL> drop table if exists t_float_precision;
+
+Succeed.
+
+SQL> create table t_float_precision(c1 FLOAT(53));
+
+Succeed.
+
+SQL> insert into t_float_precision values(100);
+
+1 rows affected.
+
+SQL> select * from t_float_precision;
+
+C1                  
+--------------------
+100                 
+
+1 rows fetched.
+
+SQL> show create table t_float_precision;
+
+CREATE TABLE "T_FLOAT_PRECISION"
+(
+  "C1" BINARY_DOUBLE
+)
+TABLESPACE "SYSTEM"
+INITRANS 0
+MAXTRANS 255
+PCTFREE 0
+FORMAT ASF;
+
+
+
+SQL> drop table t_float_precision;
+
+Succeed.
+
+SQL> 
 SQL> alter system set use_bison_parser = false;
 
 Succeed.
