@@ -241,4 +241,18 @@ insert into nclob_table(id, nclob_col) values (1, N'测试用的NCLOB数据'); -
 select nclob_col from nclob_table WHERE id = 1;
 drop table nclob_table;
 
+-- Oracle dialect A: numeric special values
+select BINARY_FLOAT_INFINITY;
+select BINARY_FLOAT_NAN;
+select BINARY_DOUBLE_INFINITY;
+select BINARY_DOUBLE_NAN;
+select BINARY_FLOAT_INFINITY + 1;
+select BINARY_DOUBLE_INFINITY + 1;
+
+drop table if exists t_float_special;
+create table t_float_special(v number);
+insert into t_float_special values(1);
+select v from t_float_special where v < BINARY_FLOAT_INFINITY;
+drop table t_float_special;
+
 alter system set use_bison_parser = false;

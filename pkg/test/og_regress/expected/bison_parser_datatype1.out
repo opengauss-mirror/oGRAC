@@ -944,6 +944,80 @@ SQL> drop table nclob_table;
 Succeed.
 
 SQL> 
+SQL> -- Oracle dialect A: numeric special values
+SQL> select BINARY_FLOAT_INFINITY;
+
+BINARY_FLOAT_INFINITY
+---------------------
+inf                  
+
+1 rows fetched.
+
+SQL> select BINARY_FLOAT_NAN;
+
+BINARY_FLOAT_NAN    
+--------------------
+nan                 
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_INFINITY;
+
+BINARY_DOUBLE_INFINITY
+----------------------
+inf                   
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_NAN;
+
+BINARY_DOUBLE_NAN   
+--------------------
+nan                 
+
+1 rows fetched.
+
+SQL> select BINARY_FLOAT_INFINITY + 1;
+
+BINARY_FLOAT_INFINITY + 1
+-------------------------
+inf                      
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_INFINITY + 1;
+
+BINARY_DOUBLE_INFINITY + 1
+--------------------------
+inf                       
+
+1 rows fetched.
+
+SQL> 
+SQL> drop table if exists t_float_special;
+
+Succeed.
+
+SQL> create table t_float_special(v number);
+
+Succeed.
+
+SQL> insert into t_float_special values(1);
+
+1 rows affected.
+
+SQL> select v from t_float_special where v < BINARY_FLOAT_INFINITY;
+
+V                                       
+----------------------------------------
+
+0 rows fetched.
+
+SQL> drop table t_float_special;
+
+Succeed.
+
+SQL> 
 SQL> alter system set use_bison_parser = false;
 
 Succeed.

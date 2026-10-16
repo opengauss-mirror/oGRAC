@@ -499,7 +499,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     AGGREGATE ALGORITHM ALL ALSO ALTER ALWAYS ANALYSE ANALYZE AND ANY APP APPEND APPENDONLY APPLY ARCHIVE_P ARCHIVE_SET ARCHIVELOG ARRAY AS ASC ASF ASN ASOF_P
         ASSERTION ASSIGNMENT ASYMMETRIC AT ATTRIBUTE AUDIT AUTHID AUTHORIZATION AUTOEXTEND AUTOMAPPED AUTOOFFLINE AUTOPURGE AUTO_INCREMENT AUTOALLOCATE
 
-    BACKUP_P BACKUPSET BACKWARD BADBLOCK BARRIER BEFORE BEGIN_NON_ANOYBLOCK BEGIN_P BETWEEN BIGINT BINARY BINARY_BIGINT BINARY_DOUBLE BINARY_DOUBLE_INF BINARY_DOUBLE_NAN BINARY_FLOAT BINARY_INTEGER BIT BLANKS
+    BACKUP_P BACKUPSET BACKWARD BADBLOCK BARRIER BEFORE BEGIN_NON_ANOYBLOCK BEGIN_P BETWEEN BIGINT BINARY BINARY_BIGINT BINARY_DOUBLE BINARY_DOUBLE_INFINITY BINARY_DOUBLE_NAN BINARY_FLOAT BINARY_FLOAT_INFINITY BINARY_FLOAT_NAN BINARY_INTEGER BIT BLANKS
     BLOB_P BLOCKCHAIN BLOCKRECOVER OGRAC RECOVER BOLCKSIZE BODY_P BOGUS BOOLEAN_P BOTH BPCHAR BUCKETCNT BUCKETS BUFFER_P BUILD BY BYTE_P BYTEAWITHOUTORDER BYTEAWITHOUTORDERWITHEQUAL
 
     CACHE CALL CALLED CANCEL CANCELABLE CASCADE CASCADED CASE CAST CATALOG_P CATALOG_NAME CHAIN CHANGE CHAR_P
@@ -7435,6 +7435,38 @@ AexprConst: ICONST
                 expr_tree_t *expr = NULL;
                 if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1, @1.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("init const expr failed");
+                }
+                $$ = expr;
+            }
+            | BINARY_FLOAT_INFINITY
+            {
+                expr_tree_t *expr = NULL;
+                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "inf", @1.loc) != OG_SUCCESS) {
+                    parser_yyerror("init const expr failed");
+                }
+                $$ = expr;
+            }
+            | BINARY_FLOAT_NAN
+            {
+                expr_tree_t *expr = NULL;
+                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "nan", @1.loc) != OG_SUCCESS) {
+                    parser_yyerror("init const expr failed");
+                }
+                $$ = expr;
+            }
+            | BINARY_DOUBLE_INFINITY
+            {
+                expr_tree_t *expr = NULL;
+                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "inf", @1.loc) != OG_SUCCESS) {
+                    parser_yyerror("init const expr failed");
+                }
+                $$ = expr;
+            }
+            | BINARY_DOUBLE_NAN
+            {
+                expr_tree_t *expr = NULL;
+                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "nan", @1.loc) != OG_SUCCESS) {
+                    parser_yyerror("init const expr failed");
                 }
                 $$ = expr;
             }
@@ -18199,8 +18231,6 @@ snapshot_alias_keyword:
             | ZSTD
             | ZONE
             | BETWEEN
-            | BINARY_DOUBLE_INF
-            | BINARY_DOUBLE_NAN
             | BIT
             | BUCKETCNT
             | BYTEAWITHOUTORDER

@@ -59,6 +59,10 @@
 const uint16 ScanKeywordTokens[] = {
 #include "kwlist.h"
 };
+/* Special floating point literals such as binary_float_infinity,
+ * binary_float_nan, binary_double_infinity and binary_double_nan are
+ * recognized as keywords via the keyword list above and handled as
+ * constants in the grammar. */
 
 #undef OG_KEYWORD
 /*$$exclude in dialect end*/
