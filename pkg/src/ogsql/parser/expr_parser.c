@@ -298,13 +298,21 @@ static status_t sql_get_precision_typemode(expr_node_t *expr_node, int32 *precis
     }
 }
 
+/* In Oracle-compatible mode (dialect A), FLOAT/DOUBLE precision is binary digits (1..126). */
+static inline int32 sql_bison_num_precision_cap(const type_word_t *type_word, char dbcompatibility)
+{
+    bool32 is_float_or_double =
+        (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
+                                    cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0));
+    return (dbcompatibility == 'A' && is_float_or_double) ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_NUM_PRECISION;
+}
+
 static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *type, char dbcompatibility)
 {
     expr_tree_t *expr = NULL;
     int32 precision = 1; /* set default value to 1 not 0, incase we get negative number */
     int32 scale = 1; /* set default value to 1 not 0, incase we get negative number */
-    bool32 is_float_or_double = OG_FALSE;
-    int32 max_num_precision = OG_MAX_NUM_PRECISION;
+    int32 max_num_precision = sql_bison_num_precision_cap(type_word, dbcompatibility);
 
     if (type_word->typemode == NULL || type_word->typemode->count == 0)  { // both precision and scale are not specified
         type->precision = OG_UNSPECIFIED_NUM_PREC; /* *< 0 stands for precision is not defined when create table */
@@ -326,18 +334,13 @@ static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *typ
         return OG_ERROR;
     }
 
-    is_float_or_double = (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", 5) == 0 ||
-                                                     cm_strcmpni(type_word->str, "double", 6) == 0));
-    if (dbcompatibility == 'A' && is_float_or_double) {
-        max_num_precision = OG_MAX_FLOAT_PRECISION_ORACLE;
-    }
     if (precision < OG_MIN_NUM_PRECISION || precision > max_num_precision) {
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
                               OG_MIN_NUM_PRECISION, max_num_precision);
         return OG_ERROR;
     }
-    /* In Oracle-compatible mode, FLOAT/DOUBLE precision is binary digits; cap the stored decimal precision at 38. */
-    if (dbcompatibility == 'A' && is_float_or_double && precision > OG_MAX_NUM_PRECISION) {
+    /* binary-digit precision beyond the decimal storage cap is stored as the cap */
+    if (max_num_precision > OG_MAX_NUM_PRECISION && precision > OG_MAX_NUM_PRECISION) {
         precision = OG_MAX_NUM_PRECISION;
     }
     type->precision = (uint8)precision;
@@ -1173,6 +1176,17 @@ static inline status_t sql_parse_varchar_mode_bison(type_word_t *type_word, pmod
         OG_TRUE, typmod, dword_id);
 }
 
+/* Oracle LONG RAW maps to BLOB in dialect A only. */
+static inline status_t sql_parse_long_raw_bison(typmode_t *typmode, word_t *typword, char dbcompatibility)
+{
+    if (dbcompatibility != 'A') {
+        OG_SRC_THROW_ERROR(typword->loc, ERR_SQL_SYNTAX_ERROR, "LONG RAW is only supported in dialect A");
+        return OG_ERROR;
+    }
+    typmode->datatype = OG_TYPE_BLOB;
+    return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
+}
+
 static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typmode_t *typmode, word_t *typword,
                                             char dbcompatibility)
 {
@@ -1249,12 +1263,7 @@ static status_t sql_parse_orcl_typmod_bison(type_word_t *type, pmode_t pmod, typ
             return OG_SUCCESS;
 
         case DTYP_LONG_RAW:
-            if (dbcompatibility != 'A') {
-                OG_SRC_THROW_ERROR(typword->loc, ERR_SQL_SYNTAX_ERROR, "LONG RAW is only supported in dialect A");
-                return OG_ERROR;
-            }
-            typmode->datatype = OG_TYPE_BLOB;
-            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
+            return sql_parse_long_raw_bison(typmode, typword, dbcompatibility);
 
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod_bison(type, typmode, pmod, typword);
@@ -1719,12 +1728,7 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
             return OG_SUCCESS;
 
         case DTYP_LONG_RAW:
-            if (dbcompatibility != 'A') {
-                OG_SRC_THROW_ERROR(typword->loc, ERR_SQL_SYNTAX_ERROR, "LONG RAW is only supported in dialect A");
-                return OG_ERROR;
-            }
-            typmode->datatype = OG_TYPE_BLOB;
-            return sql_set_default_typmod(typmode, OG_MAX_COLUMN_SIZE);
+            return sql_parse_long_raw_bison(typmode, typword, dbcompatibility);
 
         case DTYP_TIMESTAMP:
             return sql_parse_timestamp_mod_bison(type, typmode, pmod, typword);
