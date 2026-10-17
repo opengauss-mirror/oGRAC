@@ -29,7 +29,7 @@
 #define OG_MAX_FLOAT_PRECISION_ORACLE 126
 
 /* Dialect of the session whose thread is parsing, or '\0' outside a session. */
-static inline char sql_bison_dbcompatibility(void)
+static inline char sql_bison_dialect(void)
 {
     session_t *sess = (session_t *)knl_get_curr_sess();
     return (sess == NULL) ? '\0' : sess->dbcompatibility;
@@ -41,7 +41,7 @@ static inline int32 sql_bison_num_precision_cap(const type_word_t *type_word)
     bool32 is_float_or_double =
         (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
                                     cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0));
-    return (sql_bison_dbcompatibility() == 'A' && is_float_or_double) ? OG_MAX_FLOAT_PRECISION_ORACLE :
+    return (sql_bison_dialect() == 'A' && is_float_or_double) ? OG_MAX_FLOAT_PRECISION_ORACLE :
                                                                         OG_MAX_NUM_PRECISION;
 }
 
@@ -463,7 +463,7 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
         return OG_ERROR;
     }
     int32 max_real_precision =
-        (sql_bison_dbcompatibility() == 'A') ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
+        (sql_bison_dialect() == 'A') ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
     if (precision < OG_MIN_REAL_PRECISION || precision > max_real_precision) {
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
             OG_MIN_REAL_PRECISION, max_real_precision);
