@@ -29,19 +29,19 @@
 #define OG_MAX_FLOAT_PRECISION_ORACLE 126
 
 /* Dialect of the session whose thread is parsing, or '\0' outside a session. */
-static inline char sql_bison_dialect(void)
+static inline char SqlBisonDialect(void)
 {
     session_t *sess = (session_t *)knl_get_curr_sess();
     return (sess == NULL) ? '\0' : sess->dbcompatibility;
 }
 
 /* In Oracle-compatible mode (dialect A), FLOAT/DOUBLE precision is binary digits (1..126). */
-static inline int32 sql_bison_num_precision_cap(const type_word_t *type_word)
+static inline int32 SqlBisonNumPrecisionCap(const type_word_t *type_word)
 {
     bool32 is_float_or_double =
         (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
                                     cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0));
-    return (sql_bison_dialect() == 'A' && is_float_or_double) ? OG_MAX_FLOAT_PRECISION_ORACLE :
+    return (SqlBisonDialect() == 'A' && is_float_or_double) ? OG_MAX_FLOAT_PRECISION_ORACLE :
                                                                         OG_MAX_NUM_PRECISION;
 }
 
@@ -320,7 +320,7 @@ static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *typ
     expr_tree_t *expr = NULL;
     int32 precision = 1; /* set default value to 1 not 0, incase we get negative number */
     int32 scale = 1; /* set default value to 1 not 0, incase we get negative number */
-    int32 max_num_precision = sql_bison_num_precision_cap(type_word);
+    int32 max_num_precision = SqlBisonNumPrecisionCap(type_word);
 
     if (type_word->typemode == NULL || type_word->typemode->count == 0)  { // both precision and scale are not specified
         type->precision = OG_UNSPECIFIED_NUM_PREC; /* *< 0 stands for precision is not defined when create table */
@@ -463,7 +463,7 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
         return OG_ERROR;
     }
     int32 max_real_precision =
-        (sql_bison_dialect() == 'A') ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
+        (SqlBisonDialect() == 'A') ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
     if (precision < OG_MIN_REAL_PRECISION || precision > max_real_precision) {
         OG_SRC_THROW_ERROR_EX(type_word->loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
             OG_MIN_REAL_PRECISION, max_real_precision);
