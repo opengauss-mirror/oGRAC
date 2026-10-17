@@ -7207,6 +7207,9 @@ OracleType:
             LONG_P RAW
                 {
                     type_word_t *type = NULL;
+                    if (og_yyget_extra(yyscanner)->core_yy_extra.stmt->session->dbcompatibility != 'A') {
+                        parser_yyerror("LONG RAW is only supported in dialect A");
+                    }
                     if (make_type_word(yyscanner, &type, "long raw", NULL, @1.loc) != OG_SUCCESS) {
                         parser_yyerror("make type failed");
                     }

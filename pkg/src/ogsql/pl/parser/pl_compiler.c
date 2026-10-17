@@ -1532,8 +1532,7 @@ status_t plc_bison_compile_type(pl_compiler_t *compiler, pmode_t pmod, typmode_t
         return OG_ERROR;
     }
 
-    if (sql_parse_typmode_bison(compiler->stmt->session->db_user, type, pmod, typmod, &typword,
-                                compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
+    if (sql_parse_typmode_bison(compiler->stmt->session->db_user, type, pmod, typmod, &typword) != OG_SUCCESS) {
         return OG_ERROR;
     }
 

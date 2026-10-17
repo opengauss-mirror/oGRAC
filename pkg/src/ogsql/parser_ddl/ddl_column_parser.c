@@ -1312,8 +1312,7 @@ static status_t og_try_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t 
         return OG_SUCCESS;
     }
 
-    if (sql_parse_typmode_bison(stmt->session->db_user, type, PM_NORMAL, &column->typmod, &typword,
-                                stmt->session->dbcompatibility) != OG_SUCCESS) {
+    if (sql_parse_typmode_bison(stmt->session->db_user, type, PM_NORMAL, &column->typmod, &typword) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
