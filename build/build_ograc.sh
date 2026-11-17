@@ -45,7 +45,7 @@ function buildCtOmPackage() {
 }
 
 function buildDssPackage() {
-  sh "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" "${WITHOUT_DEPS_ARG}"
+  bash "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" "${WITHOUT_DEPS_ARG}"
 }
 
 function usage() {
@@ -55,7 +55,7 @@ function usage() {
 }
 
 function buildKernelPackage() {
-  THIRD_PARTY_PATH="${THIRD_PARTY_PATH}" sh "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}" ${WITHOUT_DEPS_ARG}
+  THIRD_PARTY_PATH="${THIRD_PARTY_PATH}" bash "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}" ${WITHOUT_DEPS_ARG}
 }
 
 function newPackageTarget() {
@@ -241,9 +241,9 @@ else
 fi
 
 if [[ ${DSSENABLED} == "TRUE" ]] && [[ ${INCREMENTAL_BUILD} == "TRUE" ]]; then
-  sh "${CURRENT_PATH}"/build_dss.sh debug "${THIRD_PARTY_PATH}" --validate-cache
+  bash "${CURRENT_PATH}"/build_dss.sh debug "${THIRD_PARTY_PATH}" --validate-cache
 elif [[ ${DSSENABLED} == "TRUE" ]]; then
-  sh "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" --check-only "${WITHOUT_DEPS_ARG}"
+  bash "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" --check-only "${WITHOUT_DEPS_ARG}"
 fi
 
 prepare

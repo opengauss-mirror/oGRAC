@@ -36,6 +36,26 @@ rpminstalled_check='0'
 source ${CURRENT_PATH}/log4sh.sh
 source ${FILE_MOD_FILE}
 
+function get_system_lib_dir() {
+    if [ -d /usr/lib64 ]; then
+        echo /usr/lib64
+    elif [ -d /usr/lib/x86_64-linux-gnu ]; then
+        echo /usr/lib/x86_64-linux-gnu
+    else
+        echo /usr/lib
+    fi
+}
+
+function get_nologin_shell() {
+    if [ -x /usr/sbin/nologin ]; then
+        echo /usr/sbin/nologin
+    elif [ -x /sbin/nologin ]; then
+        echo /sbin/nologin
+    else
+        echo /bin/false
+    fi
+}
+
 declare -A use_dorado
 use_dorado=(["combined"]=1 ["dbstor"]=1)
 use_file=(["file"]=1)
@@ -68,12 +88,16 @@ if [ -f "${FS_CONFIG_FILE}" ];then
     auto_create_fs="true"
 fi
 
-# 查看当前系统语言和SElonux的enforcement的状态
-seccomp_status=$(getenforce)
-language=$(localectl | grep "System Locale" |awk -F"=" '{print $2}')
-if [[ ${seccomp_status} == "Enforcing" ]]; then
-    logAndEchoWarn "The current system selinux is Enforcing. Please check whether the cms ip and port can be accessed."
+# 查看当前系统语言和SELinux的enforcement的状态
+if command -v getenforce >/dev/null 2>&1; then
+    seccomp_status=$(getenforce)
+    if [[ ${seccomp_status} == "Enforcing" ]]; then
+        logAndEchoWarn "The current system selinux is Enforcing. Please check whether the cms ip and port can be accessed."
+    fi
+else
+    seccomp_status="Disabled"
 fi
+language=$(localectl | grep "System Locale" |awk -F"=" '{print $2}')
 if [[ ${language} == "zh_CN.UTF-8" ]]; then
     logAndEchoError "The current system language is Chinese. Please switch to English and reinstall."
     exit 1
@@ -190,8 +214,8 @@ function initUserAndGroup() {
     fi
     # 创建用户组
     groupadd ogracgroup -g 1100
-    useradd ograc -s /sbin/nologin -u 6000
-    useradd ogmgruser -s /sbin/nologin -u 6004
+    useradd ograc -s $(get_nologin_shell) -u 6000
+    useradd ogmgruser -s $(get_nologin_shell) -u 6004
     # 增加用户到用户组
     usermod -a -G ogracgroup ${deploy_user}
     usermod -a -G ogracgroup ograc
@@ -204,9 +228,13 @@ function initUserAndGroup() {
     config_sudo
 }
 
-# 检查ntp服务示范开启
+# 检查ntp服务是否开启
 function check_ntp_active() {
     chrony_status=`systemctl is-active chronyd`
+    if [[ ${chrony_status} != "active" ]]; then
+        # Ubuntu/Debian uses service name 'chrony' instead of 'chronyd'
+        chrony_status=`systemctl is-active chrony`
+    fi
     ntp_status=`systemctl is-active ntpd`
     logAndEchoInfo "ntp status is: ${ntp_status}, chrony status is: ${chrony_status}"
     if [[ ${ntp_status} != "active" ]] && [[ ${chrony_status} != "active" ]]; then
@@ -263,7 +291,7 @@ function check_port() {
     fi
   done
   logAndEchoError "Port 36729~36738 has been temporarily used by a non-nfs process, please modify env.sh file in the current path, Change the value of NFS_PORT to an unused port"
-  sh "${CURRENT_PATH}"/uninstall.sh ${config_install_type}
+  bash "${CURRENT_PATH}"/uninstall.sh ${config_install_type}
   exit 1
 }
 
@@ -312,9 +340,9 @@ function copy_certificate() {
 
 function uninstall() {
     if [[ ${auto_create_fs} == "true" && ${node_id} == "0" ]];then
-        echo -e "${dm_login_ip}\n${dm_login_user}\n${dm_login_pwd}" | sh "${CURRENT_PATH}"/uninstall.sh "${config_install_type}" delete_fs
+        echo -e "${dm_login_ip}\n${dm_login_user}\n${dm_login_pwd}" | bash "${CURRENT_PATH}"/uninstall.sh "${config_install_type}" delete_fs
     else
-        sh ${CURRENT_PATH}/uninstall.sh ${config_install_type}
+        bash ${CURRENT_PATH}/uninstall.sh ${config_install_type}
     fi
 }
 
@@ -391,7 +419,7 @@ function install_ograc() {
     if [[ ${use_dorado["${deploy_mode}"]} ]];then
         install_dbstor
         if [ $? -ne 0 ];then
-            sh ${CURRENT_PATH}/uninstall.sh ${config_install_type}
+            bash ${CURRENT_PATH}/uninstall.sh ${config_install_type}
             exit 1
         fi
     fi
@@ -399,8 +427,9 @@ function install_ograc() {
     chown ${ograc_user}:${ograc_group} -hR ${INSTALL_BASE_PATH}/
     chown root:root ${INSTALL_BASE_PATH}
     if [[ ${deploy_mode} == "dss" ]];then
-        cp  ${INSTALL_BASE_PATH}/oGRAC-RUN-LINUX-64bit/lib/* /usr/lib64/
-        chown ${ograc_user}:${ograc_group} -hR /usr/lib64/libog*
+        SYSTEM_LIB_DIR=$(get_system_lib_dir)
+        cp  ${INSTALL_BASE_PATH}/oGRAC-RUN-LINUX-64bit/lib/* ${SYSTEM_LIB_DIR}/
+        chown ${ograc_user}:${ograc_group} -hR ${SYSTEM_LIB_DIR}/libog*
     fi
 }
 
@@ -423,7 +452,7 @@ EOF
 # 检查dbstor的user与pwd是否正确
 function check_dbstor_usr_passwd() {
     logAndEchoInfo "check username and password of dbstor. [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    su -s /bin/bash - "${ograc_user}" -c "sh ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
+    su -s /bin/bash - "${ograc_user}" -c "bash ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
     install_result=$?
     if [ ${install_result} -ne 0 ]; then
         logAndEchoError "check dbstor passwd failed, possible reasons:
@@ -445,7 +474,7 @@ function check_dbstor_client_compatibility() {
         uninstall
         exit 1
     fi
-    su -s /bin/bash - "${ograc_user}" -c "sh ${DBSTOR_CHECK_FILE}"
+    su -s /bin/bash - "${ograc_user}" -c "bash ${DBSTOR_CHECK_FILE}"
     if [[ $? -ne 0 ]];then
         logAndEchoError "dbstor client compatibility check failed."
         uninstall
@@ -693,7 +722,7 @@ chown -hR "${ograc_user}":"${ograc_group}" "${CURRENT_PATH}"/ograc_common
 for lib_name in "${PRE_INSTALL_ORDER[@]}"
 do
     logAndEchoInfo "pre_install ${lib_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh pre_install ${config_install_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh pre_install ${config_install_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
     single_result=$?
     if [ ${single_result} -ne 0 ]; then
         logAndEchoError "[error] pre_install ${lib_name} failed"
@@ -858,8 +887,9 @@ fi
 if [[ "${rpminstalled_check}" == "1" ]]; then
     chown "${ograc_user}":"${ograc_group}" /opt/ograc/action/env.sh
     if [[ ${deploy_mode} == "dss" ]];then
-        cp  ${CURRENT_PATH}/../cms/service/lib/* /usr/lib64/
-        chown ${ograc_user}:${ograc_group} -hR /usr/lib64/libog*
+        SYSTEM_LIB_DIR=$(get_system_lib_dir)
+        cp  ${CURRENT_PATH}/../cms/service/lib/* ${SYSTEM_LIB_DIR}/
+        chown ${ograc_user}:${ograc_group} -hR ${SYSTEM_LIB_DIR}/libog*
     fi
 fi
 
@@ -879,7 +909,7 @@ for lib_name in "${INSTALL_ORDER[@]}"
 do
     logAndEchoInfo "install ${lib_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     if [[ ${lib_name} = 'ograc' ]]; then
-        echo -e "${unix_sys_pwd_first}\n${cert_encrypt_pwd}" | sh ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
+        echo -e "${unix_sys_pwd_first}\n${cert_encrypt_pwd}" | bash ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
         install_result=$?
         logAndEchoInfo "install ${lib_name} result is ${install_result}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         if [ ${install_result} -ne 0 ]; then
@@ -891,7 +921,7 @@ do
             exit 1
         fi
     elif [[ ${lib_name} = 'dbstor' ]]; then
-        echo -e "${dbstor_user}\n${dbstor_pwd_first}" | sh ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
+        echo -e "${dbstor_user}\n${dbstor_pwd_first}" | bash ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
         install_result=$?
         logAndEchoInfo "install ${lib_name} result is ${install_result}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         if [ ${install_result} -ne 0 ]; then
@@ -912,7 +942,7 @@ do
             check_dbstor_client_compatibility
         fi
     else
-        sh ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
+        bash ${CURRENT_PATH}/${lib_name}/appctl.sh install >> ${OM_DEPLOY_LOG_FILE} 2>&1
         install_result=$?
         logAndEchoInfo "install ${lib_name} result is ${install_result}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         if [ ${install_result} -ne 0 ]; then

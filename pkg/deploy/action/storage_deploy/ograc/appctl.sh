@@ -72,7 +72,7 @@ function do_deploy()
         echo "${COMPONENTNAME} ${script_name_param} is not exist. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         return 1
     fi
-    su -s /bin/bash - ${user} -c "cd ${CURRENT_PATH} && sh ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall}"
+    su -s /bin/bash - ${user} -c "cd ${CURRENT_PATH} && bash ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall}"
 
     ret=$?
     if [ $ret -ne 0 ]; then

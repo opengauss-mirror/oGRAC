@@ -55,8 +55,24 @@ function build_console_rpm()
 
     echo "Begin to build rpm to ${RPM_TOP_DIR}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     cd ${RPM_TOP_DIR}/SPECS
-    echo "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' -bb ${MODULE_NAME}.spec"
-    eval "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' -bb ${MODULE_NAME}.spec"
+
+    # Ubuntu/Debian 等非 rpm 系系统构建时关闭自动依赖探测（其 rpmdb 为空，
+    # 自动探测的依赖装到这类系统会误报 Failed dependencies）。
+    local no_autoreqprov=""
+    if grep -qE '^ID=(ubuntu|debian)' /etc/os-release 2>/dev/null; then
+        no_autoreqprov="--define '_disable_autoreqprov 1'"
+    fi
+
+    # 构建类型（release/debug）由 build_ograc_rpm.sh 通过环境变量传入，
+    # 透传给 spec 的 Release 段，使两种构建产出不同包名，避免互相覆盖。
+    local build_type_define=""
+    if [ -n "${BUILD_TYPE}" ]; then
+        build_type_define="--define 'ograc_build_type ${BUILD_TYPE}'"
+        echo "Build type: ${BUILD_TYPE}"
+    fi
+
+    echo "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' ${no_autoreqprov} ${build_type_define} -bb ${MODULE_NAME}.spec"
+    eval "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' ${no_autoreqprov} ${build_type_define} -bb ${MODULE_NAME}.spec"
     if [ $? -ne 0 ]; then
         echo "Failed to build rpm package to ${RPM_TOP_DIR}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         return 1
@@ -93,8 +109,22 @@ function getSpecParamVal()
 }
 
 
+function check_rpmbuild()
+{
+    if ! command -v rpmbuild >/dev/null 2>&1; then
+        echo "rpmbuild not found. Please install it first (RHEL/openEuler: yum install rpm-build; Ubuntu/Debian: apt install rpm). [Line:${LINENO}, File:${SCRIPT_NAME}]"
+        return 1
+    fi
+    return 0
+}
+
 function main()
 {
+    check_rpmbuild
+    if [ $? -ne 0 ]; then
+        return 1
+    fi
+
     tar_console_rpm
     if [ $? -ne 0 ]; then
         echo "Failed to tar console rpm. [Line:${LINENO}, File:${SCRIPT_NAME}]"

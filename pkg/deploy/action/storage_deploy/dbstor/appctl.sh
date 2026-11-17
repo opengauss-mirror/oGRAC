@@ -75,7 +75,7 @@ function do_deploy()
         return 1
     fi
 
-    su -s /bin/bash - ${ograc_user} -c "cd ${CURRENT_PATH} && sh ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall}"
+    su -s /bin/bash - ${ograc_user} -c "cd ${CURRENT_PATH} && bash ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall}"
 
     ret=$?
     if [ $ret -eq 2 ]; then

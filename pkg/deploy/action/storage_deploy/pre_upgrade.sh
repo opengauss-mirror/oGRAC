@@ -17,6 +17,16 @@ upgrade_module_correct=false
 source ${CURRENT_PATH}/log4sh.sh
 source ${CURRENT_PATH}/env.sh
 
+function get_nologin_shell() {
+    if [ -x /usr/sbin/nologin ]; then
+        echo /usr/sbin/nologin
+    elif [ -x /sbin/nologin ]; then
+        echo /sbin/nologin
+    else
+        echo /bin/false
+    fi
+}
+
 # 输入参数预处理，适配离线升级
 function input_params_check() {
     # 不传入任何参数，默认使用离线升级
@@ -44,7 +54,7 @@ function input_params_check() {
 # 修改用户用户组
 function initUserAndGroup()
 {
-    useradd ${ograc_user} -s /sbin/nologin -u 6000 > /dev/null 2>&1
+    useradd ${ograc_user} -s $(get_nologin_shell) -u 6000 > /dev/null 2>&1
     usermod -a -G ogracgroup ogmgruser
     usermod -a -G ogracgroup ${ograc_user}
     usermod -a -G ${deploy_group} ${ograc_user}
@@ -138,7 +148,7 @@ function call_each_pre_upgrade() {
     for module_name in "${PRE_UPGRADE_ORDER[@]}";
     do
         logAndEchoInfo "begin to execute ${module_name} pre_upgrade"
-        sh ${CURRENT_PATH}/${module_name}/appctl.sh pre_upgrade
+        bash ${CURRENT_PATH}/${module_name}/appctl.sh pre_upgrade
         if [ $? -ne 0 ]; then
             logAndEchoError "call ${module_name} pre_upgrade failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
             logAndEchoError "For details, see the /opt/ograc/log/${module_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"

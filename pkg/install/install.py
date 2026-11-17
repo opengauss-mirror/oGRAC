@@ -122,8 +122,7 @@ g_opts = Options()
 
 def check_directories():
     global CONFIG_FILE
-    if not (os.path.exists("/.dockerenv") and (g_opts.ograc_in_container != "1")):
-        CONFIG_FILE = "/opt/ograc/config/deploy_param.json"
+    if os.path.exists(CONFIG_FILE) and not (os.path.exists("/.dockerenv") and (g_opts.ograc_in_container != "1")):
         with open(CONFIG_FILE, "r") as conf:
             _tmp = conf.read()
             info = json.loads(_tmp)
@@ -357,8 +356,8 @@ def persist_environment_variable(var_name, var_value, config_file=None):
     with open(config_file, 'w') as file:
         file.writelines(lines)
 
-    # 使更改生效
-    os.system(f"source {config_file}")
+    # 使更改生效（POSIX 用 "."，dash 不支持 source；且子 shell source 本就不影响父进程）
+    os.system(f". {config_file}")
 
     print(f"{var_name} set to {var_value} and made persistent.")
 
@@ -1538,12 +1537,14 @@ class Installer:
         Parse ogracd, cms, gss default config
         :return: ogracd config, cms config, gss config
         """
+        # RPM 单节点沿用非 RPM 本地安装的资源规格，但目录仍走非容器本地文件系统分支。
+        use_debug_config = g_opts.in_container or os.path.isfile(os.path.join(PKG_DIR, "installed_by_rpm"))
         if g_opts.running_mode in [OGRACD]:
-            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs = SingleNodeConfig.get_config(g_opts.in_container)
+            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs = SingleNodeConfig.get_config(use_debug_config)
         if g_opts.running_mode in [OGRACD_IN_CLUSTER] and g_opts.node_id == 0:
-            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs = ClusterNode0Config.get_config(g_opts.in_container)
+            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs = ClusterNode0Config.get_config(use_debug_config)
         if g_opts.running_mode in [OGRACD_IN_CLUSTER] and g_opts.node_id == 1:
-            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs =  ClusterNode1Config.get_config(g_opts.in_container)
+            self.ogracdConfigs, self.cmsConfigs, self.gssConfigs = ClusterNode1Config.get_config(use_debug_config)
 
     def addConfigForGss(self):
         self.ogracdConfigs["CONTROL_FILES"] = "{0}, {1}, {2}".format(os.path.join(self.data, "data/ctrl1"),
@@ -1556,6 +1557,7 @@ class Installer:
         self.cmsConfigs["GCC_HOME"] = os.path.join(self.data, "gcc_home")
         self.cmsConfigs["GCC_TYPE"] = "FILE"
         self.cmsConfigs["CMS_LOG"] = self.ogracdConfigs["LOG_HOME"]
+        self.cmsConfigs["_EXIT_NUM_COUNT_FILE"] = os.path.join(self.data, "exit_num.txt")
         
         if g_opts.use_gss:
             self.ogracdConfigs["CONTROL_FILES"] = "(+vg1/ctrl1, +vg1/ctrl2, +vg1/ctrl3)"
@@ -2646,26 +2648,31 @@ class Installer:
         log("Generate create ssl certificate path.")
 
     def exportUserEnv(self):
+        # Ubuntu 默认 ~/.bashrc 开头有非交互守卫（case $- in *i*) ;; *) return;; esac），
+        # 追加到文件末尾的 export 在 su - user -c "source ~/.bashrc" 等非交互场景下
+        # 会被跳过；写到文件开头（守卫之前）即可生效。RHEL 系无此守卫，行为不变。
+        env_lines = [
+            "export OGDB_HOME=\"%s\"" % self.installPath,
+            "export PATH=\"%s\":$PATH"
+            % (os.path.join(self.installPath, "bin")),
+            "export LD_LIBRARY_PATH=\"%s\":\"%s\""
+            ":$LD_LIBRARY_PATH"
+            % (os.path.join(self.installPath, "lib"),
+               os.path.join(self.installPath, "add-ons")),
+            "export GCC_HOME=\"%s\"" % self.gcc_home,
+        ]
+        if self.oldDataPath == "":
+            # set OGDB_DATA
+            env_lines.append("export OGDB_DATA=\"%s\"" % self.data)
+            env_lines.append("export CMS_HOME=\"%s\"" % self.data)
         try:
-            with open(self.userProfile, "a") as _file:
-                _file.write("export OGDB_HOME=\"%s\"" % self.installPath)
-                _file.write(os.linesep)
-                _file.write("export PATH=\"%s\":$PATH"
-                            % (os.path.join(self.installPath, "bin")))
-                _file.write(os.linesep)
-                _file.write("export LD_LIBRARY_PATH=\"%s\":\"%s\""
-                            ":$LD_LIBRARY_PATH"
-                            % (os.path.join(self.installPath, "lib"),
-                               os.path.join(self.installPath, "add-ons")))
-                _file.write(os.linesep)
-                _file.write("export GCC_HOME=\"%s\"" % self.gcc_home)
-                _file.write(os.linesep)
-                if self.oldDataPath == "":
-                    # set OGDB_DATA
-                    _file.write("export OGDB_DATA=\"%s\"" % self.data)
-                    _file.write(os.linesep)
-                    _file.write("export CMS_HOME=\"%s\"" % self.data)
-                    _file.write(os.linesep)
+            existing = ""
+            if os.path.exists(self.userProfile):
+                with open(self.userProfile, "r") as _file:
+                    existing = _file.read()
+            with open(self.userProfile, "w") as _file:
+                _file.write(os.linesep.join(env_lines) + os.linesep)
+                _file.write(existing)
                 _file.flush()
         except IOError as ex:
             self.FAILED_POS = self.SET_ENV_FAILED
@@ -2744,7 +2751,7 @@ class Installer:
         cmd = ""
         # make the command of delete the parameter
         for parameter in param_list:
-            cmd += "sed -i '/^%s/d' %s;" % (parameter.replace('[', '\[').replace(']', '\]'), conf_file)
+            cmd += "sed -i '/^%s/d' %s;" % (parameter.replace('[', '\\[').replace(']', '\\]'), conf_file)
 
         if cmd:
             cmd = cmd.strip(";")
@@ -3145,10 +3152,10 @@ class Installer:
 
     def __kill_process(self, process_name):
         # root do install, need su - user kill process
-        cmd = ("proc_pid_list=\`ps ux | grep %s | grep -v grep "
-               "| awk '{print \$2}'\`" % process_name)
-        cmd += (" && (if [ X\\\"\$proc_pid_list\\\" != X\\\"\\\" ]; "
-                "then echo \\\"\$proc_pid_list\\\" | xargs kill -9 ; "
+        cmd = (r"proc_pid_list=\`ps ux | grep %s | grep -v grep "
+               r"| awk '{print \$2}'\`" % process_name)
+        cmd += (r" && (if [ X\"\$proc_pid_list\" != X\"\" ]; "
+                r"then echo \"\$proc_pid_list\" | xargs kill -9 ; "
                 "exit 0; fi)")
         kill_cmd = "su - '%s' -c \"%s\" " % (self.user, cmd)
 
@@ -3281,7 +3288,7 @@ class Installer:
         if not g_opts.use_gss and not g_opts.use_dbstor:
             return
         
-        cmd = "sh %s -P setcap >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
+        cmd = "bash %s -P setcap >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
         ret_code, stdout, stderr = _exec_popen(cmd)
         if ret_code:
             output = stdout + stderr
@@ -3293,7 +3300,7 @@ class Installer:
         if not g_opts.use_gss:
             return
         log("Starting gss...", True)
-        cmd = "sh %s -P gss >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
+        cmd = "bash %s -P gss >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
         if os.getuid() == 0:
             cmd = "su - %s -c '" % self.user + cmd + "'"
         ret_code, stdout, stderr = _exec_popen(cmd)
@@ -3307,7 +3314,7 @@ class Installer:
         # gcc_file (dd) / cms 日志均以业务用户写入，此处需确保目录属主正确
         if os.getuid() == 0:
             self.chownDataDir()
-        cmd = "sh %s -P cms >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
+        cmd = "bash %s -P cms >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
         if os.getuid() == 0:
             cmd = "su - %s -c '" % self.user + cmd + "'"
         ret_code, stdout, stderr = _exec_popen(cmd)
@@ -3337,7 +3344,7 @@ class Installer:
             start_mode = self.OPEN_MODE
         
         # Start instance, according to running mode can point to ogracd
-        cmd = "sh %s -P ogracd -M %s -T %s >> %s 2>&1" % (
+        cmd = "bash %s -P ogracd -M %s -T %s >> %s 2>&1" % (
             INSTALL_SCRIPT, start_mode, g_opts.running_mode.lower(), g_opts.log_file)
         if os.getuid() == 0:
             cmd = "su - %s -c '" % self.user + cmd + "'"
@@ -3387,7 +3394,7 @@ class Installer:
                        "|awk '{print $2}'" % (self.data))
             else:
                 cmd = ("su - '%s' -c \"ps ux | grep -v grep | grep ogracd | "
-                       "grep %s$ |awk '{print \$2}'\" "
+                       "grep %s$ |awk '{print \\$2}'\" "
                        % (self.user, self.data))
             pass
             ret_code, stdout, stderr = _exec_popen(cmd)
@@ -3484,7 +3491,7 @@ class Installer:
 
         # return code is 0, but output has error info, OG-xxx, ZS-xxx
         result = output.replace("\n", "")
-        if re.match(".*OG-\d{5}.*", result) or re.match(".*ZS-\d{5}.*", result):
+        if re.match(r".*OG-\d{5}.*", result) or re.match(r".*ZS-\d{5}.*", result):
             raise Exception("Failed to execute sql file %s, output:%s" % (sql_file, output))
 
     def execute_sql(self, sql, message):
@@ -3539,7 +3546,7 @@ class Installer:
 
         # return code is 0, but output has error info, OG-xxx, ZS-xxx
         result = output.replace("\n", "")
-        if re.match(".*OG-\d{5}.*", result) or re.match(".*ZS-\d{5}.*", result):
+        if re.match(r".*OG-\d{5}.*", result) or re.match(r".*ZS-\d{5}.*", result):
             raise Exception("Failed to execute sql %s, output:%s" % (sql, output))
 
     def create_3rd_pkg(self):
@@ -3638,7 +3645,7 @@ class Installer:
                 file_name = "create_dbstor_cluster_database.sample.sql"
             create_database_sql = os.path.join(sql_file_path, file_name)
         else:
-            dbDataPath = os.path.join(self.data, "data").replace('/', '\/')
+            dbDataPath = os.path.join(self.data, "data").replace('/', '\\/')
             self.set_sql_redo_size_and_num(dbDataPath, create_database_sql)
             self._sed_file("dbfiles1", dbDataPath, create_database_sql)
             self._sed_file("dbfiles2", dbDataPath, create_database_sql)

@@ -406,7 +406,7 @@ function cluster_upgrade_status_check() {
 
 function start_ogracd_by_cms() {
     logAndEchoInfo "begin to start cms"
-    sh "${CURRENT_PATH}"/../cms/appctl.sh start
+    bash "${CURRENT_PATH}"/../cms/appctl.sh start
     if [ $? -ne 0 ]; then
         logAndEchoError "start cms when upgrade failed"
         exit 1
@@ -446,7 +446,7 @@ function modify_sys_tables() {
         logAndEchoInfo "modify sys tables start"
         sys_password=`cat ${DORADO_CONF_PATH}/${SYS_PASS}`
         chown "${ograc_user}":"${ograc_group}" "${old_initdb_sql}"
-        echo -e "${sys_password}" | su -s /bin/bash - "${ograc_user}" -c "sh ${CURRENT_PATH}/upgrade_systable.sh "127.0.0.1" ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home}"
+        echo -e "${sys_password}" | su -s /bin/bash - "${ograc_user}" -c "bash ${CURRENT_PATH}/upgrade_systable.sh "127.0.0.1" ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home}"
         if [ $? -ne 0 ];then
             logAndEchoError "modify sys tables failed"
             touch "${modify_sys_tables_failed}" && chmod 600 "${modify_sys_tables_failed}"

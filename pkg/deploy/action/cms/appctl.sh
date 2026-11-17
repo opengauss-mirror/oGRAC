@@ -63,8 +63,8 @@ shift
 # ---- 调度到 Python 部署编排器 ----
 # 所有核心逻辑（cgroup 管理、iptables、升级/回滚编排、备份校验等）
 # 已全部移入 cms_deploy.py，此处仅做转发
-python3 "${CURRENT_PATH}/cms_deploy.py" "${ACTION}" "$@" 2>&1 | tee -a "${LOG_FILE}"
-exit_code=${PIPESTATUS[0]}
+python3 "${CURRENT_PATH}/cms_deploy.py" "${ACTION}" "$@" >> "${LOG_FILE}" 2>&1
+exit_code=$?
 
 if [ ${exit_code} -ne 0 ]; then
     echo "CMS ${ACTION} failed (exit code: ${exit_code}). Diagnostics emitted above. [Line:${LINENO}, File:${SCRIPT_NAME}]"

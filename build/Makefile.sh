@@ -28,8 +28,8 @@ source ./function.sh
 CONFIG_IN_FILE=${OGRACDB_BUILD}/include/config.h
 
 OGDB_CODE_PATH="${CURRENT_PATH}"/..
-CMAKE_C_COMPILER=$(which gcc)
-CMAKE_CXX_COMPILER=$(which g++)
+CMAKE_C_COMPILER=${CC:-$(which gcc)}
+CMAKE_CXX_COMPILER=${CXX:-$(which g++)}
 PYTHON3_HOME=${PYTHON3_HOME}
 INSTALL_DIR=/opt/ogracdb
 INITSQL_DIR=../
@@ -182,11 +182,11 @@ func_release_symbol()
 
         # oGRAC libraries
         echo ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogclient.so
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogclient.so
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogcommon.so
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogprotocol.so
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libograc.so
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libdsslock.so
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogclient.so
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogcommon.so
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libogprotocol.so
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libograc.so
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_LIB}/libdsslock.so
         mv -f ${OGRACDB_LIB}/libogclient.${SO}.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/lib/libogclient.${SO}.${SYMBOLFIX}
         mv -f ${OGRACDB_LIB}/libogcommon.${SO}.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/lib/libogcommon.${SO}.${SYMBOLFIX}
         mv -f ${OGRACDB_LIB}/libogprotocol.${SO}.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/lib/libogprotocol.${SO}.${SYMBOLFIX}
@@ -194,13 +194,13 @@ func_release_symbol()
         mv -f ${OGRACDB_LIB}/libdsslock.${SO}.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/lib/libdsslock.${SO}.${SYMBOLFIX}
 
         # oGRAC binaries
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/${OGRACD_BIN}
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogencrypt
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogsql
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogbox
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogbackup
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/dbstor
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogrst
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/${OGRACD_BIN}
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogencrypt
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogsql
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogbox
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogbackup
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/dbstor
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/ogrst
         mv -f ${OGRACDB_BIN}/${OGRACD_BIN}.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/${OGRACD_BIN}.${SYMBOLFIX}
         mv -f ${OGRACDB_BIN}/ogencrypt.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/ogencrypt.${SYMBOLFIX}
         mv -f ${OGRACDB_BIN}/ogsql.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/ogsql.${SYMBOLFIX}
@@ -210,12 +210,12 @@ func_release_symbol()
         mv -f ${OGRACDB_BIN}/ogrst.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/ogrst.${SYMBOLFIX}
 
         # CMS binary
-        sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/cms
+        bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/cms
         mv -f ${OGRACDB_BIN}/cms.${SYMBOLFIX} ${OGRACDB_SYMBOL}/cms/bin/cms.${SYMBOLFIX}
 
         # rbps: shared by oGRAC and CMS, put symbol in both directories
         if [ -f ${OGRACDB_BIN}/rbps ]; then
-            sh  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/rbps
+            bash  ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${OGRACDB_BIN}/rbps
             mv -f ${OGRACDB_BIN}/rbps.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/rbps.${SYMBOLFIX}
             cp -f ${OGRACDB_SYMBOL}/ograc/bin/rbps.${SYMBOLFIX} ${OGRACDB_SYMBOL}/cms/bin/rbps.${SYMBOLFIX}
         fi
@@ -223,21 +223,21 @@ func_release_symbol()
         ##opensource library
         for lib_file in ${Z_LIB_PATH}/libz.so.*.*; do
             [ -f "$lib_file" ] && [ ! -L "$lib_file" ] || continue
-            sh ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
+            bash ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
             mv -f "${lib_file}.${SYMBOLFIX}" ${OGRACDB_SYMBOL}/ograc/lib/
         done
         for lib_file in ${PCRE_LIB_PATH}/libpcre2-8.so.*.*; do
             [ -f "$lib_file" ] && [ ! -L "$lib_file" ] || continue
-            sh ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
+            bash ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
             mv -f "${lib_file}.${SYMBOLFIX}" ${OGRACDB_SYMBOL}/ograc/lib/
         done
         for lib_file in ${ZSTD_LIB_PATH}/libzstd.so.*.*; do
             [ -f "$lib_file" ] && [ ! -L "$lib_file" ] || continue
-            sh ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
+            bash ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} "$lib_file"
             mv -f "${lib_file}.${SYMBOLFIX}" ${OGRACDB_SYMBOL}/ograc/lib/
         done
 
-        sh ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${ZSTD_LIB_PATH}/../bin/zstd
+        bash ${OGRACDB_BUILD}/${DBG_SYMBOL_SCRIPT} ${ZSTD_LIB_PATH}/../bin/zstd
         mv -f ${ZSTD_LIB_PATH}/../bin/zstd.${SYMBOLFIX} ${OGRACDB_SYMBOL}/ograc/bin/zstd.${SYMBOLFIX}
 
         func_pkg_symbol
@@ -311,8 +311,19 @@ func_pkg_run_basic()
 
     if [ "${ENABLE_LLT_ASAN}" == "YES" ]; then
         if [[ ${OS_ARCH} =~ "x86_64" ]]; then
-            cp -d /usr/lib64/libubsan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
-            cp -d /usr/lib64/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            ASAN_LIB_DIR=""
+            for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib; do
+                if ls ${dir}/libasan.so* >/dev/null 2>&1; then
+                    ASAN_LIB_DIR=${dir}
+                    break
+                fi
+            done
+            if [ -n "${ASAN_LIB_DIR}" ]; then
+                cp -d ${ASAN_LIB_DIR}/libubsan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+                cp -d ${ASAN_LIB_DIR}/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            else
+                echo "Warning: ASAN libraries not found in standard paths"
+            fi
         elif [[ ${OS_ARCH} =~ "aarch64" ]]; then
             cp -d ${OGRACDB_HOME}/../library/protobuf/${LIB_OS_ARCH}/libubsan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
             cp -d ${OGRACDB_HOME}/../library/protobuf/${LIB_OS_ARCH}/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
@@ -689,7 +700,7 @@ func_download_3rdparty()
     cd ${DOWNLOAD_PATH}/build
 
     echo "start compile 3rdparty : "
-    sh compile_opensource_new.sh
+    bash compile_opensource_new.sh
 }
 
 ## download 3rd-party lib and platform lib

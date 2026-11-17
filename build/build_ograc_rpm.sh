@@ -7,25 +7,22 @@ BUILD_PACK_NAME="openGauss-oGRAC"
 ENV_TYPE=${OS_ARCH}
 BUILD_TYPE="release"
 
-function buildDssPackage() {
-  sh "${CURRENT_PATH}"/build_dss.sh ${BUILD_TYPE}
-}
-
 function buildOGRACPackage() {
   echo "compiling oGRAC"
-  sh "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}"
+  bash "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}"
 }
 
 function buildRPM() {
     echo "Prepare path for tar of source"
 
-    echo "Get run dir and cms dir"
-    cd ${OGRACDB_OUTPUT}/bin/oGRAC-RUN*
-    if [ $? -ne 0 ]; then
-        echo "too many oGRAC-RUN dir or dir not found"
+    echo "Get database package dir"
+    # 同级还有 oGRAC-DATABASE-*.tar.gz/.sha256/-SYMBOL，必须精确匹配 -64bit 目录，
+    # 否则 glob 展开成多个参数，cd 会报 "too many arguments"。
+    cd ${OGRACDB_OUTPUT}/bin/oGRAC-DATABASE-*-64bit || {
+        echo "oGRAC-DATABASE dir not found or ambiguous"
         return 1
-    fi
-    local OGRAC_RUN_DIR=`pwd`
+    }
+    local OGRAC_DATABASE_DIR=`pwd`
 
     cd ${CURRENT_PATH}
     local RPMALL_TOP_DIR="${OGRACDB_OUTPUT}/rpm"
@@ -35,51 +32,77 @@ function buildRPM() {
     fi
 
     mkdir -p ${RPMALL_TOP_DIR}/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-    mkdir -p ${RPMALL_TOP_DIR}/SOURCES/{cms,dss,ograc,og_om,log}
+    mkdir -p ${RPMALL_TOP_DIR}/SOURCES/{ograc,log}
     local ROOT_RPMTAR_PATH="${RPMALL_TOP_DIR}/SOURCES"
     echo "Prepare common"
-    cp -arf "${OGDB_CODE_PATH}"/pkg/deploy/action ${ROOT_RPMTAR_PATH}
-    cp -arf "${OGDB_CODE_PATH}"/pkg/deploy/config ${ROOT_RPMTAR_PATH}
+    # 单节点部署不走 pkg/deploy/action 编排链路，也不依赖 pkg/deploy/config，
+    # 因此只打包单节点安装链路（ograc/server）与日志处理脚本（common）。
     cp -arf "${OGDB_CODE_PATH}"/common ${ROOT_RPMTAR_PATH}
     cp -arf "${CURRENT_PATH}"/versions.yml ${ROOT_RPMTAR_PATH}/
-    sed -i "/main \$@/i CSTOOL_TYPE=${BUILD_TYPE}" ${ROOT_RPMTAR_PATH}/action/storage_deploy/dbstor/check_usr_pwd.sh
-    sed -i "/main \$@/i CSTOOL_TYPE=${BUILD_TYPE}" ${ROOT_RPMTAR_PATH}/action/storage_deploy/dbstor/check_dbstor_compat.sh
-    sed -i "/main \$@/i CSTOOL_TYPE=${BUILD_TYPE}" ${ROOT_RPMTAR_PATH}/action/storage_deploy/inspection/inspection_scripts/kernal/check_link_cnt.sh
 
-    echo "Prepare cms"
-    mkdir -p ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/add-ons ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/admin ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/bin ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/cfg ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/lib ${ROOT_RPMTAR_PATH}/cms/service
-    cp -arf "${OGRAC_RUN_DIR}"/package.xml ${ROOT_RPMTAR_PATH}/cms/service
-    for unwanted in ogsql ogracd ogencrypt ogbackup ogbox ogrst; do
-        rm -f ${ROOT_RPMTAR_PATH}/cms/service/bin/${unwanted}
-    done
-    echo "Prepare og_om"
-    cp -arf "${OGDB_CODE_PATH}"/og_om/. ${ROOT_RPMTAR_PATH}/og_om
-    echo "Prepare dss"
-    cp -arf ${OGDB_CODE_PATH}/CBB/output/bin "${ROOT_RPMTAR_PATH}"/dss
-    cp -arf ${OGDB_CODE_PATH}/CBB/output/lib "${ROOT_RPMTAR_PATH}"/dss
-    cp -arf ${OGDB_CODE_PATH}/DSS/output/bin "${ROOT_RPMTAR_PATH}"/dss
-    cp -arf ${OGDB_CODE_PATH}/DSS/output/lib "${ROOT_RPMTAR_PATH}"/dss
     echo "Prepare ograc"
+    # 单节点部署复用仓库既有的单节点安装链路（install.py + oGRAC-RUN 包），
+    # 因此直接打包 oGRAC-DATABASE 包内容（含 install.py/funclib.py/installdb.sh
+    # 与 oGRAC-RUN 压缩包），而不是解压后的 RUN 目录。
+    # 用 cp -a 保留 install.py(505)、*.sha256(400) 等权限位。
     mkdir -p ${ROOT_RPMTAR_PATH}/ograc/server
-    cp -rf ${OGRAC_RUN_DIR}/add-ons ${ROOT_RPMTAR_PATH}/ograc/server/
-    cp -rf ${OGRAC_RUN_DIR}/bin ${ROOT_RPMTAR_PATH}/ograc/server/
-    cp -rf ${OGRAC_RUN_DIR}/lib ${ROOT_RPMTAR_PATH}/ograc/server/
-    cp -rf ${OGRAC_RUN_DIR}/admin ${ROOT_RPMTAR_PATH}/ograc/server/
-    cp -rf ${OGRAC_RUN_DIR}/cfg ${ROOT_RPMTAR_PATH}/ograc/server/
-    cp -rf ${OGRAC_RUN_DIR}/package.xml ${ROOT_RPMTAR_PATH}/ograc/server/
+    cp -af ${OGRAC_DATABASE_DIR}/. ${ROOT_RPMTAR_PATH}/ograc/server/
     touch ${ROOT_RPMTAR_PATH}/installed_by_rpm
     echo "1" > ${ROOT_RPMTAR_PATH}/installed_by_rpm
     echo "Generate tar"
     bash "${CURRENT_PATH}"/rpm_build_allinone.sh
 }
 
+function usage() {
+  echo 'Usage: bash build_ograc_rpm.sh [OPTION]'
+  echo 'Options:'
+  echo '  -b, --build_type=<type>   Build type, release or debug. Default is release.'
+  echo '  -h, --help                Display this help and exit.'
+}
+
+function parse_params() {
+  ARGS=$(getopt -o b:h --long build_type:,help -n "$(basename $0)" -- "$@")
+  if [ $? != 0 ]; then
+    echo "Terminating..."
+    exit 1
+  fi
+  eval set -- "${ARGS}"
+  while true
+  do
+    case "$1" in
+      -b | --build_type)
+        BUILD_TYPE=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        usage
+        exit 1
+        ;;
+    esac
+  done
+
+  BUILD_TYPE=${BUILD_TYPE,,}
+  if [[ "${BUILD_TYPE}" != "release" && "${BUILD_TYPE}" != "debug" ]]; then
+    echo "Error: build type only support release or debug."
+    exit 2
+  fi
+}
+
+parse_params "$@"
+
 OG_BUILD_TYPE="package-${BUILD_TYPE}"
 
+# 导出构建类型，供 rpm_build_allinone.sh 透传给 spec 的 Release 段，
+# 使 release/debug 产出不同包名（ograc_all_in_one-1.0.0-00.release/debug.x86_64.rpm）。
+export BUILD_TYPE
+
 buildOGRACPackage
-buildDssPackage
 buildRPM

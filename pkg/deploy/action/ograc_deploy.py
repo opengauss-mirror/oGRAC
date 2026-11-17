@@ -85,7 +85,7 @@ class OgracDeploy:
             LOG.warning("Module %s appctl.sh not found, skipping", module)
             return 0
 
-        cmd = f"sh {appctl} {action}"
+        cmd = f"bash {appctl} {action}"
         if extra_args:
             cmd += " " + " ".join(str(a) for a in extra_args)
 
@@ -1041,6 +1041,10 @@ class OgracDeploy:
     def _install_ograc_package(self):
         """Install oGRAC package."""
         LOG.info("Installing oGRAC package")
+        # rpm 安装的包内不含 repo tar（文件已由 rpm 释放），直接跳过
+        if os.path.isfile(self.paths.rpm_flag):
+            LOG.info("installed by rpm, skip ograc tar extraction")
+            return 0
         tar_pattern = os.path.join(os.path.dirname(CUR_DIR), "repo", "ograc-*.tar.gz")
         import glob
         tar_files = glob.glob(tar_pattern)
@@ -1283,18 +1287,19 @@ echo "Product Version : {version}"
         """Start daemon."""
         LOG.info("Starting daemon")
         cms_reg = os.path.join(self.paths.action_dir, "cms", "cms_reg.sh")
-        run_as_user(f"sh {cms_reg} enable", self.ograc_user)
+        run_as_user(f"bash {cms_reg} enable", self.ograc_user)
         daemon_script = self.paths.ograc_service_script
         if os.path.exists(daemon_script):
-            exec_popen(f"sh {daemon_script} start")
+            exec_popen(f"bash {daemon_script} start")
 
     def _stop_daemon(self):
         """Stop daemon."""
         LOG.info("Stopping daemon")
         daemon_script = self.paths.ograc_service_script
+        # 兼容匹配 sh/bash 两种方式启动的进程："bash ..." 中包含子串 "sh ..."
         self._kill_user_processes(f"sh {daemon_script} start")
         if os.path.exists(daemon_script):
-            exec_popen(f"sh {daemon_script} stop")
+            exec_popen(f"bash {daemon_script} stop")
 
     def _expand_rbps_conf_value(self, value, server_home, data_path):
         expanded = value.strip().strip('"').strip("'")
@@ -1416,7 +1421,7 @@ echo "Product Version : {version}"
                 continue
             found_control = True
             LOG.info("Stopping RBPS before appctl uninstall: %s", path)
-            cmd = f"{env_prefix}sh {shlex.quote(path)} {args}"
+            cmd = f"{env_prefix}bash {shlex.quote(path)} {args}"
             ret, stdout, stderr = exec_popen(cmd, timeout=60)
             if ret == 0:
                 LOG.info("Stop RBPS before appctl uninstall success: %s", stdout)

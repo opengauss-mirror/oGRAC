@@ -8,6 +8,26 @@ auto_create_fs=$2
 source ${CURRENT_PATH}/env.sh
 source ${CURRENT_PATH}/log4sh.sh
 
+function get_system_lib_dir() {
+    if [ -d /usr/lib64 ]; then
+        echo /usr/lib64
+    elif [ -d /usr/lib/x86_64-linux-gnu ]; then
+        echo /usr/lib/x86_64-linux-gnu
+    else
+        echo /usr/lib
+    fi
+}
+
+function get_nologin_shell() {
+    if [ -x /usr/sbin/nologin ]; then
+        echo /usr/sbin/nologin
+    elif [ -x /sbin/nologin ]; then
+        echo /sbin/nologin
+    else
+        echo /bin/false
+    fi
+}
+
 deploy_user=$(python3 ${CURRENT_PATH}/get_config_info.py "deploy_user")
 deploy_group=$(python3 ${CURRENT_PATH}/get_config_info.py "deploy_group")
 ograc_in_container=$(python3 ${CURRENT_PATH}/get_config_info.py "ograc_in_container")
@@ -55,8 +75,8 @@ function initUserAndGroup()
 {
     # 创建用户组
     groupadd ogracgroup -g 1100 > /dev/null 2>&1
-    useradd ograc -s /sbin/nologin -u 6000 > /dev/null 2>&1
-    useradd ogmgruser -s /sbin/nologin -u 6004 > /dev/null 2>&1
+    useradd ograc -s $(get_nologin_shell) -u 6000 > /dev/null 2>&1
+    useradd ogmgruser -s $(get_nologin_shell) -u 6004 > /dev/null 2>&1
     # 增加用户到用户组
     usermod -a -G ogracgroup ${deploy_user}
     usermod -a -G ogracgroup ograc
@@ -146,7 +166,7 @@ for lib_name in "${UNINSTALL_ORDER[@]}"
 do
     logAndEchoInfo "uninstall ${lib_name} . [Line:${LINENO}, File:${SCRIPT_NAME}]"
     if [[ ${uninstall_type} == 'override' && ${force_type} == 'force' ]]; then
-        sh ${CURRENT_PATH}/${lib_name}/appctl.sh uninstall ${uninstall_type} ${force_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
+        bash ${CURRENT_PATH}/${lib_name}/appctl.sh uninstall ${uninstall_type} ${force_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
         if [ $? -eq 0 ]; then
             logAndEchoInfo "force uninstall ${lib_name} result is success. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         else
@@ -155,7 +175,7 @@ do
             exit 1
         fi
     else
-        sh ${CURRENT_PATH}/${lib_name}/appctl.sh uninstall ${uninstall_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
+        bash ${CURRENT_PATH}/${lib_name}/appctl.sh uninstall ${uninstall_type} >> ${OM_DEPLOY_LOG_FILE} 2>&1
         if [ $? -eq 0 ]; then
             logAndEchoInfo "uninstall ${lib_name} result is success. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         else
@@ -210,7 +230,8 @@ if [[ ${uninstall_type} = 'override' ]]; then
   fi
 
   if [ -f /opt/ograc/installed_by_rpm ]; then
-    find /usr/lib64 -maxdepth 1 -name 'libog*' -user ograc -type f -delete
+    SYSTEM_LIB_DIR=$(get_system_lib_dir)
+    find ${SYSTEM_LIB_DIR} -maxdepth 1 -name 'libog*' -user ograc -type f -delete
   fi
 
   # 删除已创建用户

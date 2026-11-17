@@ -42,8 +42,8 @@ fi
 ACTION=$1
 shift
 
-python3 "${CURRENT_PATH}/ograc_deploy.py" "${ACTION}" "$@" 2>&1 | tee -a "${LOG_FILE}"
-exit_code=${PIPESTATUS[0]}
+python3 "${CURRENT_PATH}/ograc_deploy.py" "${ACTION}" "$@" >> "${LOG_FILE}" 2>&1
+exit_code=$?
 
 if [ ${exit_code} -ne 0 ]; then
   echo "oGRAC ${ACTION} failed (exit code: ${exit_code}). Diagnostics emitted above. [Line:${LINENO}, File:${SCRIPT_NAME}]"
