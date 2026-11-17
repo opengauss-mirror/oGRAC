@@ -160,10 +160,27 @@ program_status()
 function check_dss()
 {
     local dss_status
-    dss_status=$(program_status)
+    local retry=1
+    local max_retry=3
+
+    while [[ ${retry} -le ${max_retry} ]]
+    do
+        dss_status=$(program_status)
+        if [[ -n ${dss_status} ]]
+        then
+            break
+        fi
+        log "[CHECK]dssserver not detected, retry=${retry}/${max_retry}"
+        if [[ ${retry} -lt ${max_retry} ]]
+        then
+            sleep 0.1
+        fi
+        retry=$((retry + 1))
+    done
+
     if [[ -z ${dss_status} ]]
     then
-        log "[CHECK]dssserver is offline."
+        log "[CHECK]dssserver is offline after ${max_retry} attempts."
         log_ps_diagnostic "CHECK"
         echo "RES_FAILED"
         return 1
