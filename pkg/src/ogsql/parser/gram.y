@@ -62,6 +62,15 @@ do {                                                                            
     dest[len - 1] = '\0';                                                       \
 } while (0)
 
+/* Preserve the source spelling when UPPER_CASE_TABLE_NAMES is FALSE. */
+#define BISON_SQL_NAME(dest, parsed, offset, keyword_form)                      \
+do {                                                                            \
+    (dest) = bison_sql_name(yyscanner, (parsed), (offset), (keyword_form));     \
+    if ((dest) == NULL) {                                                       \
+        parser_abort_or_yyerror("copy identifier failed");                      \
+    }                                                                           \
+} while (0)
+
 #define parser_errposition(pos)  scanner_errposition(pos, yyscanner)
 
 #define BISON_JSON_COLUMN_PATH_CHECK(attr, path, column_start)                               \
@@ -133,6 +142,7 @@ static cond_node_t *bison_make_compare_cond(core_yyscan_t yyscanner, expr_tree_t
 static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree_t *left, sql_select_t *select_ctx,
     cmp_type_t cmp_type, source_location_t loc);
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset);
+static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form);
 static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name);
 static bool32 sql_bison_lookup_role(sql_stmt_t *stmt, text_t *priv_name, char *role_buf, uint32 role_buf_len,
     uint32 *rid);
@@ -1451,7 +1461,8 @@ insert_column_item:
                                 break;
                         }
                     }
-                    if (!(og_yyget_extra(yyscanner))->core_yy_extra.ident_quoted) {
+                    if (IS_CASE_INSENSITIVE &&
+                        !(og_yyget_extra(yyscanner))->core_yy_extra.ident_quoted) {
                         cm_text_upper(&column->col_name);
                     }
                     $$ = column;
@@ -1650,14 +1661,8 @@ alias_clause:
         ;
 
 alias_without_as:
-        IDENT                       { $$ = $1; }
-        | unreserved_keyword
-            {
-                char *tmp = NULL;
-                BISON_MEM_STRDUP(tmp, $1);
-                cm_str_upper(tmp);
-                $$ = tmp;
-            }
+        IDENT                       { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+        | unreserved_keyword        { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 insert_target:
@@ -3963,18 +3968,22 @@ target_el:  a_expr AS ColLabel
             }
             | a_expr IDENT
             {
+                char *alias_name = NULL;
                 query_column_t *query_column = NULL;
+                BISON_SQL_NAME(alias_name, $2, @2.offset, OG_FALSE);
                 if (sql_create_target_entry(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                    &query_column, $1, $2, strlen($2), false) != OG_SUCCESS) {
+                    &query_column, $1, alias_name, strlen(alias_name), false) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create target entry failed.");
                 }
                 $$ = query_column;
             }
             | a_expr target_alias_keyword
             {
+                char *alias_name = NULL;
                 query_column_t *query_column = NULL;
+                BISON_SQL_NAME(alias_name, $2, @2.offset, OG_TRUE);
                 if (sql_create_target_entry(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                    &query_column, $1, $2, strlen($2), false) != OG_SUCCESS) {
+                    &query_column, $1, alias_name, strlen(alias_name), false) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create target entry failed.");
                 }
                 $$ = query_column;
@@ -5176,12 +5185,8 @@ snapshot_partition_for:
         ;
 
 opt_snapshot_alias:
-            IDENT                          { $$ = $1; }
-            | snapshot_alias_keyword
-                {
-                    BISON_MEM_STRDUP($$, $1);
-                    cm_str_upper($$);
-                }
+            IDENT                          { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | snapshot_alias_keyword       { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
             | AS ColId                     { $$ = $2; }
             | /*EMPTY*/ %prec UMINUS        { $$ = NULL; }
         ;
@@ -7201,33 +7206,15 @@ JsonType:
 
 /* Column identifier --- names that can be column, table, etc names.
  */
-ColId:      IDENT                   { $$ = $1; }
-            | unreserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | col_name_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
+ColId:      IDENT                   { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | unreserved_keyword        { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | col_name_keyword          { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 /* Type/function identifier --- names that can be type or function names.
  */
-type_function_name:    IDENT                        { $$ = $1; }
-                       | unreserved_keyword
-                        {
-                            char *tmp = NULL;
-                            BISON_MEM_STRDUP(tmp, $1);
-                            cm_str_upper(tmp);
-                            $$ = tmp;
-                        }
+type_function_name:    IDENT                        { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+                       | unreserved_keyword         { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
     ;
 
 func_name:      type_function_name
@@ -7547,28 +7534,10 @@ UpdateStmt: UPDATE hint_string from_list SET set_clause_list where_clause return
 /* Column label --- allowed labels in "AS" clauses.
  * This presently includes *all* Postgres keywords.
  */
-ColLabel:   IDENT                                   { $$ = $1; }
-            | unreserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | col_name_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | reserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
+ColLabel:   IDENT                                   { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | unreserved_keyword                    { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | col_name_keyword                      { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | reserved_keyword                      { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 opt_merge_where_condition:
@@ -19013,6 +18982,94 @@ static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree
     fix_type_for_select_node(node->cmp->left, SELECT_AS_VARIANT);
     fix_type_for_select_node(node->cmp->right, SELECT_AS_LIST);
     return node;
+}
+
+static bool32 bison_sql_name_is_quoted(const char *scanbuf, size_t scanbuflen, int offset)
+{
+    if (scanbuf == NULL || offset < 0 || (size_t)offset >= scanbuflen) {
+        return OG_FALSE;
+    }
+    if (scanbuf[offset] == '"' || scanbuf[offset] == '`') {
+        return OG_TRUE;
+    }
+    return ((scanbuf[offset] == 'U' || scanbuf[offset] == 'u') &&
+        (size_t)offset + 2 < scanbuflen && scanbuf[offset + 1] == '&' &&
+        scanbuf[offset + 2] == '"') ? OG_TRUE : OG_FALSE;
+}
+
+static bool32 bison_sql_ident_char(unsigned char ch)
+{
+    return ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '_' || ch == '$' || ch == '#' || ch >= 0x80) ? OG_TRUE : OG_FALSE;
+}
+
+static char *bison_alloc_sql_name(sql_stmt_t *stmt, uint32 len)
+{
+    char *text = NULL;
+
+    if (stmt->pl_context == NULL) {
+        if (sql_alloc_mem(stmt->context, len, (void **)&text) != OG_SUCCESS) {
+            return NULL;
+        }
+    } else if (pl_alloc_mem(stmt->pl_context, len, (void **)&text) != OG_SUCCESS) {
+        return NULL;
+    }
+    return text;
+}
+
+/*
+ * Unquoted names follow UPPER_CASE_TABLE_NAMES. The lexer has already folded
+ * IDENT, and keyword tokens carry the canonical lowercase spelling. When the
+ * parameter is FALSE, recover the source bytes by token offset. Quoted names
+ * keep the lexer text, which already preserves their interior spelling.
+ */
+static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form)
+{
+    core_yy_extra_type *extra = &og_yyget_extra(yyscanner)->core_yy_extra;
+    sql_stmt_t *stmt = extra->stmt;
+    uint32 end;
+    uint32 len;
+    char *text = NULL;
+    errno_t ret;
+
+    if (parsed_name == NULL || stmt == NULL) {
+        return NULL;
+    }
+    if (!IS_CASE_INSENSITIVE && !bison_sql_name_is_quoted(extra->scanbuf, extra->scanbuflen, offset)) {
+        if (extra->scanbuf == NULL || offset < 0 || (size_t)offset >= extra->scanbuflen) {
+            return NULL;
+        }
+        end = (uint32)offset;
+        while (end < extra->scanbuflen && bison_sql_ident_char((unsigned char)extra->scanbuf[end])) {
+            end++;
+        }
+        len = end - (uint32)offset;
+        if (len == 0) {
+            return NULL;
+        }
+        text = bison_alloc_sql_name(stmt, len + 1);
+        if (text == NULL) {
+            return NULL;
+        }
+        ret = memcpy_s(text, len + 1, extra->scanbuf + offset, len);
+        knl_securec_check(ret);
+        text[len] = '\0';
+        return text;
+    }
+    if (!keyword_form) {
+        return (char *)parsed_name;
+    }
+
+    len = (uint32)strlen(parsed_name);
+    text = bison_alloc_sql_name(stmt, len + 1);
+    if (text == NULL) {
+        return NULL;
+    }
+    ret = memcpy_s(text, len + 1, parsed_name, len);
+    knl_securec_check(ret);
+    text[len] = '\0';
+    cm_str_upper(text);
+    return text;
 }
 
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset)

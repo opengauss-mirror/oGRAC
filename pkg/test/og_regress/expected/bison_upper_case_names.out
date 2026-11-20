@@ -1,0 +1,136 @@
+
+
+SQL> -- UPPER_CASE_TABLE_NAMES defaults to TRUE. Unquoted names fold to one object.
+SQL> -- Quoted names keep their spelling. Both parsers follow that default.
+SQL> select name, value from dv_parameters where name = 'UPPER_CASE_TABLE_NAMES';
+
+NAME                                                             VALUE                                                           
+---------------------------------------------------------------- ----------------------------------------------------------------
+UPPER_CASE_TABLE_NAMES                                           TRUE                                                            
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> drop table if exists bison_case_false_1;
+
+Succeed.
+
+SQL> drop table if exists bison_case_falsE_1;
+
+Succeed.
+
+SQL> drop table if exists "bison_case_QuOtEd";
+
+Succeed.
+
+SQL> drop table if exists bison_case_dot;
+
+Succeed.
+
+SQL> drop table if exists bison_case_native_1;
+
+Succeed.
+
+SQL> drop table if exists bison_case_nativE_1;
+
+Succeed.
+
+SQL> create table bison_case_false_1(col_MiX int);
+
+Succeed.
+
+SQL> create table bison_case_falsE_1(col_b int);
+
+OG-01301, SYS.BISON_CASE_FALSE_1 already exists
+SQL> create table "bison_case_QuOtEd"("col_MiX" int);
+
+Succeed.
+
+SQL> create table SYS.bison_case_dot(col_a int);
+
+Succeed.
+
+SQL> insert into bison_case_false_1 values (1);
+
+1 rows affected.
+
+SQL> insert into "bison_case_QuOtEd"("col_MiX") values (2);
+
+1 rows affected.
+
+SQL> select col_MiX as als_MiX from bison_case_false_1;
+
+ALS_MIX     
+------------
+1           
+
+1 rows fetched.
+
+SQL> select "col_MiX" from "bison_case_QuOtEd";
+
+col_MiX     
+------------
+2           
+
+1 rows fetched.
+
+SQL> select table_name from my_tables where table_name in ('BISON_CASE_FALSE_1', 'bison_case_QuOtEd', 'BISON_CASE_DOT') order by table_name;
+
+TABLE_NAME                                                      
+----------------------------------------------------------------
+BISON_CASE_DOT                                                  
+BISON_CASE_FALSE_1                                              
+bison_case_QuOtEd                                               
+
+3 rows fetched.
+
+SQL> select table_name, column_name from my_tab_columns where table_name in ('BISON_CASE_FALSE_1', 'bison_case_QuOtEd') order by table_name, column_name;
+
+TABLE_NAME                                                       COLUMN_NAME                                                     
+---------------------------------------------------------------- ----------------------------------------------------------------
+BISON_CASE_FALSE_1                                               COL_MIX                                                         
+bison_case_QuOtEd                                                col_MiX                                                         
+
+2 rows fetched.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> create table bison_case_native_1(col_MiX int);
+
+Succeed.
+
+SQL> create table bison_case_nativE_1(col_b int);
+
+OG-01301, SYS.BISON_CASE_NATIVE_1 already exists
+SQL> select table_name, column_name from my_tab_columns where table_name = 'BISON_CASE_NATIVE_1';
+
+TABLE_NAME                                                       COLUMN_NAME                                                     
+---------------------------------------------------------------- ----------------------------------------------------------------
+BISON_CASE_NATIVE_1                                              COL_MIX                                                         
+
+1 rows fetched.
+
+SQL> drop table bison_case_false_1;
+
+Succeed.
+
+SQL> drop table "bison_case_QuOtEd";
+
+Succeed.
+
+SQL> drop table bison_case_dot;
+
+Succeed.
+
+SQL> drop table bison_case_native_1;
+
+Succeed.
+
+SQL> 
+
+
