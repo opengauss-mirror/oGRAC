@@ -743,7 +743,7 @@ static inline status_t lex_match_if_unsigned_type(struct st_lex *lex, word_t *wo
     return OG_SUCCESS;
 }
 
-static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word)
+static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word, char dbcompatibility)
 {
     bool32 result = OG_FALSE;
     /* special handling PG's datatype:
@@ -762,11 +762,16 @@ static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word)
             return lex_try_fetch(lex, "precision", &result);
 
         case DTYP_CLOB:
-            if (lex_try_fetch(lex, "raw", &result) != OG_SUCCESS) {
-                return OG_ERROR;
-            }
-            if (result) {  // Oracle LONG RAW maps to BLOB
-                word->id = DTYP_BLOB;
+            /* Only Oracle LONG RAW (dialect A) takes a trailing RAW and maps to BLOB.
+             * For CLOB/TEXT/NCHAR/LONGTEXT (and for LONG in other dialects) RAW is not
+             * consumed, so the parser reports "constraint expected but raw found". */
+            if (cm_text_str_equal_ins(&word->text.value, "long") && dbcompatibility == 'A') {
+                if (lex_try_fetch(lex, "raw", &result) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
+                if (result) {
+                    word->id = DTYP_BLOB;
+                }
             }
             break;
 
@@ -795,11 +800,18 @@ static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word)
     return OG_SUCCESS;
 }
 
-status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matched)
+status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matched, char dbcompatibility)
 {
     const datatype_word_t *dt_word = lex_match_datatype_words(g_datatype_words, DATATYPE_WORDS_COUNT, word);
 
     if (dt_word == NULL) {
+        /* Oracle DEC alias for NUMBER (dialect A only) */
+        if (dbcompatibility == 'A' && cm_text_str_equal_ins(&word->text.value, "dec")) {
+            word->id = (uint32)DTYP_DECIMAL;
+            word->type = WORD_TYPE_DATATYPE;
+            *matched = OG_TRUE;
+            return OG_SUCCESS;
+        }
         if (SECUREC_UNLIKELY(lex->key_word_count != 0)) {  // match external key words only
             if (!lex_match_subset((key_word_t *)lex->key_words, (int32)lex->key_word_count, word)) {
                 *matched = OG_FALSE;
@@ -814,7 +826,7 @@ status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matche
     }
 
     word->type = WORD_TYPE_DATATYPE;
-    if (lex_match_datatype(lex, word) != OG_SUCCESS) {
+    if (lex_match_datatype(lex, word, dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
     *matched = OG_TRUE;
@@ -956,10 +968,16 @@ bool32 lex_match_coll_method_name(sql_text_t *method_name, uint8 *method_id)
     }
 }
 
-status_t lex_try_match_datatype_bison(word_t *word)
+status_t lex_try_match_datatype_bison(word_t *word, char dbcompatibility)
 {
     const datatype_word_t *dt_word = lex_match_datatype_words(g_datatype_words_bison, DATATYPE_WORDS_BISON_COUNT, word);
     if (dt_word == NULL) {
+        /* Oracle DEC alias for NUMBER (dialect A only) */
+        if (dbcompatibility == 'A' && cm_text_str_equal_ins(&word->text.value, "dec")) {
+            word->id = (uint32)DTYP_DECIMAL;
+            word->type = WORD_TYPE_DATATYPE;
+            return OG_SUCCESS;
+        }
         return OG_ERROR;
     }
     word->id = (uint32)dt_word->id;

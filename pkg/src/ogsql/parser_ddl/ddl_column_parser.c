@@ -20,18 +20,10 @@
 #include "srv_instance.h"
 #include "cm_charset.h"
 // invoker should input the first word
-static status_t sql_try_parse_column_datatype(sql_stmt_t *stmt, lex_t *lex, knl_column_def_t *column, word_t *word,
-                                              bool32 *found)
+static status_t sql_try_parse_column_datatype(lex_t *lex, knl_column_def_t *column, word_t *word, bool32 *found)
 {
-    text_t dec_text = { (char *)"dec", 3 };
-
-    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found));
-
-    if (!(*found) && stmt->session->dbcompatibility == 'A' && cm_text_equal_ins(&word->text.value, &dec_text)) {
-        word->type = WORD_TYPE_DATATYPE;
-        word->id = (uint32)DTYP_DECIMAL;
-        *found = OG_TRUE;
-    }
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found, (sess != NULL) ? sess->dbcompatibility : '\0'));
 
     if (!(*found)) {
         return OG_SUCCESS;
@@ -576,7 +568,7 @@ static status_t sql_parse_column_attr(sql_stmt_t *stmt, lex_t *lex, word_t *word
     }
 
     // try to parse datatype, considering syntax create(a not null,b default 'c',c primary key) as select
-    OG_RETURN_IFERR(sql_try_parse_column_datatype(stmt, lex, column, word, &found));
+    OG_RETURN_IFERR(sql_try_parse_column_datatype(lex, column, word, &found));
     if (found) {
         // parse extended attribute, like not null, default, primary key, or is array field.
         status = sql_try_parse_column_ex(stmt, lex, column, word);
@@ -659,7 +651,7 @@ status_t sql_parse_column_property(sql_stmt_t *stmt, lex_t *lex, word_t *word, k
                 return OG_SUCCESS;
             }
 
-            if (sql_try_parse_column_datatype(stmt, lex, target_column, word, &found) != OG_SUCCESS) {
+            if (sql_try_parse_column_datatype(lex, target_column, word, &found) != OG_SUCCESS) {
                 return OG_ERROR;
             }
 
@@ -1286,22 +1278,15 @@ static status_t og_try_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t 
     bool32 *found)
 {
     word_t typword;
-    text_t dec_text = { (char *)"dec", 3 };
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
-    if (lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
-        if (stmt->session->dbcompatibility == 'A' && cm_text_equal_ins(&typword.text.value, &dec_text)) {
-            typword.type = WORD_TYPE_DATATYPE;
-            typword.id = (uint32)DTYP_DECIMAL;
-            *found = OG_TRUE;
-        } else {
-            *found = OG_FALSE;
-            return OG_SUCCESS;
-        }
-    } else {
-        *found = OG_TRUE;
+    if (lex_try_match_datatype_bison(&typword, stmt->session->dbcompatibility) != OG_SUCCESS) {
+        *found = OG_FALSE;
+        return OG_SUCCESS;
     }
+
+    *found = OG_TRUE;
 
     MEMS_RETURN_IFERR(memset_s(&column->typmod, sizeof(typmode_t), 0, sizeof(typmode_t)));
 

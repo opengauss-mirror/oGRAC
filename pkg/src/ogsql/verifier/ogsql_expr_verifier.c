@@ -954,6 +954,12 @@ static void sql_infer_neg_type(og_type_t right_type, og_type_t *result)
     return;
 }
 
+static inline bool32 sql_is_special_real_const(expr_node_t *node)
+{
+    return node != NULL && node->type == EXPR_NODE_CONST && node->value.type == OG_TYPE_REAL &&
+           (isinf(node->value.v_real) || isnan(node->value.v_real));
+}
+
 static status_t sql_adjust_node_datatype(sql_verifier_t *verif, expr_node_t *node)
 {
     if (node->type == EXPR_NODE_NEGATIVE) {
@@ -963,6 +969,14 @@ static status_t sql_adjust_node_datatype(sql_verifier_t *verif, expr_node_t *nod
         if (opr_infer_type((operator_type_t)node->type, node->left->datatype, node->right->datatype, &node->datatype) !=
             OG_SUCCESS) {
             return OG_ERROR;
+        }
+        /* A special REAL cannot be converted to the NUMBER result inferred for
+         * mixed addition. Keep the result in the REAL domain only for this case. */
+        if (node->type == EXPR_NODE_ADD &&
+            (node->datatype == OG_TYPE_NUMBER || node->datatype == OG_TYPE_DECIMAL ||
+             node->datatype == OG_TYPE_NUMBER2) &&
+            (sql_is_special_real_const(node->left) || sql_is_special_real_const(node->right))) {
+            node->datatype = OG_TYPE_REAL;
         }
     }
     return OG_SUCCESS;

@@ -248,7 +248,7 @@ static inline bool32 lex_diag_num_word(word_t *word, text_t *text, num_part_t *n
                 word->text.len < 2) {  // the SIZE must be positive, no dot and its length GEQ 2
                 return OG_FALSE;
             }
-            
+
             word->type = WORD_TYPE_SIZE;
             text->str = word->text.str;
             if (IS_MICROSECOND(second2last)) {
@@ -772,7 +772,7 @@ static status_t lex_try_fetch_owner(lex_t *lex, word_t *word)
             return OG_ERROR;
         }
         SET_LEX_KEY_WORD(lex, save_key_words, save_key_word_count);
-        
+
         if (word->ex_count + ex_word.ex_count + 1 > MAX_EXTRA_TEXTS) {
             OG_SRC_THROW_ERROR_EX(LEX_LOC, ERR_SQL_SYNTAX_ERROR, "complex extra texts more than %u level",
                 (int32)MAX_EXTRA_TEXTS);
@@ -880,7 +880,7 @@ static status_t lex_fetch_variant(lex_t *lex, word_t *word, bool32 in_hint)
     if (word->type != WORD_TYPE_PL_ATTR) {
         OG_RETURN_IFERR(lex_match_keyword(lex, word));
     }
-    
+
     if (!word->namable && !lex_is_unnamable_function(word)) {
         return OG_SUCCESS;
     }
@@ -2280,7 +2280,7 @@ status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found)
         return OG_ERROR;
     }
 
-    if (lex_try_match_datatype(lex, typword, is_found) != OG_SUCCESS) {
+    if (lex_try_match_datatype(lex, typword, is_found, '\0') != OG_SUCCESS) {
         return OG_ERROR;
     }
     return OG_SUCCESS;

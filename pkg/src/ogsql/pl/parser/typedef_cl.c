@@ -1530,7 +1530,8 @@ static inline bool32 plc_bison_is_datatype(type_word_t *type)
     word_t typword;
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
-    return (lex_try_match_datatype_bison(&typword) == OG_SUCCESS);
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    return (lex_try_match_datatype_bison(&typword, (sess != NULL) ? sess->dbcompatibility : '\0') == OG_SUCCESS);
 }
 
 static status_t plc_bison_extract_table(pl_compiler_t *compiler, var_udo_t *obj, type_word_t *type)
@@ -2520,7 +2521,8 @@ static status_t plc_bison_check_type_name(char *type_name, galist_t *decls)
         return OG_ERROR;
     }
 
-    if (lex_try_match_datatype_bison(&typword) == OG_SUCCESS) {
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    if (lex_try_match_datatype_bison(&typword, (sess != NULL) ? sess->dbcompatibility : '\0') == OG_SUCCESS) {
         OG_THROW_ERROR(ERR_PL_SYNTAX_ERROR_FMT, "illegal use of a type before its declaration");
         return OG_ERROR;
     }

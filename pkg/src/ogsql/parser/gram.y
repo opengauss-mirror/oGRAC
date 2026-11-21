@@ -372,7 +372,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <parse_col> columnDef
 %type <parse_cons> TableConstraint ConstraintElem
 %type <table_element> TableElement
-%type <boolean> opt_ignore opt_varying opt_charbyte sub_type format_json json_on_error_or_null jsonb_table opt_found_rows opt_authid opt_delete_only
+%type <boolean> opt_ignore opt_varying opt_charbyte sub_type format_json json_on_error_or_null jsonb_table opt_found_rows opt_authid opt_delete_only opt_long_raw
                 opt_distinct unpivot_include_or_exclude_nulls opt_nocycle opt_all opt_all_distinct opt_if_exists opt_drop_behavior
                 opt_cascade opt_purge opt_temporary opt_public opt_force partition_or_subpartition
                 opt_reuse opt_all_in_memory opt_encrypted ignore_nulls opt_orajoin on_or_off opt_undo opt_or_replace opt_signed
@@ -553,7 +553,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     OBJECT_P OF_P OFF OFFLINE OFFSET OIDS ON ONLINE ONLY OPERATIONS OPERATOR OPTIMIZATION OPTINFO_LOG OPTION OPTIONALLY OPTIONS OR
     ORDER OUT_P OUTER_P OVER OVERLAPS OVERLAY OWNED OWNER ORDINALITY ORGANIZATION OUTFILE
 
-    PACKAGE PACKAGES PAGE PARALLEL PARALLELISM PARALLEL_ENABLE PARAMETERS PARSER PARTIAL PARTITION PARTITIONS PASSING PASSWORD 
+    PACKAGE PACKAGES PAGE PARALLEL PARALLELISM PARALLEL_ENABLE PARAMETERS PARSER PARTIAL PARTITION PARTITIONS PASSING PASSWORD
     PASSWORD_GRACE_TIME_P PASSWORD_LIFE_TIME_P PASSWORD_LOCK_TIME_P PASSWORD_MIN_LEN_P PASSWORD_REUSE_MAX_P PASSWORD_REUSE_TIME_P PATH PCTFREE PBL PER_P PERCENT PERFORMANCE PERM PERMANENT PLACING PLAN PLANS POLICY POSITION
     PIPELINED PIVOT
 /* PGXC_BEGIN */
@@ -692,6 +692,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %nonassoc    UNBOUNDED NESTED /* ideally would have same precedence as IDENT */
 /* Continue a datatype suffix before considering the same keyword as an alias. */
 %precedence  TYPE_NAME_END
+%precedence  RAW
 %nonassoc    IDENT PARTITION RANGE ROWS GROUPS PRECEDING FOLLOWING CUBE ROLLUP
              SET KEYS OBJECT_P SCALAR VALUE_P WITH WITHOUT PATH FORMAT REGEXP
              SEPARATOR_P AUTO_INCREMENT COMMENT APPENDONLY CACHE CHARSET COMPRESS
@@ -952,7 +953,7 @@ hint_string:
                 $$ = $1;
             }
         |
-            { 
+            {
                 $$ = NULL;
             }
         ;
@@ -2222,7 +2223,7 @@ pivot_in_item_list:
                         *pos++ = '_';
                         tmp_alias.len++;
                     }
-                    
+
                     text_t to_be_added = $3->alias;
                     to_be_added.len = MIN(OG_MAX_NAME_LEN - tmp_alias.len, to_be_added.len);
                     if (to_be_added.len > 0) {
@@ -4430,8 +4431,8 @@ table_ref:
                         parser_abort_or_yyerror("create join node failed.");
                     }
                     $$ = join_node;
-                } 
-        ;   
+                }
+        ;
 
 table_func:  TABLE_P '(' func_name '(' expr_list_with_select ')' ')'
             {
@@ -5006,7 +5007,7 @@ json_table: jsonb_table '(' expr_with_select format_json ',' SCONST json_on_erro
             {
                 sql_table_t *table = NULL;
                 sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                
+
                 if (sql_alloc_mem(stmt->context, sizeof(sql_table_t), (void **)&table) != OG_SUCCESS) {
                     parser_abort_or_yyerror("alloc mem failed");
                 }
@@ -7204,17 +7205,22 @@ CharacterWithoutLength:     character
  * Oracle-specific type names used in dialect A compatibility mode.
  */
 OracleType:
-            LONG_P RAW
+            LONG_P opt_long_raw
                 {
                     type_word_t *type = NULL;
                     if (og_yyget_extra(yyscanner)->core_yy_extra.stmt->session->dbcompatibility != 'A') {
-                        parser_yyerror("LONG RAW is only supported in dialect A");
+                        parser_yyerror($2 ? "LONG RAW is only supported in dialect A" : "LONG is only supported in dialect A");
                     }
-                    if (make_type_word(yyscanner, &type, "long raw", NULL, @1.loc) != OG_SUCCESS) {
+                    if (make_type_word(yyscanner, &type, $2 ? "long raw" : "long", NULL, @1.loc) != OG_SUCCESS) {
                         parser_yyerror("make type failed");
                     }
                     $$ = type;
                 }
+        ;
+
+opt_long_raw:
+            RAW                         { $$ = OG_TRUE; }
+            | /*EMPTY*/ %prec TYPE_NAME_END { $$ = OG_FALSE; }
         ;
 
 character:    CHARACTER opt_varying     { $$ = $2 ? "varchar": "char"; }
@@ -7453,38 +7459,6 @@ AexprConst: ICONST
                 expr_tree_t *expr = NULL;
                 if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1, @1.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("init const expr failed");
-                }
-                $$ = expr;
-            }
-            | BINARY_FLOAT_INFINITY
-            {
-                expr_tree_t *expr = NULL;
-                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "inf", @1.loc) != OG_SUCCESS) {
-                    parser_yyerror("init const expr failed");
-                }
-                $$ = expr;
-            }
-            | BINARY_FLOAT_NAN
-            {
-                expr_tree_t *expr = NULL;
-                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "nan", @1.loc) != OG_SUCCESS) {
-                    parser_yyerror("init const expr failed");
-                }
-                $$ = expr;
-            }
-            | BINARY_DOUBLE_INFINITY
-            {
-                expr_tree_t *expr = NULL;
-                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "inf", @1.loc) != OG_SUCCESS) {
-                    parser_yyerror("init const expr failed");
-                }
-                $$ = expr;
-            }
-            | BINARY_DOUBLE_NAN
-            {
-                expr_tree_t *expr = NULL;
-                if (sql_create_binary_float_double_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, "nan", @1.loc) != OG_SUCCESS) {
-                    parser_yyerror("init const expr failed");
                 }
                 $$ = expr;
             }
@@ -8936,7 +8910,7 @@ AlterSystemStmt:
                     if ($5 != NULL && $5->len > 0) {
                         BISON_MEM_STRDUP(sys_def->out_file.str, $5->str);
                         sys_def->out_file.len = strlen($5->str);
-                        
+
                         char real_name[OG_MAX_FILE_PATH_LENGH] = { 0x00 };
                         if (sql_get_real_path(&sys_def->out_file, real_name) != OG_SUCCESS) {
                             OG_THROW_ERROR_EX(ERR_CAPABILITY_NOT_SUPPORT, "datafile name [%s] fmt", T2S(&sys_def->out_file));
@@ -10011,7 +9985,7 @@ AnalyzeStmt:
                     }
                     def->sample_ratio = $9;
                     def->sample_type = STATS_SPECIFIED_SAMPLE;
-                    
+
                     $$ = def;
                 }
             | ANALYZE INDEX_P any_name COMPUTE STATISTICS
@@ -10748,7 +10722,7 @@ CreateUserStmt:
                 {
                     knl_user_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_user(stmt, &def, $3, $6, @6.loc, $7, $8) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create user failed");
                     }
@@ -10774,7 +10748,7 @@ CreateRoleStmt:
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_role(stmt, &def, $3, $6, @6.loc, $7) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create role failed");
                     }
@@ -10784,7 +10758,7 @@ CreateRoleStmt:
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_role(stmt, &def, $3, NULL, @4.loc, OG_FALSE) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create role failed");
                     }
@@ -10915,7 +10889,7 @@ alter_index_action:
                     alter_idx_act->rebuild.part_name[0].len = strlen($3);
                     $$ = alter_idx_act;
                 }
-            
+
             | REBUILD SUBPARTITION ColId
                 {
                     alter_index_action_t *alter_idx_act = NULL;
@@ -10928,7 +10902,7 @@ alter_index_action:
                     alter_idx_act->rebuild.part_name[0].len = strlen($3);
                     $$ = alter_idx_act;
                 }
-            
+
             | MODIFY_P PARTITION ColId UNUSABLE
                 {
                     alter_index_action_t *alter_idx_act = NULL;
@@ -10995,9 +10969,9 @@ alter_index_action:
                     $$ = alter_idx_act;
                 }
 
- 	             
+
  	    ;
- 	 
+
 AlterIndexStmt:
  	        ALTER INDEX_P any_name alter_index_action
  	            {
@@ -11005,7 +10979,7 @@ AlterIndexStmt:
  	                sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
  	                text_t table;
  	                stmt->context->type = OGSQL_TYPE_ALTER_INDEX;
- 	 
+
  	                if (sql_alloc_mem(stmt->context, sizeof(knl_alindex_def_t), (void **)&def) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed ");
  	                }
@@ -11021,13 +10995,13 @@ AlterIndexStmt:
  	                if (sql_regist_ddl_table(stmt, &def->user, &table)) {
                         parser_abort_or_yyerror("regist_ddl_table failed ");
  	                }
- 	 
+
  	                if (process_alter_index_action(stmt, $4, def) != OG_SUCCESS) {
                         parser_abort_or_yyerror("process_alter_index_action failed ");
  	                }
  	                $$ = def;
  	            }
-                       
+
  	    ;
 
 /* Consume the remaining DDL tokens before the statement semantic action runs. */
@@ -11082,7 +11056,7 @@ CreateTablespaceStmt:
                     if (size < OG_MIN_EXTENT_SIZE || size > OG_MAX_EXTENT_SIZE) {
                         parser_yyerror("invalid extent size.");
                     }
-                    
+
                     if (og_parse_create_space(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &def, $2, $4, size,
                         $7, $8) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create tablespace failed.");
@@ -11353,11 +11327,11 @@ index_cluster_item:
                 {
                     knl_index_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_index(stmt, &def, $3, $5, $7, $9) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create index failed");
                     }
-                    
+
                     def->unique = $1;
                     $$ = def;
                 }
@@ -11368,7 +11342,7 @@ CreateSequenceStmt:
                 {
                     knl_sequence_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_sequence(stmt, &def, $3, $4) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create sequence failed");
                     }
@@ -11734,14 +11708,14 @@ CreateSynonymStmt:
                     knl_synonym_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     uint32 flags = SYNONYM_IS_NULL;
-                    
+
                     if ($2) {
                         flags |= SYNONYM_IS_REPLACE;
                     }
                     if ($3) {
                         flags |= SYNONYM_IS_PUBLIC;
                     }
-                    
+
                     if (og_parse_create_synonym(stmt, &def, $5, $7, flags) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create synonym failed");
                     }
@@ -11754,7 +11728,7 @@ CreateProfileStmt:
                 {
                     knl_profile_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_profile(stmt, &def, $4, $2, $6) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create profile failed");
                     }
@@ -12543,7 +12517,7 @@ CreateDirectoryStmt:
                 {
                     knl_directory_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     if (og_parse_create_directory(stmt, &def, $4, $6, $2) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create directory failed");
                     }
@@ -12990,7 +12964,7 @@ column_attr:
                     $$ = attr;
                 }
         ;
-    
+
 column_attr_cons:
             PRIMARY_KEY
                 {
@@ -14696,7 +14670,7 @@ storage_opts:
                 }
         ;
 
-storage_opt: 
+storage_opt:
             INITIAL_P num_size
                 {
                     storage_opt_t *opt = NULL;
@@ -16108,7 +16082,7 @@ subprogram_body: %prec PL_RAW_BODY {
             }
         ;
 
-XID: 
+XID:
             SCONST
                 {
                     text_t xid_src;
@@ -16121,7 +16095,7 @@ XID:
                 }
         ;
 
-LTID: 
+LTID:
             SCONST
                 {
                     knl_xid_t *xid = NULL;
@@ -16482,7 +16456,7 @@ TransactionStmt:
 
                     stmt->session->sql_audit.audit_type = SQL_AUDIT_DML;
                     stmt->context->type = OGSQL_TYPE_ROLLBACK_TO;
-                    
+
                     text_t *name = NULL;
                     if (sql_alloc_mem(stmt->context, sizeof(text_t), (void **)&name) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
@@ -16502,7 +16476,7 @@ TransactionStmt:
 
                     stmt->session->sql_audit.audit_type = SQL_AUDIT_DML;
                     stmt->context->type = OGSQL_TYPE_ROLLBACK_TO;
-                    
+
                     text_t *name = NULL;
                     if (sql_alloc_mem(stmt->context, sizeof(text_t), (void **)&name) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
@@ -16519,7 +16493,7 @@ TransactionStmt:
             | ROLLBACK PREPARED XID
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    
+
                     stmt->session->sql_audit.audit_type = SQL_AUDIT_DML;
                     stmt->context->type = OGSQL_TYPE_ROLLBACK_PHASE2;
 
@@ -16620,7 +16594,7 @@ TransactionStmt:
                     }
 
                     param->finish_scn = OG_INVALID_ID64;
-                    
+
                     if (sql_create_list(stmt, &param->exclude_spcs) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create list failed");
                     }
@@ -16652,7 +16626,7 @@ TransactionStmt:
                     }
 
                     param->finish_scn = OG_INVALID_ID64;
-                    
+
                     if (sql_create_list(stmt, &param->exclude_spcs) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create list failed");
                     }
@@ -16765,7 +16739,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     if (sql_parse_restore_blockrecover_bison(stmt, $4, $6, param) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse restore blockrecover failed");
                     }
@@ -16792,7 +16766,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     if (sql_parse_restore_blockrecover_bison(stmt, $4, $6, param) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse restore blockrecover failed");
                     }
@@ -16803,7 +16777,7 @@ TransactionStmt:
                     param->lfn = $11;
                     $$ = param;
                 }
-            | RESTORE FILERECOVER FILENAME SCONST FROM SCONST 
+            | RESTORE FILERECOVER FILENAME SCONST FROM SCONST
                 {
                     if (IS_CTRST_INSTANCE) {
                         parser_yyerror("filerecover is not supported in CTRST instance");
@@ -16852,7 +16826,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_DATAFILE;
                     if ($4 >= INVALID_FILE_ID) {
                         OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "fileid value should be in [%u, %u]", (uint32)0,
@@ -16870,7 +16844,7 @@ TransactionStmt:
                     BISON_ABORT_IFERR(og_parse_backup_buffer(stmt, &param->buffer_size, $7));
                     $$ = param;
                 }
-            | RESTORE FILERECOVER FILEID ICONST FROM SCONST 
+            | RESTORE FILERECOVER FILEID ICONST FROM SCONST
                 {
                     if (IS_CTRST_INSTANCE) {
                         parser_yyerror("filerecover is not supported in CTRST instance");
@@ -16919,7 +16893,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_DATAFILE;
                     text_t file_name;
                     cm_str2text($4, &file_name);
@@ -16950,7 +16924,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_ARCHFILE;
 
                     if (sql_parse_restore_from_bison(stmt, $4, @4.loc, param, OG_FALSE) != OG_SUCCESS) {
@@ -16972,7 +16946,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_ARCHFILE;
 
                     if (sql_parse_restore_from_bison(stmt, $4, @4.loc, param, OG_FALSE) != OG_SUCCESS) {
@@ -16997,7 +16971,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_FLUSHPAGE;
 
                     if (sql_parse_restore_from_bison(stmt, $4, @4.loc, param, OG_FALSE) != OG_SUCCESS) {
@@ -17021,7 +16995,7 @@ TransactionStmt:
                     if (memset_s(param, sizeof(knl_restore_t), 0, sizeof(knl_restore_t)) != EOK) {
                         parser_yyerror("memset failed");
                     }
-                    
+
                     param->file_type = RESTORE_COPYCTRL;
 
                     if (sql_parse_restore_from_bison(stmt, $4, @4.loc, param, OG_FALSE) != OG_SUCCESS) {
@@ -17480,7 +17454,7 @@ any_name_list:
                     }
                     table->name = $1->name;
                     table->schema = $1->owner;
-                    
+
                     galist_t *list = NULL;
                     if (sql_create_temp_list(stmt, &list) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create list failed");
@@ -17644,6 +17618,10 @@ snapshot_alias_keyword:
             | BEFORE
             | BEGIN_P
             | BEGIN_NON_ANOYBLOCK
+            | BINARY_DOUBLE_INFINITY
+            | BINARY_DOUBLE_NAN
+            | BINARY_FLOAT_INFINITY
+            | BINARY_FLOAT_NAN
             | BLANKS
             | BLOB_P
             | BLOCKCHAIN
@@ -17778,7 +17756,7 @@ snapshot_alias_keyword:
             | ENABLE_P
             | ENCLOSED
             | ENCODING
-            | ENCRYPTED       
+            | ENCRYPTED
             | ENCRYPTED_VALUE
             | ENCRYPTION
             | ENCRYPTION_TYPE
@@ -18201,7 +18179,7 @@ snapshot_alias_keyword:
             | TRUSTED
             | TSFIELD
             | TSTAG
-            | TSTIME 
+            | TSTIME
             | TYPE_P
             | TYPES_P
             | UNBOUNDED
@@ -18345,6 +18323,7 @@ col_name_keyword:
             | JSONB_QUERY
             | JSONB_SET
             | JSONB_VALUE
+            | LONG_P
             | NCHAR
             | NUMERIC
             | NVARCHAR
@@ -20263,7 +20242,7 @@ static status_t process_alter_index_action(sql_stmt_t *stmt, alter_index_action_
 
             case ALINDEX_TYPE_MODIFY_PART:
                 def->mod_idxpart.part_name = alter_idx_act->mod_idxpart.part_name;
-            
+
                 if (alter_idx_act->mod_idxpart.initrans == (uint32)(-1)) {
                     def->mod_idxpart.type = MODIFY_IDXPART_COALESCE;
                 } else if (alter_idx_act->mod_idxpart.initrans > 0) {
@@ -20280,7 +20259,7 @@ static status_t process_alter_index_action(sql_stmt_t *stmt, alter_index_action_
 
             case ALINDEX_TYPE_MODIFY_SUBPART:
                 def->mod_idxpart.part_name = alter_idx_act->mod_idxpart.part_name;
-            
+
                 if (alter_idx_act->mod_idxpart.initrans == (uint32)(-1)) {
                     def->mod_idxpart.type = MODIFY_IDXSUBPART_COALESCE;
                 } else {
