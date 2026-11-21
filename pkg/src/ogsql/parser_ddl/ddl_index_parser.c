@@ -1347,10 +1347,8 @@ static status_t og_parse_part_index(sql_stmt_t *stmt, knl_index_def_t *def, gali
         part_def->support_csf = OG_FALSE;
         part_def->exist_subparts = def->part_def->is_composite ? OG_TRUE : OG_FALSE;
 
-        if (part_parse_info->opts != NULL) {
-            status = og_parse_partition_attrs(part_def, part_parse_info->opts);
-            OG_BREAK_IF_ERROR(status);
-        }
+        status = og_parse_partition_attrs(part_def, part_parse_info->opts);
+        OG_BREAK_IF_ERROR(status);
 
         if (part_parse_info->subparts != NULL) {
             def->part_def->is_composite = OG_TRUE;

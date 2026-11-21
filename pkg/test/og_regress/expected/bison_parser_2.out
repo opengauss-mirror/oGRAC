@@ -129,6 +129,21 @@ SQL> create table bison_idx_option_t (id int, part_key int, constraint bison_idx
 
 Succeed.
 
+SQL> create index bison_idx_pct_i on bison_idx_option_t(part_key) local
+  2 (partition pct_inherit, partition pct_zero pctfree 0) pctfree 13;
+
+Succeed.
+
+SQL> select partition_name, pct_free from my_ind_partitions
+  2 where index_name = 'BISON_IDX_PCT_I' order by partition_position;
+
+PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ------------
+PCT_INHERIT                                                      13
+PCT_ZERO                                                         0
+
+2 rows fetched.
+
 SQL> drop table if exists bison_idx_option_t purge;
 
 Succeed.
@@ -185,6 +200,18 @@ SQL> create index bison_part_t1_idx1 on bison_part_t1(f1) local (
   4 partition p2 (subpartition p21, subpartition p22));
 
 Succeed.
+
+SQL> select partition_name, pct_free from my_ind_subpartitions
+  2 where index_name = 'BISON_PART_T1_IDX1' order by parentpart_name, partition_position;
+
+PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ------------
+P11                                                              8
+P12                                                              8
+P21                                                              8
+P22                                                              8
+
+4 rows fetched.
 
 SQL> 
 SQL> -- ============================================

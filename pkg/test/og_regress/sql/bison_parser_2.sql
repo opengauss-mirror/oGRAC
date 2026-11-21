@@ -33,6 +33,10 @@ create table bison_lob_subpart_t (id int, c_date date, c_bin binary(10), c_clob 
 drop table if exists bison_lob_subpart_t purge;
 drop table if exists bison_idx_option_t purge;
 create table bison_idx_option_t (id int, part_key int, constraint bison_idx_option_uk unique(id, part_key) using index local (partition ip1, partition ip2)) partition by range(part_key)(partition p1 values less than(10), partition p2 values less than(maxvalue));
+create index bison_idx_pct_i on bison_idx_option_t(part_key) local
+(partition pct_inherit, partition pct_zero pctfree 0) pctfree 13;
+select partition_name, pct_free from my_ind_partitions
+where index_name = 'BISON_IDX_PCT_I' order by partition_position;
 drop table if exists bison_idx_option_t purge;
 drop table if exists bison_range_subpart_multikey;
 create table bison_range_subpart_multikey(a int, b int, c int) partition by range(a) subpartition by range(b, c)(partition p1 values less than(10)(subpartition sp1 values less than(10, 10)));
@@ -65,6 +69,8 @@ create index bison_part_t1_idx1 on bison_part_t1(f1) local (
 partition p1 initrans 50 pctfree 50 storage (initial 64K next 5K maxsize 1024K)
     compress for all operations (subpartition p11, subpartition p12),
 partition p2 (subpartition p21, subpartition p22));
+select partition_name, pct_free from my_ind_subpartitions
+where index_name = 'BISON_PART_T1_IDX1' order by parentpart_name, partition_position;
 
 -- ============================================
 -- CREATE SEQUENCE test cases

@@ -14672,6 +14672,7 @@ subpartition_index_item:
                     }
                     subpart_def->name.str = $2;
                     subpart_def->name.len = strlen($2);
+                    subpart_def->pctfree = OG_INVALID_ID32;
                     if ($3) {
                         subpart_def->space.str = $3;
                         subpart_def->space.len = strlen($3);
