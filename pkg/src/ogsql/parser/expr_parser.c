@@ -3648,7 +3648,7 @@ status_t sql_create_interval_const_expr(sql_stmt_t *stmt, expr_tree_t **expr, co
     return OG_SUCCESS;
 }
 
-static status_t sql_set_columnref_indirection(expr_tree_t *expr, expr_node_t *node, galist_t *list,
+static status_t sql_set_columnref_indirection(sql_stmt_t *stmt, expr_tree_t *expr, expr_node_t *node, galist_t *list,
     var_word_t *var, const char* val)
 {
     uint32 list_count = list->count;
@@ -3676,12 +3676,14 @@ static status_t sql_set_columnref_indirection(expr_tree_t *expr, expr_node_t *no
             var->column.table.value.len = strlen(val);
             var->column.name.value = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
             break;
-        case 2:
-            var->column.user.value.str = (char*)val;
-            var->column.user.value.len = strlen(val);
+        case 2: {
+            text_t owner;
+            cm_str2text((char *)val, &owner);
+            OG_RETURN_IFERR(sql_copy_prefix_tenant(stmt, &owner, &var->column.user.value, sql_copy_name));
             var->column.table.value = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
             var->column.name.value = ((expr_tree_t*)cm_galist_get(list, 1))->root->value.v_text;
             break;
+        }
         default:
             return OG_ERROR;
     }
@@ -3940,7 +3942,7 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
             }
         }
     } else {
-        if (sql_set_columnref_indirection(*expr, node, list, var, val) != OG_SUCCESS) {
+        if (sql_set_columnref_indirection(stmt, *expr, node, list, var, val) != OG_SUCCESS) {
             return OG_ERROR;
         }
     }

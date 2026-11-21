@@ -1,12 +1,45 @@
 
 
-SQL> -- UPPER_CASE_TABLE_NAMES defaults to TRUE. Unquoted names fold to one object.
-SQL> -- Quoted names keep their spelling. Both parsers follow that default.
-SQL> select name, value from dv_parameters where name = 'UPPER_CASE_TABLE_NAMES';
+SQL> -- Run in the standard regression instance with UPPER_CASE_TABLE_NAMES=TRUE.
+SQL> -- FALSE needs a separately configured instance or the explicit Debug matrix; do not ALTER the readonly parameter here.
+SQL> alter system set use_bison_parser = false scope = memory;
 
-NAME                                                             VALUE                                                           
----------------------------------------------------------------- ----------------------------------------------------------------
-UPPER_CASE_TABLE_NAMES                                           TRUE                                                            
+Succeed.
+
+SQL> drop table if exists bison_case_tMiX;
+
+Succeed.
+
+SQL> drop function if exists "BisonCaseFuncMiX";
+
+Succeed.
+
+SQL> create table bison_case_tMiX(falsE_1 int, Abort int, "qMiX" int);
+
+Succeed.
+
+SQL> insert into bison_case_tMiX(falsE_1, Abort, "qMiX") values(1, 2, 3);
+
+1 rows affected.
+
+SQL> select falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_case_tMiX;
+
+PLAINMIX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> create function "BisonCaseFuncMiX" return int as begin return 17; end;
+  2 /
+
+Succeed.
+
+SQL> select "BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
 
 1 rows fetched.
 
@@ -14,120 +47,215 @@ SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
 
-SQL> drop table if exists bison_case_false_1;
+SQL> select cast(case when VALUE = 'TRUE' then 1 else 0 end as int) as V from DV_PARAMETERS where NAME = 'UPPER_CASE_TABLE_NAMES';
 
-Succeed.
-
-SQL> drop table if exists bison_case_falsE_1;
-
-Succeed.
-
-SQL> drop table if exists "bison_case_QuOtEd";
-
-Succeed.
-
-SQL> drop table if exists bison_case_dot;
-
-Succeed.
-
-SQL> drop table if exists bison_case_native_1;
-
-Succeed.
-
-SQL> drop table if exists bison_case_nativE_1;
-
-Succeed.
-
-SQL> create table bison_case_false_1(col_MiX int);
-
-Succeed.
-
-SQL> create table bison_case_falsE_1(col_b int);
-
-OG-01301, SYS.BISON_CASE_FALSE_1 already exists
-SQL> create table "bison_case_QuOtEd"("col_MiX" int);
-
-Succeed.
-
-SQL> create table SYS.bison_case_dot(col_a int);
-
-Succeed.
-
-SQL> insert into bison_case_false_1 values (1);
-
-1 rows affected.
-
-SQL> insert into "bison_case_QuOtEd"("col_MiX") values (2);
-
-1 rows affected.
-
-SQL> select col_MiX as als_MiX from bison_case_false_1;
-
-ALS_MIX     
+V           
 ------------
 1           
 
 1 rows fetched.
 
-SQL> select "col_MiX" from "bison_case_QuOtEd";
+SQL> select falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_case_tMiX;
 
-col_MiX     
-------------
-2           
+PLAINMIX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
 
 1 rows fetched.
 
-SQL> select table_name from my_tables where table_name in ('BISON_CASE_FALSE_1', 'bison_case_QuOtEd', 'BISON_CASE_DOT') order by table_name;
+SQL> select Abort.falsE_1 as V from bison_case_tMiX Abort;
 
-TABLE_NAME                                                      
-----------------------------------------------------------------
-BISON_CASE_DOT                                                  
-BISON_CASE_FALSE_1                                              
-bison_case_QuOtEd                                               
+V           
+------------
+1           
 
-3 rows fetched.
+1 rows fetched.
 
-SQL> select table_name, column_name from my_tab_columns where table_name in ('BISON_CASE_FALSE_1', 'bison_case_QuOtEd') order by table_name, column_name;
+SQL> select "Ta"."qMiX" as V from bison_case_tMiX "Ta";
 
-TABLE_NAME                                                       COLUMN_NAME                                                     
----------------------------------------------------------------- ----------------------------------------------------------------
-BISON_CASE_FALSE_1                                               COL_MIX                                                         
-bison_case_QuOtEd                                                col_MiX                                                         
+V           
+------------
+3           
 
-2 rows fetched.
+1 rows fetched.
+
+SQL> select 1 as Abort, 2 CoUnT from SYS.SYS_DUMMY;
+
+ABORT        COUNT       
+------------ ------------
+1            2           
+
+1 rows fetched.
+
+SQL> select first_value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select Last_Value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select "BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select sys."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select "sys"."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> create table sys.bison_case_schemaMiX(ID int, V int);
+
+Succeed.
+
+SQL> insert into "sys".bison_case_schemaMiX(ID,V) values(1,10);
+
+1 rows affected.
+
+SQL> update sys.bison_case_schemaMiX set V=11 where ID=1;
+
+1 rows affected.
+
+SQL> select V from "sys".bison_case_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> select sys.bison_case_schemaMiX.V as V from sys.bison_case_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> delete from "sys".bison_case_schemaMiX where ID=1;
+
+1 rows affected.
+
+SQL> select cast(count(*) as int) as V from sys.bison_case_schemaMiX;
+
+V           
+------------
+0           
+
+1 rows fetched.
+
+SQL> alter table sys.bison_case_schemaMiX add EXTRA int;
+
+Succeed.
+
+SQL> insert into "sys".bison_case_schemaMiX(ID,V,EXTRA) values(2,20,30);
+
+1 rows affected.
+
+SQL> select EXTRA as V from sys.bison_case_schemaMiX;
+
+V           
+------------
+30          
+
+1 rows fetched.
+
+SQL> drop table "sys".bison_case_schemaMiX purge;
+
+Succeed.
+
+SQL> create or replace profile bison_case_profMiX limit sessions_per_user unlimited;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BISON_CASE_PROFMIX' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> alter profile bison_case_profMiX limit failed_login_attempts 11;
+
+Succeed.
+
+SQL> drop profile bison_case_profMiX;
+
+Succeed.
+
+SQL> create or replace profile "BisonCaseProfQuoted" limit sessions_per_user unlimited;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BisonCaseProfQuoted' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> drop profile "BisonCaseProfQuoted";
+
+Succeed.
+
+SQL> create or replace directory bison_case_dirMiX as './';
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from MY_OBJECTS where OBJECT_TYPE = 'DIRECTORY' and OBJECT_NAME = 'BISON_CASE_DIRMIX';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> drop directory bison_case_dirMiX;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from MY_TAB_COLUMNS where TABLE_NAME = 'BISON_CASE_TMIX' and COLUMN_NAME in ('FALSE_1', 'ABORT', 'qMiX');
+
+V           
+------------
+3           
+
+1 rows fetched.
+
+SQL> drop function "BisonCaseFuncMiX";
+
+Succeed.
+
+SQL> drop table bison_case_tMiX purge;
+
+Succeed.
 
 SQL> alter system set use_bison_parser = false scope = memory;
-
-Succeed.
-
-SQL> create table bison_case_native_1(col_MiX int);
-
-Succeed.
-
-SQL> create table bison_case_nativE_1(col_b int);
-
-OG-01301, SYS.BISON_CASE_NATIVE_1 already exists
-SQL> select table_name, column_name from my_tab_columns where table_name = 'BISON_CASE_NATIVE_1';
-
-TABLE_NAME                                                       COLUMN_NAME                                                     
----------------------------------------------------------------- ----------------------------------------------------------------
-BISON_CASE_NATIVE_1                                              COL_MIX                                                         
-
-1 rows fetched.
-
-SQL> drop table bison_case_false_1;
-
-Succeed.
-
-SQL> drop table "bison_case_QuOtEd";
-
-Succeed.
-
-SQL> drop table bison_case_dot;
-
-Succeed.
-
-SQL> drop table bison_case_native_1;
 
 Succeed.
 

@@ -45,6 +45,13 @@ test: og_having
 
 注意：schedule 文件**不支持任何注释**——`#` 开头或行尾的注释都会被解析器当作用例名导致回归失败，说明文字请写在这个 README 里，不要写进 og_schedule_* 文件。
 
+## 标识符大小写回归
+
+`bison_upper_case_names` 使用默认 `UPPER_CASE_TABLE_NAMES=TRUE`，已加入 part1 和 smoke。
+`bison_case_sensitive_names` 需在以 `UPPER_CASE_TABLE_NAMES=FALSE` 启动的隔离回归实例上单独执行，
+并与同名 expected 文件比对；它不加入默认调度，也不在线修改这个重启生效参数。
+两份 SQL 都会在用例内切换 `USE_BISON_PARSER`，结束后设回 FALSE；请勿在共享业务实例上运行。
+
 ## Smoke 用例集
 
 冒烟用例集定义在 `og_schedule_smoke`，从全量回归（og_schedule_part1/part2）中精简而来，
