@@ -838,7 +838,7 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
     tx_end_stat(session, txn, tx_item);
 
     /* from now on, we are entering transaction end progress */
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
         tx_item->in_progress = OG_TRUE;
         dtc_txn_hot_publish_item_locked(session, tx_item, txn, 0);
@@ -898,7 +898,7 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
         cm_spin_unlock(&area->seri_lock);
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
         tx_item->in_progress = OG_FALSE;
         dtc_txn_hot_publish_item_locked(session, tx_item, txn, session->curr_lsn);

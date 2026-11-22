@@ -221,7 +221,7 @@ static bool32 hot_layout_resolve(knl_session_t *session, remote_sga_t *sga, uint
 
 bool32 dtc_txn_hot_enabled(knl_session_t *session)
 {
-    return (session != NULL && DB_IS_CLUSTER(session) && session->kernel->attr.enable_ubsmem) ? OG_TRUE : OG_FALSE;
+    return (session != NULL && DB_IS_CLUSTER(session) && session->kernel->attr.enable_gbp) ? OG_TRUE : OG_FALSE;
 }
 
 static inline uint64 hot_pack(uint32 xnum, uint16 rmid, uint8 status, uint8 progress)

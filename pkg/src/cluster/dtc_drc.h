@@ -157,12 +157,12 @@ typedef enum en_drc_res_action {
 // Statistics for checking if this page becomes hot
 static inline uint32 drc_page_hot_threshold(knl_session_t *session)
 {
-    return session->kernel->attr.ub_page_hot_threshold;
+    return session->kernel->attr.gbp_page_hot_threshold;
 }
 
 static inline uint32 drc_page_hot_timeout(knl_session_t *session)
 {
-    return session->kernel->attr.ub_page_hot_timeout;
+    return session->kernel->attr.gbp_page_hot_timeout;
 }
 
 typedef struct st_page_hot_stat {

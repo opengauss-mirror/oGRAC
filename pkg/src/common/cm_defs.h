@@ -628,10 +628,10 @@ static inline uint64 align_to_128m(uint64 size)
 #define OG_MAX_INDEX_REBUILD_STORAGE (uint32)172800  /* MAXIMUM 48 hours */
 
 // for ub
-#define OG_MIN_UB_PAGE_HOT_THRESHOLD (int32)1
-#define OG_MAX_UB_PAGE_HOT_THRESHOLD (uint32)10000
-#define OG_MIN_UB_PAGE_HOT_TIMEOUT (uint32)1                // seconds
-#define OG_MAX_UB_PAGE_HOT_TIMEOUT (uint32)1000             // seconds
+#define OG_MIN_GBP_PAGE_HOT_THRESHOLD (int32)1
+#define OG_MAX_GBP_PAGE_HOT_THRESHOLD (uint32)10000
+#define OG_MIN_GBP_PAGE_HOT_TIMEOUT (uint32)1                // seconds
+#define OG_MAX_GBP_PAGE_HOT_TIMEOUT (uint32)1000             // seconds
 /* GBP recycle under list->lock: keep max well below historical ~70k hang; tunable for large GBP pools. */
 #define OG_MIN_GBP_RECYCLE_SCAN_BUDGET (uint32)1
 #define OG_MAX_GBP_RECYCLE_SCAN_BUDGET (uint32)100000

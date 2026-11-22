@@ -316,15 +316,15 @@ typedef struct st_knl_attr {
     uint32 undo_usage_alarm_threshold;
     uint32 txn_undo_usage_alarm_threshold;
     bool32 temptable_support_batch;
-    bool32 enable_remote_distribute_lock;
-    bool32 enable_ubsmem;
-    bool32 enable_scn_ubsmem; /* without enable_ubsmem: dedicated SCN UB; with enable_ubsmem SCN stays in GBP */
-    uint32 ub_page_hot_threshold;
-    uint32 ub_page_hot_timeout;
+    bool32 enable_gbp;
+    bool32 enable_scn_ubsmem; /* without enable_gbp: dedicated SCN UB; with enable_gbp SCN stays in GBP */
+    bool32 enable_gbp_stats; /* GBP page-path timing/counters; off skips cm_monotonic_now on hot path */
+    uint32 gbp_page_hot_threshold;
+    uint32 gbp_page_hot_timeout;
     /* GBP recycle: max LRU nodes scanned per attempt; need_ckpt hits before early ckpt (EFFECT_IMMEDIATELY). */
     uint32 gbp_recycle_scan_budget;
     uint32 gbp_recycle_need_ckpt_early;
-    char ubs_cluster_hosts[OG_HOST_NAME_BUFFER_SIZE * 16];
+    char gbp_ubs_cluster_hosts[OG_HOST_NAME_BUFFER_SIZE * 16];
     bool32 enable_abr;
     uint32 abr_timeout;
     uint32 stats_cost_limit;

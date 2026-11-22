@@ -528,7 +528,7 @@ status_t drc_init(void)
     }
 
     // remote buffer pool init, LRU lists init, hash table/bucket init
-    if (ogx->kernel->attr.enable_ubsmem) {
+    if (ogx->kernel->attr.enable_gbp) {
         ret = drc_init_remote_buffer();
     }
     if (ret != OG_SUCCESS) {
@@ -718,7 +718,7 @@ void drc_gbp_get_page_ckpt_guard(page_id_t pagid, uint64 *barrier_lsn, bool32 *i
     if (is_in_gbp != NULL) {
         *is_in_gbp = OG_FALSE;
     }
-    if (ogx == NULL || ogx->kernel == NULL || !ogx->kernel->attr.enable_ubsmem) {
+    if (ogx == NULL || ogx->kernel == NULL || !ogx->kernel->attr.enable_gbp) {
         return;
     }
     bucket = drc_get_buf_map_bucket(&ogx->global_buf_res.res_map, pagid.file, pagid.page);
@@ -1916,7 +1916,7 @@ allocated:
      * （1) first request page after page move to gbp
      *  (2) invalid page addr for requester after gbp lru victim
      */
-    if (session->kernel->attr.enable_ubsmem && buf_res->page_hot_stat.is_in_gbp) {
+    if (session->kernel->attr.enable_gbp && buf_res->page_hot_stat.is_in_gbp) {
         if (buf_res->page_hot_stat.shmem_page_addr == NULL) {
             DTC_DRC_DEBUG_ERR("[DRC][%u-%u][req page from gbp]: is_in_gbp is true, but shmem_page_addr is invalid, "
                               "request id=%d, readonly_copies=%llu",
@@ -1965,11 +1965,11 @@ allocated:
     /* Case C: Claim ownership directly if it's currently unowned */
     if (buf_res->claimed_owner == OG_INVALID_ID8) {
         /*
-         * evict_flush_lsn only when enable_ubsmem and after GBP eviction
+         * evict_flush_lsn only when enable_gbp and after GBP eviction
          * (invalidate stamps EVICT_RELOAD_MARK). Ordinary unowned grants keep 0.
          */
         uint64 evict_flush_lsn = 0;
-        if (session->kernel->attr.enable_ubsmem &&
+        if (session->kernel->attr.enable_gbp &&
             buf_res->page_hot_stat.owner_changed_number == DRC_GBP_EVICT_RELOAD_MARK) {
             evict_flush_lsn = buf_res->lsn;
         }
@@ -2078,7 +2078,7 @@ allocated:
         }
     }
 
-    if (can_cvt && session->kernel->attr.enable_ubsmem && ret == OG_SUCCESS &&
+    if (can_cvt && session->kernel->attr.enable_gbp && ret == OG_SUCCESS &&
         req_info->req_mode == DRC_LOCK_EXCLUSIVE && result->type != DRC_REQ_OWNER_ALREADY_OWNER) {
         // Successfuly made an ownership conversion for a cold page
         buf_res->page_hot_stat.owner_changed_number++;
@@ -2146,8 +2146,8 @@ status_t drc_get_edp_info(page_id_t pagid, drc_edp_info_t *edp_info)
     edp_info->latest_edp = buf_res->latest_edp;
     edp_info->readonly_copies = buf_res->readonly_copies;
     edp_info->lsn = buf_res->lsn;
-    /* is_in_gbp is a GBP/UB field; keep false when enable_ubsmem is off. */
-    edp_info->is_in_gbp = (ogx->kernel != NULL && ogx->kernel->attr.enable_ubsmem) ?
+    /* is_in_gbp is a GBP/UB field; keep false when enable_gbp is off. */
+    edp_info->is_in_gbp = (ogx->kernel != NULL && ogx->kernel->attr.enable_gbp) ?
         buf_res->page_hot_stat.is_in_gbp : OG_FALSE;
 
     cm_spin_unlock(&bucket->lock);
@@ -2379,7 +2379,7 @@ void drc_finish_or_retire_gbp_slot(knl_session_t *session, buf_ctrl_t *ctrl)
     uint64 lock_ptr;
     uint64 head_lsn;
 
-    if (session == NULL || ctrl == NULL || !session->kernel->attr.enable_ubsmem || ctrl->shmem_page_meta == NULL) {
+    if (session == NULL || ctrl == NULL || !session->kernel->attr.enable_gbp || ctrl->shmem_page_meta == NULL) {
         return;
     }
     meta = ctrl->shmem_page_meta;
@@ -8221,7 +8221,7 @@ status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
 
-    if (session == NULL || !session->kernel->attr.enable_ubsmem) {
+    if (session == NULL || !session->kernel->attr.enable_gbp) {
         return OG_ERROR;
     }
     if (SECUREC_UNLIKELY(IS_INVALID_PAGID(page_id))) {

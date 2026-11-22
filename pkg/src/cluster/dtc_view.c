@@ -1394,7 +1394,7 @@ static status_t dtc_view_gbp_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cu
     char addr[ADDR_LEN];
     uint32 id = (uint32)cursor->rowid.vmid;
 
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
     }
@@ -1483,8 +1483,7 @@ static status_t dtc_view_gbp_lock_info_fetch(knl_handle_t se, knl_cursor_t *curs
     uint32 id = (uint32)cursor->rowid.vmid;
     uint32 node_id = (uint32)g_instance->kernel.id;
 
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem ||
-        !session->kernel->attr.enable_remote_distribute_lock) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
     }

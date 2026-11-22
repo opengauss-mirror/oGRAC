@@ -724,7 +724,7 @@ status_t db_mount(knl_session_t *session)
     }
 
     if (DB_ATTR_CLUSTER(session)) {
-        if (kernel->attr.enable_ubsmem) {
+        if (kernel->attr.enable_gbp) {
             uint32 self_id = kernel->dtc_attr.inst_id;
             uint64 old_timeline_id = db->ctrl.core.instance_timeline_id[self_id];
             if (old_timeline_id == 0) {
@@ -1098,7 +1098,7 @@ static status_t db_mount_to_recovery(knl_session_t *session, db_open_opt_t *opti
         OG_LOG_RUN_INF("[DB OPEN] dtc_wait_reform finished");
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         uint64 my_timeline_id = session->kernel->db.ctrl.core.instance_timeline_id[g_rc_ctx->self_id];
         drc_set_node_timeline_id(&DRC_RES_CTX->remote_sga, my_timeline_id);
 

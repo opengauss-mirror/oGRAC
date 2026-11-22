@@ -1141,7 +1141,7 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
      * Parallel path publishes in para_log_note_flushed_curr when ENABLE_PARA_LOG_FLUSH is on.
      * Not maintained in no-CMS mode.
      */
-    if (session->kernel->attr.enable_ubsmem && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
+    if (session->kernel->attr.enable_gbp && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
         remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
         drc_set_node_flush_lsn(rsga, ogx->flushed_lsn);
     }
@@ -1312,6 +1312,32 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
             session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
     }
     log_calc_checksum(session, ctrl->page, g_cks_level);
+        if (!DB_CLUSTER_NO_CMS) {
+            /* UB/GBP pages may keep lock_mode NULL while dirty; align with UB_dev0905 and skip owner check. */
+            bool32 ub_page = session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL;
+            bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
+            if (!is_owner) {
+                OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u index=%u/%u "
+                               "ctrl=%p page=%p ctrl_page=%u-%u page_id=%u-%u "
+                               "lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u lsn=%llu page_lsn=%llu",
+                               session->id, session->spid, session->kernel->id, i, session->changed_count, (void *)ctrl,
+                               (void *)ctrl->page, ctrl->page_id.file, ctrl->page_id.page,
+                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).file,
+                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).page, ctrl->lock_mode, ctrl->is_edp,
+                               ctrl->is_dirty, ctrl->is_remote_dirty, ctrl->is_readonly, lsn,
+                               ctrl->page == NULL ? 0 : ctrl->page->lsn);
+            }
+            knl_panic(is_owner);
+        }
+        ctrl->lastest_lfn = lfn;
+
+        DB_SET_LSN(ctrl->page->lsn, lsn);
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+            ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
+            remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
+                session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+        }
+        log_calc_checksum(session, ctrl->page, g_cks_level);
 
 #ifdef __PROTECT_BUF__
     if (!IS_BLOCK_RECOVER(session)) {
@@ -1322,11 +1348,24 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
 #if defined(__arm__) || defined(__aarch64__)
     CM_MFENCE;
 #endif
-    if (!DB_CLUSTER_NO_CMS) {
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            // A GBP page is stored under its distributed lock below.
-        } else {
-            knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
+        if (!DB_CLUSTER_NO_CMS) {
+            if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+                // OG_LOG_DEBUG_INF("[LBP-COPY-TO-GBP][%u-%u] update session lsn: %llu page_type %u page_lsn %llu",
+                //                ctrl->page_id.file, ctrl->page_id.page, session->curr_lsn,
+                //                (uint32)ctrl->page->type, (uint64)ctrl->page->lsn);
+            } else {
+                knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
+            }
+        }
+
+        // re-acquire GBP X at commit, store, then unlock before clean readonly
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+            if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
+                CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
+                    ctrl->page_id.file, ctrl->page_id.page);
+            }
+            dtc_buf_try_store_to_gbp(session, ctrl, session->curr_lsn);
+            log_gbp_unlock_after_store(session, ctrl);
         }
     }
 

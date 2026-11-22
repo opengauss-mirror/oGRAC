@@ -296,7 +296,7 @@ status_t buf_load_page_from_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_
             if (buf_check_load_page(session, ctrl->page, page_id, OG_FALSE)) {
                 OG_LOG_RUN_WAR("[BUFFER] page %u-%u passed load check on retry", page_id.file, page_id.page);
                 if (lsn > ctrl->page->lsn && !OGRAC_SESSION_IN_RECOVERY(session)) {
-                    if (session->kernel->attr.enable_ubsmem && ctrl->disk_expect_lsn != 0) {
+                    if (session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
                         OG_LOG_RUN_ERR("[BUFFER][%u-%u]: mem>disk on load defer disk_expect local(%llu) "
                             "disk(%llu) expect(%llu)",
                             page_id.file, page_id.page, (uint64)lsn, (uint64)ctrl->page->lsn,
@@ -331,7 +331,7 @@ status_t buf_load_page_from_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_
          * Design §5.7: with disk_expect after GBP eviction, let buf_load_page handle EAGAIN
          * instead of ABORT on mem>disk.
          */
-        if (session->kernel->attr.enable_ubsmem && ctrl->disk_expect_lsn != 0) {
+        if (session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
             OG_LOG_RUN_ERR("[BUFFER][%u-%u]: mem>disk on load defer disk_expect local(%llu) disk(%llu) "
                 "expect(%llu)",
                 page_id.file, page_id.page, (uint64)lsn, (uint64)ctrl->page->lsn,
@@ -1178,7 +1178,7 @@ status_t buf_load_page(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t page_
         status = buf_load_page_from_disk(session, ctrl, page_id);
     }
 
-    if (status == OG_SUCCESS && session->kernel->attr.enable_ubsmem && ctrl->disk_expect_lsn != 0) {
+    if (status == OG_SUCCESS && session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
         if (ctrl->page->lsn >= ctrl->disk_expect_lsn) {
             ctrl->disk_expect_lsn = 0;
         } else {
@@ -2066,7 +2066,7 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 #ifdef LOG_DIAG
     buf_validate_page(session, ctrl, changed);
 #endif
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
         shmem_page_meta = ctrl->shmem_page_meta;
     }
     if (changed && !PAGE_IS_HARD_DAMAGE_ZERO(ctrl->page)) {
@@ -2129,7 +2129,7 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             }
         }
 
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
             if (!ctrl->gbp_store_pending) {
                 drc_gbp_begin_page_store(session, shmem_page_meta->lock_ptr);
                 ctrl->gbp_store_pending = 1;
@@ -2157,7 +2157,7 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
      * do not clear gbp_lock_mode for other holders.
      * Write path re-acquires GBP X lock at commit in log_set_page_lsn.
      */
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
         uint32 stack_idx = session->page_stack.depth - 1;
         uint8 gbp_lock_mode = session->page_stack.gbp_lock_modes[stack_idx];
 
