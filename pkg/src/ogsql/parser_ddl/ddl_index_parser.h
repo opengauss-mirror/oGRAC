@@ -59,6 +59,7 @@ typedef enum createidx_opt_type {
 
 typedef struct createidx_opt {
     createidx_opt_type type;
+    sql_text_t keyword;
     union {
         char *name;
         uint32 size;

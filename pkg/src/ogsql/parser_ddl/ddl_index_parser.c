@@ -1354,11 +1354,10 @@ status_t og_parse_index_attrs(sql_stmt_t *stmt, knl_index_def_t *index_def, gali
     status_t status = OG_SUCCESS;
     createidx_opt *opt = NULL;
 
+    /* A constraint may already have set PARALLEL or REVERSE before USING INDEX. */
     index_def->cr_mode = OG_INVALID_ID8;
     index_def->online = OG_FALSE;
     index_def->pctfree = OG_INVALID_ID32;
-    index_def->parallelism = 0;
-    index_def->is_reverse = OG_FALSE;
 
     for (uint32 i = 0; index_opts != NULL && i < index_opts->count; i++) {
         opt = (createidx_opt*)cm_galist_get(index_opts, i);
@@ -1404,14 +1403,16 @@ status_t og_parse_index_attrs(sql_stmt_t *stmt, knl_index_def_t *index_def, gali
                 break;
             case CREATEIDX_OPT_PARALLEL:
                 if (index_def->parallelism != 0) {
-                    OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "duplicate parallel specification");
+                    OG_SRC_THROW_ERROR_EX(opt->keyword.loc, ERR_SQL_SYNTAX_ERROR, "duplicate %s specification",
+                        T2S(&opt->keyword.value));
                     return OG_ERROR;
                 }
                 index_def->parallelism = opt->size;
                 break;
             case CREATEIDX_OPT_REVERSE:
                 if (index_def->is_reverse) {
-                    OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "duplicate reverse specification");
+                    OG_SRC_THROW_ERROR_EX(opt->keyword.loc, ERR_SQL_SYNTAX_ERROR, "duplicate %s specification",
+                        T2S(&opt->keyword.value));
                     return OG_ERROR;
                 }
                 index_def->is_reverse = OG_TRUE;
@@ -1456,6 +1457,8 @@ status_t og_parse_create_index(sql_stmt_t *stmt, knl_index_def_t **index_def, na
         return OG_ERROR;
     }
     def = *index_def;
+    def->parallelism = 0;
+    def->is_reverse = OG_FALSE;
 
     def->name = index_name->name;
     if (table_name->owner.len == 0) {

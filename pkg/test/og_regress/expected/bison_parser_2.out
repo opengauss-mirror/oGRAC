@@ -934,6 +934,32 @@ SQL> create table bison_t2 (a int auto_increment, b int references bison_t1(b) o
 
 Succeed.
 
+SQL>
+SQL> create table bison_cons_opt (a int, b int,
+  2      constraint bison_rev_before unique(a) reverse using index pctfree 17,
+  3      constraint bison_rev_after unique(b) using index pctfree 17 reverse);
+
+Succeed.
+
+SQL> select count(*) as reversed_indexes from my_indexes
+  2  where table_name = 'BISON_CONS_OPT' and is_reversed = 'Y' and pct_free = 17;
+
+REVERSED_INDEXES
+--------------------
+2
+
+1 rows fetched.
+
+SQL> drop table bison_cons_opt;
+
+Succeed.
+
+SQL> create table bison_dup_rev (a int, constraint bison_dr unique(a) reverse using index reverse);
+
+OG-00601, [1:86]Sql syntax error: duplicate reverse specification
+SQL> create table bison_dup_par (a int, constraint bison_dp unique(a) parallel 2 using index parallel 3);
+
+OG-00601, [1:89]Sql syntax error: duplicate parallel specification
 SQL> 
 SQL> alter system set LOCAL_TEMPORARY_TABLE_ENABLED = true;
 
