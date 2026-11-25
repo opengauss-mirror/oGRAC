@@ -1,9 +1,9 @@
 
 
-SQL> -- Oracle datatype compatibility rework: FLOAT/REAL, special values, LONG RAW and DEC.
+SQL> -- Oracle datatype compatibility rework: FLOAT, special values, LONG RAW and DEC.
 SQL> -- Exercise both parser paths; every section is independent and cleans up after itself.
 SQL>
-SQL> -- 1. FLOAT(p)/REAL keeps fractional values; precision caps remain enforced.
+SQL> -- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)); precision cap remains enforced.
 SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
@@ -12,28 +12,32 @@ SQL> drop table if exists od_float;
 
 Succeed.
 
-SQL> create table od_float(c_float10 float(10), c_float126 float(126), c_real63 real(63));
+SQL> create table od_float(c_float10 float(10), c_float126 float(126));
 
 Succeed.
 
-SQL> insert into od_float values(1.5, 123456.789, 2.25);
+SQL> desc od_float;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_FLOAT10                                    NUMBER(3)
+C_FLOAT126                                   NUMBER(37)
+
+SQL> insert into od_float values(1.5, 123456.789);
 
 1 rows affected.
 
 SQL> select * from od_float;
 
-C_FLOAT10            C_FLOAT126           C_REAL63
--------------------- -------------------- --------------------
-1.5                  123456.789           2.25
+C_FLOAT10                                C_FLOAT126
+---------------------------------------- ----------------------------------------
+2                                        123457
 
 1 rows fetched.
 
 SQL> create table od_float_bad(c float(127)); --error
 
 OG-00601, [1:29]Sql syntax error: precision must between 1 and 126
-SQL> create table od_real_bad(c real(64)); --error
-
-OG-00601, [1:28]Sql syntax error: precision must between 1 and 63
 SQL> drop table od_float purge;
 
 Succeed.
@@ -47,28 +51,32 @@ SQL> drop table if exists od_float;
 
 Succeed.
 
-SQL> create table od_float(c_float10 float(10), c_float126 float(126), c_real63 real(63));
+SQL> create table od_float(c_float10 float(10), c_float126 float(126));
 
 Succeed.
 
-SQL> insert into od_float values(1.5, 123456.789, 2.25);
+SQL> desc od_float;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_FLOAT10                                    NUMBER(3)
+C_FLOAT126                                   NUMBER(37)
+
+SQL> insert into od_float values(1.5, 123456.789);
 
 1 rows affected.
 
 SQL> select * from od_float;
 
-C_FLOAT10            C_FLOAT126           C_REAL63
--------------------- -------------------- --------------------
-1.5                  123456.789           2.25
+C_FLOAT10                                C_FLOAT126
+---------------------------------------- ----------------------------------------
+2                                        123457
 
 1 rows fetched.
 
 SQL> create table od_float_bad(c float(127)); --error
 
 OG-00601, [1:35]Sql syntax error: precision must between 1 and 126
-SQL> create table od_real_bad(c real(64)); --error
-
-OG-00601, [1:33]Sql syntax error: precision must between 1 and 63
 SQL> drop table od_float purge;
 
 Succeed.

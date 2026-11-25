@@ -27,7 +27,6 @@
 #define MIN_TYPEMODE_COUNT 1
 #define MAX_TYPEMODE_COUNT 2
 #define OG_MAX_FLOAT_PRECISION_ORACLE 126
-#define OG_MAX_REAL_PRECISION_ORACLE 63
 
 /* Dialect of the session whose thread is parsing, or '\0' outside a session. */
 static inline char SqlBisonDialect(void)
@@ -46,17 +45,12 @@ static inline int32 SqlBisonNumPrecisionCap(const type_word_t *type_word)
                                                                         OG_MAX_NUM_PRECISION;
 }
 
-/* Oracle REAL is FLOAT(63); FLOAT/DOUBLE take binary precision up to 126 (dialect A only). */
+/* FLOAT/DOUBLE accept binary precision up to 126 in dialect A. */
 static inline int32 SqlBisonRealPrecisionCap(const type_word_t *type_word)
 {
-    if (SqlBisonDialect() != 'A') {
-        return OG_MAX_REAL_PRECISION;
-    }
-    if (type_word->str != NULL && cm_strcmpni(type_word->str, "real", (int32)(sizeof("real") - 1)) == 0) {
-        return OG_MAX_REAL_PRECISION_ORACLE;
-    }
-    if (type_word->str != NULL && (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
-                                   cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0)) {
+    if (SqlBisonDialect() == 'A' && type_word->str != NULL &&
+        (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
+         cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0)) {
         return OG_MAX_FLOAT_PRECISION_ORACLE;
     }
     return OG_MAX_REAL_PRECISION;
@@ -485,21 +479,22 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
             OG_MIN_REAL_PRECISION, max_real_precision);
         return OG_ERROR;
     }
-    type->precision = (uint8)precision;
-
     if (type_word->typemode->count == 1) { // Only the precision is specified and the scale is not specified
         if (SqlBisonDialect() == 'A' && type_word->str != NULL &&
             (cm_strcmpni(type_word->str, "float", (int32)(sizeof("float") - 1)) == 0 ||
-             cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0 ||
-             cm_strcmpni(type_word->str, "real", (int32)(sizeof("real") - 1)) == 0)) {
-            /* Oracle FLOAT(p)/REAL is binary floating-point: store as full REAL like bare
-             * FLOAT (precision cap already enforced above). A fixed decimal scale would
-             * corrupt values (0 rounds to int, a large/negative scale rejects or zeroes). */
-            type->precision = OG_UNSPECIFIED_REAL_PREC;
-            type->scale = OG_UNSPECIFIED_REAL_SCALE;
+             cm_strcmpni(type_word->str, "double", (int32)(sizeof("double") - 1)) == 0)) {
+            /* Oracle FLOAT(p) maps to NUMERIC(floor(p * 0.30103)). */
+            int32 numeric_precision = (int32)(precision * 0.30103);
+            if (numeric_precision < OG_MIN_NUM_PRECISION) {
+                numeric_precision = OG_MIN_NUM_PRECISION;
+            }
+            type->datatype = OG_TYPE_NUMBER;
+            type->precision = (uint8)numeric_precision;
+            type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
         } else {
-            type->scale = 0;  // then the scale is 0
+            type->precision = (uint8)precision;
         }
+        type->scale = 0;  // then the scale is 0
         return OG_SUCCESS;
     }
 
@@ -550,33 +545,33 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
 
     int32 max_real_precision = OG_MAX_REAL_PRECISION;
     session_t *sess = (session_t *)knl_get_curr_sess();
-    if (sess != NULL && sess->dbcompatibility == 'A') {
-        /* Oracle REAL=FLOAT(63), FLOAT/DOUBLE up to 126 (dialect A only) */
-        max_real_precision = (type_name != NULL && cm_strcmpni(type_name, "real", (int32)(sizeof("real") - 1)) == 0)
-                                 ? OG_MAX_REAL_PRECISION_ORACLE
-                                 : OG_MAX_FLOAT_PRECISION_ORACLE;
+    if (sess != NULL && sess->dbcompatibility == 'A' && type_name != NULL &&
+        (cm_strcmpni(type_name, "float", (int32)(sizeof("float") - 1)) == 0 ||
+         cm_strcmpni(type_name, "double", (int32)(sizeof("double") - 1)) == 0)) {
+        max_real_precision = OG_MAX_FLOAT_PRECISION_ORACLE;
     }
     if (precision < OG_MIN_REAL_PRECISION || precision > max_real_precision) {
         OG_SRC_THROW_ERROR_EX(word.text.loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
                               OG_MIN_NUM_PRECISION, max_real_precision);
         return OG_ERROR;
     }
-    type->precision = (uint8)precision;
-
     cm_trim_text(&text_scale);
     if (text_scale.len == 0) { // Only the precision is specified and the scale is not specified
         if (sess != NULL && sess->dbcompatibility == 'A' && type_name != NULL &&
             (cm_strcmpni(type_name, "float", (int32)(sizeof("float") - 1)) == 0 ||
-             cm_strcmpni(type_name, "double", (int32)(sizeof("double") - 1)) == 0 ||
-             cm_strcmpni(type_name, "real", (int32)(sizeof("real") - 1)) == 0)) {
-            /* Oracle FLOAT(p)/REAL is binary floating-point: store as full REAL like bare
-             * FLOAT (precision cap already enforced above). A fixed decimal scale would
-             * corrupt values (0 rounds to int, a large/negative scale rejects or zeroes). */
-            type->precision = OG_UNSPECIFIED_REAL_PREC;
-            type->scale = OG_UNSPECIFIED_REAL_SCALE;
+             cm_strcmpni(type_name, "double", (int32)(sizeof("double") - 1)) == 0)) {
+            /* Oracle FLOAT(p) maps to NUMERIC(floor(p * 0.30103)). */
+            int32 numeric_precision = (int32)(precision * 0.30103);
+            if (numeric_precision < OG_MIN_NUM_PRECISION) {
+                numeric_precision = OG_MIN_NUM_PRECISION;
+            }
+            type->datatype = OG_TYPE_NUMBER;
+            type->precision = (uint8)numeric_precision;
+            type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
         } else {
-            type->scale = 0;  // then the scale is 0
+            type->precision = (uint8)precision;
         }
+        type->scale = 0;  // then the scale is 0
         return OG_SUCCESS;
     }
 

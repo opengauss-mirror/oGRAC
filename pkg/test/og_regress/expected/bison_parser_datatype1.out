@@ -1034,7 +1034,7 @@ SQL> insert into t_float_precision values(100);
 SQL> select * from t_float_precision;
 
 C1
---------------------
+----------------------------------------
 100
 
 1 rows fetched.
@@ -1043,7 +1043,7 @@ SQL> show create table t_float_precision;
 
 CREATE TABLE "T_FLOAT_PRECISION"
 (
-  "C1" BINARY_DOUBLE
+  "C1" NUMBER(15)
 )
 TABLESPACE "SYSTEM"
 INITRANS 2
