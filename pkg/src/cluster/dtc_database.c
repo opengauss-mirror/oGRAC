@@ -291,6 +291,16 @@ status_t dtc_save_standby_log_layout(knl_session_t *session, uint32 id, uint32 f
     return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_LOG_LAYOUT, first, last);
 }
 
+status_t dtc_save_standby_archive_range(knl_session_t *session, uint32 id, uint32 start, uint32 end)
+{
+    return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_ARCHIVE_RANGE, start, end);
+}
+
+status_t dtc_finish_standby_doublewrite(knl_session_t *session, uint32 id, uint32 start, uint32 end)
+{
+    return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_DOUBLEWRITE_DONE, start, end);
+}
+
 static status_t dtc_save_ctrl_internal(knl_session_t *session, uint32 id, const log_point_t *standby_recovery_lrp)
 {
     ctrlfile_t *ctrlfile = NULL;

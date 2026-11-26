@@ -58,6 +58,7 @@ extern "C" {
 #define DEFAULT_TAG_FORMAT        "%llu_%llu"
 #define BAK_SUN_PATH_FORMAT       "%s/protect/%s.sock"
 #define BAK_AGENT_PROTOCOL        (uint8)1
+#define BAK_AGENT_PROTOCOL_CLUSTER (uint8)2
 #define BAK_MAX_FILE_NUM          (2048 * DATAFILE_MAX_BLOCK_NUM)
 #define BAK_MAX_INCR_NUM          10000
 #define BAK_MAX_SECTION_THRESHOLD (SIZE_T(32))
@@ -164,14 +165,26 @@ typedef struct st_bak_rw_buf {
     volatile uint8 read_index;
     volatile uint8 write_index;
 } bak_rw_buf_t;
-typedef struct st_bak_start_msg {
+typedef struct st_bak_start_msg_v1 {
     uint32 type;
     uint32 file_id;
     uint32 frag_id;
     uint32 curr_file_index;
     char policy[OG_BACKUP_PARAM_SIZE];
     char path[OG_FILE_NAME_BUFFER_SIZE];
+} bak_start_msg_v1_t;
+
+typedef struct st_bak_start_msg {
+    uint32 type;
+    uint32 file_id;
+    uint32 frag_id;
+    uint32 curr_file_index;
+    uint32 inst_id;
+    char policy[OG_BACKUP_PARAM_SIZE];
+    char path[OG_FILE_NAME_BUFFER_SIZE];
 } bak_start_msg_t;
+
+void bak_start_msg_from_v1(bak_start_msg_t *message, uint32 local_node);
 
 typedef struct st_bak_read_cursor {
     spinlock_t lock;
@@ -430,6 +443,7 @@ typedef struct st_bak_process {
     volatile int32 write_size;
     volatile int32 read_size;     // from src_offset
     volatile int32 left_size;     // left size of backup_buf
+    bool32 build_log_eof;          // raw cluster BUILD log end pending writer completion
     volatile uint64 curr_offset;  // current read offset in restore
     volatile uint64 uncompressed_offset; // current read uncompressed offset in disk restore
     volatile bool32 is_free;
@@ -629,6 +643,7 @@ typedef struct st_bak {
     // for agent
     bak_remote_t remote;  // for build
     volatile bool32 head_is_built;
+    volatile bool32 redo_layout_restore_ready;
 
     // for backup
     uint64 recid;
@@ -647,6 +662,7 @@ typedef struct st_bak {
     uint32 curr_id;
     volatile uint32 curr_arch_id;
     volatile bool32 ctrlfile_completed;
+    volatile bool32 datafile_ready;
     volatile bool32 logfiles_created;
     bool32 is_noparal_version;  // backupset can not use paraller restore
     thread_t restore_thread;

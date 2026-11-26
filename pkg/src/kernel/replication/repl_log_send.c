@@ -1528,6 +1528,75 @@ static status_t lsnd_read_online_logfile(lsnd_t *lsnd, uint32 file_id)
     return lsnd_put_batch_message(lsnd, point, file_id, size);
 }
 
+static bool32 lsnd_legacy_arch_matches(const log_file_head_t *head, const log_file_head_t *online)
+{
+    return online->rst_id == head->rst_id && online->asn == head->asn &&
+           online->block_size == head->block_size && online->write_pos == head->write_pos &&
+           online->first == head->first && online->last == head->last &&
+           online->first_lsn == head->first_lsn && online->last_lsn == head->last_lsn;
+}
+
+static uint32 lsnd_legacy_arch_file_id(knl_session_t *session, const log_file_head_t *head)
+{
+    /* Only the zero-filled legacy identity is eligible. Never reinterpret an
+     * unknown format version or a damaged identity as a legacy archive. */
+    if (!log_head_file_id_is_legacy(head)) {
+        return OG_INVALID_ID32;
+    }
+
+    /* Restart may invalidate inactive heads in memory without overwriting their
+     * on-disk copies. Inspect those copies as well, under the file latch. Never
+     * infer a historical slot from ASN modulo the current ring size. */
+    aligned_buf_t buf;
+    if (cm_aligned_malloc(CM_CALC_ALIGN(sizeof(log_file_head_t), head->block_size),
+                          "legacy archive identity", &buf) != OG_SUCCESS) {
+        return OG_INVALID_ID32;
+    }
+    log_lock_logfile(session);
+    uint32 result = OG_INVALID_ID32;
+    for (uint32 id = 0; id < session->kernel->redo_ctx.logfile_hwm; id++) {
+        log_file_t *online = &session->kernel->redo_ctx.files[id];
+        if (LOG_IS_DROPPED(online->ctrl->flg) || online->ctrl->file_id != id ||
+            online->ctrl->node_id != session->kernel->id || online->ctrl->block_size != head->block_size ||
+            (uint64)online->ctrl->size < head->write_pos) {
+            continue;
+        }
+        cm_latch_s(&online->latch, session->id, OG_FALSE, NULL);
+        int32 handle = OG_INVALID_HANDLE;
+        bool32 matches = OG_FALSE;
+        bool32 readable = OG_FALSE;
+        if (cm_open_device(online->ctrl->name, online->ctrl->type, knl_redo_io_flag(session), &handle) == OG_SUCCESS) {
+            uint32 size = CM_CALC_ALIGN(sizeof(log_file_head_t), online->ctrl->block_size);
+            log_file_head_t *disk = (log_file_head_t *)buf.aligned_buf;
+            if (cm_read_device(online->ctrl->type, handle, 0, disk, size) == OG_SUCCESS &&
+                log_verify_head_checksum(session, disk, online->ctrl->name) == OG_SUCCESS) {
+                readable = OG_TRUE;
+                uint32 disk_id = log_head_file_id(disk);
+                matches = lsnd_legacy_arch_matches(head, disk) &&
+                          (disk_id == id || log_head_file_id_is_legacy(disk));
+            }
+            cm_close_device(online->ctrl->type, &handle);
+        }
+        log_unlatch_file(session, id);
+        if (!readable) {
+            result = OG_INVALID_ID32;
+            OG_LOG_RUN_ERR("[Log Sender] cannot verify legacy archive identity against %s", online->ctrl->name);
+            break;
+        }
+        if (matches) {
+            /* Duplicate matching heads are ambiguous, even if they look valid. */
+            if (result != OG_INVALID_ID32) {
+                result = OG_INVALID_ID32;
+                break;
+            }
+            result = id;
+        }
+    }
+    log_unlock_logfile(session);
+    cm_aligned_free(&buf);
+    return result;
+}
+
 static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
 {
     knl_session_t *session = lsnd->session;
@@ -1581,6 +1650,12 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
 
         file->asn = point->asn;
         file->block_size = (uint32)arch_ctrl->block_size;
+        if ((file->block_size != FILE_BLOCK_SIZE_512 && file->block_size != FILE_BLOCK_SIZE_4096) ||
+            CM_CALC_ALIGN(sizeof(log_file_head_t), file->block_size) > lsnd->send_bufs[0].read_buf.buf_size) {
+            lsnd->notify_repair = OG_TRUE;
+            OG_LOG_RUN_ERR("[Log Sender] invalid archive block size %u: %s", file->block_size, file->file_name);
+            return OG_ERROR;
+        }
 
         log_file_head_t *head = (log_file_head_t *)lsnd->send_bufs[0].read_buf.aligned_buf;
         size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->block_size);
@@ -1595,6 +1670,33 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
 
         file->write_pos = head->write_pos;
         file->source_file_id = log_head_file_id(head);
+        if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+            /* Validate identity and physical bounds before either compatibility
+             * resolution or the exhausted-archive fast path below. */
+            if (head->rst_id != point->rst_id || head->asn != point->asn ||
+                head->dbid != session->kernel->db.ctrl.core.dbid ||
+                head->block_size != file->block_size || file->block_size == 0 ||
+                (file->source_file_id == OG_INVALID_ID32 && !log_head_file_id_is_legacy(head)) ||
+                file->write_pos < (uint64)file->block_size ||
+                file->write_pos % file->block_size != 0 ||
+                (uint64)point->block_id * file->block_size > file->write_pos) {
+                lsnd->notify_repair = OG_TRUE;
+                OG_LOG_RUN_ERR("[Log Sender] invalid archive identity or bounds: %s", file->file_name);
+                return OG_ERROR;
+            }
+            if (file->source_file_id == OG_INVALID_ID32 &&
+                (uint64)point->block_id * file->block_size < file->write_pos) {
+                file->source_file_id = lsnd_legacy_arch_file_id(session, head);
+                if (file->source_file_id == OG_INVALID_ID32) {
+                    lsnd->notify_repair = OG_TRUE;
+                    OG_LOG_RUN_ERR("[Log Sender] archive %s has no supported source file identity and no "
+                                   "matching online source; refusing to guess its historical slot", file->file_name);
+                    return OG_ERROR;
+                }
+                OG_LOG_RUN_WAR("[Log Sender] legacy archive %s verified against online source file %u; "
+                               "using identity in memory only", file->file_name, file->source_file_id);
+            }
+        }
         OG_LOG_RUN_INF(
             "[Log Sender] archive source selected asn=%u rst=%u file=%s source_file_id=%d write_pos=%llu "
             "send_point=%u/%u/%llu",
@@ -2591,11 +2693,9 @@ static status_t lsnd_query_standby_status(lsnd_t *lsnd)
  * Writers release their buffer lock before ever acquiring flush_lock. */
 static void lsnd_enable_drain_tracking(knl_session_t *session)
 {
-    if (!db_dual_cluster_enabled(session)) {
-        return;
-    }
     log_context_t *redo = &session->kernel->redo_ctx;
-    if (cm_atomic32_get(&redo->drain_tracking) || ENABLE_PARA_LOG_FLUSH(session)) {
+    if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) ||
+        cm_atomic32_get(&redo->drain_tracking) || ENABLE_PARA_LOG_FLUSH(session)) {
         return;
     }
     cm_spin_lock(&redo->flush_lock, NULL);

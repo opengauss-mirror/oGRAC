@@ -32,17 +32,27 @@
 #include "zstd.h"
 #include "knl_space_ddl.h"
 #include "dtc_database.h"
+#include "dtc_recovery.h"
+#include "dtc_switchover.h"
+#include "knl_redo_mailbox.h"
 #include "dtc_dls.h"
 #include "dtc_dcs.h"
 #include "dtc_ckpt.h"
 #include "dtc_remote_lock.h"
 #include "knl_rbp.h"
 #include "knl_ckpt.h"
-#include "dtc_recovery.h"
-#include "dtc_switchover.h"
-#include "knl_redo_mailbox.h"
 #include "repl_log_replay.h"
 #include "knl_recovery.h"
+
+/* Only accelerate the physical standby's PP persistence while its switchover
+ * request waits for primary demotion. No new lifecycle state survives cancel/failure. */
+static bool32 ckpt_switchover_pp_chase(knl_session_t *session)
+{
+    return db_dual_cluster_standby(session) &&
+        session->kernel->attr.rcy_page_parallel != RCY_PAGE_PARALLEL_OFF &&
+        dtc_lrpl_async_checkpoint_active() && session->kernel->ckpt_ctx.ckpt_enabled &&
+        dtc_lrpl_can_recover(session) && dtc_switch_in_demote_wait();
+}
 
 #define NEED_SYNC_LOG_INFO(ogx) ((ogx)->timed_task != CKPT_MODE_IDLE || (ogx)->trigger_task == CKPT_TRIGGER_FULL)
 
@@ -50,16 +60,8 @@
 #define CKPT_FLUSH_WAIT_MS 10
 #define CKPT_QUICK_GROUP_COUNT 2
 #define CKPT_REFORM_WAIT_GROUP_IDLE_MS 200
-
-
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
 bool32 g_crc_verify = 0;
-
-
-
-static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target);
-static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat);
-static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 
 static inline void ckpt_verify_written_page(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page,
                                             const char *reason)
@@ -71,6 +73,8 @@ static inline void ckpt_verify_written_page(knl_session_t *session, buf_ctrl_t *
 
 void ckpt_proc(thread_t *thread);
 void dbwr_proc(thread_t *thread);
+static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat);
+static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 
 /* GBP-backed ctrl may have DRC lock_mode NULL after load-from-gbp; still flush local copy. */
 static inline bool32 ckpt_need_check_owner(knl_session_t *session, buf_ctrl_t *ctrl)
@@ -651,6 +655,7 @@ status_t ckpt_init(knl_session_t *session)
     ogx->ckpt_enabled = OG_TRUE;
     ogx->trigger_task = CKPT_MODE_IDLE;
     ogx->timed_task = CKPT_MODE_IDLE;
+    ogx->trigger_completion = NULL;
     ogx->trigger_finish_num = 0;
     ogx->stat.proc_wait_cnt = 0;
     ogx->full_trigger_active_num = 0;
@@ -944,11 +949,251 @@ static void ckpt_update_log_point(knl_session_t *session)
     }
 }
 
+/*
+ * A dual-cluster physical standby replays independent source streams into one
+ * checkpoint queue.  The single queue.trunc_point/curr_node_idx pair cannot
+ * describe each source's own safe RCY.  The replay side records a per-source
+ * completed point together with the checkpoint enqueue sequence reached at
+ * that moment; publish a source's point only after every page enqueued before
+ * it has left the checkpoint queue.
+ *
+ */
+static bool32 ckpt_uses_per_source_rcy(knl_session_t *session)
+{
+    database_t *db = &session->kernel->db;
+    /* The recovery cycle arms this flag only for a multi-source physical
+     * standby.  Recheck the deployment here because a promoted primary or a
+     * recycled recovery context can carry a stale in-memory flag. */
+    return db_dual_cluster_standby(session) && session->kernel->ckpt_ctx.per_source_rcy_enabled &&
+        DB_IS_CLUSTER(session) && DB_IS_OPEN(session) &&
+        (DB_CLUSTER_NO_CMS || dtc_lrpl_can_recover(session)) &&
+        db->ctrl.core.node_count > 1 && !cm_dbs_is_enable_dbs() &&
+        !db->recover_for_restore && !KNL_RECOVERY_WITH_RBP(session->kernel);
+}
+
+/* Same-source ordering only; coordinates of different streams never compare. */
+static bool32 ckpt_rcy_point_after(const log_point_t *next, const log_point_t *previous)
+{
+    if (next->lfn != previous->lfn) {
+        return next->lfn > previous->lfn;
+    }
+    if (next->rst_id != previous->rst_id) {
+        return next->rst_id > previous->rst_id;
+    }
+    if (next->asn != previous->asn) {
+        return next->asn > previous->asn;
+    }
+    return next->block_id > previous->block_id;
+}
+
+
+/* Capture before another group can dequeue pages. Flush groups commit in order. */
+static void ckpt_capture_source_rcy(knl_session_t *session, ckpt_group_t *group)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    ckpt_queue_t *queue = &ckpt->queue;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    group->source_rcy_snapshot.source_rcy_generation = 0;
+    if (!ckpt_uses_per_source_rcy(session) || count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (queue->first != NULL && queue->first->ckpt_enqueue_seq == 0) {
+        cm_spin_unlock(&queue->lock);
+        return;
+    }
+    uint64 ready_seq = queue->first == NULL ? queue->enqueue_seq : queue->first->ckpt_enqueue_seq - 1;
+    group->source_rcy_snapshot.source_rcy_generation = ckpt->source_rcy_generation;
+    for (uint32 i = 0; i < count; i++) {
+        group->source_rcy_snapshot.source_rcy_epochs[i] = 0;
+        group->source_rcy_snapshot.source_rcy_scns[i] = 0;
+        rcy_ckpt_progress_t *progress = &rcy->node_ckpt_progress[i];
+        if (!progress->target.valid) {
+            progress->target = progress->latest;
+            progress->latest = (rcy_ckpt_mark_t){ 0 };
+        }
+        if (!progress->target.valid || progress->target.seq > ready_seq) {
+            continue;
+        }
+
+        /* If this group covers both marks, it can publish the newer one. */
+        if (progress->latest.valid && progress->latest.seq <= ready_seq) {
+            progress->latest.scn = MAX(progress->target.scn, progress->latest.scn);
+            progress->target = progress->latest;
+            progress->latest = (rcy_ckpt_mark_t){ 0 };
+        }
+        group->source_rcy_snapshot.source_rcy_points[i] = progress->target.point;
+        group->source_rcy_snapshot.source_rcy_scns[i] = progress->target.scn;
+        group->source_rcy_snapshot.source_rcy_epochs[i] = rcy->node_current_owner_epoch[i];
+        group->source_rcy_snapshot.source_rcy_configs[i] = rcy->node_current_configuration[i];
+
+        /* Keep the next target fixed while replay continues advancing latest. */
+        progress->target = progress->latest;
+        progress->latest = (rcy_ckpt_mark_t){ 0 };
+    }
+    cm_spin_unlock(&queue->lock);
+}
+
+static bool32 ckpt_source_rcy_pending(knl_session_t *session)
+{
+    if (!ckpt_uses_per_source_rcy(session)) {
+        return OG_FALSE;
+    }
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    bool32 pending = OG_FALSE;
+    cm_spin_lock(&ckpt->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    for (uint32 i = 0; i < session->kernel->db.ctrl.core.node_count; i++) {
+        if (rcy->node_ckpt_progress[i].target.valid || rcy->node_ckpt_progress[i].latest.valid) {
+            pending = OG_TRUE;
+            break;
+        }
+    }
+    cm_spin_unlock(&ckpt->queue.lock);
+    return pending;
+}
+
+static bool32 ckpt_source_rcy_snapshot_matches(const ckpt_source_rcy_snapshot_t *snapshot,
+    const rcy_context_t *rcy, uint32 node_id)
+{
+    return snapshot->source_rcy_epochs[node_id] != 0 &&
+        snapshot->source_rcy_epochs[node_id] == rcy->node_current_owner_epoch[node_id] &&
+        snapshot->source_rcy_configs[node_id] == rcy->node_current_configuration[node_id];
+}
+
+/* Called only after this group's pages have been flushed successfully. */
+static void ckpt_stage_flushed_source_rcy(knl_session_t *session, ckpt_group_t *group)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    ckpt_source_rcy_snapshot_t *snapshot = &group->source_rcy_snapshot;
+    ckpt_source_rcy_snapshot_t *ready = &ckpt->source_rcy_ready;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    if (snapshot->source_rcy_generation == 0 || count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_latch_x(&ckpt->source_rcy_latch, session->id, NULL);
+    if (ckpt_uses_per_source_rcy(session) && snapshot->source_rcy_generation == ckpt->source_rcy_generation) {
+        if (ready->source_rcy_generation != snapshot->source_rcy_generation) {
+            *ready = (ckpt_source_rcy_snapshot_t){ 0 };
+            ready->source_rcy_generation = snapshot->source_rcy_generation;
+        }
+        for (uint32 i = 0; i < count; i++) {
+            if (!ckpt_source_rcy_snapshot_matches(snapshot, rcy, i)) {
+                continue;
+            }
+            if (!ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+                ready->source_rcy_points[i] = snapshot->source_rcy_points[i];
+                ready->source_rcy_scns[i] = snapshot->source_rcy_scns[i];
+                ready->source_rcy_epochs[i] = snapshot->source_rcy_epochs[i];
+                ready->source_rcy_configs[i] = snapshot->source_rcy_configs[i];
+                continue;
+            }
+            if (ckpt_rcy_point_after(&snapshot->source_rcy_points[i], &ready->source_rcy_points[i])) {
+                ready->source_rcy_points[i] = snapshot->source_rcy_points[i];
+            }
+            ready->source_rcy_scns[i] = MAX(ready->source_rcy_scns[i], snapshot->source_rcy_scns[i]);
+        }
+    }
+    snapshot->source_rcy_generation = 0;
+    cm_unlatch(&ckpt->source_rcy_latch, NULL);
+}
+
 static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target)
 {
     return rcy->lfn >= target->lfn && rcy->rst_id >= target->rst_id &&
         (rcy->rst_id > target->rst_id || rcy->asn > target->asn ||
         (rcy->asn == target->asn && rcy->block_id > target->block_id));
+}
+
+static void ckpt_publish_source_rcy(knl_session_t *session)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    database_t *db = &session->kernel->db;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    uint32 count = db->ctrl.core.node_count;
+    ckpt_source_rcy_snapshot_t *ready = &ckpt->source_rcy_ready;
+    if (count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_latch_x(&ckpt->source_rcy_latch, session->id, NULL);
+    if (!ckpt_uses_per_source_rcy(session) || ready->source_rcy_generation == 0 ||
+        ready->source_rcy_generation != ckpt->source_rcy_generation) {
+        cm_unlatch(&ckpt->source_rcy_latch, NULL);
+        return;
+    }
+    knl_scn_t scn = 0;
+    bool32 advances = OG_FALSE;
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    for (uint32 i = 0; i < count; i++) {
+        if (ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+            dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+            advances |= ckpt_rcy_point_after(&ready->source_rcy_points[i], &ctrl->rcy_point);
+            scn = MAX(scn, ready->source_rcy_scns[i]);
+        }
+    }
+    cm_spin_unlock(&db->ctrl_lock);
+    if (!advances) {
+        ready->source_rcy_generation = 0;
+        cm_unlatch(&ckpt->source_rcy_latch, NULL);
+        return;
+    }
+    /* Any standby instance may restart from its own node control page. Save
+     * the covered SCN on all those pages before any RCY can release redo. */
+    if (scn != 0) {
+        for (uint32 i = 0; i < count; i++) {
+            cm_spin_lock(&db->ctrl_lock, NULL);
+            dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+            ctrl->scn = MAX(ctrl->scn, scn);
+            cm_spin_unlock(&db->ctrl_lock);
+            if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
+                cm_unlatch(&ckpt->source_rcy_latch, NULL);
+                KNL_SESSION_CLEAR_THREADID(session);
+                CM_ABORT(0, "ABORT INFO: save replay SCN failed before publishing per-source RCY");
+            }
+        }
+    }
+    for (uint32 i = 0; i < count; i++) {
+        if (!ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+            continue;
+        }
+        cm_spin_lock(&db->ctrl_lock, NULL);
+        dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+        bool32 forward = ckpt_rcy_point_after(&ready->source_rcy_points[i], &ctrl->rcy_point);
+        if (forward) {
+            ctrl->rcy_point = ready->source_rcy_points[i];
+            if (ckpt->standby_async_rcy) {
+                ctrl->consistent_lfn = MAX(ctrl->consistent_lfn, ctrl->rcy_point.lfn);
+                ctrl->lfn = MAX(ctrl->lfn, (atomic_t)ctrl->rcy_point.lfn);
+                ctrl->lsn = MAX(ctrl->lsn, (atomic_t)ctrl->rcy_point.lsn);
+            }
+        }
+        cm_spin_unlock(&db->ctrl_lock);
+        if (!forward) {
+            continue;
+        }
+        if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
+            cm_unlatch(&ckpt->source_rcy_latch, NULL);
+            KNL_SESSION_CLEAR_THREADID(session);
+            CM_ABORT(0, "ABORT INFO: save core control file failed when publishing per-source RCY");
+        }
+        const log_point_t *point = &ready->source_rcy_points[i];
+        cm_spin_lock(&ckpt->lock, NULL);
+        if (ckpt->reuse_pending[i] && ckpt_reuse_covered(point, &ckpt->reuse_targets[i])) {
+            ckpt->reuse_pending[i] = OG_FALSE;
+        }
+        cm_spin_unlock(&ckpt->lock);
+        OG_LOG_RUN_INF("[RCY-PERSIST] node_id=%u rst_id=%u asn=%u end_block=%u lfn=%llu "
+                       "owner_epoch=%llu configuration=%llu persisted_mono_us=%llu",
+                       i, (uint32)point->rst_id, point->asn, point->block_id, (uint64)point->lfn,
+                       ready->source_rcy_epochs[i], ready->source_rcy_configs[i], (uint64)cm_monotonic_now());
+    }
+    ready->source_rcy_generation = 0;
+    cm_unlatch(&ckpt->source_rcy_latch, NULL);
 }
 
 void ckpt_update_log_point_slave_role(knl_session_t *session)
@@ -964,19 +1209,26 @@ void ckpt_update_log_point_slave_role(knl_session_t *session)
         return;
     }
 
+    if (ogx->per_source_rcy_enabled) {
+        ckpt_publish_source_rcy(session);
+        return;
+    }
+
     if (ogx->trigger_task == CKPT_TRIGGER_FULL_STANDBY) {
         for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
             dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
-            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &session->kernel->rcy_ctx.node_applied_point[i], &ctrl->rcy_point) > 0) {
-                ctrl->rcy_point = session->kernel->rcy_ctx.node_applied_point[i];
+            log_point_t *applied = &session->kernel->rcy_ctx.node_applied_point[i];
+
+            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, applied, &ctrl->rcy_point) > 0) {
+                ctrl->rcy_point = *applied;
                 if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
                     KNL_SESSION_CLEAR_THREADID(session);
                     CM_ABORT(0, "ABORT INFO: save core control file failed when ckpt update log point");
                 }
             }
-            OG_LOG_RUN_INF("[CKPT_TRIGGER_FULL_STANDBY] node: %d, ctrl->lfn: %llu, ctrl->lsn: %llu, g_replay_paral_mgr.lfn: %llu, g_replay_paral_mgr.lsn: %llu",
+            OG_LOG_RUN_INF("[CKPT_TRIGGER_FULL_STANDBY] node: %d, ctrl->lfn: %llu, ctrl->lsn: %llu, applied.lfn: %llu, applied.lsn: %llu",
                            i, (uint64)ctrl->rcy_point.lfn, ctrl->rcy_point.lsn,
-                               (uint64)session->kernel->rcy_ctx.node_applied_point[i].lfn, session->kernel->rcy_ctx.node_applied_point[i].lsn);
+                               (uint64)applied->lfn, applied->lsn);
         }
         return;
     }
@@ -1135,9 +1387,10 @@ static inline void ckpt_wait_flush_group(ckpt_group_t *group)
 /*
  * trigger full checkpoint to promote rcy point to current point
  */
-static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
+static status_t ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    status_t result = OG_ERROR;
     ogx->batch_end = NULL;
     OG_LOG_RUN_INF("start trigger full checkpoint, expect process pages %d", ogx->queue.count);
     uint64 curr_flush_count = stat->flush_pages;
@@ -1145,7 +1398,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
     uint64 task_begin = KNL_NOW(session);
     stat->ckpt_begin_time = (date_t)task_begin;
     for (;;) {
-        if (ogx->thread.closed || (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE)) {
+        if (ogx->thread.closed || (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session))) {
             break;
         }
 
@@ -1210,6 +1463,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
             KNL_SESSION_CLEAR_THREADID(session);
             CM_ABORT(0, "[CKPT] ABORT INFO: save core control file failed when perform checkpoint");
         }
+        result = OG_SUCCESS;
         break;
     }
     ckpt_remove_clean_page_all_set(session);
@@ -1219,6 +1473,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
     OG_LOG_RUN_INF("Finish trigger full checkpoint, Flush pages %llu, Clean edp count %llu, cost time(us) %llu",
         stat->flush_pages - curr_flush_count,
         stat->clean_edp_count - curr_clean_edp_count, task_end - task_begin);
+    return result;
 }
 
 /*
@@ -1227,7 +1482,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
 static void ckpt_inc_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     uint64 task_begin = KNL_NOW(session);
@@ -1322,18 +1577,31 @@ void ckpt_pop_page(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl
     cm_spin_unlock(&ogx->queue.lock);
 }
 
-static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *task_desc)
+static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *task_desc,
+    ckpt_completion_t *completion)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     uint64_t snap_num = 0;
 
+    if (completion != NULL) {
+        completion->result = OG_ERROR;
+        __atomic_store_n(&completion->done, OG_FALSE, __ATOMIC_RELEASE);
+    }
     /* To ensure the trigger_task action is valid, we use white list for debugging */
     for (;;) {
         cm_spin_lock(&ogx->lock, &session->stat->spin_stat.stat_ckpt);
+        if (completion != NULL && (ogx->thread.closed || !ogx->ckpt_enabled ||
+            !DB_TO_RECOVERY(session) || (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)))) {
+            cm_spin_unlock(&ogx->lock);
+            (void)cm_atomic_dec(&ogx->full_trigger_active_num);
+            __atomic_store_n(&completion->done, OG_TRUE, __ATOMIC_RELEASE);
+            return;
+        }
         if (ogx->trigger_task == CKPT_MODE_IDLE && ogx->ckpt_enabled) {
             /* We don not assign inc trigger if there is full_trigger running or waiting */
             if (task_desc->mode != CKPT_TRIGGER_INC || ogx->full_trigger_active_num == 0) {
                 snap_num = ogx->trigger_finish_num;
+                ogx->trigger_completion = completion;
                 ogx->trigger_task = task_desc->mode;
                 cm_spin_unlock(&ogx->lock);
                 break; // success
@@ -1353,9 +1621,10 @@ static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *tas
         /* We will try again until success.
          * Doing the next try when contition satisfied to decrease lock competition.
          */
-        while (ogx->trigger_task != CKPT_MODE_IDLE || !ogx->ckpt_enabled) {
+        while (completion == NULL && (ogx->trigger_task != CKPT_MODE_IDLE || !ogx->ckpt_enabled)) {
             cm_sleep(1);
         }
+        if (completion != NULL) { cm_sleep(1); }
     }
 
     cm_release_cond_signal(&ogx->ckpt_cond); /* send a signal whatever */
@@ -1364,7 +1633,8 @@ static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *tas
      * Note that this is only meaningful for inc and full ckpt task,
      * while clean task always comes with no wait.
      */
-    while (task_desc->wait && snap_num == ogx->trigger_finish_num) {
+    while (task_desc->wait && (completion != NULL ?
+        !__atomic_load_n(&completion->done, __ATOMIC_ACQUIRE) : snap_num == ogx->trigger_finish_num)) {
         cm_release_cond_signal(&ogx->ckpt_cond);
         cm_sleep(1);
     }
@@ -1410,7 +1680,22 @@ void ckpt_trigger(knl_session_t *session, bool32 wait, ckpt_mode_t mode)
     }
 
     task.mode = mode;
-    ckpt_assign_trigger_task(session, &task);
+    ckpt_assign_trigger_task(session, &task, NULL);
+}
+
+/* Completion belongs to this request, not the next global finish counter. */
+status_t ckpt_trigger_full_checked(knl_session_t *session, ckpt_mode_t mode)
+{
+    if (mode != CKPT_TRIGGER_FULL && mode != CKPT_TRIGGER_FULL_STANDBY) { return OG_ERROR; }
+    trigger_task_t task;
+    task.guarantee = OG_TRUE;
+    task.join = OG_FALSE;
+    task.wait = OG_TRUE;
+    task.mode = mode;
+    ckpt_completion_t completion;
+    (void)cm_atomic_inc(&session->kernel->ckpt_ctx.full_trigger_active_num);
+    ckpt_assign_trigger_task(session, &task, &completion);
+    return completion.result;
 }
 
 static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, date_t *clean_time, date_t *ckpt_time)
@@ -1421,15 +1706,16 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
 
     knl_panic (CKPT_IS_TRIGGER(ogx->trigger_task));
     ckpt_stat_items_t *stat = &ogx->stat.stat_items[ogx->trigger_task];
+    status_t result = OG_SUCCESS;
     switch (ogx->trigger_task) {
         case CKPT_TRIGGER_FULL:
-            ckpt_full_checkpoint(session, stat);
+            result = ckpt_full_checkpoint(session, stat);
 
             (void)cm_atomic_dec(&ogx->full_trigger_active_num);
             *ckpt_time = KNL_NOW(session);
             break;
         case CKPT_TRIGGER_FULL_STANDBY:
-            ckpt_full_checkpoint(session, stat);
+            result = ckpt_full_checkpoint(session, stat);
 
             (void)cm_atomic_dec(&ogx->full_trigger_active_num);
             *ckpt_time = KNL_NOW(session);
@@ -1449,6 +1735,12 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
     }
 
     cm_spin_lock(&ogx->lock, &session->stat->spin_stat.stat_ckpt);
+    if (ogx->trigger_completion != NULL) {
+        ckpt_completion_t *completion = ogx->trigger_completion;
+        ogx->trigger_completion = NULL;
+        completion->result = result;
+        __atomic_store_n(&completion->done, OG_TRUE, __ATOMIC_RELEASE);
+    }
     ogx->trigger_finish_num++;
     ogx->trigger_task = CKPT_MODE_IDLE;
     ogx->group[ogx->wid].trigger_task = CKPT_MODE_IDLE;
@@ -1480,9 +1772,21 @@ status_t ckpt_request_reuse(knl_session_t *session, uint32 node_id, const log_po
     return OG_SUCCESS;
 }
 
+static bool32 ckpt_reuse_pending(knl_session_t *session)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    bool32 pending = OG_FALSE;
+    cm_spin_lock(&ckpt->lock, NULL);
+    for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
+        pending |= ckpt->reuse_pending[i] && ckpt->reuse_generations[i] == ckpt->source_rcy_generation;
+    }
+    cm_spin_unlock(&ckpt->lock);
+    return pending;
+}
+
 static void ckpt_do_timed_task(knl_session_t *session, ckpt_context_t *ogx, date_t *clean_time, date_t *ckpt_time)
 {
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     knl_attr_t *attr = &session->kernel->attr;
@@ -1499,9 +1803,11 @@ static void ckpt_do_timed_task(knl_session_t *session, ckpt_context_t *ogx, date
         }
     }
 
-    if (ogx->queue.count + ogx->remote_edp_group.count >= attr->ckpt_interval ||
+    if ((ckpt_switchover_pp_chase(session) && ogx->queue.count != 0) ||
+        ogx->queue.count + ogx->remote_edp_group.count >= attr->ckpt_interval ||
         ogx->remote_edp_group.count + ogx->local_edp_clean_group.count >= OG_CKPT_EDP_GROUP_SIZE(session) ||
-        KNL_NOW(session) - (*ckpt_time) >= (date_t)attr->ckpt_timeout * MICROSECS_PER_SECOND) {
+        KNL_NOW(session) - (*ckpt_time) >= (date_t)attr->ckpt_timeout * MICROSECS_PER_SECOND ||
+        ckpt_source_rcy_pending(session)) {
         if (ckpt_assign_timed_task(session, ogx, CKPT_TIMED_INC) == OG_SUCCESS) {
             stat = &ogx->stat.stat_items[CKPT_TIMED_INC];
             ckpt_inc_checkpoint(session, stat);
@@ -1541,6 +1847,14 @@ void ckpt_proc(thread_t *thread)
     }
 
     while (!thread->closed) {
+        /* Retain receiver demand across busy trigger slots. Prioritize its
+         * incremental flush over timed cleaning until durable RCY covers it. */
+        if (ogx->per_source_rcy_enabled && ckpt_uses_per_source_rcy(session) && ckpt_reuse_pending(session)) {
+            ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
+            ckpt_do_trigger_task(session, ogx, &clean_time, &ckpt_time);
+            (void)cm_wait_cond(&ogx->ckpt_cond, CKPT_WAIT_MS);
+            continue;
+        }
         ckpt_do_trigger_task(session, ogx, &clean_time, &ckpt_time);
         ckpt_do_timed_task(session, ogx, &clean_time, &ckpt_time);
 
@@ -1550,7 +1864,9 @@ void ckpt_proc(thread_t *thread)
         }
 
         /* Quicly go the next schedul if dirty queue satisfies timed schedule */
-        if (ogx->queue.count >= attr->ckpt_interval && ogx->ckpt_enabled) {
+        /* Continue below the normal dirty-page threshold only while work remains. */
+        if (ogx->ckpt_enabled && (ogx->queue.count >= attr->ckpt_interval ||
+            (ogx->queue.count != 0 && ckpt_switchover_pp_chase(session)))) {
             continue;
         }
 
@@ -2883,7 +3199,7 @@ static uint32 ckpt_adjust_io_capacity(knl_session_t *session, ckpt_group_t *grou
     atomic_t curr_io_read = cm_atomic_get(&session->kernel->total_io_read);
 
     /* adjust io capacity */
-    if (group->trigger_task != CKPT_MODE_IDLE) {
+    if (group->trigger_task != CKPT_MODE_IDLE || ckpt_switchover_pp_chase(session)) {
         /* triggered, max capacity */
         ckpt_io_capacity = group->count;
     } else if (ogx->prev_io_read == curr_io_read || /* no read, max capacity */
@@ -3068,10 +3384,16 @@ static status_t ckpt_flush_prepare(knl_session_t *session, ckpt_context_t *ogx)
         rbp_knl_notify_disk_guard_before_ckpt(session, group);
     }
 
-    if ((group->count != 0) && ogx->double_write) {
+    bool32 doublewrite = group->count != 0 && ogx->double_write;
+    if (doublewrite) {
         if (ckpt_double_write(session, ogx) != OG_SUCCESS) {
             return OG_ERROR;
         }
+    }
+    /* The DW copy is durable. Publish its window with the recovery target
+     * before DBWR can overwrite any of this group's data pages. */
+    if (dtc_rcy_uses_standby_recovery_lrp(session) && dtc_lrpl_can_recover(session)) {
+        OG_RETURN_IFERR(dtc_ckpt_publish_standby_lrp(session, doublewrite));
     }
 
     return ckpt_flush_save_ctrl_info(session, ogx, group);
@@ -3112,10 +3434,14 @@ static status_t ckpt_flush_group(knl_session_t *session)
     }
 
     if ((group->count == 0) && !dtc_need_empty_ckpt(session)) {
+        if (dtc_rcy_uses_standby_recovery_lrp(session) && dtc_lrpl_can_recover(session)) {
+            OG_RETURN_IFERR(dtc_ckpt_save_standby_recovery_lrp(session));
+        }
         if (DB_IS_CLUSTER(session) && KNL_RBP_ENABLE(session->kernel)) {
             rbp_knl_notify_disk_guard_before_ckpt(session, group);
         }
         dcs_clean_edp(session, ogx);
+        ckpt_stage_flushed_source_rcy(session, group);
         return OG_SUCCESS;
     }
 
@@ -3141,6 +3467,7 @@ static status_t ckpt_flush_group(knl_session_t *session)
         CM_ABORT(0, "[CKPT] ABORT INFO: save core control file failed when perform checkpoint");
     }
 
+    ckpt_stage_flushed_source_rcy(session, group);
     return OG_SUCCESS;
 }
 
@@ -3162,6 +3489,7 @@ static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat)
     dcs_notify_owner_for_ckpt(session, ogx);
     stat->flush_pages += group->count;
 
+    ckpt_capture_source_rcy(session, group);
     if (session->kernel->attr.enable_quick_ckpt) {
         ckpt_switch_group(session, ogx);
         return OG_SUCCESS;
@@ -3211,6 +3539,7 @@ void ckpt_enque_page(knl_session_t *session)
         if (!DB_IS_PRIMARY(&session->kernel->db)) {
             session->dirty_pages[i]->curr_node_idx = queue->curr_node_idx;
         }
+        session->dirty_pages[i]->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
         ckpt_assign_page_trunc_point(session, session->dirty_pages[i], &queue->trunc_point);
         session->dirty_pages[i]->ckpt_enque_time = enque_time;
         session->dirty_pages[i]->in_ckpt = OG_TRUE;
@@ -3251,6 +3580,7 @@ void ckpt_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl)
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
         ctrl->curr_node_idx = queue->curr_node_idx;
     }
+    ctrl->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
     ckpt_assign_page_trunc_point(session, ctrl, &queue->trunc_point);
     ctrl->in_ckpt = OG_TRUE;
     cm_spin_unlock(&queue->lock);
@@ -3311,10 +3641,13 @@ void ckpt_set_trunc_point_slave_role(knl_session_t *session, log_point_t *point,
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
     ogx->queue.trunc_point = *point;
     ogx->queue.curr_node_idx = curr_node_idx;
-    session->kernel->rcy_ctx.node_applied_point[curr_node_idx] =
-        log_cmp_point(&session->kernel->rcy_ctx.node_applied_point[curr_node_idx], point) > 0 ?
-        session->kernel->rcy_ctx.node_applied_point[curr_node_idx] :
-        *point;
+    {
+        log_point_t *applied = &session->kernel->rcy_ctx.node_applied_point[curr_node_idx];
+
+        if (log_cmp_point(applied, point) <= 0) {
+            *applied = *point;
+        }
+    }
     cm_spin_unlock(&ogx->queue.lock);
 }
 
@@ -3931,7 +4264,14 @@ static status_t ckpt_recover_pages(knl_session_t *session, ckpt_context_t *ogx, 
 
     cm_pop(session->stack);
     group->count = 0;
+    uint32 dw_start = ogx->dw_ckpt_start;
     ogx->dw_ckpt_start = ogx->dw_ckpt_end;
+    if (dtc_use_shared_standby_ctrl(session)) {
+        if (dtc_finish_standby_doublewrite(session, node_id, dw_start, ogx->dw_ckpt_end) != OG_SUCCESS) {
+            CM_ABORT(0, "[CKPT] ABORT INFO: failed to save standby doublewrite recovery");
+        }
+        return OG_SUCCESS;
+    }
     node->dw_start = ogx->dw_ckpt_end;
 
     if (dtc_save_ctrl(session, node_id) != OG_SUCCESS) {
@@ -3946,8 +4286,17 @@ status_t ckpt_recover_partial_write_node(knl_session_t *session, uint32 node_id)
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     dtc_node_ctrl_t *node = dtc_get_ctrl(session, node_id);
 
-    ogx->dw_ckpt_start = node->dw_start;
-    ogx->dw_ckpt_end = node->dw_end;
+    if (dtc_use_shared_standby_ctrl(session)) {
+        dtc_node_ctrl_t persisted;
+        if (redo_mailbox_read_node(session, node_id, &persisted) != OG_SUCCESS) {
+            CM_ABORT(0, "[CKPT] ABORT INFO: failed to read standby doublewrite range");
+        }
+        ogx->dw_ckpt_start = persisted.dw_start;
+        ogx->dw_ckpt_end = persisted.dw_end;
+    } else {
+        ogx->dw_ckpt_start = node->dw_start;
+        ogx->dw_ckpt_end = node->dw_end;
+    }
 
     if (ogx->dw_ckpt_start == ogx->dw_ckpt_end) {
         return OG_SUCCESS;
@@ -3978,7 +4327,10 @@ status_t ckpt_recover_partial_write(knl_session_t *session)
     }
 
     for (uint32 i = 0; i < node_count; i++) {
-        ckpt_recover_partial_write_node(session, i);
+        status_t status = ckpt_recover_partial_write_node(session, i);
+        if (status != OG_SUCCESS && dtc_has_shared_standby_ctrl(session)) {
+            return status;
+        }
     }
 
     ogx->dw_ckpt_start = node->dw_start;
@@ -3989,11 +4341,16 @@ status_t ckpt_recover_partial_write(knl_session_t *session)
 }
 
 /* Forbidden others to set new task, and then wait the running task to finish */
-void ckpt_disable(knl_session_t *session)
+void ckpt_disable_with_hold(knl_session_t *session, bool32 *held)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     cm_spin_lock(&ogx->disable_lock, NULL);
-    ogx->disable_cnt++;
+    if (held == NULL || !*held) {
+        ogx->disable_cnt++;
+    }
+    if (held != NULL) {
+        *held = OG_TRUE;
+    }
     ogx->ckpt_enabled = OG_FALSE;
     cm_spin_unlock(&ogx->disable_lock);
     while ((ogx->trigger_task != CKPT_MODE_IDLE ||
@@ -4002,6 +4359,11 @@ void ckpt_disable(knl_session_t *session)
             ogx->group[ogx->fid].timed_task != CKPT_MODE_IDLE) && !ogx->ckpt_blocked) {
         cm_sleep(10);
     }
+}
+
+void ckpt_disable(knl_session_t *session)
+{
+    ckpt_disable_with_hold(session, NULL);
 }
 
 /*
@@ -4064,11 +4426,15 @@ void ckpt_enable_update_point(knl_session_t *session)
     {
         ogx->disable_update_point_cnt--;
     }
+    bool32 resume = !ogx->ckpt_enable_update_point && ogx->disable_update_point_cnt == 0;
     if (ogx->disable_update_point_cnt == 0)
     {
         ogx->ckpt_enable_update_point = OG_TRUE;
     }
     cm_spin_unlock(&ogx->disable_lock);
+    if (resume && ckpt_uses_per_source_rcy(session)) {
+        ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
+    }
 }
 
 /*
@@ -4690,7 +5056,7 @@ static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat)
     buf_context_t *buf_ctx = &session->kernel->buf_ctx;
     ckpt_context_t *ckpt_ctx = &session->kernel->ckpt_ctx;
     page_clean_t clean_mode = session->kernel->attr.page_clean_mode;
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     uint64 task_begin = KNL_NOW(session);
@@ -4791,8 +5157,8 @@ static status_t ckpt_perform_clean_page(knl_session_t *session)
         return OG_ERROR;
     }
 
-    ckpt_flush_pages(session);
-    return OG_SUCCESS;
+    status_t status = ckpt_flush_pages(session);
+    return ogx->per_source_rcy_enabled ? status : OG_SUCCESS;
 }
 
 void ckpt_prepare_proc(thread_t *thread)

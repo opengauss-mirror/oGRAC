@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_backup_module.h"
+#include "knl_database.h"
 #include "bak_restore.h"
 #include "cm_file.h"
 #include "bak_paral.h"
@@ -119,6 +120,12 @@ static status_t rst_build_ctrl_file(knl_session_t *session)
     ctrlfile_t *ctrlfile = NULL;
     uint32 size = CTRL_MAX_PAGES(session) * OG_DFLT_CTRL_BLOCK_SIZE;
 
+    if (DB_ATTR_CLUSTER(session)) {
+        errno_t cleared = memset_sp(&kernel->db.ctrl.pages[CTRL_REDO_MAILBOX_BEGIN],
+            (CTRL_MAX_PAGES_CLUSTERED - CTRL_REDO_MAILBOX_BEGIN) * OG_DFLT_CTRL_BLOCK_SIZE, 0,
+            (CTRL_MAX_PAGES_CLUSTERED - CTRL_REDO_MAILBOX_BEGIN) * OG_DFLT_CTRL_BLOCK_SIZE);
+        knl_securec_check(cleared);
+    }
     db_store_core(&kernel->db);
     knl_panic(ctrlfiles->count <= OG_MAX_CTRL_FILES);
     bak_calc_ctrlfile_checksum(session, (char *)kernel->db.ctrl.pages, CTRL_MAX_PAGES(session));
@@ -476,6 +483,9 @@ static status_t rst_amend_ctrlinfo(knl_session_t *session, uint32 last_asn, uint
 static status_t rst_wait_read_data(bak_t *bak, bak_process_t *ogx)
 {
     while (!bak->failed && ogx->read_size == 0) {
+        if (__atomic_load_n(&ogx->build_log_eof, __ATOMIC_ACQUIRE)) {
+            break;
+        }
         if (bak->progress.stage == BACKUP_READ_FINISHED) {
             OG_THROW_ERROR(ERR_INVALID_BACKUPSET, "incomplete backup");
             return OG_ERROR;
@@ -571,6 +581,8 @@ static status_t rst_restore_logfile(knl_session_t *session, log_file_head_t *hea
     bak_context_t *ogx = &session->kernel->backup_ctx;
     bak_process_t *write_ctx = &ogx->process[BAK_COMMON_PROC];
     bak_t *bak = &ogx->bak;
+    bool32 cluster_build = bak->is_building && db_dual_cluster_enabled(session);
+    bool32 compressed_build_log = cluster_build && head->cmp_algorithm != COMPRESS_NONE;
     uint64 data_size = head->write_pos;
     uint32 read_size = CM_CALC_ALIGN((uint32)head->block_size, sizeof(log_file_head_t));
     int32 left_offset;
@@ -583,24 +595,36 @@ static status_t rst_restore_logfile(knl_session_t *session, log_file_head_t *hea
         }
     }
 
-    knl_panic(data_size >= read_size);
-    data_size -= read_size;
-    while (data_size > 0) {
+    if (!compressed_build_log) {
+        knl_panic(data_size >= read_size);
+        data_size -= read_size;
+    }
+    while (data_size > 0 || cluster_build) {
         if (rst_wait_read_data(bak, write_ctx) != OG_SUCCESS) {
             return OG_ERROR;
         }
 
+        if (cluster_build && __atomic_load_n(&write_ctx->build_log_eof, __ATOMIC_ACQUIRE)) {
+            if ((!compressed_build_log && data_size != 0) || write_ctx->left_size != 0) {
+                OG_THROW_ERROR(ERR_INVALID_BACKUPSET, "incomplete build log file");
+                return OG_ERROR;
+            }
+            break;
+        }
         if (write_ctx->read_size < 0) {
             return OG_ERROR;
         }
+        if (cluster_build && !compressed_build_log && (uint64)write_ctx->read_size > data_size) {
+            OG_THROW_ERROR(ERR_INVALID_BACKUPSET, "build log file exceeds write_pos");
+            return OG_ERROR;
+        }
 
-        write_ctx->left_size = write_ctx->read_size % head->block_size;
+        write_ctx->left_size = compressed_build_log ? 0 : write_ctx->read_size % head->block_size;
         left_offset = write_ctx->read_size - write_ctx->left_size;
-        write_ctx->read_size -= write_ctx->left_size;
 
-        /* write_ctx->read_size is int32, when write_ctx->read_size > data_size, (uint32)data_size cannot overdlow */
-        read_size = ((uint64)write_ctx->read_size > data_size) ? (uint32)data_size : (uint32)write_ctx->read_size;
-        if (!ignore_data) {
+        read_size = (compressed_build_log || (uint64)left_offset <= data_size) ?
+            (uint32)left_offset : (uint32)data_size;
+        if (!ignore_data && read_size != 0) {
             if (rst_write_data(session, &write_ctx->ctrl, write_ctx->backup_buf.aligned_buf + write_ctx->write_size,
                                read_size) != OG_SUCCESS) {
                 return OG_ERROR;
@@ -620,9 +644,12 @@ static status_t rst_restore_logfile(knl_session_t *session, log_file_head_t *hea
             build_progress->curr_file_index = bak->curr_file_index;
         }
 
-        write_ctx->read_size -= (int32)read_size;
         write_ctx->write_size += (int32)read_size;
-        data_size -= read_size;
+        if (!compressed_build_log) {
+            data_size -= read_size;
+        }
+        CM_MFENCE;
+        write_ctx->read_size -= (int32)read_size + write_ctx->left_size;
     }
 
     if (rst_update_track_file(session, bak, OG_FALSE) != OG_SUCCESS) {
@@ -645,15 +672,20 @@ static status_t rst_write_to_buf(bak_t *bak, bak_process_t *write_ctx, char *buf
         if (rst_wait_read_data(bak, write_ctx) != OG_SUCCESS) {
             return OG_ERROR;
         }
+        if (write_ctx->read_size <= 0) {
+            OG_THROW_ERROR(ERR_INVALID_BACKUPSET, "incomplete build log header");
+            return OG_ERROR;
+        }
 
         read_size = (write_ctx->read_size > remain_size) ? remain_size : write_ctx->read_size;
         ret = memcpy_sp(buf + offset, remain_size, write_ctx->backup_buf.aligned_buf + write_ctx->write_size,
                         read_size);
         knl_securec_check(ret);
-        write_ctx->read_size -= read_size;
         write_ctx->write_size += read_size;
         offset += read_size;
         remain_size -= read_size;
+        CM_MFENCE;
+        write_ctx->read_size -= read_size;
     }
 
     OG_LOG_DEBUG_INF("[RESTORE] restore to buf size:%u", buf_size);
@@ -725,6 +757,9 @@ static status_t rst_restore_arch_log(knl_session_t *session, log_file_head_t *he
         }
     }
 
+    if (bak->is_building && db_dual_cluster_enabled(session)) {
+        __atomic_store_n(&write_ctx->build_log_eof, OG_FALSE, __ATOMIC_RELEASE);
+    }
     return OG_SUCCESS;
 }
 
@@ -765,7 +800,8 @@ static status_t rst_restore_logfiles(knl_session_t *session, uint32 *last_log_in
     OG_LOG_RUN_INF("[RESTORE] create logfiles completed");
 
     while (!bak->failed && bak->progress.stage != BACKUP_READ_FINISHED) {
-        if (write_ctx->read_size == 0 || bak_paral_task_enable(session)) {
+        if (bak_paral_task_enable(session) ||
+            (write_ctx->read_size == 0 && !__atomic_load_n(&write_ctx->build_log_eof, __ATOMIC_ACQUIRE))) {
             cm_sleep(1);
             continue;
         }
@@ -852,6 +888,10 @@ static status_t rst_restore_ctrlfiles(knl_session_t *session)
     }
 
     kernel->db.ctrl.core.build_completed = OG_FALSE;
+    if (db_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
+        kernel->db.ctrl.core.redo_build_phase = REDO_BUILD_RESTORING;
+        kernel->db.ctrl.core.redo_build_id = 0;
+    }
     kernel->db.ctrl.core.db_role = bak->is_building ? REPL_ROLE_PHYSICAL_STANDBY : REPL_ROLE_PRIMARY;
     if (rst_build_ctrl_file(session) != OG_SUCCESS) {
         return OG_ERROR;
@@ -862,7 +902,9 @@ static status_t rst_restore_ctrlfiles(knl_session_t *session)
         return OG_ERROR;
     }
 
-    bak->ctrlfile_completed = OG_TRUE;
+    if (BAK_IS_FULL_BUILDING(bak) || !RST_NEED_RESTORE_DATAFILE(bak)) {
+        bak->ctrlfile_completed = OG_TRUE;
+    }
     session->kernel->db.ctrl.core.bak_dbid = session->kernel->db.ctrl.core.dbid;
     session->kernel->db.ctrl.core.ddl_pitr_lsn = bak->ddl_pitr_lsn;
     return OG_SUCCESS;
@@ -1275,15 +1317,11 @@ static status_t rst_save_pages(knl_session_t *session, bak_process_t *ogx, page_
     datafile_t *df = rst_assist.datafile;
     int32 handle = INVALID_FILE_HANDLE;
     int64 offset = rst_assist.file_offset;
-    uint64 fill_start = OG_INVALID_ID64;
+    uint64 fill_start = ogx->assign_ctrl.fill_offset;
     bak_context_t *bak_ctx = &session->kernel->backup_ctx;
     bak_stat_t *stat = &bak_ctx->bak.stat;
     bak_t *bak = &session->kernel->backup_ctx.bak;
     build_progress_t *build_progress = &bak->progress.build_progress;
-
-    if (bak_paral_task_enable(session) && ogx->assign_ctrl.section_end != 0) {
-        fill_start = ogx->assign_ctrl.fill_offset;
-    }
 
     if (page_id.file == 0 && page_id.page == 0 && !DATAFILE_IS_COMPRESS(df)) {
         knl_panic_log(page_count == 1, "the page_count is abnormal, panic info: page %u-%u type %u, page_count %u",
@@ -1502,12 +1540,17 @@ status_t rst_restore_datafile(knl_session_t *session, bak_t *bak, bak_process_t 
 static status_t rst_restore_datafiles(knl_session_t *session, bak_context_t *ogx, bak_process_t *write_ctx)
 {
     bak_t *bak = &ogx->bak;
+    bool32 cluster_build = bak->is_building && db_dual_cluster_enabled(session);
     int32 left_offset;
     errno_t ret;
     bool32 skip_write = OG_FALSE;
 
     if (BAK_IS_FULL_BUILDING(bak)) {
         rst_build_wait_write_datafile(session, bak, &skip_write);
+        if (bak->failed) {
+            return OG_ERROR;
+        }
+        __atomic_store_n(&bak->datafile_ready, OG_TRUE, __ATOMIC_RELEASE);
     } else {
         rst_wait_write_datafile(bak);
     }
@@ -1524,11 +1567,12 @@ static status_t rst_restore_datafiles(knl_session_t *session, bak_context_t *ogx
 
         write_ctx->left_size = write_ctx->read_size % (int32)DEFAULT_PAGE_SIZE(session);
         left_offset = write_ctx->read_size - write_ctx->left_size;
-        write_ctx->read_size -= write_ctx->left_size;
-
-        if (rst_restore_datafile(session, bak, write_ctx, write_ctx->backup_buf.aligned_buf,
-                                 bak->local.name) != OG_SUCCESS) {
-            return OG_ERROR;
+        if (!cluster_build || left_offset > 0) {
+            write_ctx->read_size = left_offset;
+            if (rst_restore_datafile(session, bak, write_ctx, write_ctx->backup_buf.aligned_buf,
+                                     bak->local.name) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
         }
 
         if (write_ctx->left_size > 0) {
@@ -1537,6 +1581,9 @@ static status_t rst_restore_datafiles(knl_session_t *session, bak_context_t *ogx
             knl_securec_check(ret);
         }
 
+        if (cluster_build) {
+            CM_MFENCE;
+        }
         write_ctx->read_size = 0;
     }
 
@@ -1767,6 +1814,10 @@ static void rst_write_all_files(knl_session_t *session, bak_t *bak, bak_process_
                 bak->failed = OG_TRUE;
                 break;
             }
+
+            if (!BAK_IS_FULL_BUILDING(bak)) {
+                bak->ctrlfile_completed = OG_TRUE;
+            }
             OG_LOG_RUN_INF("[RESTORE] create datafiles finished");
 
             if (rst_restore_datafiles(session, ogx, write_ctx) != OG_SUCCESS) {
@@ -1815,6 +1866,7 @@ static void rst_write_proc(thread_t *thread)
             last_log_index = build_progress->curr_file_index;
         }
 
+        __atomic_store_n(&bak->redo_layout_restore_ready, OG_TRUE, __ATOMIC_RELEASE);
         if (rst_build_wait_head(session) != OG_SUCCESS) {
             bak_set_error(&bak->error_info);
             bak_set_error_msg(&bak->error_info, "restore wait backupset head failed");
@@ -1828,13 +1880,13 @@ static void rst_write_proc(thread_t *thread)
             bak->failed = OG_TRUE;
         }
 
-        if (session->kernel->attr.clustered) {
+        if (!bak->failed && session->kernel->attr.clustered) {
             if (dtc_rst_amend_files(session, bak->file_count - 1) != OG_SUCCESS) {
                 bak_set_error(&bak->error_info);
                 bak_set_error_msg(&bak->error_info, "restore amend files failed");
                 bak->failed = OG_TRUE;
             }
-        } else {
+        } else if (!bak->failed) {
             if (rst_amend_files(session, last_log_index) != OG_SUCCESS) {
                 bak_set_error(&bak->error_info);
                 bak_set_error_msg(&bak->error_info, "restore amend files failed");
@@ -2022,6 +2074,7 @@ status_t rst_start_write_thread(bak_process_t *common_proc)
     common_proc->read_size = 0;
     common_proc->write_size = 0;
     common_proc->left_size = 0;
+    __atomic_store_n(&common_proc->build_log_eof, OG_FALSE, __ATOMIC_RELAXED);
     common_proc->proc_id = BAK_COMMON_PROC;
 
     if (rst_alloc_write_resource(common_proc) != OG_SUCCESS) {
@@ -2136,6 +2189,17 @@ static status_t rst_read_start(knl_session_t *session, bak_file_type_t file_type
 
     ogx->process[BAK_COMMON_PROC].read_size = 0;
     ogx->process[BAK_COMMON_PROC].write_size = 0;
+
+    if (file_type == BACKUP_DATA_FILE && !bak_paral_task_enable(session)) {
+        bak_assignment_t *assign_ctrl = &ogx->process[BAK_COMMON_PROC].assign_ctrl;
+        if (!BAK_IS_FULL_BUILDING(bak) || bak->is_first_link || assign_ctrl->file_id != file_id) {
+            assign_ctrl->fill_offset = DEFAULT_PAGE_SIZE(session);
+        }
+        if (bak->record.attr.level > 0) {
+            assign_ctrl->fill_offset = MAX(assign_ctrl->fill_offset,
+                                           (uint64)ogx->process[BAK_COMMON_PROC].datafile_size[file_id]);
+        }
+    }
 
     if (bak->is_building) {
         bak->remote.remain_data_size = 0;
@@ -2735,6 +2799,9 @@ static status_t rst_read_file_data(knl_session_t *session)
     uint32 buf_content_size;
     uint64 file_size = bak->files[bak->curr_file_index].size;
     uint64 file_offset = 0;
+    bak_file_type_t file_type = bak->files[bak->curr_file_index].type;
+    bool32 build_read_to_eof = bak->is_building && db_dual_cluster_enabled(session) && file_type >= BACKUP_DATA_FILE &&
+                                file_type <= BACKUP_ARCH_FILE;
     bool32 compressed = (bak->record.attr.compress != COMPRESS_NONE);
     bool32 encrypted = (bak->encrypt_info.encrypt_alg != ENCRYPT_NONE);
     bak_process_t *proc = &ogx->process[BAK_COMMON_PROC];
@@ -2747,9 +2814,18 @@ static status_t rst_read_file_data(knl_session_t *session)
         if (bak_check_session_status(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
-        request_size = (file_size - file_offset <= buf_size) ? (file_size - file_offset) : buf_size;
-        if (request_size == 0) {
-            break;
+        if (build_read_to_eof) {
+            request_size = (int32)(BACKUP_BUFFER_SIZE(bak) - bak->compress_ctx.last_left_size);
+            if (request_size <= 0) {
+                OG_LOG_RUN_ERR("[RESTORE] invalid build read size %d", request_size);
+                bak->failed = OG_TRUE;
+                return OG_ERROR;
+            }
+        } else {
+            request_size = (file_size - file_offset <= buf_size) ? (file_size - file_offset) : buf_size;
+            if (request_size == 0) {
+                break;
+            }
         }
 
         if (rst_read_data(ogx, bak->backup_buf + bak->compress_ctx.last_left_size,
@@ -2757,10 +2833,17 @@ static status_t rst_read_file_data(knl_session_t *session)
             bak->failed = OG_TRUE;
             break;
         }
-        read_end = (file_size == file_offset + read_size);
+        if (!build_read_to_eof) {
+            read_end = (file_size == file_offset + read_size);
+        } else if (read_size == 0 && !read_end) {
+            OG_LOG_RUN_ERR("[RESTORE] build read returned no data before file end");
+            bak->failed = OG_TRUE;
+            return OG_ERROR;
+        }
 
         if (encrypted) {
-            if (rst_decrypt_data(proc, bak->backup_buf + bak->compress_ctx.last_left_size, read_size,
+            if ((!build_read_to_eof || read_size > 0) &&
+                rst_decrypt_data(proc, bak->backup_buf + bak->compress_ctx.last_left_size, read_size,
                                  bak->compress_ctx.last_left_size) != OG_SUCCESS) {
                 return OG_ERROR;
             }
@@ -2783,6 +2866,12 @@ static status_t rst_read_file_data(knl_session_t *session)
         file_offset += read_size;
     }
 
+    if (build_read_to_eof) {
+        // The build body size is only known when FILE_END arrives; keep it for
+        // progress and for callers that may still inspect files[].size.
+        bak->files[bak->curr_file_index].size = file_offset;
+    }
+
     if (!bak->is_building && file_size != file_offset) {
         OG_LOG_RUN_ERR("[RESTORE] unexpected read size %llu, expected file size is %llu, file name %s", file_offset,
                        file_size, bak->local.name);
@@ -2797,8 +2886,15 @@ status_t rst_read_file(knl_session_t *session, uint32 file_index)
 {
     bak_context_t *ogx = &session->kernel->backup_ctx;
     bak_t *bak = &ogx->bak;
+    bak_process_t *proc = &ogx->process[BAK_COMMON_PROC];
+    bak_file_type_t type = bak->files[file_index].type;
+    bool32 cluster_build = bak->is_building && db_dual_cluster_enabled(session);
 
-    if (rst_read_start(session, bak->files[file_index].type, file_index, bak->files[file_index].id,
+    if (cluster_build) {
+        proc->left_size = 0;
+    }
+
+    if (rst_read_start(session, type, file_index, bak->files[file_index].id,
                        bak->files[file_index].sec_id) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -2807,8 +2903,27 @@ status_t rst_read_file(knl_session_t *session, uint32 file_index)
         return OG_ERROR;
     }
 
-    if (rst_wait_write(bak, &ogx->process[BAK_COMMON_PROC]) != OG_SUCCESS) {
+    if (rst_wait_write(bak, proc) != OG_SUCCESS) {
         return OG_ERROR;
+    }
+
+    if (cluster_build && type == BACKUP_DATA_FILE) {
+        CM_MFENCE;
+        if (proc->left_size != 0) {
+            bak->failed = OG_TRUE;
+            OG_THROW_ERROR(ERR_INVALID_BACKUPSET, "incomplete build data page");
+            return OG_ERROR;
+        }
+    }
+    if (cluster_build && (type == BACKUP_LOG_FILE || type == BACKUP_ARCH_FILE)) {
+        // Wait for the writer to finish this file before acknowledging FILE_END.
+        __atomic_store_n(&proc->build_log_eof, OG_TRUE, __ATOMIC_RELEASE);
+        while (!bak->failed && __atomic_load_n(&proc->build_log_eof, __ATOMIC_ACQUIRE)) {
+            cm_sleep(1);
+        }
+        if (bak->failed) {
+            return OG_ERROR;
+        }
     }
 
     if (rst_read_end(session, bak, bak->files[file_index].type, &bak->files[file_index]) != OG_SUCCESS) {
@@ -2939,7 +3054,9 @@ status_t rst_stream_read_file(knl_session_t *session)
     bak_file_type_t type = bak->files[bak->curr_file_index].type;
 
     if (bak->rst_file.file_type == RESTORE_ALL) {
-        if (rst_wait_ctrlfile_ready(bak) != OG_SUCCESS) {
+        status_t status = BAK_IS_FULL_BUILDING(bak) ? rst_wait_build_datafile_ready(session) :
+                                                    rst_wait_ctrlfile_ready(bak);
+        if (status != OG_SUCCESS) {
             return OG_ERROR;
         }
     }
@@ -3040,6 +3157,25 @@ static status_t rst_read_files(knl_session_t *session, bak_file_type_t type)
     }
     bak_wait_paral_proc(session, OG_FALSE);
     return bak->failed ? OG_ERROR : OG_SUCCESS;
+}
+
+status_t rst_wait_build_datafile_ready(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+
+    for (;;) {
+        if (bak->build_stopped) {
+            OG_THROW_ERROR(ERR_BUILD_CANCELLED);
+            return OG_ERROR;
+        }
+        if (bak_check_session_status(session) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (__atomic_load_n(&bak->datafile_ready, __ATOMIC_ACQUIRE)) {
+            return OG_SUCCESS;
+        }
+        cm_sleep(10);
+    }
 }
 
 status_t rst_wait_ctrlfile_ready(bak_t *bak)

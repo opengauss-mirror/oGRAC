@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_cluster_module.h"
+#include "knl_database.h"
 #include "cm_defs.h"
 #include "knl_log.h"
 #include "knl_backup.h"
@@ -1709,14 +1710,15 @@ static status_t dtc_log_set_file_asn(knl_session_t *session, uint32 asn, uint32 
     log_context_t *ogx = &session->kernel->redo_ctx;
     logfile_set_t *logfile_set = &(session->kernel->db.logfile_sets[inst_id]);
     log_file_ctrl_t *log_file = logfile_set->items[node_ctrl->log_first].ctrl;
-    log_file_head_t tmp_head;
+    log_file_head_t tmp_head = {0};
     log_file_head_t *head = &tmp_head;
     int32 handle = OG_INVALID_HANDLE;
     errno_t ret;
+    uint64 head_size = CM_CALC_ALIGN(sizeof(log_file_head_t), log_file->block_size);
 
     head->first = OG_INVALID_ID64;
     head->last = OG_INVALID_ID64;
-    head->write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), log_file->block_size);
+    head->write_pos = head_size;
     head->asn = asn;
     head->block_size = log_file->block_size;
     head->rst_id = core->resetlogs.rst_id;
@@ -1731,8 +1733,7 @@ static status_t dtc_log_set_file_asn(knl_session_t *session, uint32 asn, uint32 
         return OG_ERROR;
     }
 
-    if (cm_write_device(log_file->type, handle, 0, ogx->logwr_buf,
-                        CM_CALC_ALIGN(sizeof(log_file_head_t), log_file->block_size)) != OG_SUCCESS) {
+    if (cm_write_device(log_file->type, handle, 0, ogx->logwr_buf, (int32)head_size) != OG_SUCCESS) {
         cm_close_device(log_file->type, &handle);
         OG_LOG_RUN_ERR("[BACKUP] failed to write %s", log_file->name);
         return OG_ERROR;
@@ -2125,6 +2126,28 @@ status_t dtc_rst_amend_files(knl_session_t *session, int32 file_index)
     database_t *db = &session->kernel->db;
     uint32 rst_id = db->ctrl.core.resetlogs.rst_id;
 
+    /* A full DSS BUILD already restored and verified the source slot layout.
+     * Amend only the original checkpoint metadata; never synthesize ASN+1. */
+    if (db_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !is_dbstor) {
+        if (db->ctrl.core.redo_build_phase != REDO_BUILD_VERIFIED) {
+            return OG_ERROR;
+        }
+        for (uint32 id = 0; id < db->ctrl.core.node_count; id++) {
+            dtc_node_ctrl_t *node = dtc_get_ctrl(session, id);
+            if (node->redo_build_id != db->ctrl.core.redo_build_id) {
+                return OG_ERROR;
+            }
+            node->dw_start = DW_DISTRICT_BEGIN(id);
+            node->dw_end = DW_DISTRICT_BEGIN(id);
+            node->scn = bak->record.ctrlinfo.scn;
+            node->lrp_point = bak->record.ctrlinfo.dtc_lrp_point[id];
+            OG_RETURN_IFERR(dtc_save_ctrl(session, id));
+        }
+        session->kernel->scn = bak->record.ctrlinfo.scn;
+        bak->progress.stage = BACKUP_WRITE_FINISHED;
+        return OG_SUCCESS;
+    }
+
     data_size = db_get_datafiles_size(session) + dtc_rst_db_get_logfiles_size(session);
 
     bak_set_progress(session, BACKUP_BUILD_STAGE, data_size);
@@ -2157,6 +2180,10 @@ status_t dtc_rst_amend_files(knl_session_t *session, int32 file_index)
             prev_inst_id = inst_id;
         }
         if (!is_dbstor) {
+            /* BACKUP_ARCH_FILE does not carry an online file id. Do not let a
+             * BACKUP_LOG_FILE slot selected for the previous node leak into
+             * this node's reset. */
+            file_id = OG_INVALID_ID32;
             dtc_get_asn_and_file_id(bak, i, &last_archived_asn, &file_id, inst_id);
         } else {
             file_info = &bak->files[i];
@@ -2572,15 +2599,27 @@ static void bak_get_arch_from_redo_free(knl_compress_t *compress_ctx, knl_sessio
     CM_FREE_PTR(rcy_node->read_buf);
 }
 
-static bool32 dtc_bak_logfile_empty(log_file_t *logfile, dtc_node_ctrl_t *node_ctrl)
+static status_t dtc_bak_logfile_empty(knl_session_t *session, log_file_t *logfile,
+    const dtc_node_ctrl_t *node_ctrl, bool32 *is_empty)
 {
-    if (logfile->ctrl->status == LOG_FILE_CURRENT) {
-        logfile->head.write_pos = node_ctrl->lrp_point.block_id * logfile->ctrl->block_size;
+    if (logfile->ctrl->block_size == 0) {
+        OG_LOG_RUN_ERR("[BACKUP] logfile %s has invalid block size 0", logfile->ctrl->name);
+        return OG_ERROR;
     }
-    if (logfile->head.write_pos == CM_CALC_ALIGN(sizeof(log_file_head_t), logfile->ctrl->block_size)) {
-        return OG_TRUE;
+
+    /* Preserve the legacy CURRENT boundary for ordinary cluster backups:
+     * the on-disk head may lag the node's persisted LRP. Dual-cluster BUILD
+     * must not use an LRP cursor as proof that a physical prefix exists. */
+    if (!db_dual_cluster_enabled(session) && logfile->ctrl->status == LOG_FILE_CURRENT) {
+        logfile->head.write_pos = (uint64)node_ctrl->lrp_point.block_id * logfile->ctrl->block_size;
     }
-    return OG_FALSE;
+
+    uint64 head_end = CM_CALC_ALIGN(sizeof(log_file_head_t), logfile->ctrl->block_size);
+    /* Only the exact header-only boundary denotes an empty file. Other
+     * write_pos values, including out-of-range values, are conservatively
+     * treated as nonempty so an LRP cursor cannot turn them into a hole. */
+    *is_empty = (bool32)(logfile->head.write_pos == head_end);
+    return OG_SUCCESS;
 }
 
 static void dtc_bak_init_file_info(arch_file_info_t *file_info, uint32 inst_id, log_file_t *logfile, uint32 tmp_asn,
@@ -2665,7 +2704,12 @@ status_t dtc_bak_get_logfile_by_asn_file(knl_session_t *session, bak_arch_files_
         }
         OG_LOG_RUN_INF("[BACKUP] get next_file_id %u.", file_id);
         log_file_t *logfile = &local_file_set.items[file_id];
-        if (dtc_bak_logfile_empty(logfile, node_ctrl) == OG_TRUE) {
+        bool32 is_empty = OG_FALSE;
+        if (dtc_bak_logfile_empty(session, logfile, node_ctrl, &is_empty) != OG_SUCCESS) {
+            status = OG_ERROR;
+            break;
+        }
+        if (is_empty) {
             tmp_asn += 1;
             continue;
         }
@@ -2866,8 +2910,7 @@ status_t bak_flush_archfile_head(knl_session_t *session, arch_file_info_t *file_
     head->block_size = head_size;
     head->dbid = session->kernel->db.ctrl.core.dbid;
     head->rcy_off = 0;
-    status_t ret = memset_sp(head->unused, OG_LOG_HEAD_RESERVED_BYTES, 0, OG_LOG_HEAD_RESERVED_BYTES);
-    knl_securec_check(ret);
+    log_head_clear_unused_preserve_file_id(head);
 
     log_calc_head_checksum(session, head);
     file_info->tmp_file_handle = -1;
