@@ -1983,6 +1983,16 @@ static status_t bak_build_wait_start(knl_session_t *session, cs_pipe_t *pipe, bu
     }
 
     uint8 expected_version = db_dual_cluster_enabled(session) ? BAK_AGENT_PROTOCOL_CLUSTER : BAK_AGENT_PROTOCOL;
+    if (head.cmd == BAK_PKG_START && head.ver == BAK_AGENT_PROTOCOL_CLUSTER &&
+        head.len == sizeof(bak_agent_head_t) + sizeof(build_param_ctrl_t) + sizeof(build_progress_t) &&
+        !db_dual_cluster_enabled(session)) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ",primary instance has not enabled dual-cluster BUILD; set CLUSTER_DATABASE=TRUE and "
+            "ENABLE_DUAL_CLUSTER=TRUE on every primary instance and restart before BUILD");
+        bak_send_error(&session->kernel->backup_ctx.bak, pipe,
+            (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
+        return OG_ERROR;
+    }
     if (head.ver != expected_version || head.len != sizeof(bak_agent_head_t) + sizeof(build_param_ctrl_t) +
         sizeof(build_progress_t)) {
         OG_THROW_ERROR(ERR_INVALID_BACKUP_PACKET, head.len);

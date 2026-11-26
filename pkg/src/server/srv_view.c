@@ -35,6 +35,7 @@
 #include "dtc_drc.h"
 #include "dtc_view.h"
 #include "srv_view_dtc_local.h"
+#include "repl_log_send.h"
 
 #define MAX_OPEN_CURSOR_SQL_LENGTH 1024
 #define MAX_STR_DISPLAY_LEN 8000
@@ -358,6 +359,7 @@ static knl_column_t g_ha_sync_info_columns[] = {
     { 21, "BUILD_TOTAL_STAGE_SIZE",  0, 0, OG_TYPE_BIGINT, sizeof(uint64),     0, 0, OG_FALSE, 0, { 0 } },
     { 22, "BUILD_TIME",       0, 0, OG_TYPE_BIGINT, sizeof(uint64),            0, 0, OG_FALSE, 0, { 0 } },
 };
+
 
 static knl_column_t g_me_columns[] = {
     { 0, "SID",         0, 0, OG_TYPE_INTEGER, sizeof(uint32),           0, 0, OG_FALSE, 0, { 0 } },
@@ -2876,8 +2878,7 @@ typedef struct st_managed_standby_row {
 
 static char *vm_get_lrcv_status(knl_session_t *session, lrcv_context_t *lrcv)
 {
-    log_context_t *redo_ctx = &((knl_session_t *)session)->kernel->redo_ctx;
-
+    (void)session;
     if (lrcv->status < LRCV_PREPARE) {
         return "OPEN";
     }
@@ -2900,9 +2901,15 @@ static char *vm_get_lrcv_status(knl_session_t *session, lrcv_context_t *lrcv)
         return "DETACHED";
     }
 
-    if (redo_ctx->curr_point.rst_id < lrcv->primary_curr_point.rst_id ||
-        (redo_ctx->curr_point.rst_id == lrcv->primary_curr_point.rst_id &&
-        redo_ctx->curr_point.asn < lrcv->primary_curr_point.asn)) {
+    /*
+     * Each source node has its own stream and cursor.  The instance-wide
+     * redo_ctx.curr_point names the local writer's current file, not the
+     * progress of this source, so using it here marks a caught-up node1
+     * stream as CATCHING_UP whenever node0's local file has another ASN.
+     */
+    if (lrcv->flush_point.rst_id < lrcv->primary_curr_point.rst_id ||
+        (lrcv->flush_point.rst_id == lrcv->primary_curr_point.rst_id &&
+        lrcv->flush_point.asn < lrcv->primary_curr_point.asn)) {
         return "CATCHING_UP";
     } else {
         return "STREAMING";
@@ -3171,6 +3178,8 @@ static status_t vw_ha_sync_info_fetch(knl_handle_t session, knl_cursor_t *cursor
     cursor->rowid.vmid++;
     return OG_SUCCESS;
 }
+
+
 
 static status_t vw_me_fetch(knl_handle_t session, knl_cursor_t *cursor)
 {
@@ -6883,6 +6892,7 @@ dynview_desc_t *vw_describe_local(uint32 id)
         case DYN_VIEW_HA_SYNC_INFO:
             return &dv_ha_sync_info;
 
+
         case DYN_VIEW_ME:
             return &dv_me;
 
@@ -7157,6 +7167,7 @@ knl_dynview_t g_dynamic_views[] = {
     { DYN_VIEW_PARAL_REPLAY_STAT, vw_describe_stat },
     { DYN_VIEW_SYNCPOINT_STAT, vw_describe_stat },
     { DYN_VIEW_REDO_STAT, vw_describe_stat },
+    { DYN_VIEW_RCY_THROUGHPUT, vw_describe_stat },
     { DYN_VIEW_CKPT_PART_STAT, vw_describe_local },
     { DYN_VIEW_SELF, vw_describe_local },
     { DYN_VIEW_CTRL_VERSION, vw_describe_local },

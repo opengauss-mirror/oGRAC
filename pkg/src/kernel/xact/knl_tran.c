@@ -478,7 +478,6 @@ void tx_area_deposit_prepare(knl_session_t *session, undo_set_t *undoSet)
 
 void tx_area_release_impl(knl_session_t *session, uint32 lseg_no, uint32 rseg_no, uint32 inst_id)
 {
-    undo_context_t *ogx = &session->kernel->undo_ctx;
     tx_item_t *item = NULL;
     undo_t *undo = NULL;
     txn_t *txn = NULL;
@@ -488,7 +487,7 @@ void tx_area_release_impl(knl_session_t *session, uint32 lseg_no, uint32 rseg_no
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
 
     for (seg_no = lseg_no; seg_no < rseg_no; seg_no++) {
-        undo = &ogx->undos[seg_no];
+        undo = &undo_set->undos[seg_no];
 
         for (i = 0; i < undo->capacity; i++) {
             item = &undo->items[i];
@@ -1734,7 +1733,10 @@ inline void tx_get_snapshot(knl_session_t *session, xmap_t xmap, txn_snapshot_t 
         curr_id = xmap_get_inst_id(session, xmap);
         if (curr_id == session->kernel->id) {
             if (rc_instance_accessible(inst_id)) {
-                tx_get_local_snapshot(session, xmap, snapshot);
+                if (dtc_get_local_deposit_txn_snapshot(session, xmap, snapshot) != OG_SUCCESS) {
+                    cm_sleep(MES_MSG_RETRY_TIME);
+                    continue;
+                }
             } else {
                 cm_sleep(MES_MSG_RETRY_TIME);
                 continue;
@@ -1813,12 +1815,13 @@ void tx_rollback_proc(thread_t *thread)
 
         OG_LOG_RUN_INF("[tx_rollback_proc] undo_set->active_workers=%lld, undo_ctx->active_workers=%lld",
             undo_set->active_workers, ogx->active_workers);
-        if (!rb_ctx->deposit_rollback && undo_set->active_workers > 0) {
-            (void)cm_atomic_dec(&ogx->active_workers);
-            (void)cm_atomic_dec(&undo_set->active_workers);
-            OG_LOG_RUN_INF("[tx_rollback_proc] dec active_workers in undo ogx, undo_set->active_workers=%lld, "
-                "undo_ctx->active_workers=%lld", undo_set->active_workers, ogx->active_workers);
-        }
+    }
+    /* Retire local workers on both normal completion and shutdown. */
+    if (!rb_ctx->deposit_rollback && undo_set->active_workers > 0) {
+        (void)cm_atomic_dec(&undo_set->active_workers);
+        (void)cm_atomic_dec(&ogx->active_workers);
+        OG_LOG_RUN_INF("[tx_rollback_proc] dec active_workers, undo_set->active_workers=%lld, "
+            "undo_ctx->active_workers=%lld", undo_set->active_workers, ogx->active_workers);
     }
     if (rb_ctx->deposit_rollback && rb_ctx->active) {
         if (undo_set->active_workers > 0) {

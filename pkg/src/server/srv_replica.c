@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "srv_module.h"
+#include "knl_database.h"
 #include "srv_replica.h"
 #include "cm_file.h"
 #include "cm_thread.h"
@@ -17,7 +18,6 @@
 #include "srv_agent.h"
 #include "srv_instance.h"
 #include "dtc_switchover.h"
-#include "knl_database.h"
 #include "knl_redo_source.h"
 
 typedef enum en_replica_type {
@@ -26,10 +26,6 @@ typedef enum en_replica_type {
     REPLICA_BACKUP,
     REPLICA_INVALID,
 } replica_type_t;
-
-
-
-static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv);
 
 static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
 {
@@ -251,6 +247,29 @@ static status_t srv_init_lrcv_ctx(session_t *session, text_t *host_text, lrcv_co
     ogx->peer_role = PEER_UNKNOWN;
     ogx->terminal = OG_FALSE;
     ogx->reconnected = OG_FALSE;
+    /*
+     * A brand new connection owns this slot: clear the preemption latch of the
+     * previous occupant and make sure no stale stream-file identity survives
+     * (the receiver only ever sets file_set by binding a remote stream, and
+     * lrcv_close_stream_files uses it as the "this context owns stream
+     * handles" flag).
+     */
+    ogx->taken_over = OG_FALSE;
+    ogx->file_set = NULL;
+    ogx->private_file_set = NULL;
+    ogx->private_controls = NULL;
+    ogx->private_node_ctrl = NULL;
+    ogx->mailbox = NULL;
+    ogx->mailbox_writer = NULL;
+    ogx->publish_running = OG_FALSE;
+    ogx->publish_thread.id = 0;
+    ogx->rotation_pending = OG_FALSE;
+    ogx->file_quiesced = OG_FALSE;
+    ogx->file_drained = OG_FALSE;
+    ogx->publish_revision = 0;
+    ogx->published_revision = 0;
+    ogx->unpublished_bytes = 0;
+    ogx->wsub_idx = 2;
 
     return OG_SUCCESS;
 }

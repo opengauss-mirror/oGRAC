@@ -1406,7 +1406,7 @@ status_t rc_start_lrpl_proc(knl_session_t *session)
      * the initial lrpl_init path and this callback cannot create duplicates. */
     if (rc_is_master() != OG_TRUE) {
         if (db_dual_cluster_enabled(session)) {
-            dtc_lrpl_stop_master(session);
+            lrpl_close(session);
         }
         return OG_SUCCESS;
     }

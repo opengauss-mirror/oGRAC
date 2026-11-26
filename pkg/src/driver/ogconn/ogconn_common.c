@@ -215,6 +215,10 @@ status_t clt_receive_serveroutput(clt_stmt_t *stmt, cs_packet_t *ack)
     }
     item->output.str[assign_len] = '\0';
     item->output.len = assign_len;
+    if (stmt->stmt_type == OGCONN_STMT_DCL && stmt->conn->dcl_output != NULL) {
+        stmt->conn->dcl_output(item->output.str);
+        stmt->serveroutput.output_count--;
+    }
     return OG_SUCCESS;
 }
 

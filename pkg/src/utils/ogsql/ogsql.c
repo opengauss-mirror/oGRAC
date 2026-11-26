@@ -4312,10 +4312,16 @@ static int ogsql_find_arg(int argc, char *argv[], const char *find_arg)
     return 0;
 }
 
+static void ogsql_print_dcl_output(const char *message)
+{
+    ogsql_printf("%s\n", message);
+}
+
 status_t ogsql_alloc_conn(ogconn_conn_t *pconn)
 {
     int16 ogsql_kind = CLIENT_KIND_OGSQL;
     OG_RETURN_IFERR(ogconn_alloc_conn(pconn));
+    CLT_CONN(*pconn)->dcl_output = ogsql_print_dcl_output;
     OG_RETURN_IFERR(ogconn_set_conn_attr((*pconn), OGCONN_ATTR_APP_KIND, &ogsql_kind, sizeof(int16)));
     return OG_SUCCESS;
 }

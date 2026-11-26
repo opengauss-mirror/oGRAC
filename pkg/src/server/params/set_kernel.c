@@ -1113,6 +1113,26 @@ status_t sql_notify_als_lsnd_wait_time(void *se, void *item, char *value)
     return OG_SUCCESS;
 }
 
+status_t sql_verify_als_lsnd_send_slot_num(void *se, void *lex, void *def)
+{
+    uint32 num;
+    if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (num < 1) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_LSND_SEND_SLOT_NUM", (int64)1);
+        return OG_ERROR;
+    }
+
+    if (num > LSND_SEND_SLOT_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_LSND_SEND_SLOT_NUM", (int64)LSND_SEND_SLOT_MAX);
+        return OG_ERROR;
+    }
+
+    return OG_SUCCESS;
+}
+
 status_t sql_verify_als_private_key_locks(void *se, void *lex, void *def)
 {
     uint32 num;
@@ -1262,8 +1282,8 @@ status_t sql_verify_als_rcy_params(void *se, void *lex, void *def)
         return OG_ERROR;
     }
 
-    if (num > replay_process_limit || num < OG_DEFAULT_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_DEFAULT_PARAL_RCY,
+    if (num > replay_process_limit || num < OG_MIN_PARAL_RCY) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_MIN_PARAL_RCY,
             (int64)replay_process_limit);
         return OG_ERROR;
     }
@@ -1810,6 +1830,90 @@ status_t sql_notify_als_rcy_check_pcn(void *se, void *item, char *value)
 {
     g_instance->kernel.attr.rcy_check_pcn = (bool32)value[0];
     return sql_notify_als_bool(se, item, value);
+}
+
+status_t sql_notify_als_rcy_check_group_pages(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_check_group_pages = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_parsers(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_PARSERS_MIN || val > RCY_PP_PARSERS_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_PARSERS", (int64)RCY_PP_PARSERS_MIN,
+                       (int64)RCY_PP_PARSERS_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_parsers = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_batch_ring_depth(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BATCH_RING_DEPTH_MIN || val > RCY_PP_BATCH_RING_DEPTH_MAX || (val & (val - 1)) != 0) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_RING_DEPTH",
+                       (int64)RCY_PP_BATCH_RING_DEPTH_MIN, (int64)RCY_PP_BATCH_RING_DEPTH_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_batch_ring_depth = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_buf_ring_mb(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BUF_RING_MB_MIN || val > RCY_PP_BUF_RING_MB_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BUF_RING_MB", (int64)RCY_PP_BUF_RING_MB_MIN,
+                       (int64)RCY_PP_BUF_RING_MB_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_buf_ring_mb = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_batch_end_n(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BATCH_END_N_MIN || val > RCY_PP_BATCH_END_N_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_END_N", (int64)RCY_PP_BATCH_END_N_MIN,
+                       (int64)RCY_PP_BATCH_END_N_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_batch_end_n = val;
+    return OG_SUCCESS;
 }
 
 status_t sql_notify_als_local_tmp_tbl_enabled(void *se, void *item, char *value)

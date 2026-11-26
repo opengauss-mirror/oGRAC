@@ -13,6 +13,7 @@
 #include "srv_params_raft_and_log.h"
 #include "srv_param_common.h"
 #include "srv_instance.h"
+#include "repl_log_send.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -674,6 +675,7 @@ status_t sql_notify_als_archive_dest_n(void *se, void *item, char *value)
         OG_RETURN_IFERR(arch_set_dest(ogx, value + strlen("location="), param_id));
     }
     g_instance->kernel.attr.arch_attr[param_id] = arch_attr;
+    lsnd_schedule_rebalance(session);
 
     return OG_SUCCESS;
 }
@@ -684,7 +686,9 @@ status_t sql_notify_als_archive_dest_state_n(void *se, void *item, char *value)
     knl_session_t *session = (knl_session_t *)se;
     uint32 param_id = it->id - PARAM_LOG_ARCHIVE_DEST_STATE_1;
 
-    return arch_set_dest_state(session, value, param_id, OG_TRUE);
+    OG_RETURN_IFERR(arch_set_dest_state(session, value, param_id, OG_TRUE));
+    lsnd_schedule_rebalance(session);
+    return OG_SUCCESS;
 }
 
 status_t sql_notify_als_archive_format(void *se, void *item, char *value)

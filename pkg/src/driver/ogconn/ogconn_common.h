@@ -256,6 +256,7 @@ typedef struct st_clt_conn {
     uint16 has_auth : 1;
     uint8 shd_rw_split; // flag of CN rw split, 0:not split,1:on master,2:on slave,3:on master or slave
     uint8 autotrace;    // flag of autotrace type, 0:OFF, 1:ON, 2:TRACEONLY
+    void (*dcl_output)(const char *message);
     source_location_t loc;
     int32 error_code;
     char message[OG_MESSAGE_BUFFER_SIZE];

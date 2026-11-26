@@ -15,8 +15,6 @@
 #include "dtc_reform.h"
 #include "dtc_txn_hot.h"
 
-
-
 static latch_t g_standby_txn_latch = { 0 };
 
 void dtc_standby_set_txn_ready(knl_session_t *session, bool32 ready)
@@ -108,7 +106,7 @@ void dtc_flush_log(knl_session_t *session, page_id_t page_id)
     }
 }
 
-void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
+static void dtc_process_txn_info_req_core(void *sess, mes_message_t *msg)
 {
     knl_session_t *session = (knl_session_t *)sess;
     if (sizeof(msg_txn_info_t) != msg->head->size) {
@@ -192,6 +190,32 @@ void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
     }
 }
 
+static void dtc_process_txn_request(void *sess, mes_message_t *msg,
+                                  void (*process)(void *, mes_message_t *))
+{
+    knl_session_t *session = (knl_session_t *)sess;
+    if (!db_dual_cluster_enabled(session)) {
+        process(sess, msg);
+        return;
+    }
+    cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() && !g_rc_ctx->info.standby_get_txn) {
+        cm_unlatch(&g_standby_txn_latch, NULL);
+        /* The requester retries; do not block a MES worker during page load. */
+        mes_send_error_msg(msg->head);
+        mes_release_message_buf(msg->buffer);
+        return;
+    }
+    /* Keep transaction-page lookup and log flushing inside the reader scope. */
+    process(sess, msg);
+    cm_unlatch(&g_standby_txn_latch, NULL);
+}
+
+void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
+{
+    dtc_process_txn_request(sess, msg, dtc_process_txn_info_req_core);
+}
+
 status_t dtc_get_remote_txn_snapshot(knl_session_t *session, xmap_t xmap, uint32 dst_id, txn_snapshot_t *snapshot)
 {
     msg_txn_snapshot_t request;
@@ -242,7 +266,7 @@ status_t dtc_get_remote_txn_snapshot(knl_session_t *session, xmap_t xmap, uint32
     }
 }
 
-void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
+static void dtc_process_txn_snapshot_req_core(void *sess, mes_message_t *msg)
 {
     knl_session_t *session = (knl_session_t *)sess;
     if (sizeof(msg_txn_snapshot_t) != msg->head->size) {
@@ -301,14 +325,47 @@ void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
     }
 }
 
+void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
+{
+    dtc_process_txn_request(sess, msg, dtc_process_txn_snapshot_req_core);
+}
+
+status_t dtc_get_local_deposit_txn_snapshot(knl_session_t *session, xmap_t xmap, txn_snapshot_t *snapshot)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        tx_get_local_snapshot(session, xmap, snapshot);
+        return OG_SUCCESS;
+    }
+    /* The caller has already resolved the owner to this node. Protect only
+     * the local deposit read; remote requests keep their original routing. */
+    cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() && !g_rc_ctx->info.standby_get_txn) {
+        cm_unlatch(&g_standby_txn_latch, NULL);
+        return OG_ERROR;
+    }
+    tx_get_local_snapshot(session, xmap, snapshot);
+    cm_unlatch(&g_standby_txn_latch, NULL);
+    return OG_SUCCESS;
+}
+
 static status_t dtc_standby_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_info_t *txn_info)
 {
     if (rc_is_master()) {
+        bool32 is_dual_cluster = db_dual_cluster_enabled(session);
+        if (is_dual_cluster) {
+            cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+        }
         if (session->kernel->db.status >= DB_STATUS_INIT_PHASE2 && g_rc_ctx->info.standby_get_txn) {
             tx_get_info(session, is_scan, xid, txn_info);
         } else {
+            if (is_dual_cluster) {
+                cm_unlatch(&g_standby_txn_latch, NULL);
+            }
             cm_sleep(MES_MSG_RETRY_TIME);
             return OG_ERROR;
+        }
+        if (is_dual_cluster) {
+            cm_unlatch(&g_standby_txn_latch, NULL);
         }
     } else {
         while (OG_INVALID_ID8 == g_rc_ctx->info.master_id) {

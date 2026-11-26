@@ -50,34 +50,11 @@ uint32 g_lrcv_async_write = 1;
 /* Per-block capacity of the double buffer (1MB by default). */
 uint32 g_lrcv_wblk_size = SIZE_M(1);
 
-static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
-
-static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
-
-static void lrcv_takeover_stale_stream(lrcv_context_t *other, uint32 src_node_id);
-static void lrcv_recycle_file(lrcv_context_t *lrcv, log_point_t *point);
-static status_t lrcv_async_submit_filling(lrcv_context_t *lrcv);
-static status_t lrcv_async_drain(lrcv_context_t *lrcv);
 static status_t lrcv_flush_log(lrcv_context_t *lrcv, log_point_t *log_point, void *batch, uint32 size,
                                bool32 dual_cluster);
-static status_t lrcv_process_heart_beat(lrcv_context_t *lrcv);
-static void lrcv_diag_dump_files(lrcv_context_t *lrcv, const char *tag, bool32 scan);
-static uint64 lrcv_applied_lfn_for_switch(lrcv_context_t *lrcv);
-static inline void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point);
-static status_t lrcv_file_capture(lrcv_context_t *receiver, const log_point_t *point);
-static void lrcv_file_stop_publisher(lrcv_context_t *receiver);
-static status_t lrcv_file_init(lrcv_context_t *receiver);
-static status_t lrcv_file_rotate(lrcv_context_t *receiver, uint32 target, const log_point_t *source);
-static status_t lrcv_file_rotate_rewind(lrcv_context_t *receiver, uint32 target, const log_point_t *source);
-static status_t lrcv_file_reset_current_rewind(lrcv_context_t *receiver, const log_point_t *source);
-static status_t lrcv_file_select_existing(lrcv_context_t *receiver, uint32 target, const log_point_t *source,
-    bool32 rebuild);
-static status_t lrcv_file_flush_acks(lrcv_context_t *receiver);
-static status_t lrcv_file_batch(lrcv_context_t *receiver);
 static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv);
 static status_t lrcv_flush_pending_acks(lrcv_context_t *lrcv);
 static void lrcv_needrepair(lrcv_context_t *lrcv);
-static void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point);
 
 static inline void lrcv_disconnect(lrcv_context_t *lrcv)
 {
@@ -116,6 +93,23 @@ static void lrcv_set_conn_err(lrcv_context_t *lrcv)
     lrcv_disconnect(lrcv);
     lrcv_reset_bak_task(lrcv);
 }
+
+static status_t lrcv_process_heart_beat(lrcv_context_t *lrcv);
+static status_t lrcv_file_init(lrcv_context_t *receiver);
+static status_t lrcv_file_capture(lrcv_context_t *receiver, const log_point_t *point);
+static status_t lrcv_file_rotate(lrcv_context_t *receiver, uint32 target, const log_point_t *source);
+static status_t lrcv_file_rotate_rewind(lrcv_context_t *receiver, uint32 target, const log_point_t *source);
+static status_t lrcv_file_select_existing(lrcv_context_t *receiver, uint32 target, const log_point_t *source,
+    bool32 rebuild);
+static status_t lrcv_file_reset_current_rewind(lrcv_context_t *receiver, const log_point_t *source);
+static status_t lrcv_file_batch(lrcv_context_t *receiver);
+static status_t lrcv_file_flush_acks(lrcv_context_t *receiver);
+static void lrcv_file_stop_publisher(lrcv_context_t *receiver);
+
+static status_t lrcv_async_drain(lrcv_context_t *lrcv);
+static status_t lrcv_async_submit_filling(lrcv_context_t *lrcv);
+static void lrcv_diag_dump_files(lrcv_context_t *lrcv, const char *tag, bool32 scan);
+static uint64 lrcv_applied_lfn_for_switch(lrcv_context_t *lrcv);
 
 /*
  * ---- per-stream log file group accessors (N-to-M replication) ----
@@ -194,6 +188,10 @@ static inline bool32 lrcv_uses_source_points(lrcv_context_t *lrcv)
 
 static inline void lrcv_lock_logfile(lrcv_context_t *lrcv)
 {
+    if (!db_dual_cluster_enabled(lrcv->session)) {
+        log_lock_logfile(lrcv->session);
+        return;
+    }
     if (lrcv->private_file_set != NULL) {
         cm_spin_lock(&lrcv->stream_lock, NULL);
         return;
@@ -204,6 +202,10 @@ static inline void lrcv_lock_logfile(lrcv_context_t *lrcv)
 
 static inline void lrcv_unlock_logfile(lrcv_context_t *lrcv)
 {
+    if (!db_dual_cluster_enabled(lrcv->session)) {
+        log_unlock_logfile(lrcv->session);
+        return;
+    }
     if (lrcv->private_file_set != NULL) {
         cm_spin_unlock(&lrcv->stream_lock);
         return;
@@ -215,18 +217,21 @@ static inline void lrcv_unlock_logfile(lrcv_context_t *lrcv)
 /* Mirror per-stream file state back to redo_ctx for the local stream. */
 static inline void lrcv_sync_stream_state(lrcv_context_t *lrcv)
 {
+    bool32 is_dual_cluster = db_dual_cluster_enabled(lrcv->session);
     if (lrcv->private_file_set != NULL) {
         return;
     }
-    if (!lrcv->stream_bound || lrcv_is_remote_stream(lrcv)) {
+    if ((is_dual_cluster && !lrcv->stream_bound) || lrcv_is_remote_stream(lrcv)) {
         return;
     }
 
     log_context_t *redo = &lrcv->session->kernel->redo_ctx;
     redo->curr_file = lrcv->stream_curr_file;
     redo->active_file = lrcv->stream_active_file;
-    redo->logfile_hwm = lrcv->stream_logfile_hwm;
-    redo->free_size = lrcv->stream_free_size;
+    if (is_dual_cluster) {
+        redo->logfile_hwm = lrcv->stream_logfile_hwm;
+        redo->free_size = lrcv->stream_free_size;
+    }
 }
 
 static inline uint16 lrcv_get_curr_file(lrcv_context_t *lrcv)
@@ -331,6 +336,10 @@ static status_t lrcv_flush_head(lrcv_context_t *lrcv, log_file_t *file)
 
 static status_t lrcv_flush_stream_head(lrcv_context_t *lrcv, log_file_t *file)
 {
+    if (!db_dual_cluster_enabled(lrcv->session)) {
+        log_flush_head(lrcv->session, file);
+        return OG_SUCCESS;
+    }
     if (!lrcv_stream_active(lrcv)) {
         return OG_SUCCESS;
     }
@@ -480,6 +489,8 @@ static status_t lrcv_switch_stream_file(lrcv_context_t *lrcv)
  * Switch the stream log file to (spec_file_id, spec_asn); keep heart beating
  * while the switch is blocked (current file is the active file).
  */
+static void lrcv_recycle_file(lrcv_context_t *lrcv, log_point_t *point);
+static void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point);
 
 static status_t lrcv_switch_logfile(lrcv_context_t *lrcv, uint16 spec_file_id, uint32 spec_asn)
 {
@@ -908,7 +919,7 @@ static void lrcv_recycle_file(lrcv_context_t *lrcv, log_point_t *point)
      * the archive requirement on a standby (physical or cascaded).
      */
     bool32 received_stream = lrcv_is_remote_stream(lrcv) ||
-        (db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session) && !DB_IS_PRIMARY(&lrcv->session->kernel->db));
+        (DB_IS_CLUSTER(lrcv->session) && !DB_IS_PRIMARY(&lrcv->session->kernel->db));
     if (!received_stream) {
         log_recycle_file(lrcv->session, point);
         return;
@@ -1768,7 +1779,12 @@ static inline void lrcv_set_switch_wait(lrcv_context_t *lrcv, rep_batch_req_t *r
     lrcv->wait_info.waiting = OG_TRUE;
     lrcv->wait_info.wait_point = req->log_point;
     lrcv->wait_info.wait_point.block_id = 0; // Set to 0, easy to compare it with replay point
+    lrcv->wait_info.resume_point = req->log_point;
+    lrcv->wait_info.resume_pending = OG_FALSE;
     lrcv->wait_info.file_id = req->log_file_id;
+    if (db_dual_cluster_enabled(lrcv->session)) {
+        redo_source_set_rotation_blocked(lrcv->session, lrcv->src_node_id, OG_TRUE);
+    }
 }
 
 static void lrcv_reset_switch_wait(lrcv_context_t *lrcv, bool32 dual_cluster)
@@ -1849,6 +1865,46 @@ static void lrcv_reset_switch_wait(lrcv_context_t *lrcv, bool32 dual_cluster)
     lrcv->wait_info.file_id = OG_INVALID_FILEID;
 }
 
+static status_t lrcv_send_switch_wait(lrcv_context_t *lrcv)
+{
+    char *buf = lrcv->send_buf.read_buf.aligned_buf;
+    rep_msg_header_t *rep_msg_header = (rep_msg_header_t *)buf;
+    rep_log_switch_wait_t *rep_switch_wait = (rep_log_switch_wait_t *)(buf + sizeof(rep_msg_header_t));
+    status_t status;
+
+    rep_msg_header->size = sizeof(rep_msg_header_t) + sizeof(rep_log_switch_wait_t);
+    rep_msg_header->type = REP_LOG_SWITCH_WAIT_REQ;
+
+    rep_switch_wait->wait_point = lrcv->wait_info.wait_point;
+    status = cs_write_stream(lrcv->pipe, buf, rep_msg_header->size,
+                             (int32)cm_atomic_get(&lrcv->session->kernel->attr.repl_pkg_size));
+    if (status != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[Log Receiver] failed to send log switch wait message to primary");
+    }
+
+    return status;
+}
+
+/*
+ * [RST-DIAG] Localization aid for the standby redo hole.
+ *
+ * Dump the receiver's own view of the stream files (status, on-disk content
+ * end, recorded last-batch watermark, applied/lrp/flush points) at every point
+ * that can discard redo.  This is the "catch the hole being written" probe: if
+ * a file whose recorded watermark is behind its real content (or whose content
+ * runs past the applied point) is about to be reset/recycled, the dump records
+ * exactly which file, which watermark and which decision let the tail go, at
+ * the moment it happens rather than after a restart.
+ *
+ * When scan is true each file is also scanned on disk, so the recorded
+ * watermark can be compared with what the file actually holds:
+ *   actual_lfn > wm   -> the watermark under-states the file (reset would drop redo)
+ *   actual_lfn > rcy  -> there is redo in the file replay has not applied yet
+ * Both are the direct fingerprint of the hole this run is chasing.
+ *
+ * The scan buffer is allocated locally because the callers may be in the middle
+ * of processing a batch that already lives in recv_buf.
+ */
 static void lrcv_diag_dump_files(lrcv_context_t *lrcv, const char *tag, bool32 scan)
 {
     logfile_set_t *file_set = lrcv_get_file_set(lrcv);
@@ -1950,6 +2006,41 @@ static uint64 lrcv_applied_lfn_for_switch(lrcv_context_t *lrcv)
     lrpl_read_dtc_curr_point(lrcv->session, lrcv->src_node_id, &completed);
     applied = MAX(applied, completed.lfn);
     return applied;
+}
+
+static bool32 lrcv_switch_files_consumed(lrcv_context_t *lrcv)
+{
+    logfile_set_t *file_set = lrcv_get_file_set(lrcv);
+    dtc_node_ctrl_t *node_ctrl = lrcv_get_node_ctrl(lrcv);
+    uint32 file_id = lrcv_get_active_file(lrcv);
+    uint32 curr_file = lrcv_get_curr_file(lrcv);
+    uint32 guard = 0;
+    uint64 applied_lfn = lrcv_applied_lfn_for_switch(lrcv);
+
+    for (;;) {
+        log_file_t *file = &file_set->items[file_id];
+        if ((file->ctrl->status == LOG_FILE_ACTIVE || file->ctrl->status == LOG_FILE_CURRENT) &&
+            file->head.write_pos > CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size)) {
+            uint64 file_last_lfn = lrcv->stream_file_last_lfn[file_id];
+            bool32 consumed = lrcv_file_replay_consumed(lrcv, file_id, applied_lfn, &node_ctrl->rcy_point);
+            OG_LOG_RUN_WAR("[RST-DIAG] switch_files_consumed: file %u %s status %d write_pos %llu "
+                           "wm %llu applied_lfn %llu -> %s",
+                           file_id, file->ctrl->name, (int32)file->ctrl->status, (uint64)file->head.write_pos,
+                           (uint64)file_last_lfn, applied_lfn, consumed ? "consumed" : "NOT-consumed");
+            if (!consumed) {
+                return OG_FALSE;
+            }
+        }
+        if (file_id == curr_file) {
+            OG_LOG_RUN_WAR("[RST-DIAG] switch_files_consumed: all files consumed (active %u curr %u)",
+                           lrcv_get_active_file(lrcv), curr_file);
+            return OG_TRUE;
+        }
+        lrcv_get_next_file(lrcv, &file_id, OG_FALSE);
+        if (++guard > lrcv_get_logfile_hwm(lrcv)) {
+            return OG_FALSE;
+        }
+    }
 }
 
 /*
@@ -2058,6 +2149,40 @@ static void lrcv_seed_pending_file_last_lfn(lrcv_context_t *lrcv)
     }
 }
 
+static status_t lrcv_process_switch_wait_private(lrcv_context_t *lrcv)
+{
+    if (!lrcv->wait_info.waiting) {
+        return OG_SUCCESS;
+    }
+    status_t result = lrcv_file_rotate(lrcv, lrcv->wait_info.file_id, &lrcv->wait_info.wait_point);
+    if (result == OG_EAGAIN) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(result);
+    log_point_t released = lrcv->wait_info.wait_point;
+    lrcv->wait_info.resume_point = released;
+    lrcv->wait_info.resume_pending = OG_TRUE;
+    lrcv->wait_info.waiting = OG_FALSE;
+    redo_source_set_rotation_blocked(lrcv->session, lrcv->src_node_id, OG_FALSE);
+    /*
+     * A non-invalid wait point tells the sender to keep parking.  Release
+     * must carry an invalid ASN, exactly like lrcv_reset_switch_wait() on
+     * the local-file path.  Leaving the request point in place made the
+     * sender re-arm the same wait forever after the standby had already
+     * rotated.
+     */
+    errno_t err = memset_sp(&lrcv->wait_info.wait_point, sizeof(lrcv->wait_info.wait_point), 0,
+                            sizeof(lrcv->wait_info.wait_point));
+    knl_securec_check(err);
+    lrcv->wait_info.file_id = OG_INVALID_FILEID;
+    OG_LOG_RUN_INF("[RST-DIAG] switch-wait released stream=%u file=%u wait=%u-%u/%u/%llu "
+                   "current=%u active=%u",
+                   lrcv->src_node_id, released.asn, released.rst_id, released.asn,
+                   released.block_id, (unsigned long long)released.lfn,
+                   lrcv->stream_curr_file, lrcv->stream_active_file);
+    return lrcv_send_switch_wait(lrcv);
+}
+
 static bool32 lrcv_switch_resume_allowed(lrcv_context_t *lrcv, const log_point_t *batch_start)
 {
     if (!lrcv->wait_info.resume_pending) {
@@ -2073,80 +2198,88 @@ static bool32 lrcv_switch_resume_allowed(lrcv_context_t *lrcv, const log_point_t
     return batch_start->lfn <= lrcv->wait_info.resume_point.lfn;
 }
 
-static status_t lrcv_send_switch_wait(lrcv_context_t *lrcv)
+static status_t lrcv_process_switch_wait(lrcv_context_t *lrcv)
 {
-    char *buf = lrcv->send_buf.read_buf.aligned_buf;
-    rep_msg_header_t *rep_msg_header = (rep_msg_header_t *)buf;
-    rep_log_switch_wait_t *rep_switch_wait = (rep_log_switch_wait_t *)(buf + sizeof(rep_msg_header_t));
-    status_t status;
-
-    rep_msg_header->size = sizeof(rep_msg_header_t) + sizeof(rep_log_switch_wait_t);
-    rep_msg_header->type = REP_LOG_SWITCH_WAIT_REQ;
-
-    rep_switch_wait->wait_point = lrcv->wait_info.wait_point;
-    status = cs_write_stream(lrcv->pipe, buf, rep_msg_header->size,
-                             (int32)cm_atomic_get(&lrcv->session->kernel->attr.repl_pkg_size));
-    if (status != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[Log Receiver] failed to send log switch wait message to primary");
+    bool32 is_dual_cluster = db_dual_cluster_enabled(lrcv->session);
+    if (lrcv->private_file_set != NULL) {
+        return lrcv_process_switch_wait_private(lrcv);
     }
-
-    return status;
-}
-
-static status_t lrcv_process_switch_wait(lrcv_context_t *lrcv, bool32 dual_cluster)
-{
     knl_session_t *session = lrcv->session;
     dtc_node_ctrl_t *node_ctrl = lrcv_get_node_ctrl(lrcv);
     log_point_t *rcy_point = &node_ctrl->rcy_point;
     log_point_t *lrp_point = &node_ctrl->lrp_point;
-    log_point_t *wait_point = &lrcv->wait_info.wait_point;
-    log_file_head_t *head = &session->kernel->rcy_ctx.arch_file.head;
-    logfile_set_t *file_set = lrcv_get_file_set(lrcv);
-    log_file_head_t *curr = &file_set->items[lrcv_get_curr_file(lrcv)].head;
     if (!lrcv->wait_info.waiting) {
         return OG_SUCCESS;
     }
 
-    if (dual_cluster && !lrcv_stream_active(lrcv)) {
+    if (is_dual_cluster && !lrcv_stream_active(lrcv)) {
         return OG_SUCCESS;
     }
 
     /*
-     * The following three situations indicate that all logs have been replayed
-     * 1. Replay point is at the end of the last archive log (the previous one of the wait point),
-     * 2. Replay point is at the end of current file (replay point is on current file),
-     * 3. Replay point is equal to wait point.
+     * Release criterion: replay has applied every batch of the files this receiver is about to
+     * discard, measured in LFNs only.
+     *
+     * Source file/block coordinates are preserved across reconnects, but the reader cursor can be
+     * ahead of applied progress while a batch is in the parallel replay pipeline. The receiver
+     * must therefore wait until each pending file's last received LFN is covered by the applied
+     * LFN before invalidating it. An unknown (0) watermark keeps the reset deferred; the bind and
+     * pending-reset paths seed the watermark for files that still carry data.
      */
-    if (!(log_cmp_point(rcy_point, wait_point) >= 0 ||
-        (head->asn == wait_point->asn - 1 && rcy_point->block_id * head->block_size == head->write_pos) ||
-        (curr->asn == wait_point->asn - 1 && rcy_point->block_id > 1 &&
-        rcy_point->block_id * curr->block_size == curr->write_pos))) {
+    bool32 files_consumed;
+    if (is_dual_cluster) {
+        files_consumed = lrcv_switch_files_consumed(lrcv);
+    } else {
+        log_context_t *redo = &session->kernel->redo_ctx;
+        log_file_head_t *head = &session->kernel->rcy_ctx.arch_file.head;
+        log_file_head_t *curr = &redo->files[redo->curr_file].head;
+        log_point_t *wait = &lrcv->wait_info.wait_point;
+        log_point_t *replay = &session->kernel->lrpl_ctx.curr_point;
+        files_consumed = (head->asn == wait->asn - 1 && replay->block_id * head->block_size == head->write_pos) ||
+            (curr->asn == wait->asn - 1 && redo->curr_point.block_id > 1 &&
+             redo->curr_point.block_id * curr->block_size == curr->write_pos) || log_cmp_point(replay, wait) == 0;
+    }
+    if (!files_consumed) {
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[Log Receiver] stream %u defers file reset: replay has not consumed every batch of the pending "
+            "files yet (rcy [%u-%u/%u/%llu])", lrcv->src_node_id, rcy_point->rst_id, rcy_point->asn,
+            rcy_point->block_id, (uint64)rcy_point->lfn);
         return OG_SUCCESS;
     }
 
-    if (dual_cluster && !rcy_wait_replay_complete(session)) {
+    OG_LOG_RUN_INF("[Log Receiver] stream %u switch-wait released by consumed files: replay applied every "
+                   "batch of the files pending reset (rcy [%u-%u/%u/%llu])",
+                   lrcv->src_node_id, rcy_point->rst_id, rcy_point->asn, rcy_point->block_id,
+                   (uint64)rcy_point->lfn);
+
+    if (is_dual_cluster && !rcy_wait_replay_complete(session)) {
         OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
             "[Log Receiver] defer log switch wait while parallel recovery context is closing");
         return OG_SUCCESS;
     }
 
-    /* Wait rcy point reaches to lrp point */
-    if (rcy_point->lfn < lrp_point->lfn) {
-        ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
-        cm_sleep(10);
-        return OG_SUCCESS;
+    /* The LRP boundary is safe to reset only after actual replay reaches it. */
+    {
+        uint64 applied_lfn = is_dual_cluster ? lrcv_applied_lfn_for_switch(lrcv) : rcy_point->lfn;
+        if (applied_lfn < (uint64)lrp_point->lfn) {
+            ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
+            cm_sleep(10);
+            return OG_SUCCESS;
+        }
     }
 
     OG_LOG_RUN_INF("[Log Receiver] asn %u can locate in fileid %u on stream %u, log switch will succeed",
         lrcv->wait_info.wait_point.asn, lrcv->wait_info.file_id, lrcv->src_node_id);
 
-    lrcv_reset_switch_wait(lrcv, dual_cluster);
+    lrcv_reset_switch_wait(lrcv, is_dual_cluster);
     if (lrcv_send_switch_wait(lrcv) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
     return OG_SUCCESS;
 }
+
+static void lrcv_needrepair(lrcv_context_t *lrcv);
 
 static inline void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point)
 {
@@ -3002,6 +3135,137 @@ status_t lrcv_build_handoff(knl_session_t *session)
  * mailbox before the role change, so the promoted peer can attach RFS without
  * inferring a baseline from a BUILD marker.
  */
+status_t lrcv_switchover_handoff(knl_session_t *session)
+{
+    knl_instance_t *kernel = session->kernel;
+    log_context_t *redo = &kernel->redo_ctx;
+    logfile_set_t *files = MY_LOGFILE_SET(session);
+    uint64 tails[OG_MAX_LOG_FILES] = {0};
+    aligned_buf_t scan_buf;
+    uint64 generation = 0;
+    bool32 locked = OG_FALSE;
+    bool32 allocated = OG_FALSE;
+    status_t status;
+    uint32 current;
+    uint32 active;
+    log_point_t receive;
+
+    if (!(db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) || !DB_IS_PRIMARY(&kernel->db)) {
+        return OG_ERROR;
+    }
+    if (files->logfile_hwm == 0 || files->logfile_hwm > OG_MAX_LOG_FILES ||
+        redo->curr_file >= files->logfile_hwm || redo->active_file >= files->logfile_hwm) {
+        OG_LOG_RUN_ERR("[SWITCHOVER REDO] invalid local redo layout hwm=%u current=%u active=%u",
+            files->logfile_hwm, (uint32)redo->curr_file, (uint32)redo->active_file);
+        return OG_ERROR;
+    }
+
+    if (redo_source_writer_active(session, kernel->id)) {
+        OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u still has an active receiver writer", kernel->id);
+        return OG_ERROR;
+    }
+    do {
+        status = redo_source_begin_write_switchover(session, kernel->id, &generation);
+        if (status == OG_EAGAIN) {
+            if (dtc_switch_demote_aborted()) {
+                return OG_ERROR;
+            }
+            cm_sleep(50);
+        }
+    } while (status == OG_EAGAIN);
+    if (status != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u could not reserve mailbox writer status=%d",
+            kernel->id, (int32)status);
+        return status;
+    }
+    uint32 buf_size = (uint32)LOG_LGWR_BUF_SIZE(session) + SIZE_K(4);
+    status = cm_aligned_malloc((int64)buf_size, "switchover mailbox scan", &scan_buf);
+    if (status != OG_SUCCESS) {
+        redo_source_end_write(session, kernel->id, generation);
+        return status;
+    }
+    allocated = OG_TRUE;
+
+    redo_source_lock_files(session, kernel->id);
+    locked = OG_TRUE;
+    current = redo->curr_file;
+    active = redo->active_file;
+    receive = redo->curr_point;
+    log_file_t *current_file = &files->items[current];
+    if (current_file->ctrl == NULL || LOG_IS_DROPPED(current_file->ctrl->flg) ||
+        current_file->ctrl->block_size == 0 || current_file->head.rst_id != receive.rst_id ||
+        current_file->head.asn != receive.asn) {
+        OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u current redo head does not match frozen point "
+                       "head=%u-%u point=%u-%u",
+            kernel->id, current_file->head.rst_id, current_file->head.asn, receive.rst_id, receive.asn);
+        status = OG_ERROR;
+    }
+
+    for (uint32 file_id = 0; status == OG_SUCCESS && file_id < files->logfile_hwm; file_id++) {
+        log_file_t *file = &files->items[file_id];
+        if (file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg) ||
+            file->ctrl->status == LOG_FILE_INACTIVE) {
+            continue;
+        }
+        if (file->ctrl->block_size == 0 || file->ctrl->type == DEV_TYPE_ULOG) {
+            status = OG_ERROR;
+            break;
+        }
+        uint32 header_size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+        if (file->head.write_pos < header_size) {
+            OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u file %u write position precedes its header: %llu < %u",
+                kernel->id, file_id, (unsigned long long)file->head.write_pos, header_size);
+            status = OG_ERROR;
+            break;
+        }
+        if (file->head.write_pos == header_size) {
+            continue;
+        }
+        uint64 scanned_end = 0;
+        uint64 last_lfn = 0;
+        uint64 last_scn = 0;
+        if (log_get_file_offset(session, file->ctrl->name, &scan_buf, &scanned_end, &last_lfn,
+                &last_scn) != OG_SUCCESS || scanned_end != file->head.write_pos) {
+            OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u file %u scan does not match frozen head "
+                           "scanned=%llu head=%llu status=%u",
+                kernel->id, file_id, (unsigned long long)scanned_end,
+                (unsigned long long)file->head.write_pos, (uint32)file->ctrl->status);
+            status = OG_ERROR;
+            break;
+        }
+        tails[file_id] = last_lfn;
+        uint64 point_end = (uint64)receive.block_id * file->ctrl->block_size;
+        if (file_id == current && (last_lfn != receive.lfn || point_end != scanned_end)) {
+            OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u current file scan disagrees with frozen point "
+                           "scanned_lfn=%llu point_lfn=%llu scanned_end=%llu point_end=%llu",
+                kernel->id, (unsigned long long)last_lfn, (unsigned long long)receive.lfn,
+                (unsigned long long)scanned_end,
+                (unsigned long long)point_end);
+            status = OG_ERROR;
+            break;
+        }
+    }
+
+    if (status == OG_SUCCESS) {
+        status = redo_source_publish_switchover_layout(session, kernel->id, generation, files,
+            current, active, &receive, tails);
+    }
+    if (locked) {
+        redo_source_unlock_files(session, kernel->id);
+    }
+    if (allocated) {
+        cm_aligned_free(&scan_buf);
+    }
+    redo_source_end_write(session, kernel->id, generation);
+    if (status != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[SWITCHOVER REDO] node %u failed to publish mailbox baseline", kernel->id);
+    } else {
+        OG_LOG_RUN_INF("[SWITCHOVER REDO] node %u mailbox baseline published at %u-%u/%u/%llu",
+            kernel->id, receive.rst_id, receive.asn, receive.block_id, (unsigned long long)receive.lfn);
+    }
+    return status;
+}
+
 static status_t lrcv_file_install_current(lrcv_context_t *receiver, const redo_mb_snapshot_t *snapshot)
 {
     uint32 target = snapshot->current_file;
@@ -4352,8 +4616,7 @@ static status_t lrcv_file_batch(lrcv_context_t *receiver)
     return OG_SUCCESS;
 }
 
-/* The legacy log-switch callback takes a session rather than a receiver. */
-static status_t lrcv_legacy_keep_heartbeat(knl_session_t *session)
+static status_t lrcv_single_keep_heartbeat(knl_session_t *session)
 {
     return lrcv_process_heart_beat(&session->kernel->lrcv_mgr.streams[0]);
 }
@@ -4678,7 +4941,7 @@ static status_t lrcv_process_batch(lrcv_context_t *lrcv, bool32 dual_cluster)
             switch_status = lrcv_switch_logfile(lrcv, (uint16)req->log_file_id, req->log_point.asn);
         } else {
             callback_t callback;
-            callback.keep_hb_entry = lrcv_legacy_keep_heartbeat;
+            callback.keep_hb_entry = lrcv_single_keep_heartbeat;
             callback.keep_hb_param = lrcv->session;
             switch_status = log_switch_logfile(lrcv->session, (uint16)req->log_file_id, req->log_point.asn,
                                                &callback);
@@ -5138,7 +5401,6 @@ static status_t lrcv_prepare_log_files(lrcv_context_t *lrcv, rep_query_status_re
     }
     return OG_SUCCESS;
 }
-
 static bool32 lrcv_log_ctrl_check(lrcv_context_t *lrcv, rep_query_status_req_t *req)
 {
     logfile_set_t *file_set = lrcv_get_file_set(lrcv);
@@ -5225,7 +5487,8 @@ static void lrcv_repair_logfile_rstid(lrcv_context_t *lrcv, reset_log_t *rst_log
 
 static status_t lrcv_check_resetid(lrcv_context_t *lrcv, rep_query_status_req_t *req)
 {
-    log_point_t *point = &lrcv->stream_curr_point;
+    log_point_t *point = db_dual_cluster_enabled(lrcv->session) ?
+        &lrcv->stream_curr_point : &lrcv->session->kernel->redo_ctx.curr_point;
     database_t *db = &lrcv->session->kernel->db;
     log_point_t *rcy_point = &lrcv_get_node_ctrl(lrcv)->rcy_point;
     reset_log_t *resetlog = &db->ctrl.core.resetlogs;
@@ -5302,6 +5565,7 @@ static void lrcv_trigger_start_lsnd(lrcv_context_t *lrcv)
 
 static status_t lrcv_resetlog_check(lrcv_context_t *lrcv, rep_query_status_req_t *req)
 {
+    bool32 is_dual_cluster = db_dual_cluster_enabled(lrcv->session);
     if (lrcv->private_file_set != NULL) {
         reset_log_t *baseline = &lrcv->session->kernel->db.ctrl.core.resetlogs;
         if (req->rst_log.rst_id != baseline->rst_id ||
@@ -5311,7 +5575,8 @@ static status_t lrcv_resetlog_check(lrcv_context_t *lrcv, rep_query_status_req_t
         }
         return OG_SUCCESS;
     }
-    log_point_t *point = &lrcv->stream_curr_point;
+    log_point_t *point = is_dual_cluster ?
+        &lrcv->stream_curr_point : &lrcv->session->kernel->redo_ctx.curr_point;
     database_t *db = &lrcv->session->kernel->db;
     log_point_t *rcy_point = &lrcv_get_node_ctrl(lrcv)->rcy_point;
     log_point_t *lrp_point = &lrcv_get_node_ctrl(lrcv)->lrp_point;
@@ -5319,7 +5584,7 @@ static status_t lrcv_resetlog_check(lrcv_context_t *lrcv, rep_query_status_req_t
     bool32 resetid_changed = OG_FALSE;
 
     if (req->version >= ST_VERSION_1 && req->notify_repair) {
-        if (!db_dual_cluster_enabled(lrcv->session)) {
+        if (!is_dual_cluster) {
             lrcv_needrepair(lrcv);
             OG_LOG_RUN_ERR("[Log Receiver] primary detects invalid batches based on the sending point returned by "
                            "standby, need repair");
@@ -5366,7 +5631,8 @@ static status_t lrcv_resetlog_check(lrcv_context_t *lrcv, rep_query_status_req_t
      * uninitialized.
      */
     if (point->lfn > req->curr_point.lfn ||
-        (point->lfn == 0 && req->curr_point.lfn == 0 && LOG_POINT_FILE_LT(req->curr_point, *point))) {
+        ((!is_dual_cluster || (point->lfn == 0 && req->curr_point.lfn == 0)) &&
+         LOG_POINT_FILE_LT(req->curr_point, *point))) {
         lrcv_needrepair(lrcv);
         OG_LOG_RUN_ERR("[Log Receiver] Standby current point [%u/%u/%llu] is faster "
                        "than primary current point [%u/%u/%llu], need repair", point->rst_id, point->asn,
@@ -5997,6 +6263,33 @@ static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_r
     return result;
 }
 
+status_t lrcv_failover_freeze(knl_session_t *session)
+{
+    /* Drain binds which passed the admission check before active was set. */
+    cm_latch_x(&g_lrcv_failover_bind_latch, session->id, NULL);
+    cm_unlatch(&g_lrcv_failover_bind_latch, NULL);
+    date_t start = g_timer()->now;
+    for (;;) {
+        bool32 ready = OG_TRUE;
+        for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
+            lrcv_context_t *receiver = &session->kernel->lrcv_mgr.streams[i];
+            if (receiver->stream_bound && receiver->session != NULL &&
+                !__atomic_load_n(&receiver->failover_frozen, __ATOMIC_ACQUIRE)) {
+                ready = OG_FALSE;
+            }
+        }
+        if (ready) {
+            return OG_SUCCESS;
+        }
+        if ((g_timer()->now - start) / MICROSECS_PER_SECOND >= DTC_SWITCH_DRAIN_TIMEOUT) {
+            return OG_ERROR;
+        }
+        cm_sleep(10);
+    }
+}
+
+/* The mailbox proves the durable extent. Check the actual batch at each
+ * entry point so matching ASNs alone cannot hide a gap or a stale file. */
 static bool32 lrcv_online_replay_entry(lrcv_context_t *lrcv, uint32 file_id, const redo_mb_file_t *range,
     const log_point_t *cursor, const log_point_t *limit)
 {
@@ -6115,6 +6408,7 @@ static bool32 lrcv_local_replay_covered(lrcv_context_t *lrcv, const log_point_t 
 static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_status_req_t *req)
 {
     lrcv_context_t *lrcv = *lrcv_ptr;
+    bool32 is_dual_cluster = db_dual_cluster_enabled(lrcv->session);
     database_t *db = &lrcv->session->kernel->db;
     char *buf = lrcv->send_buf.read_buf.aligned_buf;
     rep_msg_header_t *msg_hdr = (rep_msg_header_t *)buf;
@@ -6124,19 +6418,19 @@ static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_s
     status_t status;
     bool32 is_building_cascaded = OG_FALSE;
 
-    if (db_dual_cluster_enabled(lrcv->session)) {
+    if (is_dual_cluster) {
         lrcv = lrcv_bind_stream(lrcv, req);
         if (lrcv == NULL) {
             return OG_ERROR;
         }
     } else {
         lrcv->stream_bound = OG_FALSE;
-        lrcv->src_node_id = lrcv->session->kernel->id;
-        lrcv->stream_curr_point = lrcv->session->kernel->redo_ctx.curr_point;
+        lrcv->src_node_id = kernel->id;
+        lrcv->stream_curr_point = kernel->redo_ctx.curr_point;
     }
     *lrcv_ptr = lrcv;
 
-    lrcv->peer_supports_route = db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session) && lrcv->stream_bound &&
+    lrcv->peer_supports_route = is_dual_cluster && DB_IS_CLUSTER(lrcv->session) && lrcv->stream_bound &&
         DB_IS_PHYSICAL_STANDBY(db) && !req->is_standby && req->version >= ST_VERSION_4;
     if (lrcv->peer_supports_route) {
         rc_get_cluster_view(&view, OG_FALSE);
@@ -6177,16 +6471,14 @@ static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_s
         resp->is_ready = OG_FALSE;
     } else {
         if (lrcv_resetlog_check(lrcv, req) == OG_SUCCESS) {
-            status_t prepared = lrcv_prepare_log_files(lrcv, req,
-                db_dual_cluster_enabled(lrcv->session));
-            if (prepared == OG_SUCCESS) {
+            if (lrcv_prepare_log_files(lrcv, req, is_dual_cluster) == OG_SUCCESS) {
                 resp->is_ready = OG_TRUE;
                 resp->flush_point = lrcv->flush_point;
                 lrcv_fill_peer_flush_point(lrcv, &resp->flush_point);
-                resp->rcy_point = db_dual_cluster_enabled(lrcv->session) ?
+                resp->rcy_point = is_dual_cluster ?
                     lrcv_get_node_ctrl(lrcv)->rcy_point : kernel->redo_ctx.curr_replay_point;
-                resp->replay_lsn = db_dual_cluster_enabled(lrcv->session) ?
-                    (uint64)lrcv_get_node_ctrl(lrcv)->lsn : (uint64)kernel->lsn;
+                resp->replay_lsn = is_dual_cluster ?
+                    (uint64)lrcv_get_node_ctrl(lrcv)->lsn : (uint64)lrcv->session->kernel->lsn;
                 lrcv->status = LRCV_PREPARE;
                 lrcv->reconnected = OG_TRUE;
 
@@ -6208,7 +6500,7 @@ static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_s
     resp->is_building = lrcv->is_building;
     resp->local_replay_covered = resp->is_ready && lrcv_local_replay_covered(lrcv, &resp->rcy_point, &resp->flush_point);
     msg_hdr->size = sizeof(rep_msg_header_t) + REP_QUERY_STATUS_RESP_V2_SIZE;
-    if (req->version >= ST_VERSION_3 && db_dual_cluster_enabled(lrcv->session)) {
+    if (req->version >= ST_VERSION_3 && is_dual_cluster) {
         dtc_node_ctrl_t *node = lrcv_get_node_ctrl(lrcv);
         resp->redo_build_id = resp->is_ready && node->redo_build_id == db->ctrl.core.redo_build_id ?
             node->redo_build_id : 0;
@@ -6383,14 +6675,14 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
 
     switch (lrcv->header.type) {
         case REP_BATCH_REQ: {
-            bool32 dual_cluster = db_dual_cluster_enabled(lrcv->session);
-            /* Discard queued batches until the requested switch can finish. */
+            /* The remaining batches in the message queue should be discarded */
             if (SECUREC_UNLIKELY(lrcv->wait_info.waiting)) {
                 break;
             }
 
+            bool32 is_dual_cluster = db_dual_cluster_enabled(lrcv->session);
             log_batch_t *resume_batch = (log_batch_t *)lrcv->recv_buf.read_buf.aligned_buf;
-            if (dual_cluster && !lrcv_switch_resume_allowed(lrcv, &resume_batch->head.point)) {
+            if (is_dual_cluster && !lrcv_switch_resume_allowed(lrcv, &resume_batch->head.point)) {
                 OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
                     "[Log Receiver] switch-wait resume fence discards stream=%u batch=%u-%u/%u/%llu "
                     "fence=%u-%u/%u/%llu",
@@ -6401,8 +6693,8 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
                     (unsigned long long)lrcv->wait_info.resume_point.lfn);
                 break;
             }
-            bool32 clearing_resume = dual_cluster && lrcv->wait_info.resume_pending;
-            if (lrcv_process_batch(lrcv, dual_cluster) != OG_SUCCESS) {
+            bool32 clearing_resume = is_dual_cluster && lrcv->wait_info.resume_pending;
+            if (lrcv_process_batch(lrcv, is_dual_cluster) != OG_SUCCESS) {
                 return OG_ERROR;
             }
 
@@ -6412,15 +6704,19 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
                 }
                 break;
             }
-            if (!dual_cluster) {
-                return lrcv_send_batch_ack(lrcv);
-            }
             if (clearing_resume) {
                 lrcv->wait_info.resume_pending = OG_FALSE;
                 OG_LOG_RUN_INF("[Log Receiver] switch-wait resumed stream=%u at %u-%u/%u/%llu",
                                lrcv->src_node_id, resume_batch->head.point.rst_id,
                                resume_batch->head.point.asn, resume_batch->head.point.block_id,
                                (unsigned long long)resume_batch->head.point.lfn);
+            }
+
+            if (!is_dual_cluster) {
+                if (lrcv_send_batch_ack(lrcv) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
+                break;
             }
 
             if (lrcv->pend_cnt < g_lrcv_pend_ack_max) {
@@ -7000,8 +7296,7 @@ static status_t lrcv_process_req(lrcv_context_t *lrcv)
 
     lrcv_process_backup_req(lrcv);
 
-    status_t switch_status = lrcv_process_switch_wait(lrcv, db_dual_cluster_enabled(lrcv->session));
-    if (switch_status != OG_SUCCESS) {
+    if (lrcv_process_switch_wait(lrcv) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -7020,7 +7315,7 @@ static status_t lrcv_process_msg_loop(lrcv_context_t **lrcv_ptr)
                            (uint32)(*lrcv_ptr)->status, (*lrcv_ptr)->stream_curr_file);
             return OG_ERROR;
         }
-
+    
         if (lrcv_process_req(*lrcv_ptr) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Receiver] message loop failed: process request type=%u size=%u "
                            "stream=%u status=%u waiting=%u wait_file=%u wait_point=%u-%u/%u/%llu",
@@ -7031,7 +7326,7 @@ static status_t lrcv_process_msg_loop(lrcv_context_t **lrcv_ptr)
                            (unsigned long long)(*lrcv_ptr)->wait_info.wait_point.lfn);
             return OG_ERROR;
         }
-
+    
         if (dtc_failover_active()) {
             break;
         }
@@ -7046,8 +7341,7 @@ static status_t lrcv_process_msg_loop(lrcv_context_t **lrcv_ptr)
         }
     } while (recv_size > 0 && !dtc_failover_active());
 
-    if (db_dual_cluster_enabled((*lrcv_ptr)->session) &&
-        lrcv_flush_pending_acks(*lrcv_ptr) != OG_SUCCESS) {
+    if (lrcv_flush_pending_acks(*lrcv_ptr) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Receiver] message loop failed: flush pending ACKs stream=%u status=%u "
                        "file=%u pend=%u flush=%u-%u/%u/%llu",
                        (*lrcv_ptr)->src_node_id, (uint32)(*lrcv_ptr)->status,

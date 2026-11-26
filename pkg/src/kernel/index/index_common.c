@@ -21,7 +21,6 @@
 #include "knl_space_manage.h"
 #include "dtc_dc.h"
 #include "dtc_dls.h"
-#include "dtc_recovery.h"
 #include "dtc_context.h"
 #include "dc_tbl.h"
 

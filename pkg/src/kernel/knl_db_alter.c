@@ -638,7 +638,7 @@ status_t db_alter_failover(knl_session_t *session, knl_alterdb_def_t *def)
     database_t *db = &kernel->db;
     lrcv_context_t *lrcv = lrcv_get_local_stream(session);
 
-    if (DB_IS_CLUSTER(session)) {
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
         return dtc_alter_failover(session, def);
     }
 
@@ -805,7 +805,7 @@ status_t db_alter_switchover(knl_session_t *session, knl_alterdb_def_t *def)
     database_t *db = &kernel->db;
     date_t begin_time = g_timer()->now;
 
-    if (DB_IS_CLUSTER(session)) {
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
         return dtc_alter_switchover(session, def);
     }
 

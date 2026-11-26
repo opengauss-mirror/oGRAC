@@ -659,6 +659,78 @@ status_t redo_source_publish_frontier(knl_session_t *session, uint32 node_id, ui
     return status;
 }
 
+status_t redo_source_try_finish_switchover(knl_session_t *session, uint32 node_id)
+{
+    if (node_id >= OG_MAX_INSTANCES || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return OG_ERROR;
+    }
+    redo_mb_snapshot_t *snapshot = malloc(sizeof(*snapshot));
+    if (snapshot == NULL) {
+        return OG_ERROR;
+    }
+    bool32 exists = OG_FALSE;
+    /* load validates the source identity/history/configuration and checksum.
+     * Reusing a valid FINAL must not try to rebind an already finished source. */
+    status_t status = redo_mailbox_load(session, node_id, snapshot, &exists);
+    if (status != OG_SUCCESS || !exists) {
+        free(snapshot);
+        return status == OG_TIMEDOUT ? OG_EAGAIN : OG_ERROR;
+    }
+    if (snapshot->flags & REDO_MB_FINAL) {
+        free(snapshot);
+        return OG_SUCCESS;
+    }
+
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    cm_spin_lock(&ctx->lock, NULL);
+    redo_source_state_t *source = &ctx->sources[node_id];
+    if (ctx->handoff_in_progress || source->writer_active || source->writer_reserved) {
+        cm_spin_unlock(&ctx->lock);
+        free(snapshot);
+        return OG_EAGAIN;
+    }
+    if (source->requires_drain && !source->writer_drained) {
+        /* A local receiver has already exited without a successful drain. */
+        cm_spin_unlock(&ctx->lock);
+        free(snapshot);
+        return OG_ERROR;
+    }
+    cm_spin_unlock(&ctx->lock);
+
+    /* A remote RFS can still own the files. A temporary metadata reservation
+     * excludes it without resetting writer generation, drain state or retries. */
+    bool32 local = DB_CLUSTER_NO_CMS || !session->kernel->attr.clustered ||
+        session->kernel->db.status < DB_STATUS_MOUNT;
+    bool32 acquired = local ? cm_spin_try_lock(&ctx->writer_lock[node_id].lock) :
+        dls_spin_try_lock(session, &ctx->writer_lock[node_id]);
+    if (!acquired) {
+        free(snapshot);
+        return OG_EAGAIN;
+    }
+    /* The owner may have finished while we were acquiring its reservation. */
+    status = redo_mailbox_load(session, node_id, snapshot, &exists);
+    if (status == OG_SUCCESS && !exists) {
+        status = OG_ERROR;
+    }
+    if (status == OG_SUCCESS && !(snapshot->flags & REDO_MB_FINAL)) {
+        if ((snapshot->flags & REDO_MB_REBUILD) || snapshot->reuse.prepared) {
+            status = OG_ERROR;
+        } else {
+            snapshot->flags |= REDO_MB_FINAL;
+            snapshot->final_point = (snapshot->flags & REDO_MB_CONTINUOUS) ?
+                snapshot->continuous_end : snapshot->receive_end;
+            status = redo_mailbox_save(session, snapshot);
+        }
+    }
+    if (local) {
+        cm_spin_unlock(&ctx->writer_lock[node_id].lock);
+    } else {
+        dls_spin_unlock(session, &ctx->writer_lock[node_id]);
+    }
+    free(snapshot);
+    return status == OG_TIMEDOUT ? OG_EAGAIN : status;
+}
+
 status_t redo_source_publish_writer_frontier(knl_session_t *session, uint32 node_id, uint64 generation,
     uint64 lsn, bool32 valid)
 {

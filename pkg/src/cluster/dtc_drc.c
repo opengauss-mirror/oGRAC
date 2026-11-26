@@ -3247,13 +3247,22 @@ status_t drc_try_request_lock_owner(knl_session_t *session, drid_t *lock_id, drc
     }
 
     if (lock_res->converting.req_info.inst_id == OG_INVALID_ID8) {
-        if (1 == g_mode_compatible_matrix[req_info->req_mode][lock_res->mode]) {
-            *old_owner_map = lock_res->granted_map;
-            *is_granted = OG_TRUE;
-        } else {
-            *is_granted = OG_FALSE;
-            *old_owner_map = lock_res->granted_map;
+        *old_owner_map = lock_res->granted_map;
+        *is_granted = g_mode_compatible_matrix[req_info->req_mode][lock_res->mode] == 1;
+
+        if (!*is_granted && DB_IS_CLUSTER(session) && db_dual_cluster_standby(session)) {
+            /* redo_source_init() assigns database-control UIDs 2 + source node ID. */
+            bool32 redo_writer_lock = lock_id->type == DR_TYPE_DATABASE && lock_id->id == DR_ID_DATABASE_CTRL &&
+                lock_id->uid >= 2 && lock_id->uid - 2 < OG_MAX_INSTANCES &&
+                lock_id->idx == OG_INVALID_ID32 && lock_id->part == OG_INVALID_ID32 &&
+                lock_id->parentpart == OG_INVALID_ID32 && lock_id->is_shadow == 0;
+            if (redo_writer_lock && req_info->req_mode == DRC_LOCK_EXCLUSIVE &&
+                lock_res->mode == DRC_LOCK_EXCLUSIVE && req_info->inst_id < 64) {
+                /* The sole grantee can retry through the normal claim path. */
+                *is_granted = lock_res->granted_map == ((uint64)1 << req_info->inst_id);
+            }
         }
+
         knl_panic(lock_res->convert_q.count == 0);
         lock_res->converting.req_info = *req_info;
         cm_spin_unlock(&bucket->lock);

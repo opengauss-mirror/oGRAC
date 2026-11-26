@@ -1407,7 +1407,8 @@ static status_t clt_execute_single(clt_stmt_t *stmt)
 
     cs_init_set(req_pack, stmt->conn->call_version);
     req_pack->head->cmd = CS_CMD_EXECUTE;
-    req_pack->head->flags = stmt->conn->serveroutput ? CS_FLAG_SERVEROUPUT : 0;
+    req_pack->head->flags = (stmt->conn->serveroutput ||
+        (stmt->stmt_type == OGCONN_STMT_DCL && stmt->conn->dcl_output != NULL)) ? CS_FLAG_SERVEROUPUT : 0;
 
     OG_RETURN_IFERR(cs_reserve_space(req_pack, sizeof(cs_execute_req_t), &exec_req_offset));
     exec_req = (cs_execute_req_t *)CS_RESERVE_ADDR(req_pack, exec_req_offset);

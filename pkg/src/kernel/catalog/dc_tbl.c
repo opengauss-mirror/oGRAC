@@ -20,7 +20,6 @@
 #include "knl_sys_part_defs.h"
 #include "dtc_dls.h"
 #include "dtc_drc.h"
-#include "dtc_recovery.h"
 
 void dc_set_table_accessor(table_t *table)
 {

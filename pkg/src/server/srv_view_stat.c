@@ -333,6 +333,18 @@ static knl_column_t g_redo_stat_columns[] = {
     {9, "LAST_UPDATE_IDX",         0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_FALSE, 0, {0}},
 };
 
+/* Instantaneous standby recv vs apply throughput (space_size bytes, rates on each SELECT). */
+static knl_column_t g_rcy_throughput_columns[] = {
+    {0, "INTERVAL_US",           0, 0, OG_TYPE_BIGINT,  sizeof(uint64), 0, 0, OG_FALSE, 0, {0}},
+    {1, "RECV_DELTA_MB",         0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {2, "APPLY_DELTA_MB",        0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {3, "RECV_SPEED_MB/S",       0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {4, "APPLY_SPEED_MB/S",      0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {5, "RECV_TOTAL_MB",         0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {6, "APPLY_TOTAL_MB",        0, 0, OG_TYPE_REAL,    sizeof(double), 0, 0, OG_FALSE, 0, {0}},
+    {7, "SAMPLE_TIME",           0, 0, OG_TYPE_DATE,    sizeof(date_t), 0, 0, OG_FALSE, 0, {0}},
+};
+
 #define SYNCPOINT_STAT_COLS (sizeof(g_syncpoint_stat_columns) / sizeof(knl_column_t))
 #define SYSSTAT_COLS (sizeof(g_sysstat_columns) / sizeof(knl_column_t))
 #define IO_STAT_RECORD_COLS (sizeof(g_io_stat_record_columns) / sizeof(knl_column_t))
@@ -353,6 +365,7 @@ static knl_column_t g_redo_stat_columns[] = {
 #define INDEX_REBUILD_COLS (ELEMENT_COUNT(g_index_rebuild_columns))
 #define PARAL_REPALY_STAT_COLS (sizeof(g_paral_replay_stat_columns) / sizeof(knl_column_t))
 #define REDO_STAT_COLS (sizeof(g_redo_stat_columns) / sizeof(knl_column_t))
+#define RCY_THROUGHPUT_COLS (sizeof(g_rcy_throughput_columns) / sizeof(knl_column_t))
 
 static stat_item_t g_sysstat_items[] = {
     { STAT_TYPE_SQL,       "sql executions" },
@@ -2951,6 +2964,43 @@ static status_t vw_redo_stat_fetch(knl_handle_t session, knl_cursor_t *cursor)
     return OG_SUCCESS;
 }
 
+static status_t vw_rcy_throughput_fetch(knl_handle_t session, knl_cursor_t *cursor)
+{
+    row_assist_t ra;
+    double recv_delta_mb;
+    double apply_delta_mb;
+    double recv_total_mb;
+    double apply_total_mb;
+
+    if (cursor->rowid.vmid > 0) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+
+    rcy_throughput_sample();
+
+    cm_spin_lock(&g_rcy_throughput.lock, NULL);
+    recv_delta_mb = (double)g_rcy_throughput.last_delta_recv / (double)SIZE_M(1);
+    apply_delta_mb = (double)g_rcy_throughput.last_delta_apply / (double)SIZE_M(1);
+    recv_total_mb = (double)g_rcy_throughput.last_recv_bytes / (double)SIZE_M(1);
+    apply_total_mb = (double)g_rcy_throughput.last_apply_bytes / (double)SIZE_M(1);
+
+    row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, RCY_THROUGHPUT_COLS);
+    (void)row_put_int64(&ra, (int64)g_rcy_throughput.sample_interval_us);
+    (void)row_put_real(&ra, recv_delta_mb);
+    (void)row_put_real(&ra, apply_delta_mb);
+    (void)row_put_real(&ra, g_rcy_throughput.recv_speed_mbs);
+    (void)row_put_real(&ra, g_rcy_throughput.apply_speed_mbs);
+    (void)row_put_real(&ra, recv_total_mb);
+    (void)row_put_real(&ra, apply_total_mb);
+    (void)row_put_date(&ra, g_rcy_throughput.last_sample_time);
+    cm_spin_unlock(&g_rcy_throughput.lock);
+
+    cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);
+    cursor->rowid.vmid++;
+    return OG_SUCCESS;
+}
+
 // one node view
 VW_DECL dv_memstat = { "SYS", "DV_MEM_STATS", MEMSTAT_COLS, g_memstat_columns, vw_memstat_open, vw_memstat_fetch };
 VW_DECL dv_sysstat = { "SYS", "DV_SYS_STATS", SYSSTAT_COLS, g_sysstat_columns, vw_sysstat_open, vw_sysstat_fetch };
@@ -3003,6 +3053,9 @@ VW_DECL dv_syncpoint_stat = { "SYS",
                               vw_syncpoint_stat_fetch };
 VW_DECL dv_redo_stat = {
     "SYS", "DV_REDO_STATS", REDO_STAT_COLS, g_redo_stat_columns, vw_common_open, vw_redo_stat_fetch
+};
+VW_DECL dv_rcy_throughput = {
+    "SYS", "DV_RCY_THROUGHPUT", RCY_THROUGHPUT_COLS, g_rcy_throughput_columns, vw_common_open, vw_rcy_throughput_fetch
 };
 // multi node view
 VW_DECL dv_latch = { "SYS", "DV_LATCHS", LATCH_COLS, g_latch_columns, vw_latch_open, vw_latch_fetch };
@@ -3065,6 +3118,9 @@ dynview_desc_t *vw_describe_stat(uint32 id)
 
         case DYN_VIEW_REDO_STAT:
             return &dv_redo_stat;
+
+        case DYN_VIEW_RCY_THROUGHPUT:
+            return &dv_rcy_throughput;
 
         default:
             return NULL;
