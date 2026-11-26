@@ -1,7 +1,7 @@
 -- Oracle datatype compatibility rework: FLOAT, special values, LONG RAW and DEC.
 -- Exercise both parser paths; every section is independent and cleans up after itself.
 
--- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)); precision cap remains enforced.
+-- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)) with floating scale.
 alter system set use_bison_parser = true scope = memory;
 drop table if exists od_float;
 create table od_float(c_float10 float(10), c_float126 float(126));

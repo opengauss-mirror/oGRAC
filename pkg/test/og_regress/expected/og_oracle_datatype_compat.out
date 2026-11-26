@@ -3,7 +3,7 @@
 SQL> -- Oracle datatype compatibility rework: FLOAT, special values, LONG RAW and DEC.
 SQL> -- Exercise both parser paths; every section is independent and cleans up after itself.
 SQL>
-SQL> -- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)); precision cap remains enforced.
+SQL> -- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)) with floating scale.
 SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
@@ -20,8 +20,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3)
-C_FLOAT126                                   NUMBER(37)
+C_FLOAT10                                    NUMBER(3, 127)
+C_FLOAT126                                   NUMBER(37, 127)
 
 SQL> insert into od_float values(1.5, 123456.789);
 
@@ -31,7 +31,7 @@ SQL> select * from od_float;
 
 C_FLOAT10                                C_FLOAT126
 ---------------------------------------- ----------------------------------------
-2                                        123457
+1.5                                      123456.789
 
 1 rows fetched.
 
@@ -59,8 +59,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3)
-C_FLOAT126                                   NUMBER(37)
+C_FLOAT10                                    NUMBER(3, 127)
+C_FLOAT126                                   NUMBER(37, 127)
 
 SQL> insert into od_float values(1.5, 123456.789);
 
@@ -70,7 +70,7 @@ SQL> select * from od_float;
 
 C_FLOAT10                                C_FLOAT126
 ---------------------------------------- ----------------------------------------
-2                                        123457
+1.5                                      123456.789
 
 1 rows fetched.
 

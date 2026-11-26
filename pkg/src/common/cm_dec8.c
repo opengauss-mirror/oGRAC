@@ -602,7 +602,7 @@ static inline bool32 cm_dec8_make_round(const dec8_t* dec, uint32 pos, dec8_t* d
 
     i = (int32)(pos / DEC8_CELL_DIGIT);
     j = pos % DEC8_CELL_DIGIT;
-    
+
     carry = (uint32)g_5ten_powers[DEC8_CELL_DIGIT - j];
     for (; i >= 0; i--) {
         dx->cells[i] += carry;
@@ -1122,7 +1122,7 @@ static inline void cm_do_numpart_round8(const num_part_t *np, dec8_t *dec, uint3
 {
     c8typ_t   carry = g_1ten_powers[prec0 % DEC8_CELL_DIGIT];
     uint32   i = GET_CELLS8_SIZE(dec);
-    
+
     while (i-- > 0) {
         dec->cells[i] += carry;
         carry = (dec->cells[i] >= DEC8_CELL_MASK);
@@ -1277,7 +1277,7 @@ void cm_uint32_to_dec8(uint32 i32, dec8_t *dec)
         cm_zero_dec8(dec);
         return;
     }
-    
+
     dec->sign = DEC8_SIGN_PLUS;
     cm_fill_uint32_into_dec8(i32, dec);
 }
@@ -1959,7 +1959,8 @@ static inline bool32 cm_dec8_round(dec8_t *dec, int32 precision, int32 scale_inp
 */
 status_t cm_adjust_dec8(dec8_t *dec, int32 precision, int32 scale)
 {
-    if (precision == OG_UNSPECIFIED_NUM_PREC) {
+    /* Maximum scale means unconstrained floating scale: keep the value unchanged. */
+    if (precision == OG_UNSPECIFIED_NUM_PREC || scale == OG_MAX_NUM_SCALE) {
         return OG_SUCCESS;
     }
 
@@ -3336,4 +3337,3 @@ status_t cm_dec8_check_type_overflow(dec8_t *dec, int16 type)
 #ifdef __cplusplus
 }
 #endif
-

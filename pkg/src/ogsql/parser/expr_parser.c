@@ -491,10 +491,11 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
             type->datatype = OG_TYPE_NUMBER;
             type->precision = (uint8)numeric_precision;
             type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
+            type->scale = OG_MAX_REAL_SCALE;
         } else {
             type->precision = (uint8)precision;
+            type->scale = 0;
         }
-        type->scale = 0;  // then the scale is 0
         return OG_SUCCESS;
     }
 
@@ -556,7 +557,7 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
         return OG_ERROR;
     }
     cm_trim_text(&text_scale);
-    if (text_scale.len == 0) { // Only the precision is specified and the scale is not specified
+    if (text_scale.len == 0) {  // Only the precision is specified and the scale is not specified
         if (sess != NULL && sess->dbcompatibility == 'A' && type_name != NULL &&
             (cm_strcmpni(type_name, "float", (int32)(sizeof("float") - 1)) == 0 ||
              cm_strcmpni(type_name, "double", (int32)(sizeof("double") - 1)) == 0)) {
@@ -568,10 +569,11 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
             type->datatype = OG_TYPE_NUMBER;
             type->precision = (uint8)numeric_precision;
             type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
+            type->scale = OG_MAX_REAL_SCALE;
         } else {
             type->precision = (uint8)precision;
+            type->scale = 0;
         }
-        type->scale = 0;  // then the scale is 0
         return OG_SUCCESS;
     }
 

@@ -1043,7 +1043,7 @@ SQL> show create table t_float_precision;
 
 CREATE TABLE "T_FLOAT_PRECISION"
 (
-  "C1" NUMBER(15)
+  "C1" NUMBER(15, 127)
 )
 TABLESPACE "SYSTEM"
 INITRANS 2
