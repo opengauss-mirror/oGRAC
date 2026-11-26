@@ -87,17 +87,12 @@ static status_t lrcv_file_select_existing(lrcv_context_t *receiver, uint32 targe
     bool32 rebuild);
 static status_t lrcv_file_flush_acks(lrcv_context_t *receiver);
 static status_t lrcv_file_batch(lrcv_context_t *receiver);
-static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv, uint64 probe_send_seq);
+static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv);
 static status_t lrcv_flush_pending_acks(lrcv_context_t *lrcv);
 static void lrcv_needrepair(lrcv_context_t *lrcv);
 static void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point);
 
-static inline uint64 lrcv_probe_now_us(void)
-{
-    timeval_t probe_tv;
-    cm_gettimeofday(&probe_tv);
-    return (uint64)probe_tv.tv_sec * 1000000 + (uint64)probe_tv.tv_usec;
-}
+
 
 static inline void lrcv_disconnect(lrcv_context_t *lrcv)
 {
@@ -3791,11 +3786,10 @@ static status_t lrcv_file_flush_acks(lrcv_context_t *receiver)
         receiver->flush_scn = receiver->pend_scn[receiver->pend_cnt - 1];
     }
     for (uint32 pending = 0; pending < receiver->pend_cnt; pending++) {
-        if (lrcv_send_batch_ack(receiver, receiver->pend_seq[pending]) != OG_SUCCESS) {
+        if (lrcv_send_batch_ack(receiver) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Receiver] flush pending ACKs failed: send ACK stream=%u file=%u "
-                           "index=%u seq=%llu flush=%u-%u/%u/%llu",
+                           "index=%u flush=%u-%u/%u/%llu",
                            receiver->src_node_id, receiver->stream_curr_file, pending,
-                           (unsigned long long)receiver->pend_seq[pending],
                            receiver->flush_point.rst_id, receiver->flush_point.asn,
                            receiver->flush_point.block_id, (unsigned long long)receiver->flush_point.lfn);
             return OG_ERROR;
@@ -4434,7 +4428,6 @@ static status_t lrcv_process_batch(lrcv_context_t *lrcv, bool32 dual_cluster)
     log_batch_t *batch = (log_batch_t *)(lrcv->recv_buf.read_buf.aligned_buf);
     rep_batch_req_t *req = (rep_batch_req_t *)lrcv->extend_buf.read_buf.aligned_buf;
     uint32 node_id = lrcv->stream_bound ? lrcv->src_node_id : lrcv->session->kernel->id;
-    uint64 probe_begin_us = dual_cluster ? lrcv_probe_now_us() : 0;
     log_point_t primary_start;
     log_point_t batch_end;
     uint32 block_size;
@@ -4791,15 +4784,11 @@ static status_t lrcv_process_batch(lrcv_context_t *lrcv, bool32 dual_cluster)
     req->log_point = batch_end;
     lrcv->flush_scn = req->scn;
 
-    /* PROBE: batch fully received -> local flush done (checksum/flush/meta included). */
-    if (dual_cluster) {
-        lrcv->probe_recv2flush_us = lrcv_probe_now_us() - probe_begin_us;
-    }
 
     return OG_SUCCESS;
 }
 
-static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv, uint64 probe_send_seq)
+static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv)
 {
     bool32 dual_cluster = db_dual_cluster_enabled(lrcv->session);
     char *buf = lrcv->send_buf.read_buf.aligned_buf;
@@ -4822,8 +4811,8 @@ static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv, uint64 probe_send_seq)
     rep_batch_resp->contflush_point.rst_id = lrcv->contflush_point.rst_id;
     rep_batch_resp->contflush_point.asn = lrcv->contflush_point.asn;
     if (dual_cluster) {
-        rep_batch_resp->probe_send_seq = probe_send_seq;
-        rep_batch_resp->probe_recv2flush_us = lrcv->probe_recv2flush_us;
+        rep_batch_resp->reserved_perf_seq = 0;
+        rep_batch_resp->reserved_perf_us = 0;
     }
 
     status = cs_write_stream(lrcv->pipe, buf, rep_msg_header->size,
@@ -4888,7 +4877,7 @@ static status_t lrcv_flush_pending_acks(lrcv_context_t *lrcv)
     for (i = 0; i < lrcv->pend_cnt; i++) {
         lrcv->flush_point = lrcv->pend_point[i];
         lrcv->flush_scn = lrcv->pend_scn[i];
-        if (lrcv_send_batch_ack(lrcv, lrcv->pend_seq[i]) != OG_SUCCESS) {
+        if (lrcv_send_batch_ack(lrcv) != OG_SUCCESS) {
             return OG_ERROR;
         }
     }
@@ -6483,7 +6472,7 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
                 break;
             }
             if (!dual_cluster) {
-                return lrcv_send_batch_ack(lrcv, 0);
+                return lrcv_send_batch_ack(lrcv);
             }
             if (clearing_resume) {
                 lrcv->wait_info.resume_pending = OG_FALSE;
@@ -6495,7 +6484,6 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
 
             if (lrcv->pend_cnt < g_lrcv_pend_ack_max) {
                 rep_batch_req_t *pend_req = (rep_batch_req_t *)lrcv->extend_buf.read_buf.aligned_buf;
-                lrcv->pend_seq[lrcv->pend_cnt] = pend_req->probe_send_seq;
                 /*
                  * A rewind batch can be durable in its source file while the
                  * stream-wide receive watermark remains ahead.  Persist the
@@ -6857,7 +6845,7 @@ static status_t lrcv_receive(lrcv_context_t *lrcv, uint32 timeout, int32 *recv_s
             /* The V1 tail padding overlaps src_dbid in the internal structure. */
             rep_batch_req->src_dbid = 0;
             rep_batch_req->src_node_id = 0;
-            rep_batch_req->probe_send_seq = 0;
+            rep_batch_req->reserved_perf_seq = 0;
         }
         lrcv->header.size += (uint32)sizeof(rep_batch_req_t) - request_size;
 

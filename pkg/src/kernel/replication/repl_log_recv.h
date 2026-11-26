@@ -93,12 +93,10 @@ typedef struct st_lrcv_context {
     cs_packet_t *send_pack;
     knl_session_t *session;
     rep_msg_header_t header;  // used to receive message header
-    volatile uint64 probe_recv2flush_us; /* probe: last batch full-recv -> flush-done duration */
     rep_buffer_t extend_buf;  // used to receive message body
     decompress_ctx d_ctx;
     rep_buffer_t recv_buf;    // used to receive log batch only
     rep_buffer_t send_buf;    // used to send message
-    uint64 pend_seq[LRCV_PEND_ACK_MAX];
     log_point_t pend_point[LRCV_PEND_ACK_MAX];
     knl_scn_t pend_scn[LRCV_PEND_ACK_MAX];
     uint32 pend_cnt;
