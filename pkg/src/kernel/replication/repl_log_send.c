@@ -393,6 +393,8 @@ static status_t lsnd_send_cluster_switch_response(lsnd_t *lsnd, rep_state_t stat
     cluster_resp.state = state;
     cluster_resp.reserved = 0;
     dtc_switch_fill_resp(&cluster_resp);
+    cluster_resp.request_id = lsnd->cluster_switch_remote_id;
+    cluster_resp.epoch = lsnd->cluster_switch_epoch;
 
     if (cs_write_stream(&lsnd->pipe, (char *)&rep_msg_header, sizeof(rep_msg_header_t),
         (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
@@ -407,6 +409,9 @@ static status_t lsnd_send_cluster_switch_response(lsnd_t *lsnd, rep_state_t stat
 
     lsnd->state = REP_STATE_NORMAL;
     lsnd->cluster_switch = OG_FALSE;
+    dtc_switch_finish_forwarded_request(lsnd->cluster_switch_id);
+    lsnd->cluster_switch_id = 0;
+    lsnd->cluster_switch_remote_id = 0;
     OG_LOG_RUN_INF("[Log Sender] send cluster switchover response to standby, state=%d", (int)state);
     return OG_SUCCESS;
 }
@@ -440,6 +445,12 @@ static status_t lsnd_process_cluster_switch_request(lsnd_t *lsnd)
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
     rep_cluster_switch_req_t *req = (rep_cluster_switch_req_t *)lsnd->recv_buf.read_buf.aligned_buf;
 
+    if (req->request_id == 0 || lsnd->cluster_switch) {
+        return OG_ERROR;
+    }
+    lsnd->cluster_switch_remote_id = req->request_id;
+    lsnd->cluster_switch_epoch = req->epoch;
+
     if (req->epoch != kernel->db.ctrl.core.cluster_epoch) {
         OG_LOG_RUN_ERR("[Log Sender] cluster switchover epoch mismatch: local=%u peer=%u",
             kernel->db.ctrl.core.cluster_epoch, req->epoch);
@@ -452,14 +463,17 @@ static status_t lsnd_process_cluster_switch_request(lsnd_t *lsnd)
         OG_LOG_RUN_INF("[Log Sender] primary may doing switchover, reject cluster switch request");
         return lsnd_send_cluster_switch_response(lsnd, REP_STATE_REJECTED);
     }
-    ctrl->request = SWITCH_REQ_DEMOTE;
     lsnd->state = REP_STATE_DEMOTE_REQUEST;
     lsnd->cluster_switch = OG_TRUE;
     cm_spin_unlock(&ctrl->lock);
 
     OG_LOG_RUN_INF("[Log Sender] received cluster switchover request from standby, epoch=%u nodes=%u",
         req->epoch, req->node_count);
-    dtc_switch_start_primary_demote(lsnd->session, req->epoch, req->expected_nodes);
+    /* The primary reformer chooses the demote set from its own membership.
+     * Publish SWITCH_REQ_DEMOTE only after the cluster context is installed. */
+    if (dtc_switch_start_primary_demote(lsnd->session, req->epoch, &lsnd->cluster_switch_id) != OG_SUCCESS) {
+        return lsnd_send_cluster_switch_response(lsnd, REP_STATE_REJECTED);
+    }
 
     return OG_SUCCESS;
 }

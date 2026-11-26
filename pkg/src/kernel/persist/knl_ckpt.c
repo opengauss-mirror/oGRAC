@@ -51,8 +51,16 @@
 #define CKPT_QUICK_GROUP_COUNT 2
 #define CKPT_REFORM_WAIT_GROUP_IDLE_MS 200
 extern dtc_rcy_replay_paral_node_t g_replay_paral_mgr;
+
+
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
 bool32 g_crc_verify = 0;
+
+
+
+static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target);
+static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat);
+static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 
 static inline void ckpt_verify_written_page(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page,
                                             const char *reason)
@@ -64,8 +72,6 @@ static inline void ckpt_verify_written_page(knl_session_t *session, buf_ctrl_t *
 
 void ckpt_proc(thread_t *thread);
 void dbwr_proc(thread_t *thread);
-static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat);
-static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 
 /* GBP-backed ctrl may have DRC lock_mode NULL after load-from-gbp; still flush local copy. */
 static inline bool32 ckpt_need_check_owner(knl_session_t *session, buf_ctrl_t *ctrl)

@@ -101,7 +101,6 @@ status_t dtc_alter_failover(knl_session_t *session, knl_alterdb_def_t *def);
 
 /* dtc_context.c: initialize the cluster switch state at DTC startup */
 void dtc_switch_init(void);
-bool32 dtc_switch_demote_aborted(void);
 /* srv_instance.c: is a cluster demote in progress on this node? */
 bool32 dtc_switch_in_progress(void);
 /* standby side: is the cluster switchover waiting for the primary demote response? */
@@ -116,18 +115,35 @@ status_t dtc_switch_wait_peers_demoted(void);
 status_t dtc_switch_wait_local_sync(knl_session_t *session);
 
 /* repl_log_send.c: primary coordinator starts the in-cluster demote broadcast */
-void dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 expected_nodes);
+status_t dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 *request_id);
 /* repl_log_send.c: build the cluster switch response payload */
 void dtc_switch_fill_resp(rep_cluster_switch_resp_t *resp);
 
 /* repl_log_recv.c: lrcv thread reports the cross-cluster switch response */
-void dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes);
+status_t dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes);
 
 /* MES handlers (registered in dtc_context.c) */
 void dtc_switch_process_demote_req(void *sess, mes_message_t *msg);
 void dtc_switch_process_demote_ack(void *sess, mes_message_t *msg);
 void dtc_switch_process_promote_notify(void *sess, mes_message_t *msg);
 
+bool32 dtc_failover_active(void);
+
+uint64 dtc_switch_request_id(void);
+
+status_t dtc_switch_cancel_primary_demote(knl_session_t *session, uint32 epoch, uint64 request_id);
+
+bool32 dtc_switch_forwarding_failed(uint64 request_id);
+
+void dtc_switch_finish_forwarded_request(uint64 request_id);
+
+bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch);
+
+bool32 dtc_switch_get_cancel(struct st_lrcv_context *lrcv, rep_cluster_switch_cancel_t *cancel);
+
+bool32 dtc_switch_demote_aborted(void);
+
+bool32 dtc_switch_source_approved(uint32 node_id);
 #ifdef __cplusplus
 }
 #endif

@@ -519,6 +519,8 @@ void arch_log_recycle_file(arch_proc_context_t *proc_ctx, uint32 node_id);
 status_t arch_start_proc_primary(knl_session_t *session);
 status_t arch_open_logfile_dbstor(knl_session_t *session, log_file_t *logfile, uint32 inst_id);
 device_type_t arch_get_device_type(const char *name);
+bool32 arch_build_handoff(knl_session_t *session, uint64 build_id);
+
 #ifdef __cplusplus
 }
 #endif

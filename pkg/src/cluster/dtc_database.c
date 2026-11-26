@@ -30,6 +30,13 @@ typedef enum en_standby_ctrl_update {
     STANDBY_CTRL_DOUBLEWRITE_DONE,
 } standby_ctrl_update_t;
 
+
+
+static status_t dtc_update_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
+    uint32 first, uint32 last);
+static status_t dtc_merge_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
+    const log_point_t *lrp, uint32 first, uint32 last);
+
 status_t dtc_build_logfiles(knl_session_t *session, knl_database_def_t *def)
 {
     dtc_node_def_t *inst = NULL;

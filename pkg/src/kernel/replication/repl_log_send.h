@@ -134,6 +134,9 @@ typedef struct st_lsnd {
     log_point_t wait_point;
     bool32 notify_repair; // if true, primary will notify standby to set need repair
     bool32 cluster_switch; // this lsnd carries the cluster switchover handshake
+    uint64 cluster_switch_remote_id; // standby operation carried by this connection
+    uint32 cluster_switch_epoch;
+    uint64 cluster_switch_id; // identifies its request when coordination is forwarded
     /*
      * Gap catch-up mode: after connect the sender must read historical redo from
      * log files/archives until send_point reaches curr_point.  While active,

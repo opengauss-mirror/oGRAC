@@ -56,12 +56,17 @@
 /* --------------------------------------------------------------------- */
 typedef struct st_msg_dtc_switch_demote_req {
     mes_message_head_t head;
+    uint64 request_id;
+    uint64 view_version;
     uint32 epoch;
+    uint32 request_inst;
     uint64 expected_nodes;
 } msg_dtc_switch_demote_req_t;
 
 typedef struct st_msg_dtc_switch_demote_ack {
     mes_message_head_t head;
+    uint64 request_id;
+    uint32 epoch;
     uint32 node_id;
     bool32 result;
 } msg_dtc_switch_demote_ack_t;
@@ -69,12 +74,127 @@ typedef struct st_msg_dtc_switch_demote_ack {
 typedef struct st_msg_dtc_switch_promote_notify {
     mes_message_head_t head;
     uint32 epoch;
+    uint32 phase; /* 0: legacy, 1: prepare, 2: ready, 3: done, 4: freeze, 5: thaw, 6: release, 7: committed */
+    uint32 coordinator;
+    uint64 members;
 } msg_dtc_switch_promote_notify_t;
 
 /* --------------------------------------------------------------------- */
 /*  Local state                                                          */
 /* --------------------------------------------------------------------- */
+typedef struct st_msg_dtc_switch_coordinate_req {
+    mes_message_head_t head;
+    uint64 request_id;
+    uint64 view_version;
+    uint32 epoch;
+    uint32 request_inst;
+} msg_dtc_switch_coordinate_req_t;
+
+typedef struct st_msg_dtc_switch_cancel {
+    mes_message_head_t head;
+    uint64 request_id;
+    uint64 view_version;
+    uint32 epoch;
+    uint32 request_inst;
+} msg_dtc_switch_cancel_t;
+
+typedef struct st_dtc_switch_task {
+    spinlock_t lifecycle_lock; /* serialize thread creation/reaping with shutdown */
+    thread_t thread;
+    knl_session_t *session;
+    lrcv_context_t *handshake;
+    bool32 started;
+    bool32 closing;
+    bool32 attached;
+    bool32 done;
+    bool32 cancel_requested;
+    bool32 cancel_sent;
+    date_t cancel_time;
+    status_t result;
+    int32 error_code;
+    char error_message[OG_MESSAGE_BUFFER_SIZE];
+} dtc_switch_task_t;
+
 static dtc_switch_ctrl_t g_dtc_switch;
+
+
+
+
+
+
+static struct {
+    bool32 active;
+    bool32 draining;
+    bool32 drain_finished;
+    bool32 replay_busy;
+    uint64 receiver_request; /* retained until all receiver thaw ACKs arrive */
+    uint64 thaw_pending;
+    uint32 epoch; /* old history remains installed until redo adoption finishes */
+    uint32 coordinator;
+    uint32 reformer;
+    uint64 view_version;
+    bool32 released;
+    bool32 core_committed;
+    bool32 promote_started;
+    uint64 members;
+    uint64 ready;
+    uint64 done;
+    uint64 ddl_drained;
+    uint64 ddl_idle;
+    bool32 ddl_release;
+    bool32 adopt_release;
+    bool32 write_release;
+    bool32 ddl_receiver_ready;
+} g_failover;
+
+static uint64 g_dtc_switch_last_request;
+
+static uint64 g_dtc_switch_cancelled[OG_MAX_INSTANCES];
+
+static dtc_switch_task_t g_dtc_switch_task;
+
+
+
+
+static status_t dtc_switch_cancel_on_coordinator(knl_session_t *session, const msg_dtc_switch_cancel_t *req);
+static void dtc_switch_reset_locked(void);
+static status_t dtc_switch_primary_view(knl_session_t *session, cluster_view_t *view, uint32 *reformer);
+static bool32 dtc_switch_primary_view_changed(void);
+
+bool32 dtc_failover_active(void)
+{
+    return __atomic_load_n(&g_failover.active, __ATOMIC_ACQUIRE);
+}
+
+static void dtc_switch_reset_locked(void)
+{
+    g_dtc_switch.state = DTC_SWITCH_IDLE;
+    g_dtc_switch.epoch = 0;
+    g_dtc_switch.self_id = 0;
+    g_dtc_switch.request_id = 0;
+    g_dtc_switch.view_version = 0;
+    g_dtc_switch.request_inst = OG_INVALID_ID32;
+    g_dtc_switch.reply_state = REP_STATE_NORMAL;
+    g_dtc_switch.reply_released = OG_FALSE;
+    g_dtc_switch.committed = OG_FALSE;
+    g_dtc_switch.expected_nodes = 0;
+    g_dtc_switch.demoted_nodes = 0;
+    g_dtc_switch.prepared_nodes = 0;
+    g_dtc_switch.coordinator_inst = 0;
+    g_dtc_switch.coordinator_rsn = 0;
+    g_dtc_switch.coordinator_sid = 0;
+    g_dtc_switch.resp_state = REP_STATE_NORMAL;
+    g_dtc_switch.frontier_failed = OG_FALSE;
+    g_dtc_switch.finals_pending = OG_FALSE;
+    g_dtc_switch.finalized_nodes = 0;
+    g_dtc_switch.prepare_failed = OG_FALSE;
+    g_dtc_switch.demote_decision = 0;
+    g_dtc_switch.demote_in_progress = OG_FALSE;
+    g_dtc_switch.am_coordinator = OG_FALSE;
+    g_dtc_switch.saved_readonly = OG_FALSE;
+    g_dtc_switch.saved_readonly_reason = 0;
+    g_dtc_switch.saved_readonly_valid = OG_FALSE;
+}
 
 static void dtc_switch_reset(void)
 {
@@ -115,9 +235,29 @@ bool32 dtc_switch_in_demote_wait(void)
     return in_wait;
 }
 
+bool32 dtc_switch_source_approved(uint32 node_id)
+{
+    if (node_id >= OG_MAX_INSTANCES) {
+        return OG_FALSE;
+    }
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    bool32 finished = (g_dtc_switch.finals_pending || g_dtc_switch.resp_state == REP_STATE_PROMOTE_APPROVE) &&
+        (g_dtc_switch.demoted_nodes & ((uint64)1 << node_id)) != 0;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return finished;
+}
+
 bool32 dtc_switch_am_coordinator(void)
 {
     return g_dtc_switch.am_coordinator;
+}
+
+uint64 dtc_switch_request_id(void)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    uint64 request_id = g_dtc_switch.request_id;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return request_id;
 }
 
 static bool32 dtc_switch_try_begin(void)
@@ -375,6 +515,24 @@ static void dtc_switch_record_rpo(knl_session_t *session)
 /* --------------------------------------------------------------------- */
 /*  Primary side: coordinator starts in-cluster demote broadcast         */
 /* --------------------------------------------------------------------- */
+static status_t dtc_switch_primary_view(knl_session_t *session, cluster_view_t *view, uint32 *reformer)
+{
+    /* The no-CMS view is an all-ones sentinel, not an authoritative member set. */
+    if (!db_dual_cluster_primary(session) || !DB_IS_CLUSTER(session) || DB_CLUSTER_NO_CMS) {
+        return OG_ERROR;
+    }
+    rc_get_cluster_view(view, OG_FALSE);
+    *reformer = g_rc_ctx->info.master_id;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    uint64 valid = count >= 64 ? ~(uint64)0 : (((uint64)1 << count) - 1);
+    if (!view->is_stable || view->bitmap == 0 || (view->bitmap & ~valid) != 0 ||
+        *reformer >= OG_MAX_INSTANCES || (view->bitmap & ((uint64)1 << *reformer)) == 0 ||
+        (view->bitmap & ((uint64)1 << session->kernel->id)) == 0 || rc_is_cluster_changed(view)) {
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static bool32 dtc_switch_primary_view_changed(void)
 {
     cm_spin_lock(&g_dtc_switch.lock, NULL);
@@ -388,42 +546,206 @@ static bool32 dtc_switch_primary_view_changed(void)
         g_rc_ctx->info.master_id != coordinator;
 }
 
-void dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 expected_nodes)
+static status_t dtc_switch_coordinate(knl_session_t *session, const msg_dtc_switch_coordinate_req_t *request)
 {
-    knl_instance_t *kernel = session->kernel;
-    uint64 peer_bits;
-    uint64 suc_inst = 0;
-    msg_dtc_switch_demote_req_t req;
+    cluster_view_t view;
+    uint32 reformer;
+    switch_ctrl_t *ctrl = &session->kernel->switch_ctrl;
+    if (dtc_switch_primary_view(session, &view, &reformer) != OG_SUCCESS || reformer != session->kernel->id ||
+        request->request_id == 0 || request->view_version != view.version ||
+        request->epoch != session->kernel->db.ctrl.core.cluster_epoch ||
+        request->request_inst >= OG_MAX_INSTANCES ||
+        (view.bitmap & ((uint64)1 << request->request_inst)) == 0) {
+        return OG_ERROR;
+    }
 
+    cm_spin_lock(&ctrl->lock, NULL);
     cm_spin_lock(&g_dtc_switch.lock, NULL);
-    g_dtc_switch.state = DTC_SWITCH_DEMOTE_WAIT;
-    g_dtc_switch.epoch = epoch;
-    g_dtc_switch.self_id = kernel->id;
-    g_dtc_switch.expected_nodes = expected_nodes;
+    bool32 local_request = request->request_inst == session->kernel->id &&
+        g_dtc_switch.state == DTC_SWITCH_GATE_CHECK && g_dtc_switch.request_id == request->request_id;
+    if (request->request_id <= g_dtc_switch_cancelled[request->request_inst] ||
+        ctrl->request != SWITCH_REQ_NONE || (g_dtc_switch.state != DTC_SWITCH_IDLE && !local_request)) {
+        cm_spin_unlock(&g_dtc_switch.lock);
+        cm_spin_unlock(&ctrl->lock);
+        return OG_ERROR;
+    }
+    /* GATE_CHECK keeps the prepare barrier closed until the broadcast returns. */
+    g_dtc_switch.state = DTC_SWITCH_GATE_CHECK;
+    g_dtc_switch.epoch = request->epoch;
+    g_dtc_switch.request_id = request->request_id;
+    g_dtc_switch.view_version = view.version;
+    g_dtc_switch.self_id = session->kernel->id;
+    g_dtc_switch.request_inst = request->request_inst;
+    g_dtc_switch.coordinator_inst = reformer;
+    g_dtc_switch.expected_nodes = view.bitmap;
     g_dtc_switch.demoted_nodes = 0;
+    g_dtc_switch.prepared_nodes = 0;
+    g_dtc_switch.prepare_failed = OG_FALSE;
+    g_dtc_switch.demote_decision = 0;
+    g_dtc_switch.reply_state = REP_STATE_NORMAL;
+    g_dtc_switch.reply_released = OG_FALSE;
+    g_dtc_switch.committed = OG_FALSE;
     g_dtc_switch.am_coordinator = OG_TRUE;
     g_dtc_switch.demote_in_progress = OG_TRUE;
+    g_dtc_switch.saved_readonly_valid = OG_FALSE;
+    ctrl->request = SWITCH_REQ_DEMOTE;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    cm_spin_unlock(&ctrl->lock);
+
+    uint64 peer_bits = view.bitmap & ~((uint64)1 << session->kernel->id);
+    uint64 succeeded = 0;
+    status_t status = OG_SUCCESS;
+    msg_dtc_switch_demote_req_t req;
+    mes_init_send_head(&req.head, MES_CMD_DTC_SWITCH_DEMOTE_REQ, sizeof(req), OG_INVALID_ID32,
+        session->kernel->id, 0, session->id, OG_INVALID_ID16);
+    req.request_id = request->request_id;
+    req.view_version = view.version;
+    req.epoch = request->epoch;
+    req.request_inst = request->request_inst;
+    req.expected_nodes = view.bitmap;
+    if (peer_bits != 0) {
+        status = mes_broadcast_and_wait(session->id, peer_bits, &req, DTC_SWITCH_TIMEOUT_DEFAULT, &succeeded);
+    }
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (g_dtc_switch.request_id == request->request_id) {
+        g_dtc_switch.state = DTC_SWITCH_DEMOTE_WAIT;
+        if (request->request_id <= g_dtc_switch_cancelled[request->request_inst]) {
+            g_dtc_switch.demote_decision = 2;
+        }
+        if (status != OG_SUCCESS) {
+            g_dtc_switch.prepare_failed = OG_TRUE;
+        }
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+    OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] reformer %u coordinates request %llu from node %u, members=%llx view=%llu",
+        reformer, request->request_id, request->request_inst, view.bitmap, view.version);
+    return OG_SUCCESS; /* The local demote engine coordinates any broadcast failure. */
+}
+
+status_t dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 *request_id)
+{
+    *request_id = 0;
+    cluster_view_t view;
+    uint32 reformer;
+    if (dtc_switch_primary_view(session, &view, &reformer) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[CLUSTER SWITCHOVER] no stable primary membership for switchover");
+        return OG_ERROR;
+    }
+    msg_dtc_switch_coordinate_req_t req;
+    mes_init_send_head(&req.head, MES_CMD_DTC_SWITCH_COORDINATE_REQ, sizeof(req), OG_INVALID_ID32,
+        session->kernel->id, (uint8)reformer, session->id, OG_INVALID_ID16);
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (g_dtc_switch.state != DTC_SWITCH_IDLE) {
+        cm_spin_unlock(&g_dtc_switch.lock);
+        return OG_ERROR;
+    }
+    g_dtc_switch_last_request = MAX(g_dtc_switch_last_request + 1, (uint64)g_timer()->now);
+    req.request_id = g_dtc_switch_last_request * OG_MAX_INSTANCES + session->kernel->id;
+    *request_id = req.request_id;
+    req.view_version = view.version;
+    req.epoch = epoch;
+    req.request_inst = session->kernel->id;
+    g_dtc_switch.state = DTC_SWITCH_GATE_CHECK;
+    g_dtc_switch.request_id = req.request_id;
+    g_dtc_switch.epoch = epoch;
+    g_dtc_switch.view_version = view.version;
+    g_dtc_switch.self_id = req.request_inst;
+    g_dtc_switch.request_inst = req.request_inst;
+    g_dtc_switch.coordinator_inst = reformer;
     cm_spin_unlock(&g_dtc_switch.lock);
 
-    peer_bits = expected_nodes & ~((uint64)1 << kernel->id);
-    if (peer_bits == 0) {
-        return;
+    status_t status = reformer == session->kernel->id ? dtc_switch_coordinate(session, &req) : mes_send_data(&req);
+    if (status != OG_SUCCESS) {
+        cm_spin_lock(&g_dtc_switch.lock, NULL);
+        if (g_dtc_switch.request_id == req.request_id && g_dtc_switch.demote_in_progress) {
+            status = OG_SUCCESS; /* The reformer already accepted it; finish through the demote engine. */
+        } else if (g_dtc_switch.request_id == req.request_id) {
+            dtc_switch_reset_locked();
+        }
+        cm_spin_unlock(&g_dtc_switch.lock);
     }
-
-    mes_init_send_head(&req.head, MES_CMD_DTC_SWITCH_DEMOTE_REQ,
-        sizeof(msg_dtc_switch_demote_req_t), OG_INVALID_ID32, kernel->id, 0,
-        session->id, OG_INVALID_ID16);
-    req.epoch = epoch;
-    req.expected_nodes = expected_nodes;
-
-    if (mes_broadcast_and_wait(session->id, peer_bits, &req, DTC_SWITCH_TIMEOUT_DEFAULT, &suc_inst) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[CLUSTER SWITCHOVER] demote broadcast partial, suc=%llx peer=%llx", suc_inst, peer_bits);
-    }
+    return status;
 }
 
 /* --------------------------------------------------------------------- */
 /*  Primary side: coordinator waits for all peer demote acks             */
 /* --------------------------------------------------------------------- */
+static status_t dtc_switch_cancel_on_coordinator(knl_session_t *session, const msg_dtc_switch_cancel_t *req)
+{
+    cluster_view_t view;
+    uint32 reformer;
+    if (dtc_switch_primary_view(session, &view, &reformer) != OG_SUCCESS || reformer != session->kernel->id ||
+        req->request_id == 0 || req->epoch != session->kernel->db.ctrl.core.cluster_epoch ||
+        req->view_version != view.version || req->request_inst >= OG_MAX_INSTANCES ||
+        req->head.src_inst != req->request_inst || (view.bitmap & ((uint64)1 << req->request_inst)) == 0) {
+        return OG_ERROR;
+    }
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    g_dtc_switch_cancelled[req->request_inst] = MAX(g_dtc_switch_cancelled[req->request_inst], req->request_id);
+    bool32 active = g_dtc_switch.am_coordinator && g_dtc_switch.request_id == req->request_id &&
+        g_dtc_switch.epoch == req->epoch && g_dtc_switch.view_version == req->view_version &&
+        g_dtc_switch.request_inst == req->request_inst;
+    /* This lock also protects the irreversible COMMIT in release_peers. */
+    bool32 cancelled = active && !g_dtc_switch.committed && g_dtc_switch.demote_decision != 1;
+    /* Finish delivering DEMOTE_REQ before ABORT can overtake it on peers. */
+    if (cancelled && g_dtc_switch.state != DTC_SWITCH_GATE_CHECK) {
+        g_dtc_switch.demote_decision = 2;
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+    OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] cancel request %llu: active=%u cancelled=%u",
+        req->request_id, (uint32)active, (uint32)cancelled);
+    return OG_SUCCESS;
+}
+
+status_t dtc_switch_cancel_primary_demote(knl_session_t *session, uint32 epoch, uint64 request_id)
+{
+    msg_dtc_switch_cancel_t req;
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (request_id == 0 || request_id != g_dtc_switch.request_id || epoch != g_dtc_switch.epoch ||
+        g_dtc_switch.request_inst != session->kernel->id || g_dtc_switch.committed) {
+        cm_spin_unlock(&g_dtc_switch.lock);
+        return OG_SUCCESS; /* A late cancel cannot undo a committed demote. */
+    }
+    uint32 reformer = g_dtc_switch.coordinator_inst;
+    req.request_id = request_id;
+    req.view_version = g_dtc_switch.view_version;
+    req.epoch = epoch;
+    req.request_inst = session->kernel->id;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    mes_init_send_head(&req.head, MES_CMD_DTC_SWITCH_CANCEL, sizeof(req), OG_INVALID_ID32,
+        session->kernel->id, (uint8)reformer, session->id, OG_INVALID_ID16);
+    return reformer == session->kernel->id ? dtc_switch_cancel_on_coordinator(session, &req) : mes_send_data(&req);
+}
+
+bool32 dtc_switch_forwarding_failed(uint64 request_id)
+{
+    cluster_view_t view;
+    rc_get_cluster_view(&view, OG_FALSE);
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    bool32 failed = g_dtc_switch.request_id == request_id && !g_dtc_switch.demote_in_progress &&
+        g_dtc_switch.state == DTC_SWITCH_GATE_CHECK &&
+        (g_dtc_switch.demote_decision == 2 || !view.is_stable ||
+         view.version != g_dtc_switch.view_version || g_rc_ctx->info.master_id != g_dtc_switch.coordinator_inst ||
+         !mes_connection_ready(g_dtc_switch.coordinator_inst));
+    if (failed) {
+        /* A delayed DEMOTE_REQ must not revive a request already rejected. */
+        g_dtc_switch.demote_decision = 2;
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return failed;
+}
+
+void dtc_switch_finish_forwarded_request(uint64 request_id)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    bool32 reset = g_dtc_switch.request_id == request_id && !g_dtc_switch.demote_in_progress &&
+        g_dtc_switch.state == DTC_SWITCH_GATE_CHECK;
+    if (reset) {
+        dtc_switch_reset_locked();
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+}
+
 status_t dtc_switch_wait_peers_demoted(void)
 {
     date_t begin_time = g_timer()->now;
@@ -650,62 +972,64 @@ void dtc_switch_process_promote_notify(void *sess, mes_message_t *msg)
 /* --------------------------------------------------------------------- */
 /*  Cross-cluster response path (lrcv thread -> command thread)          */
 /* --------------------------------------------------------------------- */
-void dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes)
+bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch)
 {
-    uint32 i;
-
     cm_spin_lock(&g_dtc_switch.lock, NULL);
-    g_dtc_switch.resp_state = state;
-    g_dtc_switch.demoted_nodes = demoted_nodes;
+    bool32 matches = g_dtc_switch_task.session != NULL && !g_dtc_switch_task.done &&
+        request_id != 0 && g_dtc_switch.request_id == request_id &&
+        g_dtc_switch.epoch == epoch && g_dtc_switch.state == DTC_SWITCH_DEMOTE_WAIT &&
+        g_dtc_switch.resp_state == REP_STATE_NORMAL && !g_dtc_switch.finals_pending;
     cm_spin_unlock(&g_dtc_switch.lock);
+    return matches;
+}
 
-    /*
-     * The response carries the bitmap of primary nodes that have finished
-     * demoting: their redo streams are terminal.  Mark them so the replay
-     * drain barrier stops gating the remaining streams on their frozen
-     * frontiers, allowing the standby to drain and promote.
-     */
-    if (state == REP_STATE_PROMOTE_APPROVE) {
-        for (i = 0; i < session->kernel->db.ctrl.core.node_count; i++) {
-            if ((demoted_nodes & ((uint64)1 << i)) == 0) {
-                /*
-                 * A stream that was not part of the demoted set has no source
-                 * in the new topology (the source cluster may run fewer nodes
-                 * than the logical node_count).  Record it in the source-absent
-                 * bitmap so the replay drain barrier does not gate the
-                 * remaining streams on a stream that will never connect again.
-                 */
-                lrcv_context_t *unbound = lrcv_get_stream(session, i);
-                if (unbound == NULL || !unbound->stream_bound) {
-                    if (unbound != NULL) {
-                        unbound->terminal = OG_TRUE;
-                    }
-                    session->kernel->lrcv_mgr.source_absent |= ((uint64)1 << i);
-                    OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] stream %u has no source in the new topology, "
-                                   "marked absent", i);
-                }
-                continue;
-            }
-            lrcv_context_t *lrcv = lrcv_get_stream(session, i);
-            if (lrcv != NULL) {
-                lrcv->terminal = OG_TRUE;
-                OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] stream %u marked terminal", i);
-            } else {
-                /*
-                 * The stream may already have been torn down and cleared
-                 * during the demote window (see srv_clear_lrcv_ctx), so the
-                 * terminal flag on the pooled context is unreachable through
-                 * lrcv_get_stream().  Record the node in the persistent
-                 * source-absent bitmap so the drain barrier skips its frozen
-                 * watermark; a later bind clears the bit.
-                 */
-                session->kernel->lrcv_mgr.source_absent |= ((uint64)1 << i);
-                OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] stream %u context already cleared, marked absent", i);
-            }
-        }
+bool32 dtc_switch_get_cancel(lrcv_context_t *lrcv, rep_cluster_switch_cancel_t *cancel)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    bool32 send = g_dtc_switch_task.session != NULL && !g_dtc_switch_task.done &&
+        g_dtc_switch_task.cancel_requested && g_dtc_switch_task.handshake == lrcv &&
+        g_dtc_switch.state == DTC_SWITCH_DEMOTE_WAIT && g_dtc_switch.resp_state == REP_STATE_NORMAL &&
+        !g_dtc_switch.finals_pending && (!g_dtc_switch_task.cancel_sent ||
+        g_timer()->now - g_dtc_switch_task.cancel_time >= MICROSECS_PER_SECOND);
+    if (send) {
+        cancel->request_id = g_dtc_switch.request_id;
+        cancel->epoch = g_dtc_switch.epoch;
+        cancel->reserved = 0;
+        g_dtc_switch_task.cancel_sent = OG_TRUE;
+        g_dtc_switch_task.cancel_time = g_timer()->now;
     }
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return send;
+}
+
+status_t dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (g_dtc_switch.state != DTC_SWITCH_DEMOTE_WAIT || g_dtc_switch.resp_state != REP_STATE_NORMAL ||
+        g_dtc_switch.finals_pending) {
+        cm_spin_unlock(&g_dtc_switch.lock);
+        return OG_SUCCESS;
+    }
+    g_dtc_switch.demoted_nodes = demoted_nodes;
+    if (state == REP_STATE_PROMOTE_APPROVE) {
+        uint32 count = session->kernel->db.ctrl.core.node_count;
+        uint64 valid = count >= 64 ? ~(uint64)0 : (((uint64)1 << count) - 1);
+        if (count > OG_MAX_INSTANCES || demoted_nodes == 0 || (demoted_nodes & ~valid) != 0) {
+            g_dtc_switch.frontier_failed = OG_TRUE;
+            __atomic_store_n(&g_dtc_switch.resp_state, REP_STATE_DEMOTE_FAILED, __ATOMIC_RELEASE);
+            cm_spin_unlock(&g_dtc_switch.lock);
+            return OG_SUCCESS;
+        }
+        g_dtc_switch.epoch = session->kernel->db.ctrl.core.cluster_epoch;
+        g_dtc_switch.finals_pending = OG_TRUE;
+        g_dtc_switch.finalized_nodes = 0;
+    } else {
+        __atomic_store_n(&g_dtc_switch.resp_state, state, __ATOMIC_RELEASE);
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
     OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] cross-cluster response: state=%d demoted=%llx",
         (int)state, demoted_nodes);
+    return OG_SUCCESS;
 }
 
 void dtc_switch_fill_resp(rep_cluster_switch_resp_t *resp)
