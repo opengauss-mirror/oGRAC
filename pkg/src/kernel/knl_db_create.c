@@ -140,6 +140,11 @@ static void dbc_ctrl_page_init(knl_session_t *session)
     page_head_t *page = NULL;
 
     for (i = 0; i < CTRL_MAX_PAGES(session); i++) {
+        if (i == 0 || (kernel->attr.clustered && i >= CTRL_REDO_MAILBOX_BEGIN)) {
+            errno_t cleared = memset_sp(db->ctrl.pages + i, sizeof(ctrl_page_t), 0, sizeof(ctrl_page_t));
+            knl_securec_check(cleared);
+            continue;
+        }
         page_id.file = 0;
         page_id.page = 1;
         page = (page_head_t *)(db->ctrl.pages + i);

@@ -15,6 +15,23 @@
 #include "dtc_reform.h"
 #include "dtc_txn_hot.h"
 
+
+
+static latch_t g_standby_txn_latch = { 0 };
+
+void dtc_standby_set_txn_ready(knl_session_t *session, bool32 ready)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        g_rc_ctx->info.standby_get_txn = ready;
+        return;
+    }
+    /* Revoking readiness drains existing readers before any area is freed.
+     * Do not hold this latch while loading pages: MES/DCS must keep running. */
+    cm_latch_x(&g_standby_txn_latch, session->id, NULL);
+    g_rc_ctx->info.standby_get_txn = ready;
+    cm_unlatch(&g_standby_txn_latch, NULL);
+}
+
 status_t dtc_get_remote_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, uint8 dst_id, txn_info_t *txn_info)
 {
     msg_txn_info_t request;
@@ -356,10 +373,10 @@ void dtc_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_inf
     }
 }
 
-void dtc_undo_init(knl_session_t *session, uint8 inst_id)
+status_t dtc_undo_init(knl_session_t *session, uint8 inst_id)
 {
     if (inst_id == session->kernel->id) {
-        return;
+        return OG_SUCCESS;
     }
 
     OG_LOG_RUN_INF("[RC] init deposit undo for instance %u", inst_id);
@@ -370,7 +387,7 @@ void dtc_undo_init(knl_session_t *session, uint8 inst_id)
 
     undo_set->space = space;
     undo_set->inst_id = inst_id;
-    undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments);
+    return undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments);
 }
 
 status_t dtc_tx_area_init(knl_session_t *session, uint8 inst_id)

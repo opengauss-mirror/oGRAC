@@ -234,13 +234,13 @@ static status_t log_file_init(knl_session_t *session)
     }
 
     redo_mb_snapshot_t published;
-    bool32 exists = OG_FALSE;
+    bool32 has_published_snapshot = OG_FALSE;
     if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
-        status_t loaded = redo_mailbox_load(session, kernel->id, &published, &exists);
+        status_t loaded = redo_mailbox_load(session, kernel->id, &published, &has_published_snapshot);
         if (loaded != OG_SUCCESS && loaded != OG_TIMEDOUT) {
             return OG_ERROR;
         }
-        if (exists) {
+        if (has_published_snapshot) {
             if (published.file_hwm != ogx->logfile_hwm) {
                 return OG_ERROR;
             }
@@ -286,7 +286,8 @@ static status_t log_file_init(knl_session_t *session)
             continue;
         }
 
-        if (exists && (i == published.current_file || !(published.files[i].flags & REDO_MB_FILE_READY))) {
+        if (has_published_snapshot &&
+            (i == published.current_file || !(published.files[i].flags & REDO_MB_FILE_READY))) {
             if (i == published.current_file) {
                 file->head = *(log_file_head_t *)published.current_head;
             } else {

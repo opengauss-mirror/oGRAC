@@ -129,6 +129,8 @@ void dtc_switch_process_promote_notify(void *sess, mes_message_t *msg);
 
 bool32 dtc_failover_active(void);
 
+bool32 dtc_failover_same_view(void);
+
 bool32 dtc_failover_draining(void);
 
 bool32 dtc_failover_drain_finished(void);
@@ -136,6 +138,12 @@ bool32 dtc_failover_drain_finished(void);
 bool32 dtc_failover_drain_begin(void);
 
 void dtc_failover_drain_complete(bool32 completed);
+
+bool32 dtc_failover_commit_allowed(knl_session_t *session);
+
+bool32 dtc_failover_core_committed(void);
+
+void dtc_switch_close(void);
 
 uint64 dtc_switch_request_id(void);
 
@@ -148,6 +156,8 @@ void dtc_switch_finish_forwarded_request(uint64 request_id);
 bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch);
 
 bool32 dtc_switch_get_cancel(struct st_lrcv_context *lrcv, rep_cluster_switch_cancel_t *cancel);
+
+bool32 dtc_failover_is_reformer(knl_session_t *session);
 
 bool32 dtc_switch_demote_aborted(void);
 

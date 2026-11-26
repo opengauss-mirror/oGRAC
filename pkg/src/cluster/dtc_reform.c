@@ -10,6 +10,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_cluster_module.h"
+#include "knl_database.h"
+#include "knl_redo_source.h"
 #include "dtc_reform.h"
 #include "dtc_context.h"
 #include "dtc_drc.h"
@@ -25,8 +27,13 @@
 #include "rc_reform.h"
 #include "dtc_backup.h"
 #include "repl_log_replay.h"
+#include "dtc_switchover.h"
+#include "repl_log_send.h"
 #include "dtc_rbp_rt_aly.h"
 #include "knl_db_alter.h"
+
+#define DTC_RCY_STANDBY_RETRY_SLEEP_TIME 30000
+
 status_t init_dtc_rc(void)
 {
     knl_session_t *session;
@@ -153,7 +160,9 @@ static status_t rc_tx_area_init_partial(instance_list_t *list)
 status_t rc_undo_init(instance_list_t *list)
 {
     for (uint8 i = 0; i < list->inst_id_count; i++) {
-        dtc_undo_init(g_rc_ctx->session, list->inst_id_list[i]);
+        if (dtc_undo_init(g_rc_ctx->session, list->inst_id_list[i]) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
     }
 
     return OG_SUCCESS;
@@ -215,33 +224,63 @@ static void accumulate_recovery_stat(void)
 
 status_t dtc_partial_recovery(instance_list_t *recover_list)
 {
-    OG_LOG_RUN_INF("[RC][partial restart] start redo replay, session->kernel->lsn=%llu,"
-                   " g_rc_ctx->status=%u",
-                   ((knl_session_t *)g_rc_ctx->session)->kernel->lsn, g_rc_ctx->status);
-    if (dtc_start_recovery(g_rc_ctx->session, recover_list, OG_FALSE) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[RC][partial restart] failed to start dtc recovery, session->kernel->lsn=%llu,"
-                       "g_rc_ctx->status=%u",
-                       ((knl_session_t *)g_rc_ctx->session)->kernel->lsn, g_rc_ctx->status);
-        g_rc_ctx->status = REFORM_PREPARE;
-        return OG_ERROR;
-    }
+    knl_session_t *session = (knl_session_t *)g_rc_ctx->session;
+    bool32 standby_retry = db_dual_cluster_standby(session) && DB_IS_CLUSTER(session);
 
-    // wait recovery finish here
-    while (dtc_recovery_in_progress()) {
-        cm_sleep(DTC_REFORM_WAIT_TIME);
-    }
-    OG_LOG_RUN_INF("[RC][partial restart] finish redo replay, session->kernel->lsn=%llu,"
-                   "g_rc_ctx->status=%u",
-                   ((knl_session_t *)g_rc_ctx->session)->kernel->lsn, g_rc_ctx->status);
-
-    if (dtc_recovery_failed()) {
-        OG_LOG_RUN_ERR("[RC][partial restart] failed to do dtc recovery, session->kernel->lsn=%llu,"
+    for (;;) {
+        OG_LOG_RUN_INF("[RC][partial restart] start redo replay, session->kernel->lsn=%llu,"
                        " g_rc_ctx->status=%u",
-                       ((knl_session_t *)g_rc_ctx->session)->kernel->lsn, g_rc_ctx->status);
-        CM_ABORT(0, "[RC] DTC RCY failed");
+                       session->kernel->lsn, g_rc_ctx->status);
+        if (dtc_start_recovery(g_rc_ctx->session, recover_list, OG_FALSE) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[RC][partial restart] failed to start dtc recovery, session->kernel->lsn=%llu,"
+                           "g_rc_ctx->status=%u",
+                           session->kernel->lsn, g_rc_ctx->status);
+            if (!standby_retry) {
+                g_rc_ctx->status = REFORM_PREPARE;
+                return OG_ERROR;
+            }
+            lrpl_set_recovery_need_repair(session, OG_TRUE);
+            if (g_instance->shutdown_ctx.phase != SHUTDOWN_PHASE_NOT_BEGIN || rc_reform_cancled()) {
+                g_rc_ctx->status = REFORM_PREPARE;
+                return OG_ERROR;
+            }
+            cm_sleep(DTC_RCY_STANDBY_RETRY_SLEEP_TIME);
+            continue;
+        }
+
+        while (dtc_recovery_in_progress()) {
+            cm_sleep(DTC_REFORM_WAIT_TIME);
+        }
+        OG_LOG_RUN_INF("[RC][partial restart] finish redo replay, session->kernel->lsn=%llu,"
+                       "g_rc_ctx->status=%u",
+                       session->kernel->lsn, g_rc_ctx->status);
+
+        if (!dtc_recovery_failed()) {
+            if (standby_retry) {
+                lrpl_set_recovery_need_repair(session, OG_FALSE);
+            }
+            cm_close_thread(&DTC_RCY_CONTEXT->thread);
+            return OG_SUCCESS;
+        }
+
+        OG_LOG_RUN_ERR_LIMIT(10, "[RC][partial restart] failed to do dtc recovery, session->kernel->lsn=%llu,"
+                                " g_rc_ctx->status=%u",
+                                session->kernel->lsn, g_rc_ctx->status);
+        if (!standby_retry) {
+            CM_ABORT(0, "[RC] DTC RCY failed");
+        }
+
+        lrpl_set_recovery_need_repair(session, OG_TRUE);
+        cm_close_thread(&DTC_RCY_CONTEXT->thread);
+        DTC_RCY_CONTEXT->failed = OG_FALSE;
+        if (g_instance->shutdown_ctx.phase != SHUTDOWN_PHASE_NOT_BEGIN || rc_reform_cancled()) {
+            g_rc_ctx->status = REFORM_PREPARE;
+            return OG_ERROR;
+        }
+        OG_LOG_RUN_ERR_LIMIT(10, "[RC][partial restart] standby keeps running in NEED_REPAIR state and retries "
+                                "node redo recovery");
+        cm_sleep(DTC_RCY_STANDBY_RETRY_SLEEP_TIME);
     }
-    cm_close_thread(&DTC_RCY_CONTEXT->thread);
-    return OG_SUCCESS;
 }
 
 status_t dtc_slave_load_my_undo(void)
@@ -249,7 +288,9 @@ status_t dtc_slave_load_my_undo(void)
     knl_session_t *session = (knl_session_t *)g_rc_ctx->session;
     core_ctrl_t *core_ctrl = DB_CORE_CTRL(session);
     undo_set_t *undo_set = MY_UNDO_SET(session);
-    undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments);
+    if (undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
 
     if (tx_area_init_impl(session, undo_set, 0, core_ctrl->undo_segments, OG_FALSE) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[RC][partial restart] failed to do tx area init, g_rc_ctx->status=%u", g_rc_ctx->status);
@@ -287,7 +328,7 @@ static status_t dtc_standby_partial_recovery(void)
     return OG_SUCCESS;
 }
 
-static status_t dtc_standby_load_deposit_tx_area(knl_session_t *session, instance_list_t *depositList)
+static status_t dtc_standby_init_deposit_tx_area(knl_session_t *session, instance_list_t *depositList)
 {
     if (rc_tx_area_init(depositList) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[RC][partial restart] failed to do tx area init, g_rc_ctx->status=%u", g_rc_ctx->status);
@@ -298,8 +339,64 @@ static status_t dtc_standby_load_deposit_tx_area(knl_session_t *session, instanc
     for (uint8 i = 0; i < depositList->inst_id_count; i++) {
         tx_area_release_impl(session, 0, coreCtrl->undo_segments, depositList->inst_id_list[i]);
     }
-    g_rc_ctx->info.standby_get_txn = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+static status_t dtc_standby_load_deposit_tx_area(knl_session_t *session, instance_list_t *depositList)
+{
+    if (dtc_standby_init_deposit_tx_area(session, depositList) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    dtc_standby_set_txn_ready(session, OG_TRUE);
     g_rc_ctx->status = REFORM_OPEN;
+    return OG_SUCCESS;
+}
+
+status_t dtc_standby_prepare_txn_info(knl_session_t *session)
+{
+    if (!db_dual_cluster_standby(session) || !DB_IS_CLUSTER(session) ||
+        session->kernel->db.status < DB_STATUS_INIT_PHASE2) {
+        OG_LOG_RUN_ERR("[RC] cannot prepare standby transaction lookup before cluster standby is initialized");
+        return OG_ERROR;
+    }
+
+    /* Followers query the reform master over MES; only the master needs local
+     * undo/transaction areas for every former primary-cluster member. */
+    if (!rc_is_master()) {
+        return OG_SUCCESS;
+    }
+
+    dtc_standby_set_txn_ready(session, OG_FALSE);
+    instance_list_t depositList;
+    rc_init_inst_list(&depositList);
+    uint32 instCount = session->kernel->db.ctrl.core.node_count;
+    for (uint8 instId = 0; instId < instCount; instId++) {
+        if (instId != session->kernel->id) {
+            add_id_to_list(instId, &depositList);
+        }
+    }
+
+    /* A repeated switchover can leave deposit contexts from the previous
+     * standby lifetime. Stop and release those views before rebuilding them
+     * from the current transaction pages. Keep this node's own area intact. */
+    if (rc_rollback_close(&depositList) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (rc_undo_release(&depositList) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (rc_undo_init(&depositList) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[RC][SWITCHOVER] failed to init standby deposit undo areas");
+        return OG_ERROR;
+    }
+    if (dtc_standby_init_deposit_tx_area(session, &depositList) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[RC][SWITCHOVER] failed to init standby deposit transaction areas");
+        return OG_ERROR;
+    }
+
+    dtc_standby_set_txn_ready(session, OG_TRUE);
+    OG_LOG_RUN_INF("[RC][SWITCHOVER] standby transaction lookup is ready for %u peer nodes",
+                   depositList.inst_id_count);
     return OG_SUCCESS;
 }
 
@@ -378,7 +475,12 @@ static status_t rc_follower_reform(reform_mode_t mode, reform_detail_t *detail)
 {
     OG_LOG_RUN_INF("[RC] reform for partial restart as follower.");
     if (!DB_IS_PRIMARY(&g_instance->kernel.db)) {
-        ckpt_disable(g_rc_ctx->session);
+        knl_session_t *session = g_rc_ctx->session;
+        if (dtc_lrpl_uses_reform_owner(session)) {
+            ckpt_disable_with_hold(session, &g_rc_ctx->standby_follower_ckpt_held);
+        } else {
+            ckpt_disable(session);
+        }
         OG_LOG_RUN_INF("ckpt disabled");
     }
 
@@ -931,6 +1033,17 @@ status_t rc_wait_archive_log_finish(arch_proc_context_t *arch_proc_ctx)
     return arch_stat;
 }
 
+static bool32 dtc_reform_defer_lrpl_drain(knl_session_t *session, reform_mode_t mode)
+{
+    if (mode != REFORM_MODE_OUT_OF_PLAN || rc_is_full_restart() || !DB_IS_OPEN(session) ||
+        !dtc_lrpl_uses_reform_owner(session)) {
+        return OG_FALSE;
+    }
+
+    uint64 participants = get_alive_bitmap_by_reform_info(&g_rc_ctx->info);
+    return participants == ((uint64)1 << session->kernel->id);
+}
+
 status_t rc_master_reform(reform_mode_t mode, reform_detail_t *detail)
 {
     bool32 is_full_restart = rc_is_full_restart();
@@ -955,7 +1068,15 @@ status_t rc_master_reform(reform_mode_t mode, reform_detail_t *detail)
             return OG_ERROR;
         }
 
+        if (dtc_reform_defer_lrpl_drain(g_rc_ctx->session, mode)) {
+            /* Pending replay can now resolve pages previously mastered by the failed peer. */
+            dtc_lrpl_stop_for_reform(g_rc_ctx->session);
+        }
+
         // step 3 roll forward
+        if (dtc_lrpl_uses_reform_owner(g_rc_ctx->session)) {
+            rc_release_standby_follower_ckpt(g_rc_ctx->session);
+        }
         if (rc_master_partial_recovery(mode, detail) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -1002,10 +1123,22 @@ status_t rc_master_reform(reform_mode_t mode, reform_detail_t *detail)
 status_t rc_start_new_reform(reform_mode_t mode)
 {
     reform_detail_t *detail = &g_rc_ctx->reform_detail;
+    knl_session_t *session = (knl_session_t *)g_rc_ctx->session;
+    if (dtc_failover_active() && DB_IS_PRIMARY(&session->kernel->db) && !dtc_failover_core_committed()) {
+        CM_ABORT_REASONABLE(0, "[CLUSTER FAILOVER] membership changed while the local primary role was staged");
+    }
 
     // step 0 freeze reform cluster
     OG_LOG_RUN_INF("[RC] change g_rc_ctx->status=%u", g_rc_ctx->status);
     g_rc_ctx->status = REFORM_FROZEN;
+    if (DB_IS_OPEN(session) && dtc_lrpl_uses_reform_owner(session)) {
+        if (dtc_reform_defer_lrpl_drain(session, mode)) {
+            /* Stop admitting batches before remaster. Joining here could wait on the failed peer. */
+            __atomic_store_n(&session->kernel->lrpl_ctx.is_closing, OG_TRUE, __ATOMIC_RELEASE);
+        } else {
+            dtc_lrpl_stop_for_reform(session);
+        }
+    }
     rc_reform_init(&g_rc_ctx->info);
     OG_LOG_RUN_INF("[RC] new reform init successfully, g_rc_ctx->status=%u", g_rc_ctx->status);
     SYNC_POINT_GLOBAL_START(OGRAC_REFORM_BUILD_CHANNEL_DELAY, NULL, 1000); // delay 1000ms
@@ -1267,11 +1400,32 @@ bool32 rc_reform_cancled(void)
 
 status_t rc_start_lrpl_proc(knl_session_t *session)
 {
-    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
-    if (g_rc_ctx->mode == REFORM_MODE_OUT_OF_PLAN && g_rc_ctx->info.master_changed && rc_is_master()) {
-        if (cm_create_thread(lrpl_proc, 0, session, &lrpl->thread) != OG_SUCCESS) {
-            CM_ABORT_REASONABLE(0, "[RC] refomer start lrpl proc failed");
+    /* Every standby instance participates in reform completion.  The old
+     * master must relinquish its LRPL thread, while the new master must start
+     * one even for a planned reform.  The start/stop helpers are idempotent so
+     * the initial lrpl_init path and this callback cannot create duplicates. */
+    if (rc_is_master() != OG_TRUE) {
+        if (db_dual_cluster_enabled(session)) {
+            dtc_lrpl_stop_master(session);
         }
+        return OG_SUCCESS;
+    }
+
+    if (db_dual_cluster_enabled(session) && g_rc_ctx->mode == REFORM_MODE_OUT_OF_PLAN &&
+        g_rc_ctx->info.master_changed &&
+        redo_source_prepare_replay(session, OG_TRUE) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[RC] failed to validate redo frontier mailbox before master takeover");
+        return OG_ERROR;
+    }
+
+    if (dtc_lrpl_uses_reform_owner(session)) {
+        rc_release_standby_follower_ckpt(session);
+    }
+    bool32 restart = g_rc_ctx->info.master_changed &&
+        (g_rc_ctx->mode == REFORM_MODE_OUT_OF_PLAN || db_dual_cluster_enabled(session));
+    bool32 owns_replay = DB_IS_OPEN(session) && dtc_lrpl_uses_reform_owner(session);
+    if ((restart || owns_replay) && dtc_lrpl_start_master(session) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[RC] reform master failed to start lrpl proc");
     }
     return OG_SUCCESS;
 }
@@ -1280,6 +1434,10 @@ void rc_after_reform_done(knl_session_t *session)
 {
     if (session == NULL || !DB_IS_OPEN(session) || g_rc_ctx->info.role == REFORM_ROLE_LEAVE) {
         return;
+    }
+
+    if (DB_IS_PRIMARY(&session->kernel->db)) {
+        lsnd_schedule_rebalance(session);
     }
 
     if (dtc_rbp_rt_aly_start(session) != OG_SUCCESS) {

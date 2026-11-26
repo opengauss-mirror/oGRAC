@@ -26,6 +26,14 @@
 status_t lsnd_init(knl_session_t *session) __attribute__((weak));
 void lsnd_close_all_thread(knl_session_t *session) __attribute__((weak));
 
+/* RC is also linked into CMS, which does not link knl_database.c.
+ * Keep this predicate identical to db_dual_cluster_standby without a kernel symbol dependency. */
+static inline bool32 rc_is_dual_cluster_standby(knl_session_t *session)
+{
+    return DB_ATTR_CLUSTER(session) && session->kernel->attr.enable_dual_cluster &&
+        DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
+}
+
 reform_ctx_t *g_rc_ctx = NULL;
 static cluster_view_t g_cluster_view = { .is_stable = OG_TRUE };
 reform_callback_t g_rc_callback = { 0 };
@@ -401,7 +409,11 @@ static bool32 rc_master_stat_changed(void)
         rc_refresh_cms_abort_ref_map(g_rc_ctx->info.alive_bitmap);
     }
 
-    if (g_rc_ctx->info.have_error ||
+    if ((g_rc_ctx->session != NULL && rc_is_dual_cluster_standby((knl_session_t *)g_rc_ctx->session) &&
+        DB_IS_CLUSTER((knl_session_t *)g_rc_ctx->session) && !DB_CLUSTER_NO_CMS &&
+        !cm_dbs_is_enable_dbs() && !((knl_session_t *)g_rc_ctx->session)->kernel->db.recover_for_restore &&
+        !ENABLE_PARA_LOG_FLUSH(g_rc_ctx->session) &&
+         g_rc_ctx->info.master_changed) || g_rc_ctx->info.have_error ||
         (RC_REFORM_NOT_IN_PROGRESS && !g_rc_ctx->info.cluster_steady && g_rc_ctx->info.fetch_cms_time == 0)) {
         OG_LOG_RUN_INF("[RC] cluster stat changed, have_error(%u), reform status(%u), cluster_steady(%u), "
                        "fetch_cms_time(%u)", g_rc_ctx->info.have_error, g_rc_ctx->status,
@@ -646,6 +658,7 @@ static void rc_init_redo_stat(void)
 static status_t init_reform_ctx(reform_init_t *init_st)
 {
     g_rc_ctx->started = OG_FALSE;
+    g_rc_ctx->standby_follower_ckpt_held = OG_FALSE;
     g_dss_fault_state = RC_DSS_RUNNING;
     g_dss_seen_online = OG_FALSE;
     reset_reform_info(OG_TRUE);
@@ -929,6 +942,11 @@ static bool32 rc_get_reform_info(void)
     g_rc_ctx->info.version      = rc_get_current_stat()->version;
     g_rc_ctx->info.next_version = rc_get_target_stat()->version;
     g_rc_ctx->info.role = rc_get_role(&g_rc_ctx->info, g_rc_ctx->self_id);
+    /* A master-only change must also transfer the standby replay/checkpoint owner. */
+    member_change = member_change || (g_rc_ctx->session != NULL &&
+        rc_is_dual_cluster_standby((knl_session_t *)g_rc_ctx->session) && DB_IS_CLUSTER((knl_session_t *)g_rc_ctx->session) && !DB_CLUSTER_NO_CMS &&
+        !cm_dbs_is_enable_dbs() && !((knl_session_t *)g_rc_ctx->session)->kernel->db.recover_for_restore &&
+        !ENABLE_PARA_LOG_FLUSH(g_rc_ctx->session) && g_rc_ctx->info.master_changed);
     g_rc_ctx->info.cluster_steady = !member_change;
 
     return member_change;

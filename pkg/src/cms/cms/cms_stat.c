@@ -1898,6 +1898,33 @@ retry:
         return OG_ERROR;
     }
 
+    /*
+     * A freshly prepared GCC disk has all-zero resource slots (never
+     * registered).  Treat that as an offline placeholder instead of an error:
+     * otherwise res_is_full_restart() loops forever on cms_get_cluster_stat
+     * and the first resource can never register on a clean deployment.
+     */
+    if (res_cur_stat.magic == 0 && res_cur_stat.inst_id == 0 && res_cur_stat.res_type[0] == '\0' &&
+        res_cur_stat.cur_stat == CMS_RES_UNKNOWN && res_cur_stat.pre_stat == CMS_RES_UNKNOWN) {
+        CMS_LOG_INF("[CMS] empty res stat slot treated as offline, node_id=%u, res_id=%u", node_id, res_id);
+        res_cur_stat.cur_stat = CMS_RES_OFFLINE;
+        res_cur_stat.pre_stat = CMS_RES_OFFLINE;
+        res_cur_stat.target_stat = CMS_RES_OFFLINE;
+        res_cur_stat.inst_id = OG_INVALID_ID64;
+        res_cur_stat.session_id = OG_INVALID_ID64;
+        res_cur_stat.work_stat = 0;
+        res_cur_stat.hb_time = 0;
+        res_cur_stat.last_check = 0;
+        res_cur_stat.last_stat_change = 0;
+        res_cur_stat.restart_count = 0;
+        res_cur_stat.restart_time = 0;
+        res_cur_stat.checking = 0;
+        errno_t err = memcpy_s(res_stat, sizeof(cms_res_stat_t), &res_cur_stat, sizeof(cms_res_stat_t));
+        cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
+        cm_thread_unlock(&g_node_lock[node_id]);
+        return err == EOK ? OG_SUCCESS : OG_ERROR;
+    }
+
     CMS_LOG_DEBUG_INF("[CMS] get_res_stat: stat_ver=%llu, node_id=%u, "
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
