@@ -20,8 +20,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3, 127)
-C_FLOAT126                                   NUMBER(37, 127)
+C_FLOAT10                                    NUMBER(3, -100)
+C_FLOAT126                                   NUMBER(37, -100)
 
 SQL> insert into od_float values(1.5, 123456.789);
 
@@ -59,8 +59,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3, 127)
-C_FLOAT126                                   NUMBER(37, 127)
+C_FLOAT10                                    NUMBER(3, -100)
+C_FLOAT126                                   NUMBER(37, -100)
 
 SQL> insert into od_float values(1.5, 123456.789);
 

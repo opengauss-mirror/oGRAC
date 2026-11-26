@@ -1959,8 +1959,8 @@ static inline bool32 cm_dec8_round(dec8_t *dec, int32 precision, int32 scale_inp
 */
 status_t cm_adjust_dec8(dec8_t *dec, int32 precision, int32 scale)
 {
-    /* Maximum scale means unconstrained floating scale: keep the value unchanged. */
-    if (precision == OG_UNSPECIFIED_NUM_PREC || scale == OG_MAX_NUM_SCALE) {
+    /* Unspecified scale means unconstrained floating scale: keep the value unchanged. */
+    if (precision == OG_UNSPECIFIED_NUM_PREC || scale == OG_UNSPECIFIED_NUM_SCALE) {
         return OG_SUCCESS;
     }
 

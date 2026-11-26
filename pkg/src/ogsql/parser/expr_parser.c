@@ -491,7 +491,7 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
             type->datatype = OG_TYPE_NUMBER;
             type->precision = (uint8)numeric_precision;
             type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
-            type->scale = OG_MAX_REAL_SCALE;
+            type->scale = OG_UNSPECIFIED_REAL_SCALE;
         } else {
             type->precision = (uint8)precision;
             type->scale = 0;
@@ -569,7 +569,7 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
             type->datatype = OG_TYPE_NUMBER;
             type->precision = (uint8)numeric_precision;
             type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
-            type->scale = OG_MAX_REAL_SCALE;
+            type->scale = OG_UNSPECIFIED_REAL_SCALE;
         } else {
             type->precision = (uint8)precision;
             type->scale = 0;
