@@ -50,7 +50,6 @@
 #define CKPT_FLUSH_WAIT_MS 10
 #define CKPT_QUICK_GROUP_COUNT 2
 #define CKPT_REFORM_WAIT_GROUP_IDLE_MS 200
-extern dtc_rcy_replay_paral_node_t g_replay_paral_mgr;
 
 
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
@@ -968,8 +967,8 @@ void ckpt_update_log_point_slave_role(knl_session_t *session)
     if (ogx->trigger_task == CKPT_TRIGGER_FULL_STANDBY) {
         for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
             dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
-            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &g_replay_paral_mgr.rcy_point[i], &ctrl->rcy_point) > 0) {
-                ctrl->rcy_point = g_replay_paral_mgr.rcy_point[i];
+            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &session->kernel->rcy_ctx.node_applied_point[i], &ctrl->rcy_point) > 0) {
+                ctrl->rcy_point = session->kernel->rcy_ctx.node_applied_point[i];
                 if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
                     KNL_SESSION_CLEAR_THREADID(session);
                     CM_ABORT(0, "ABORT INFO: save core control file failed when ckpt update log point");
@@ -977,7 +976,7 @@ void ckpt_update_log_point_slave_role(knl_session_t *session)
             }
             OG_LOG_RUN_INF("[CKPT_TRIGGER_FULL_STANDBY] node: %d, ctrl->lfn: %llu, ctrl->lsn: %llu, g_replay_paral_mgr.lfn: %llu, g_replay_paral_mgr.lsn: %llu",
                            i, (uint64)ctrl->rcy_point.lfn, ctrl->rcy_point.lsn,
-                               (uint64)g_replay_paral_mgr.rcy_point[i].lfn, g_replay_paral_mgr.rcy_point[i].lsn);
+                               (uint64)session->kernel->rcy_ctx.node_applied_point[i].lfn, session->kernel->rcy_ctx.node_applied_point[i].lsn);
         }
         return;
     }
@@ -3312,9 +3311,9 @@ void ckpt_set_trunc_point_slave_role(knl_session_t *session, log_point_t *point,
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
     ogx->queue.trunc_point = *point;
     ogx->queue.curr_node_idx = curr_node_idx;
-    g_replay_paral_mgr.rcy_point[curr_node_idx] =
-        log_cmp_point(&g_replay_paral_mgr.rcy_point[curr_node_idx], point) > 0 ?
-        g_replay_paral_mgr.rcy_point[curr_node_idx] :
+    session->kernel->rcy_ctx.node_applied_point[curr_node_idx] =
+        log_cmp_point(&session->kernel->rcy_ctx.node_applied_point[curr_node_idx], point) > 0 ?
+        session->kernel->rcy_ctx.node_applied_point[curr_node_idx] :
         *point;
     cm_spin_unlock(&ogx->queue.lock);
 }
@@ -4028,6 +4027,20 @@ void ckpt_enable(knl_session_t *session)
     }
     if (ogx->disable_cnt == 0) {
         ogx->ckpt_enabled = OG_TRUE;
+    }
+    cm_spin_unlock(&ogx->disable_lock);
+}
+
+void ckpt_release_hold(knl_session_t *session, bool32 *held)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    cm_spin_lock(&ogx->disable_lock, NULL);
+    if (*held) {
+        *held = OG_FALSE;
+        knl_panic(ogx->disable_cnt > 0);
+        if (--ogx->disable_cnt == 0) {
+            ogx->ckpt_enabled = OG_TRUE;
+        }
     }
     cm_spin_unlock(&ogx->disable_lock);
 }

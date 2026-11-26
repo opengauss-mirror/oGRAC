@@ -52,8 +52,6 @@ uint32 g_lrcv_wblk_size = SIZE_M(1);
 
 static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
 
-
-
 static latch_t g_lrcv_failover_bind_latch;
 
 static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
@@ -92,8 +90,6 @@ static status_t lrcv_flush_pending_acks(lrcv_context_t *lrcv);
 static void lrcv_needrepair(lrcv_context_t *lrcv);
 static void lrcv_fill_peer_flush_point(const lrcv_context_t *lrcv, log_point_t *point);
 
-
-
 static inline void lrcv_disconnect(lrcv_context_t *lrcv)
 {
     /*
@@ -131,8 +127,6 @@ static void lrcv_set_conn_err(lrcv_context_t *lrcv)
     lrcv_disconnect(lrcv);
     lrcv_reset_bak_task(lrcv);
 }
-
-
 
 /*
  * ---- per-stream log file group accessors (N-to-M replication) ----
@@ -666,7 +660,6 @@ void lrcv_close_stream_files(lrcv_context_t *lrcv)
         CM_FREE_PTR(lrcv->private_file_set);
         lrcv->file_set = NULL;
     }
-
 }
 
 static lrcv_context_t *lrcv_get_stream_locked(lrcv_mgr_t *mgr, uint32 src_node_id)
@@ -1970,8 +1963,6 @@ static uint64 lrcv_applied_lfn_for_switch(lrcv_context_t *lrcv)
     return applied;
 }
 
-
-
 /*
  * Seed the "last received batch lfn" watermark of one stream log file from the
  * file's on-disk content.
@@ -2442,20 +2433,6 @@ static status_t lrcv_file_publish_locked(lrcv_context_t *receiver)
     cm_spin_unlock(&receiver->stream_lock);
     status_t status = lrcv_file_save(receiver, snapshot);
     if (status == OG_SUCCESS) {
-        const log_point_t *point = &snapshot->continuous_end;
-        if (snapshot->flags & REDO_MB_CONTINUOUS) {
-            log_point_t *previous = &receiver->traced_publish_point;
-            if (point->rst_id != previous->rst_id ||
-                point->lfn / RCY_BATCH_TRACE_SAMPLE_RATE != previous->lfn / RCY_BATCH_TRACE_SAMPLE_RATE) {
-                OG_LOG_RUN_INF("[RCY-PUBLISH] node_id=%u rst_id=%u asn=%u end_block=%u lfn=%llu "
-                               "owner_epoch=%llu configuration=%llu published_mono_us=%llu",
-                               receiver->src_node_id, (uint32)point->rst_id, point->asn, point->block_id,
-                               (uint64)point->lfn, (uint64)snapshot->owner_epoch,
-                               (uint64)snapshot->identity.configuration,
-                               (uint64)cm_monotonic_now());
-            }
-            *previous = *point;
-        }
         cm_spin_lock(&receiver->stream_lock, NULL);
         receiver->mailbox->sequence = snapshot->sequence;
         receiver->published_revision = revision;
@@ -3981,34 +3958,8 @@ static void lrcv_log_rewind_mismatch(lrcv_context_t *receiver, const log_file_t 
                    existing_byte, (unsigned long long)mismatch_lfn, mismatch_size, mismatch_space);
 }
 
-static void lrcv_trace_received_batches(lrcv_context_t *receiver, const log_batch_t *batch, uint32 size,
-    uint32 block_size, uint64 end_lfn, date_t received_time)
-{
-    uint64 first_lfn = batch->head.point.lfn;
-    if (!rcy_batch_trace_sample(first_lfn) &&
-        first_lfn / RCY_BATCH_TRACE_SAMPLE_RATE == end_lfn / RCY_BATCH_TRACE_SAMPLE_RATE) {
-        return;
-    }
-    /* The checksum/layout check has already verified all batches in this span. */
-    for (;;) {
-        if (rcy_batch_trace_sample(batch->head.point.lfn)) {
-            OG_LOG_RUN_INF("[RCY-RECV] node_id=%u rst_id=%u asn=%u end_block=%u lfn=%llu "
-                           "lsn=%llu received_mono_us=%llu",
-                           receiver->src_node_id, (uint32)batch->head.point.rst_id, batch->head.point.asn,
-                           batch->head.point.block_id + batch->space_size / block_size,
-                           (uint64)batch->head.point.lfn, batch->lsn, (uint64)received_time);
-        }
-        if (size <= batch->space_size) {
-            break;
-        }
-        size -= batch->space_size;
-        batch = (const log_batch_t *)((const char *)batch + batch->space_size);
-    }
-}
-
 static status_t lrcv_file_batch(lrcv_context_t *receiver)
 {
-    date_t received_time = cm_monotonic_now();
     rep_batch_req_t *request = (rep_batch_req_t *)receiver->extend_buf.read_buf.aligned_buf;
     log_batch_t *batch = (log_batch_t *)receiver->recv_buf.read_buf.aligned_buf;
     if (receiver->header.size <= sizeof(rep_msg_header_t) + sizeof(rep_batch_req_t) ||
@@ -4400,7 +4351,7 @@ static status_t lrcv_file_batch(lrcv_context_t *receiver)
             return lrcv_file_batch_reject(receiver, "synchronous-flush-failed", size);
         }
     }
-    lrcv_trace_received_batches(receiver, batch, size, block_size, end.lfn, received_time);
+
     if (end.lfn > receiver->flush_point.lfn) {
         receiver->flush_point = end;
     }
@@ -4783,7 +4734,6 @@ static status_t lrcv_process_batch(lrcv_context_t *lrcv, bool32 dual_cluster)
     lrcv->stream_curr_point = lrcv->flush_point;
     req->log_point = batch_end;
     lrcv->flush_scn = req->scn;
-
 
     return OG_SUCCESS;
 }

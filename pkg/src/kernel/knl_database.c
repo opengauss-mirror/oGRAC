@@ -1247,6 +1247,16 @@ static status_t db_check_terminate_lfn(knl_session_t *session, uint64 lfn)
     return OG_SUCCESS;
 }
 
+/* Prepare both engines before dispatch, as rcy_recover no longer owns setup. */
+static status_t db_recover_dispatch(knl_session_t *session)
+{
+    rcy_prepare_recover_cycle(session);
+    if (session->kernel->attr.clustered) {
+        return dtc_recover(session);
+    }
+    return rcy_recover(session);
+}
+
 static status_t db_recovery_to_initphase2(knl_session_t *session, bool32 has_offline)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
@@ -1263,7 +1273,7 @@ static status_t db_recovery_to_initphase2(knl_session_t *session, bool32 has_off
         OG_LOG_RUN_INF("The last shutdown is inconsistent");
     }
 
-    if (rcy_recover(session) != OG_SUCCESS) {
+    if (db_recover_dispatch(session) != OG_SUCCESS) {
         session->kernel->rcy_ctx.is_working = OG_FALSE;
         return OG_ERROR;
     }
@@ -1544,7 +1554,7 @@ status_t db_recover(knl_session_t *session, knl_scn_t max_recover_scn, uint64 ma
     db->status = DB_STATUS_RECOVERY;
     session->kernel->rcy_ctx.max_scn = max_recover_scn;
     session->kernel->rcy_ctx.max_lrp_lsn = max_recover_lrp_lsn;
-    if (rcy_recover(session) != OG_SUCCESS) {
+    if (db_recover_dispatch(session) != OG_SUCCESS) {
         session->kernel->rcy_ctx.is_working = OG_FALSE;
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;

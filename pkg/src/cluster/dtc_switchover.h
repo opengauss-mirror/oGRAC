@@ -129,6 +129,14 @@ void dtc_switch_process_promote_notify(void *sess, mes_message_t *msg);
 
 bool32 dtc_failover_active(void);
 
+bool32 dtc_failover_draining(void);
+
+bool32 dtc_failover_drain_finished(void);
+
+bool32 dtc_failover_drain_begin(void);
+
+void dtc_failover_drain_complete(bool32 completed);
+
 uint64 dtc_switch_request_id(void);
 
 status_t dtc_switch_cancel_primary_demote(knl_session_t *session, uint32 epoch, uint64 request_id);

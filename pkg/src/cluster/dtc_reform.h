@@ -82,6 +82,7 @@ void rc_end_archive_log(arch_proc_context_t *arch_proc_ctx);
 status_t rc_wait_archive_log_finish(arch_proc_context_t *arch_proc_ctx);
 status_t rc_tx_area_load(instance_list_t *list);
 
+void rc_release_standby_follower_ckpt(knl_session_t *session);
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_replication_module.h"
+#include "knl_database.h"
 #include "repl_log_replay.h"
 #include "cm_log.h"
 #include "cm_file.h"
@@ -17,8 +18,6 @@
 #include "knl_context.h"
 #include "dtc_database.h"
 #include "dtc_dls.h"
-#include "repl_log_recv.h"
-#include "knl_database.h"
 #include "dtc_recovery.h"
 #include "knl_redo_source.h"
 #include "knl_redo_mailbox.h"
@@ -26,6 +25,9 @@
 
 #define REPLAY_FAIL_THRESHOLD  100
 #define LOAD_FAIL_THRESHOLD    10
+#define STANDBY_LRPL_BATCH_WAIT_US MICROSECS_PER_SECOND
+#define STANDBY_LRPL_BATCH_CHECK_SLEEP_MS 100
+#define STANDBY_LRPL_BATCH_SIZE_BYTES (100ULL * 1024ULL * 1024ULL)
 
 /*
  * redo apply from file routine, including from archive files and log files
@@ -208,30 +210,69 @@ static bool32 lrpl_need_realloc_buf(log_batch_t *batch, lrpl_context_t *lrpl_ctx
     return OG_FALSE;
 }
 
+static bool32 lrpl_archive_pending(knl_session_t *session, const log_point_t *point)
+{
+    char name[OG_FILE_NAME_BUFFER_SIZE] = {0};
+    if (!arch_get_archived_log_name(session, point->rst_id, point->asn, ARCH_DEFAULT_DEST,
+                                   name, sizeof(name), session->kernel->id)) {
+        arch_set_archive_log_name(session, point->rst_id, point->asn, ARCH_DEFAULT_DEST,
+                                  name, sizeof(name), session->kernel->id);
+    }
+    if (!cm_exist_device(arch_get_device_type(name), name)) {
+        return OG_FALSE;
+    }
+    log_file_head_t head;
+    if (log_get_file_head(name, &head) != OG_SUCCESS ||
+        log_verify_head_checksum(session, &head, name) != OG_SUCCESS || head.block_size <= 0 ||
+        head.rst_id != point->rst_id || head.asn != point->asn) {
+        return OG_TRUE; /* let loading report the error; never declare caught up */
+    }
+    return head.write_pos > (uint64)MAX(point->block_id, 1) * head.block_size;
+}
+
+static uint32 lrpl_select_logfile(knl_session_t *session, log_point_t *point, bool32 *is_current)
+{
+    log_context_t *log = &session->kernel->redo_ctx;
+    log_lock_logfile(session);
+    uint32 file_id = log_get_id_by_asn(session, point->rst_id, point->asn, is_current);
+    log_unlock_logfile(session);
+    if (file_id != OG_INVALID_ID32 && !cm_dbs_is_enable_dbs()) {
+        log_file_t *file = &log->files[file_id];
+        if (file->head.write_pos <= (uint64)MAX(point->block_id, 1) * file->ctrl->block_size) {
+            log_unlatch_file(session, file_id);
+            if (lrpl_archive_pending(session, point)) {
+                *is_current = OG_FALSE;
+                return OG_INVALID_ID32; /* installed archive fills the online tail */
+            }
+            /* File state may have changed during archive I/O. */
+            log_lock_logfile(session);
+            file_id = log_get_id_by_asn(session, point->rst_id, point->asn, is_current);
+            log_unlock_logfile(session);
+        }
+    }
+    return file_id;
+}
+
 static status_t lrpl_load(knl_session_t *session, log_point_t *point, uint32 *data_size, uint32 *block_size)
 {
     rcy_context_t *rcy = &session->kernel->rcy_ctx;
     lrpl_context_t *ogx = &session->kernel->lrpl_ctx;
     log_context_t *log = &session->kernel->redo_ctx;
-    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
-    if (lrcv == NULL) {
+    bool32 dual_cluster = db_dual_cluster_enabled(session);
+    lrcv_context_t *lrcv = dual_cluster ? NULL : lrcv_get_local_stream(session);
+    if (!dual_cluster && lrcv == NULL) {
         OG_LOG_RUN_WAR("[Log Replayer] local redo stream is not connected");
         return OG_ERROR;
     }
     uint32 file_id = OG_INVALID_ID32;
     rcy->loading_curr_file = OG_FALSE;
 
-    /*
-     * In redo switch waiting, the waiting point's asn may be far different from the current file's asn.
-     * If current file's redo is read from online file, the replayed point can not be moved to the next
-     * file successfully, causing replay blocked.
-     * And replay from archive file can ensure the continuity of the archive on tandby node. So we set
-     * file_id with invalid, to catchup from archive.
-     */
-
-    if (!lrcv->wait_info.waiting) {
+    if (dual_cluster) {
+        file_id = lrpl_select_logfile(session, point, &rcy->loading_curr_file);
+    } else if (!lrcv->wait_info.waiting) {
+        /* During a legacy log switch wait, catch up from the archive instead. */
         log_lock_logfile(session);
-        file_id = log_get_id_by_asn(session, (uint32)point->rst_id, point->asn, &rcy->loading_curr_file);
+        file_id = log_get_id_by_asn(session, point->rst_id, point->asn, &rcy->loading_curr_file);
         log_unlock_logfile(session);
     }
 
@@ -244,7 +285,9 @@ static status_t lrpl_load(knl_session_t *session, log_point_t *point, uint32 *da
         }
 
         if (reset) {
-            rcy->loading_curr_file = lrcv->wait_info.waiting;
+            log_file_t *current = &log->files[log->curr_file];
+            rcy->loading_curr_file = dual_cluster ? LOG_POINT_FILE_EQUAL(*point, current->head) :
+                lrcv->wait_info.waiting;
             return OG_SUCCESS;
         }
 
@@ -292,6 +335,7 @@ static status_t lrpl_do_replay(knl_session_t *session, log_point_t *point, uint3
         rcy_wait_replay_complete(session);
         if (rcy->last_point.asn != OG_INVALID_ASN) {
             ckpt_set_trunc_point(session, &rcy->last_point);
+
         }
     }
 
@@ -367,7 +411,7 @@ static status_t lrpl_perform(knl_session_t *session, log_point_t *point)
     return OG_SUCCESS;
 }
 
-bool32 lrpl_need_replay(knl_session_t *session, log_point_t *point)
+static bool32 lrpl_need_replay_legacy(knl_session_t *session, log_point_t *point)
 {
     log_context_t *redo_ctx = &session->kernel->redo_ctx;
     lrcv_context_t *lrcv = lrcv_get_local_stream(session);
@@ -407,6 +451,47 @@ bool32 lrpl_need_replay(knl_session_t *session, log_point_t *point)
 
         return (log_cmp_point(point, flush_point) < 0);
     }
+}
+
+bool32 lrpl_need_replay(knl_session_t *session, log_point_t *point)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        return lrpl_need_replay_legacy(session, point);
+    }
+    if (db_terminate_lfn_reached(session, point->lfn) || session->kernel->rcy_ctx.log_decrypt_failed) {
+        return OG_FALSE;
+    }
+    log_context_t *redo = &session->kernel->redo_ctx;
+    bool32 pending = OG_FALSE;
+    log_lock_logfile(session);
+    for (uint32 i = 0; i < redo->logfile_hwm; i++) {
+        log_file_t *file = &redo->files[i];
+        if (LOG_IS_DROPPED(file->ctrl->flg) || file->head.asn == OG_INVALID_ASN ||
+            file->head.write_pos <= CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size)) {
+            continue;
+        }
+        log_point_t end = {0};
+        end.rst_id = file->head.rst_id;
+        end.asn = file->head.asn;
+        end.block_id = (uint32)(file->head.write_pos / file->ctrl->block_size);
+        if (log_cmp_point(point, &end) < 0) {
+            pending = OG_TRUE;
+            break;
+        }
+    }
+    log_unlock_logfile(session);
+    if (!pending && !cm_dbs_is_enable_dbs()) {
+        /* A switch can be waiting on archived redo without any new online
+         * bytes. Use installed archive contents, not the sender's position. */
+        log_point_t next = *point;
+        for (uint32 i = 0; i < 2; i++, next.asn++, next.block_id = 0) {
+            if (lrpl_archive_pending(session, &next)) {
+                pending = OG_TRUE;
+                break;
+            }
+        }
+    }
+    return pending;
 }
 
 static inline uint16 lrpl_get_new_curr_fileid(knl_session_t *session, log_point_t *replay_point)
@@ -584,8 +669,10 @@ static void lrpl_try_repair_file_offset(knl_session_t *session)
     uint64 lfn = 0;
     uint64 scn;
 
-    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
-    if (lrcv == NULL || lrcv->reconnected || DB_IS_RAFT_ENABLED(session->kernel)) {
+    bool32 dual_cluster = db_dual_cluster_enabled(session);
+    lrcv_context_t *lrcv = dual_cluster ? NULL : lrcv_get_local_stream(session);
+    if (DB_IS_RAFT_ENABLED(session->kernel) ||
+        (dual_cluster ? lrpl_ctx->file_offset_repaired : (lrcv == NULL || lrcv->reconnected))) {
         return;
     }
 
@@ -608,11 +695,12 @@ static void lrpl_try_repair_file_offset(knl_session_t *session)
     /* Add current file's remain size into free size. */
     log_ctx->free_size += log_file_freesize(file);
 
-    /*
-     * Set reconnected to true, to prevent parsing current redo file
-     * and increasing free size repeatably.
-     */
-    lrcv->reconnected = OG_TRUE;
+    /* Credit the remaining free space only once during promotion. */
+    if (dual_cluster) {
+        lrpl_ctx->file_offset_repaired = OG_TRUE;
+    } else {
+        lrcv->reconnected = OG_TRUE;
+    }
 }
 
 static inline bool32 lrpl_can_failover(knl_session_t *session)
@@ -695,6 +783,7 @@ static void lrpl_wait_replay_complete(knl_session_t *session)
     if (rcy->paral_rcy && rcy->last_point.asn != OG_INVALID_ASN) {
         rcy_wait_replay_complete(session);
         ckpt_set_trunc_point(session, &rcy->last_point);
+
         rcy->last_point.asn = OG_INVALID_ASN;
     }
 }
@@ -762,118 +851,213 @@ static void lrpl_update_resetlog_scn(knl_session_t *session)
     }
 }
 
-/*
- * Snapshot each source stream's received-batch watermark and bound state.
- *
- * The per-stream received-batch watermark (lrcv->stream_flushed_lfn) is
- * advanced only when a real redo batch is flushed into this standby's log
- * file, never by heart beats, so it is the correct "new redo arrived" signal
- * for the idle-skip logic below.  It is written atomically by the receiver
- * thread and read here.  The drain-certificate frontier (lrcv->lsn_frontier)
- * is intentionally not used for the decision: it also advances on every
- * drained heart beat (the primary's LSN clock moves during idle), which would
- * otherwise start a full recovery cycle every second for nothing.  The
- * barrier inside a cycle still uses lsn_frontier for ordering; whether gated
- * redo is waiting is tracked persistently in lrpl->pending_gated_redo by the
- * recovery path (the per-node recv_lsn array is freed when a cycle closes, so
- * it cannot be read between cycles).
- */
-static void dtc_lrpl_snapshot_frontier(knl_session_t *session, uint64 *flushed_lfn, bool32 *bound)
+static bool32 dtc_lrpl_files_pending(knl_session_t *session)
 {
-    lrcv_mgr_t *mgr = &session->kernel->lrcv_mgr;
-    for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
-        lrcv_context_t *lrcv = &mgr->streams[i];
-        bool32 is_bound = (lrcv->stream_bound && lrcv->status == LRCV_READY);
-        flushed_lfn[i] = is_bound ? (uint64)cm_atomic_get((atomic_t *)&lrcv->stream_flushed_lfn) : 0;
-        bound[i] = is_bound;
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        for (uint32 node_id = 0; node_id < session->kernel->db.ctrl.core.node_count; node_id++) {
+            redo_mb_snapshot_t snapshot;
+            bool32 exists = OG_FALSE;
+            if (redo_mailbox_load(session, node_id, &snapshot, &exists) != OG_SUCCESS) {
+                return OG_TRUE;
+            }
+            log_point_t end = dtc_get_ctrl(session, node_id)->lrp_point;
+            if (exists) {
+                end = (snapshot.flags & REDO_MB_CONTINUOUS) ?
+                    snapshot.continuous_end : snapshot.receive_end;
+            }
+            if (log_cmp_point(&dtc_get_ctrl(session, node_id)->rcy_point, &end) < 0) {
+                return OG_TRUE;
+            }
+        }
+        return OG_FALSE;
+    }
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    bool32 pending = OG_FALSE;
+    for (uint32 node_id = 0; node_id < g_dtc->profile.node_count; node_id++) {
+        dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, node_id);
+        logfile_set_t *set = LOGFILE_SET(session, node_id);
+        if (cm_dbs_is_enable_dbs()) {
+            uint32 bytes = 0;
+            if (dtc_cal_redo_size_by_node_id(session, node_id, &bytes) != OG_SUCCESS || bytes != 0) {
+                pending = OG_TRUE;
+            }
+            continue;
+        }
+        for (uint32 i = 0; i < set->logfile_hwm; i++) {
+            log_file_t *file = &set->items[i];
+            if (file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg)) {
+                continue;
+            }
+            log_file_head_t head;
+            if (log_get_file_head(file->ctrl->name, &head) != OG_SUCCESS ||
+                log_verify_head_checksum(session, &head, file->ctrl->name) != OG_SUCCESS) {
+                pending = OG_TRUE; /* recovery reports the actual read error */
+                continue;
+            }
+            uint32 slot = node_id * OG_MAX_LOG_FILES + i;
+            log_file_head_t *previous = lrpl->file_head_snapshot[slot];
+            bool32 changed = previous == NULL || memcmp(previous, &head, sizeof(head)) != 0;
+            if (previous == NULL) {
+                previous = malloc(sizeof(head));
+                if (previous == NULL) {
+                    pending = OG_TRUE;
+                    continue;
+                }
+                lrpl->file_head_snapshot[slot] = previous;
+            }
+            *previous = head;
+            if (head.block_size == 0 || head.asn == OG_INVALID_ASN ||
+                head.write_pos <= CM_CALC_ALIGN(sizeof(head), (uint32)head.block_size)) {
+                /* An empty head changes the snapshot but supplies no redo.
+                 * Later nonempty contents trigger alignment on their own;
+                 * frontier revocation belongs to the storage lifecycle. */
+                continue;
+            }
+            log_point_t end = {0};
+            end.rst_id = head.rst_id;
+            end.asn = head.asn;
+            end.block_id = (uint32)(head.write_pos / head.block_size);
+            if (log_cmp_point(&ctrl->rcy_point, &end) < 0) {
+                pending = OG_TRUE;
+            }
+            if (changed) {
+                pending = OG_TRUE;
+            }
+        }
+    }
+    return pending;
+}
+
+/* Preserve the original periodic replay and follower waiting outside dual clusters. */
+static void dtc_lrpl_proc_loop_legacy(thread_t *thread)
+{
+    knl_session_t *session = (knl_session_t *)thread->argument;
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+
+    for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
+        lrpl->dtc_curr_point[i] = dtc_get_ctrl(session, i)->rcy_point;
+    }
+    while (!thread->closed) {
+        if (rc_is_master() == OG_TRUE && lrpl->is_done == OG_FALSE) {
+            OG_LOG_RUN_INF("[DTC LRPL]oGRAC master start lrpl replay");
+            lrpl->is_replaying = OG_TRUE;
+            if (dtc_recover(session) != OG_SUCCESS) {
+                CM_ABORT_REASONABLE(0, "ABORT INFO: [DTC LRPL]dtc lrpl recovery failed");
+                return;
+            }
+            lrpl->is_replaying = OG_FALSE;
+        }
+        cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);
     }
 }
 
 void dtc_lrpl_proc_loop(thread_t *thread)
 {
     knl_session_t *session = (knl_session_t *)thread->argument;
+    if (!db_dual_cluster_enabled(session)) {
+        dtc_lrpl_proc_loop_legacy(thread);
+        return;
+    }
     lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
     dtc_node_ctrl_t *node_ctrl = NULL;
-    uint64 last_flushed[OG_MAX_INSTANCES];
-    bool32 last_bound[OG_MAX_INSTANCES];
     bool32 first_cycle = OG_TRUE;
-    bool32 dual_cluster = db_dual_cluster_enabled(session);
-
+    date_t pending_since = 0;
     for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
         node_ctrl = dtc_get_ctrl(session, i);
         lrpl->dtc_curr_point[i] = node_ctrl->rcy_point;
-    }
-    if (dual_cluster) {
-        dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+        lrpl_publish_dtc_curr_point(session, i, &node_ctrl->rcy_point);
     }
 
     while (!thread->closed) {
-        if (rc_is_master() == OG_TRUE && lrpl->is_done == OG_FALSE) {
-            /*
-             * Idle-cycle suppression: while the standby is open and fully
-             * caught up, a full recovery cycle (context init + per-node read
-             * threads + log scan + checkpoint) would otherwise restart every
-             * second for nothing, burning CPU on an idle standby.  Start a
-             * new cycle only when there is actually something new to replay:
-             *  - the very first iteration (log files must be scanned at least
-             *    once, e.g. redo received before the database opened),
-             *  - a stream has been (re)bound since the last cycle (its local
-             *    log files may hold redo that predates the first batch), or
-             *  - any bound stream's received-batch watermark advanced since
-             *    the last cycle (new redo was flushed while we were idle), or
-             *  - the last cycle ended with received-but-unapplied redo
-             *    (lrpl->pending_gated_redo): retry until the cross-node drain
-             *    barrier opens, at which point the redo is applied and the
-             *    flag is cleared by the next cycle's end.
-             * New redo always moves the received-batch watermark before it
-             * can be applied, so no replay is lost; a cycle that did run
-             * persists the applied pages with its synchronous full
-             * checkpoint, then the loop goes back to sleep until the next
-             * watermark movement.
-             */
-            bool32 need_cycle = !dual_cluster || first_cycle;
-            first_cycle = OG_FALSE;
-            if (!need_cycle) {
-                uint64 flushed[OG_MAX_INSTANCES];
-                bool32 bound[OG_MAX_INSTANCES];
-                dtc_lrpl_snapshot_frontier(session, flushed, bound);
-                for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
-                    if (bound[i] != last_bound[i] || flushed[i] != last_flushed[i]) {
-                        need_cycle = OG_TRUE;
-                        break;
-                    }
-                }
-                if (!need_cycle && lrpl->pending_gated_redo) {
-                    need_cycle = OG_TRUE;
-                }
-            }
-
-            if (need_cycle) {
-                OG_LOG_RUN_INF("[DTC LRPL]oGRAC master start lrpl replay");
-                lrpl->is_replaying = OG_TRUE;
-                if (dtc_recover(session) != OG_SUCCESS) {
-                    CM_ABORT_REASONABLE(0, "ABORT INFO: [DTC LRPL]dtc lrpl recovery failed");
-                    return;
-                }
-                lrpl->is_replaying = OG_FALSE;
+        bool32 reform_managed = dtc_lrpl_uses_reform_owner(session);
+        if (reform_managed && __atomic_load_n(&lrpl->is_closing, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        if (dtc_failover_draining() && dtc_failover_drain_finished()) {
+            cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);
+            continue;
+        }
+        /* File-based physical standby LRPL is stopped explicitly by reform. */
+        if (!reform_managed && rc_is_master() != OG_TRUE) {
+            OG_LOG_RUN_INF("[DTC LRPL] stop replay loop because this instance is no longer reform master");
+            lrpl->is_done = OG_TRUE;
+            lrpl->is_replaying = OG_FALSE;
+            thread->closed = OG_TRUE;
+            break;
+        }
+        /* Startup LRPL must not regress reform state while dc_init reads DCS pages. */
+        if (!DB_IS_OPEN(session) || (!DB_CLUSTER_NO_CMS && g_rc_ctx->status != REFORM_DONE)) {
+            cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);
+            continue;
+        }
+        if (lrpl->is_done == OG_FALSE) {
+            bool32 pending = OG_FALSE;
+            bool32 force_immediate = OG_FALSE;
+            uint64 pending_bytes = 0;
+            status_t progress_status = dtc_rcy_mailbox_pending(session, &pending, &pending_bytes,
+                &force_immediate);
+            if (progress_status != OG_SUCCESS) {
                 /*
-                 * A full-recovery cycle on an OPEN standby ends as soon as all
-                 * source streams are caught up (see dtc_rcy_need_continue),
-                 * after its synchronous full checkpoint has persisted the
-                 * replayed pages.  Re-arm for the next cycle so redo that
-                 * arrives later is still applied; the frontier comparison
-                 * above keeps an idle standby from rebuilding the cycle.
+                 * A mailbox can be absent or temporarily unreadable while
+                 * BUILD publishes the first baseline.  That is not a reason
+                 * to kill the only MRP thread: keep the thread alive and
+                 * retry, retaining first_cycle so the first complete snapshot
+                 * still triggers the initial replay cycle.
                  */
-                if (dual_cluster) {
-                    lrpl->is_done = OG_FALSE;
-                    dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+                OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[DTC LRPL] durable mailbox not ready (status=%d), retry replay cycle",
+                    (int32)progress_status);
+                cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);
+                continue;
+            }
+            bool32 urgent = first_cycle || force_immediate || lrpl->pending_gated_redo ||
+                __atomic_load_n(&lrpl->retry_recovery_lrp, __ATOMIC_ACQUIRE) || dtc_failover_draining();
+            bool32 need_cycle = urgent;
+            uint32 sleep_ms = STANDBY_LRPL_WAIT_SLEEP_TIME;
+            if (pending) {
+                date_t now = cm_monotonic_now();
+                if (pending_since == 0) {
+                    pending_since = now;
                 }
+                date_t remaining_us = STANDBY_LRPL_BATCH_WAIT_US - (now - pending_since);
+                if (pending_bytes >= STANDBY_LRPL_BATCH_SIZE_BYTES || remaining_us <= 0) {
+                    need_cycle = OG_TRUE;
+                } else {
+                    uint32 remaining_ms = (uint32)((remaining_us + 999) / 1000);
+                    sleep_ms = MIN(remaining_ms, STANDBY_LRPL_BATCH_CHECK_SLEEP_MS);
+                }
+            } else {
+                pending_since = 0;
+            }
+            if (!need_cycle && cm_dbs_is_enable_dbs()) {
+                need_cycle = dtc_lrpl_files_pending(session);
+            }
+            if (!need_cycle) {
+                cm_sleep(sleep_ms);
+                continue;
+            }
+            pending_since = 0;
+            lrpl->is_replaying = OG_TRUE;
+            bool32 retry_lrp = __atomic_exchange_n(&lrpl->retry_recovery_lrp, OG_FALSE, __ATOMIC_ACQ_REL);
+            bool32 draining = dtc_failover_drain_begin();
+            if (dtc_lrpl_recover(session, first_cycle || retry_lrp) != OG_SUCCESS) {
+                CM_ABORT_REASONABLE(0, "ABORT INFO: [DTC LRPL]dtc lrpl recovery failed");
+                return;
+            }
+            first_cycle = OG_FALSE;
+            lrpl->is_replaying = OG_FALSE;
+            lrpl->is_done = OG_FALSE;
+            if (draining) {
+                dtc_failover_drain_complete(!__atomic_load_n(&lrpl->retry_recovery_lrp, __ATOMIC_ACQUIRE));
+            }
+            /* Keep the original retry cadence for forced rounds and DBStor. */
+            if (!urgent && !cm_dbs_is_enable_dbs()) {
+                continue;
             }
         }
         cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);
     }
-
-    return;
+    dtc_lrpl_finish_async_checkpoint(session);
 }
 
 /*
@@ -896,6 +1080,7 @@ void lrpl_proc(thread_t *thread)
 
     if (DB_IS_CLUSTER(session)) {
         dtc_lrpl_proc_loop(thread);
+        thread->closed = OG_TRUE;
         OG_LOG_RUN_INF("log replayer thread closed");
         KNL_SESSION_CLEAR_THREADID(session);
         return;
@@ -945,6 +1130,81 @@ bool32 dtc_lrpl_can_recover(knl_session_t *session)
     return status >= REFORM_RECOVERING && status < REFORM_DONE && rc_is_master();
 }
 
+status_t dtc_lrpl_start_master(knl_session_t *session)
+{
+    knl_session_t *replay_session = session->kernel->sessions[SESSION_ID_REPLAY];
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+
+    if (replay_session == NULL) {
+        replay_session = session;
+    }
+
+    /* Idempotent start: the initial startup path and the reform callback can
+     * both observe the same master.  A closed-but-not-yet-joined thread is
+     * reaped before its thread object is reused. */
+    if (lrpl->thread.entry != NULL) {
+        if (!lrpl->thread.closed) {
+            return OG_SUCCESS;
+        }
+        dtc_lrpl_stop_master(session);
+    }
+
+    __atomic_store_n(&lrpl->is_closing, OG_FALSE, __ATOMIC_RELEASE);
+    lrpl->is_done = OG_FALSE;
+    lrpl->is_replaying = OG_FALSE;
+    __atomic_store_n(&lrpl->reform_replay_owner, dtc_lrpl_uses_reform_owner(session), __ATOMIC_RELEASE);
+    if (cm_create_thread(lrpl_proc, 0, replay_session, &lrpl->thread) != OG_SUCCESS) {
+        __atomic_store_n(&lrpl->reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
+        lrpl->thread.entry = NULL;
+        lrpl->thread.argument = NULL;
+        OG_LOG_RUN_ERR("[DTC LRPL] failed to start replay thread for reform master");
+        return OG_ERROR;
+    }
+    OG_LOG_RUN_INF("[DTC LRPL] replay thread started on reform master %u", session->kernel->id);
+    return OG_SUCCESS;
+}
+
+static void dtc_lrpl_stop(knl_session_t *session, bool32 drain, bool32 release_owner)
+{
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    __atomic_store_n(&lrpl->is_closing, OG_TRUE, __ATOMIC_RELEASE);
+    if (lrpl->thread.entry == NULL) {
+        lrpl->is_replaying = OG_FALSE;
+        if (release_owner) {
+            __atomic_store_n(&lrpl->reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+
+    /* Reform may revoke master ownership while a DTC recovery cycle is still
+     * draining.  Cancel that cycle before joining LRPL so the old master
+     * cannot continue applying redo after ownership has moved. */
+    if (!drain && dtc_recovery_in_progress()) {
+        dtc_stop_recovery();
+    }
+    cm_close_thread(&lrpl->thread);
+    /* cm_close_thread joins on POSIX; on Windows the handle remains valid,
+     * but entry==NULL is our portable "thread object is free" marker. */
+    lrpl->thread.entry = NULL;
+    lrpl->thread.argument = NULL;
+    lrpl->is_replaying = OG_FALSE;
+    if (release_owner) {
+        __atomic_store_n(&lrpl->reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
+    }
+}
+
+void dtc_lrpl_stop_master(knl_session_t *session)
+{
+    dtc_lrpl_stop(session, OG_FALSE, OG_TRUE);
+}
+
+/* Joining LRPL for promotion is not an ownership transfer. Keep the existing
+ * owner until reform revokes it; never re-grant ownership after joining. */
+void dtc_lrpl_stop_for_reform(knl_session_t *session)
+{
+    dtc_lrpl_stop(session, OG_TRUE, OG_TRUE);
+}
+
 status_t lrpl_init(knl_session_t *session)
 {
     knl_session_t *replay_session = session->kernel->sessions[SESSION_ID_REPLAY];
@@ -952,6 +1212,19 @@ status_t lrpl_init(knl_session_t *session)
     uint32 i;
 
     lrpl->has_gap = OG_FALSE;
+    lrpl->recovery_need_repair = OG_FALSE;
+    lrpl->file_offset_repaired = OG_FALSE;
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+        OG_RETURN_IFERR(redo_source_prepare_replay(session, OG_FALSE));
+    }
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && lrpl->file_head_snapshot == NULL) {
+        lrpl->file_head_snapshot = calloc(OG_MAX_INSTANCES * OG_MAX_LOG_FILES, sizeof(log_file_head_t *));
+        if (lrpl->file_head_snapshot == NULL) {
+            OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)(OG_MAX_INSTANCES * OG_MAX_LOG_FILES * sizeof(void *)),
+                           "replay file snapshots");
+            return OG_ERROR;
+        }
+    }
     lrpl->replay_fail_cnt = 0;
     lrpl->load_fail_cnt = 0;
 
@@ -971,9 +1244,14 @@ status_t lrpl_init(knl_session_t *session)
         lrpl->log_handle[i] = -1;
     }
 
-    if (rc_is_master() == OG_TRUE && OG_SUCCESS != cm_create_thread(lrpl_proc, 0, replay_session, &lrpl->thread)) {
-        OG_LOG_RUN_INF("[Log Replayer] failed to start log replayer thread");
-        return OG_ERROR;
+    if (rc_is_master() == OG_TRUE) {
+        if (db_dual_cluster_enabled(session)) {
+            return dtc_lrpl_start_master(replay_session);
+        }
+        if (cm_create_thread(lrpl_proc, 0, replay_session, &lrpl->thread) != OG_SUCCESS) {
+            OG_LOG_RUN_INF("[Log Replayer] failed to start log replayer thread");
+            return OG_ERROR;
+        }
     }
 
     return OG_SUCCESS;
@@ -981,20 +1259,32 @@ status_t lrpl_init(knl_session_t *session)
 
 void lrpl_close(knl_session_t *session)
 {
-    knl_instance_t *kernel = (knl_instance_t *)session->kernel;
-    lrpl_context_t *lrpl = &kernel->lrpl_ctx;
-    lrpl->is_closing = OG_TRUE;
-    cm_close_thread(&lrpl->thread);
+    if (!db_dual_cluster_enabled(session)) {
+        lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+        lrpl->is_closing = OG_TRUE;
+        cm_close_thread(&lrpl->thread);
+        return;
+    }
+    dtc_lrpl_stop_master(session);
 }
 
 bool32 lrpl_replay_blocked(knl_session_t *session)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     lrpl_context_t *lrpl = &kernel->lrpl_ctx;
-    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
-
-    if (DB_STATUS(session) != DB_STATUS_OPEN || lrcv == NULL || lrcv->status < LRCV_READY) {
+    if (DB_STATUS(session) != DB_STATUS_OPEN) {
         return OG_FALSE;
+    }
+
+    bool32 dual_cluster = db_dual_cluster_enabled(session);
+    if (!dual_cluster) {
+        lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+        if (lrcv == NULL || lrcv->status < LRCV_READY) {
+            return OG_FALSE;
+        }
+    }
+    if (dual_cluster && lrpl->recovery_need_repair) {
+        return OG_TRUE;
     }
 
     if (lrpl_need_replay(session, &lrpl->curr_point) &&
@@ -1003,6 +1293,18 @@ bool32 lrpl_replay_blocked(knl_session_t *session)
     }
 
     return OG_FALSE;
+}
+
+void lrpl_set_recovery_need_repair(knl_session_t *session, bool32 need_repair)
+{
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    __atomic_store_n(&lrpl->recovery_need_repair, need_repair, __ATOMIC_RELEASE);
+}
+
+bool32 lrpl_recovery_need_repair(knl_session_t *session)
+{
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    return __atomic_load_n(&lrpl->recovery_need_repair, __ATOMIC_ACQUIRE);
 }
 
 char* dtc_get_lrpl_status(knl_session_t *session)
@@ -1023,22 +1325,23 @@ char* dtc_get_lrpl_status(knl_session_t *session)
 status_t dtc_cal_redo_size_by_node_id(knl_session_t *session, uint32 node_id, uint32* redo_recovery_size)
 {
     logfile_set_t *log_set = LOGFILE_SET(session, node_id);
-    lrpl_context_t *lrpl_ctx = &session->kernel->lrpl_ctx;
     log_file_t *log_file = &log_set->items[0];
     device_type_t type = cm_device_type(log_file->ctrl->name);
     int32 handle = -1;
+    log_point_t completed;
+    lrpl_read_dtc_curr_point(session, node_id, &completed);
     if (cm_open_device_no_retry(log_file->ctrl->name, type, knl_io_flag(session), &handle) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DB] failed to open redo log file %s ", log_file->ctrl->name);
         return OG_ERROR;
     }
-    if (cm_device_get_used_cap_no_retry(log_file->ctrl->type, handle, lrpl_ctx->dtc_curr_point[node_id].lsn + 1,
+    if (cm_device_get_used_cap_no_retry(log_file->ctrl->type, handle, completed.lsn + 1,
                                         redo_recovery_size) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("failed to fetch rcy redo log size of rcy point lsn(%llu) from DBStor",
-                       lrpl_ctx->dtc_curr_point[node_id].lsn + 1);
+                       completed.lsn + 1);
         return OG_ERROR;
     }
     OG_LOG_DEBUG_INF("succ to fetch rcy redo log size (%u) of rcy point lsn(%llu) from DBStor", *redo_recovery_size,
-                     lrpl_ctx->dtc_curr_point[node_id].lsn + 1);
+                     completed.lsn + 1);
     return OG_SUCCESS;
 }
 

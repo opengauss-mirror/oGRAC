@@ -21,14 +21,10 @@
 #include "knl_xa_persist.h"
 #include "dtc_dc.h"
 #include "dtc_buffer.h"
-#include "knl_rbp.h"
-#include "knl_parallel_log.h"
 #include "dtc_database.h"
 #include "dtc_recovery.h"
-
-
-
-
+#include "knl_rbp.h"
+#include "knl_parallel_log.h"
 
 rcy_throughput_t g_rcy_throughput = { 0 };
 
@@ -38,6 +34,55 @@ void rcy_throughput_note_recv(uint64 bytes)
         return;
     }
     (void)cm_atomic_add(&g_rcy_throughput.recv_bytes, (int64)bytes);
+}
+
+void rcy_throughput_note_apply(uint64 bytes)
+{
+    if (bytes == 0) {
+        return;
+    }
+    (void)cm_atomic_add(&g_rcy_throughput.apply_bytes, (int64)bytes);
+}
+
+void rcy_throughput_sample(void)
+{
+    date_t now = cm_now();
+    uint64 recv = (uint64)cm_atomic_get(&g_rcy_throughput.recv_bytes);
+    uint64 apply = (uint64)cm_atomic_get(&g_rcy_throughput.apply_bytes);
+    uint64 delta_recv;
+    uint64 delta_apply;
+    uint64 interval_us;
+
+    cm_spin_lock(&g_rcy_throughput.lock, NULL);
+    if (g_rcy_throughput.last_sample_time == 0 || now <= g_rcy_throughput.last_sample_time) {
+        g_rcy_throughput.last_recv_bytes = recv;
+        g_rcy_throughput.last_apply_bytes = apply;
+        g_rcy_throughput.last_sample_time = now;
+        g_rcy_throughput.recv_speed_mbs = 0;
+        g_rcy_throughput.apply_speed_mbs = 0;
+        g_rcy_throughput.sample_interval_us = 0;
+        g_rcy_throughput.last_delta_recv = 0;
+        g_rcy_throughput.last_delta_apply = 0;
+        cm_spin_unlock(&g_rcy_throughput.lock);
+        return;
+    }
+
+    interval_us = (uint64)(now - g_rcy_throughput.last_sample_time);
+    delta_recv = (recv >= g_rcy_throughput.last_recv_bytes) ? (recv - g_rcy_throughput.last_recv_bytes) : 0;
+    delta_apply = (apply >= g_rcy_throughput.last_apply_bytes) ? (apply - g_rcy_throughput.last_apply_bytes) : 0;
+
+    /* MB/s = bytes * 1e6 / (interval_us * SIZE_M(1)) — same space_size unit as DV_REDO_STATS */
+    g_rcy_throughput.recv_speed_mbs =
+        (double)delta_recv * (double)MICROSECS_PER_SECOND / (double)SIZE_M(1) / (double)interval_us;
+    g_rcy_throughput.apply_speed_mbs =
+        (double)delta_apply * (double)MICROSECS_PER_SECOND / (double)SIZE_M(1) / (double)interval_us;
+    g_rcy_throughput.sample_interval_us = interval_us;
+    g_rcy_throughput.last_delta_recv = delta_recv;
+    g_rcy_throughput.last_delta_apply = delta_apply;
+    g_rcy_throughput.last_recv_bytes = recv;
+    g_rcy_throughput.last_apply_bytes = apply;
+    g_rcy_throughput.last_sample_time = now;
+    cm_spin_unlock(&g_rcy_throughput.lock);
 }
 
 void log_get_manager(log_manager_t **lmgr, uint32 *count)
@@ -149,12 +194,22 @@ static inline bool32 rcy_pcn_verifiable(knl_session_t *session, log_entry_t *log
            !(session->rm->nolog_type == TABLE_LEVEL) && !session->curr_page_ctrl->page->soft_damage;
 }
 
+/* Orchestrator hooks registered for the current replay cycle (NULL when none). */
+static inline const rcy_sched_ops_t *rcy_sched_ops(knl_session_t *session)
+{
+    return session->kernel->rcy_ctx.ops;
+}
+
 void rcy_page_set_damage(knl_session_t *session, pcn_verify_t *log_pcns, log_type_t at_log_type)
 {
     if (DB_IS_MAXFIX(session)) {
         log_context_t *ogx = &session->kernel->redo_ctx;
-        dtc_rcy_log_pcn_mismatch_diag(session, "pcn_verify_set_damage", log_pcns[session->page_stack.depth - 1].pcn,
-            session->curr_page_ctrl->page->pcn, at_log_type);
+        const rcy_sched_ops_t *ops = rcy_sched_ops(session);
+
+        if (ops != NULL && ops->report_pcn_mismatch != NULL) {
+            ops->report_pcn_mismatch(session, "pcn_verify_set_damage",
+                log_pcns[session->page_stack.depth - 1].pcn, session->curr_page_ctrl->page->pcn, at_log_type);
+        }
         session->curr_page_ctrl->page->hard_damage = OG_TRUE;
         OG_LOG_RUN_WAR(
             "set hard_damage, log entry pcn %u not equal page pcn %u.page_id: %u-%u, lsn: %llu, curr_file: %s",
@@ -165,6 +220,55 @@ void rcy_page_set_damage(knl_session_t *session, pcn_verify_t *log_pcns, log_typ
     return;
 }
 
+static void rcy_log_rbp_expect_page(knl_session_t *session, uint32 log_pcn)
+{
+    const rcy_sched_ops_t *ops = rcy_sched_ops(session);
+    buf_ctrl_t *cp = session->curr_page_ctrl;
+
+    if (ops == NULL || ops->report_rbp_expect_page == NULL) {
+        return;
+    }
+    if (cp == NULL || cp->page == NULL || cp->rbp_ctrl == NULL) {
+        return;
+    }
+
+    /* The per-node RBP window lives with the orchestrator: let it emit the trace. */
+    ops->report_rbp_expect_page(session, log_pcn);
+}
+/*
+ * BUILD is an online fuzzy copy: a data page can legitimately carry an LSN
+ * newer than the redo seed.  rd_enter_page_internal() then marks the page
+ * stack entry skipped for the whole enter/leave interval.  Such redo must not
+ * be checked against the page PCN: the page image already contains the
+ * changes, while a skipped leave cannot increment the PCN.
+ */
+bool32 rcy_pcn_verify_skip_page(knl_session_t *session, pcn_verify_t *log_pcn)
+{
+    uint32 depth = session->page_stack.depth;
+
+    if (!db_dual_cluster_standby(session) || depth == 0 || !session->page_stack.is_skip[depth - 1]) {
+        return OG_FALSE;
+    }
+    log_pcn->skip = OG_TRUE;
+    return OG_TRUE;
+}
+
+static void rcy_pcn_log_skipped_page(knl_session_t *session, const pcn_verify_t *log_pcn, log_type_t log_type)
+{
+    uint32 depth = session->page_stack.depth;
+
+    if (depth != 0) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY PCN][SKIP] page=%u-%u reason=%u redo_lsn=%llu page_lsn=%llu log_pcn=%u page_pcn=%u "
+            "log_type=%u action=suppress-pcn-check",
+            session->curr_page_ctrl != NULL ? (uint32)session->curr_page_ctrl->page_id.file : 0,
+            session->curr_page_ctrl != NULL ? (uint32)session->curr_page_ctrl->page_id.page : 0,
+            session->rcy_pp_skip_reason[depth - 1], (unsigned long long)session->curr_lsn,
+            (unsigned long long)session->rcy_pp_page_lsn[depth - 1], log_pcn->pcn,
+            session->curr_page_ctrl != NULL ? (uint32)session->curr_page_ctrl->page->pcn : 0,
+            (uint32)log_type);
+    }
+}
 void rcy_replay_pcn_verify(knl_session_t *session, log_entry_t *log, pcn_verify_t *log_pcns, uint32 log_pcns_size)
 {
     log_context_t *ogx = &session->kernel->redo_ctx;
@@ -196,8 +300,13 @@ void rcy_replay_pcn_verify(knl_session_t *session, log_entry_t *log, pcn_verify_
 
         changed = *(bool32 *)log->data;
         if (changed && (!DB_IS_MAXFIX(session))) {
-            dtc_rcy_log_pcn_mismatch_diag(session, "pcn_leave_page_panic", log_pcns[session->page_stack.depth - 1].pcn,
-                session->curr_page_ctrl->page->pcn, log->type);
+            const rcy_sched_ops_t *sched_ops = rcy_sched_ops(session);
+
+            rcy_log_rbp_expect_page(session, log_pcns[session->page_stack.depth - 1].pcn);
+            if (sched_ops != NULL && sched_ops->report_pcn_mismatch != NULL) {
+                sched_ops->report_pcn_mismatch(session, "pcn_leave_page_panic",
+                    log_pcns[session->page_stack.depth - 1].pcn, session->curr_page_ctrl->page->pcn, log->type);
+            }
             knl_panic_log(OG_FALSE, "log entry pcn %u not equal page pcn %u.page_id: %u-%u, lsn: %llu, curr_file: %s",
                           log_pcns[session->page_stack.depth - 1].pcn, session->curr_page_ctrl->page->pcn,
                           session->curr_page_ctrl->page_id.file, session->curr_page_ctrl->page_id.page,
@@ -208,16 +317,44 @@ void rcy_replay_pcn_verify(knl_session_t *session, log_entry_t *log, pcn_verify_
     }
 
     if (rcy_pcn_verifiable(session, log)) {
-        if (log_pcns[session->page_stack.depth - 1].skip) {
+        pcn_verify_t *log_pcn = &log_pcns[session->page_stack.depth - 1];
+        if (log_pcn->skip) {
             return;
         }
-        // RD_TX_END and RD_XA_PHASE1 will not set to skip in rcy_is_skip when lrpl perform
+
+        if (rcy_pcn_verify_skip_page(session, log_pcn)) {
+            rcy_pcn_log_skipped_page(session, log_pcn, log->type);
+            return;
+        }
+
+        // Open standby transaction tails may be replayed even when their page is skipped.
         if (DB_IS_OPEN(session) && (log->type == RD_TX_END || log->type == RD_XA_PHASE1) &&
             session->page_stack.is_skip[session->page_stack.depth - 1]) {
             return;
         }
 
         if (log_pcns[session->page_stack.depth - 1].pcn != session->curr_page_ctrl->page->pcn) {
+            buf_ctrl_t *cp = session->curr_page_ctrl;
+            rcy_log_rbp_expect_page(session, log_pcns[session->page_stack.depth - 1].pcn);
+            /*
+             * The per-page RBP control block is optional: it is only
+             * allocated when the page participates in RBP recovery, so it can
+             * legitimately be NULL on a standby that replays without RBP.
+             * The diagnostic message below must not dereference it, otherwise
+             * a PCN mismatch (which is exactly the situation this diagnostics
+             * exists for) turns into a SIGSEGV and kills the whole standby.
+             */
+            uint32 rbp_read_version = (cp->rbp_ctrl != NULL) ? cp->rbp_ctrl->rbp_read_version : 0;
+            uint32 is_from_rbp = (cp->rbp_ctrl != NULL) ? cp->rbp_ctrl->is_from_rbp : 0;
+            uint32 rbp_page_status = (cp->rbp_ctrl != NULL) ? cp->rbp_ctrl->page_status : 0;
+            OG_LOG_RUN_WAR(
+                "[RBP_BUF_TRACE] PCN_MISMATCH before_damage log_type=%u log_pcn=%u page_pcn=%u page %u-%u "
+                "page_lsn=%llu rcy_with_rbp=%u knl_rbp_read_ver=%u ctrl_rbp_read_ver=%u is_from_rbp=%u page_status=%u "
+                "load_status=%u replay_lsn=%llu sid=%u",
+                (uint32)log->type, log_pcns[session->page_stack.depth - 1].pcn, cp->page->pcn, cp->page_id.file,
+                cp->page_id.page, (uint64)cp->page->lsn, (uint32)KNL_RECOVERY_WITH_RBP(session->kernel),
+                (uint32)KNL_RBP_READ_VER(session->kernel), rbp_read_version, is_from_rbp, rbp_page_status,
+                (uint32)cp->load_status, (uint64)session->curr_lsn, session->id);
             log_pcns[session->page_stack.depth - 1].failed = OG_TRUE;
             rcy_page_set_damage(session, log_pcns, log->type);
         }
@@ -321,6 +458,16 @@ static inline void rcy_replay_entry(knl_session_t *session, log_entry_t *log, pc
              */
             ogx->verify_nolog_insert_proc[log->type](session, log, &need_replay);
             if (need_replay) {
+                /* These handlers can persist changes independently of DBWR. */
+                if (rcy_contain_spc_log(log->type) || log->type == RD_LOGIC_OPERATION ||
+                    log->type == RD_LOGIC_REP_ALL_DDL || log->type == RD_SPC_RENAME_SPACE) {
+                    const rcy_sched_ops_t *ops = rcy_sched_ops(session);
+                    if (ops != NULL && ops->before_page_independent_replay != NULL &&
+                        ops->before_page_independent_replay(session) != OG_SUCCESS) {
+                        CM_ABORT(0, "[RCY] failed to save standby recovery LRP before replaying redo type %u",
+                            log->type);
+                    }
+                }
                 ogx->stop_backup_proc[log->type](session, log, &need_unblock_backup);
                 ogx->replay_procs[log->type](session, log);
                 rcy_unblock_backup(session, log, need_unblock_backup);
@@ -379,6 +526,14 @@ bool32 rcy_wait_replay_complete(knl_session_t *session)
     cm_spin_unlock(&rcy->lock);
 
     rcy_wait_preload_complete(session);
+    if (rcy->pp.on) {
+        /*
+         * Page parallel mode: every fragment pushed so far has to be applied before the
+         * round can be closed (this is also the barrier used in front of a logic group).
+         */
+        rcy_pp_wait_pipeline(session);
+        rcy_pp_drain(session);
+    }
     ret = memset_sp(rcy->page_bitmap, sizeof(uint16) * OG_RCY_MAX_PAGE_BITMAP_LEN, 0,
                     sizeof(uint16) * OG_RCY_MAX_PAGE_BITMAP_LEN);
     knl_securec_check(ret);
@@ -437,9 +592,9 @@ static void rcy_wait_cond(knl_session_t *session, rcy_bucket_t *bucket, uint32 i
     }
 }
 
-static void rcy_wakeup_next(rcy_context_t *rcy, uint8 next_bucket_id, uint32 waiting_index)
+static void rcy_wakeup_next(rcy_context_t *rcy, uint16 next_bucket_id, uint32 waiting_index)
 {
-    if (next_bucket_id == OG_INVALID_ID8) {
+    if (next_bucket_id == OG_INVALID_ID16) {
         return;
     }
 
@@ -476,7 +631,8 @@ static status_t rcy_paral_replay_entry(knl_session_t *session, rcy_bucket_t *buc
                       "panic info: page %u-%u redo %u-%u",
                       page->page, page->file, redo->file, redo->page);
         uint32 group_slot = paral_group->items[paral_group->curr_enter_id].slot;
-        uint8 next_bucket_id = paral_group->items[paral_group->curr_enter_id].next_bucket_id;
+        uint16 next_bucket_id = db_dual_cluster_enabled(session) ? OG_INVALID_ID16 :
+            paral_group->items[paral_group->curr_enter_id].next_bucket_id;
 
         ELAPSED_BEGIN(rcy_wait_time_begin);
         rcy_wait_cond(session, bucket, index, &page->current_group, group_slot, &wait_count);
@@ -489,7 +645,9 @@ static status_t rcy_paral_replay_entry(knl_session_t *session, rcy_bucket_t *buc
             rcy->wait_stats_view[page_head->type] += wait_count;
         }
         paral_group->curr_enter_id++;
-        rcy_wakeup_next(rcy, next_bucket_id, index);
+        if (!db_dual_cluster_enabled(session)) {
+            rcy_wakeup_next(rcy, next_bucket_id, index);
+        }
         return OG_SUCCESS;
     }
 
@@ -510,7 +668,8 @@ static status_t rcy_paral_replay_entry(knl_session_t *session, rcy_bucket_t *buc
     return OG_SUCCESS;
 }
 
-static void rcy_replay_group_end(knl_session_t *session)
+/* hand the dirty pages of the current fragment/group over to the checkpoint thread */
+static void rcy_pp_dirty_end(knl_session_t *session)
 {
     if (session->dirty_count > 0) {
         ckpt_enque_page(session);
@@ -519,7 +678,11 @@ static void rcy_replay_group_end(knl_session_t *session)
     if (SECUREC_UNLIKELY(KNL_RECOVERY_WITH_RBP(session->kernel) && session->rbp_dirty_count > 0)) {
         rbp_enque_pages(session);
     }
+}
 
+static void rcy_replay_group_end(knl_session_t *session)
+{
+    rcy_pp_dirty_end(session);
     if (session->changed_count > 0) {
         log_set_page_lsn(session, session->curr_lsn, session->curr_lfn);
     }
@@ -546,8 +709,117 @@ static inline bool32 rcy_rbp_fallback_required(knl_session_t *session)
                     rbp_knl_dtc_fallback_required(session));
 }
 
-static status_t rcy_paral_replay_group(knl_session_t *session, rcy_bucket_t *bucket, log_context_t *ogx,
-                                       rcy_paral_group_t *paral_group)
+atomic_t rcy_group_page_violation_num;
+atomic_t rcy_group_page_check_num;
+atomic_t rcy_group_page_ctrl_num;
+atomic_t rcy_group_guard_num;
+
+/*
+ * Arm the enter-page guard for a group that is replayed through a replay bucket,
+ * i.e. a group that may run concurrently with groups of other buckets.
+ * Barrier groups (bucket == NULL) replay in strict order and are not guarded.
+ */
+void rcy_group_guard_begin(knl_session_t *session, rcy_paral_group_t *paral_group, rcy_group_guard_t *guard)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+
+    guard->active = OG_TRUE;
+    guard->probe = (session->kernel->attr.rcy_check_group_pages > 1) ? OG_TRUE : OG_FALSE;
+    /* mode 3: on a small sample of groups, drop the declared set, so that the
+     * detection path itself is exercised by real replay traffic. */
+    guard->ctrl = (session->kernel->attr.rcy_check_group_pages > 2 &&
+                   (cm_atomic_get(&rcy_group_guard_num) % 4096) == 0) ? OG_TRUE : OG_FALSE;
+    guard->group_id = paral_group->id;
+    guard->rmid = paral_group->group->rmid;
+    guard->curr_log_type = OG_INVALID_ID32;
+    guard->enter_count = paral_group->enter_count;
+    guard->group_lsn = paral_group->group->lsn;
+    guard->items = paral_group->items;
+    guard->page_list = rcy->page_list;
+    session->rcy_group_guard = guard;
+}
+
+void rcy_group_guard_end(knl_session_t *session, rcy_group_guard_t *guard)
+{
+    (void)cm_atomic_inc(&rcy_group_guard_num);
+    if (guard->probe) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY GUARD-PROBE] group replayed, group %u, rmid %u, declared_pages %u, lsn %llu, self_test %u, "
+            "guarded_groups %lld, checked_pages %lld, violations %lld, self_test_hits %lld",
+            guard->group_id, guard->rmid, (uint32)guard->enter_count, guard->group_lsn,
+            (uint32)guard->ctrl,
+            (long long)cm_atomic_get(&rcy_group_guard_num), (long long)cm_atomic_get(&rcy_group_page_check_num),
+            (long long)cm_atomic_get(&rcy_group_page_violation_num),
+            (long long)cm_atomic_get(&rcy_group_page_ctrl_num));
+    }
+    guard->active = OG_FALSE;
+    session->rcy_group_guard = NULL;
+}
+
+void rcy_group_guard_set_log_type(knl_session_t *session, uint32 log_type)
+{
+    rcy_group_guard_t *guard = (rcy_group_guard_t *)session->rcy_group_guard;
+
+    if (guard != NULL) {
+        guard->curr_log_type = log_type;
+    }
+}
+
+/*
+ * Report every page access that falls outside the group's declared enter-page set.
+ */
+void rcy_group_guard_check_page(knl_session_t *session, page_id_t page_id)
+{
+    rcy_group_guard_t *guard = (rcy_group_guard_t *)session->rcy_group_guard;
+    uint32 i;
+    uint32 index;
+    rcy_page_t *page = NULL;
+
+    if (guard == NULL || !guard->active) {
+        return;
+    }
+
+    (void)cm_atomic_inc(&rcy_group_page_check_num);
+
+    if (!guard->ctrl) {
+        for (i = 0; i < guard->enter_count; i++) {
+            index = guard->items[i].page_index;
+            page = &guard->page_list[index >> RCY_PAGE_LIST_MOD_BITLEN][index & PCY_PAGE_LIST_MOD_MASK];
+            if (page->file == page_id.file && page->page == page_id.page) {
+                if (guard->probe) {
+                    OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                        "[RCY GUARD-PROBE] page in declared group set, page %u-%u, group %u, lsn %llu, rmid %u, "
+                        "log_type %u, declared_pages %u, checked_pages %lld",
+                        (uint32)page_id.file, (uint32)page_id.page, guard->group_id, guard->group_lsn, guard->rmid,
+                        guard->curr_log_type, (uint32)guard->enter_count,
+                        (long long)cm_atomic_get(&rcy_group_page_check_num));
+                }
+                return;
+            }
+        }
+    }
+
+    if (guard->ctrl) {
+        (void)cm_atomic_inc(&rcy_group_page_ctrl_num);
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY GUARD-CTRL] self-test, declared set ignored on purpose, page %u-%u, group %u, lsn %llu, rmid %u, "
+            "log_type %u, self_test_hits %lld",
+            (uint32)page_id.file, (uint32)page_id.page, guard->group_id, guard->group_lsn, guard->rmid,
+            guard->curr_log_type, (long long)cm_atomic_get(&rcy_group_page_ctrl_num));
+        return;
+    }
+
+    (void)cm_atomic_inc(&rcy_group_page_violation_num);
+    OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[RCY GUARD] page outside declared group set, page %u-%u, group %u, lsn %llu, rmid %u, log_type %u, "
+        "declared_pages %u, total violations %lld",
+        (uint32)page_id.file, (uint32)page_id.page, guard->group_id, guard->group_lsn, guard->rmid,
+        guard->curr_log_type, (uint32)guard->enter_count,
+        (long long)cm_atomic_get(&rcy_group_page_violation_num));
+}
+
+static status_t rcy_paral_replay_group_impl(knl_session_t *session, rcy_bucket_t *bucket, log_context_t *ogx,
+                                            rcy_paral_group_t *paral_group)
 {
     uint32 offset;
     log_entry_t *log = NULL;
@@ -569,6 +841,9 @@ static status_t rcy_paral_replay_group(knl_session_t *session, rcy_bucket_t *buc
     }
     while (offset < LOG_GROUP_ACTUAL_SIZE(group)) {
         log = (log_entry_t *)((char *)group + offset);
+        if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+            rcy_group_guard_set_log_type(session, log->type);
+        }
         if (rcy_paral_replay_entry(session, bucket, log, paral_group, pcn_list) != OG_SUCCESS) {
             if (rcy_rbp_fallback_required(session)) {
                 rcy_unwind_page_stack(session, stack_depth);
@@ -584,7 +859,10 @@ static status_t rcy_paral_replay_group(knl_session_t *session, rcy_bucket_t *buc
             return OG_ERROR;
         }
         if (!DB_IS_PRIMARY(&session->kernel->db) && DB_IS_CLUSTER(session) && log->type == RD_LOGIC_OPERATION) {
-            if (dtc_sync_ddl_redo(session, log->data, log->size - LOG_ENTRY_SIZE) != OG_SUCCESS) {
+            const rcy_sched_ops_t *sched_ops = rcy_sched_ops(session);
+
+            if (sched_ops != NULL && sched_ops->on_logic_redo != NULL &&
+                sched_ops->on_logic_redo(session, log->data, log->size - LOG_ENTRY_SIZE) != OG_SUCCESS) {
                 logic_op_t *op_type = (logic_op_t *)log->data;
                 OG_LOG_RUN_ERR("dtc sync ddl failed, type=%d, op_type=%d, size=%u", log->type, *op_type, log->size);
                 knl_panic(0);
@@ -595,6 +873,30 @@ static status_t rcy_paral_replay_group(knl_session_t *session, rcy_bucket_t *buc
     session->rm->nolog_type = LOGGING_LEVEL;
     rcy_replay_group_end(session);
     return OG_SUCCESS;
+}
+
+/*
+ * Wrapper around the group replay body: while the _RCY_CHECK_GROUP_PAGES
+ * diagnostic is on, arm the enter-page guard and check every page they touch.
+ */
+static status_t rcy_paral_replay_group(knl_session_t *session, rcy_bucket_t *bucket, log_context_t *ogx,
+                                       rcy_paral_group_t *paral_group)
+{
+    rcy_group_guard_t guard;
+    bool32 guarded = OG_FALSE;
+    status_t status;
+
+    if (bucket != NULL && session->kernel->attr.rcy_check_group_pages != 0 && db_dual_cluster_enabled(session)) {
+        rcy_group_guard_begin(session, paral_group, &guard);
+        guarded = OG_TRUE;
+    }
+
+    status = rcy_paral_replay_group_impl(session, bucket, ogx, paral_group);
+
+    if (guarded) {
+        rcy_group_guard_end(session, &guard);
+    }
+    return status;
 }
 
 status_t rcy_replay_group(knl_session_t *session, log_context_t *ogx, log_group_t *group)
@@ -709,7 +1011,8 @@ static bool32 rcy_get_page_index(rcy_context_t *rcy_ctx, uint32 page, uint32 fil
     return OG_FALSE;
 }
 
-static void rcy_add_page(rcy_page_t **pages, rcy_paral_group_t *paral_group, rd_enter_page_t *rd, rcy_context_t *rcy)
+static void rcy_add_page(knl_session_t *session, rcy_page_t **pages, rcy_paral_group_t *paral_group,
+                         rd_enter_page_t *rd, rcy_context_t *rcy)
 {
     bool32 is_exist;
     uint32 index = 0;
@@ -718,37 +1021,53 @@ static void rcy_add_page(rcy_page_t **pages, rcy_paral_group_t *paral_group, rd_
     uint32 file = rd->file;
     uint32 slot = 0;
     rcy_page_t *now_page;
+    rcy_paral_item_t *item = &paral_group->items[paral_group->enter_count];
 
     is_exist = rcy_get_page_index(rcy, page, file, &index);
     now_page = &pages[index >> RCY_PAGE_LIST_MOD_BITLEN][index & PCY_PAGE_LIST_MOD_MASK];
+    item->page_index = index;
+    item->next_bucket_id = OG_INVALID_ID16;
     if (is_exist) {
-        group_count = now_page->group_count;
-        if (!rcy_page_already_added(paral_group, index, &slot)) {
-            now_page->group_count++;
-            slot = group_count;
+        if (rcy_page_already_added(paral_group, index, &slot)) {
+            item->slot = slot;
+            if (!db_dual_cluster_enabled(session)) {
+                now_page->prev_enter = item;
+            }
+            paral_group->enter_count++;
+            return;
         }
 
-        // reset prev_enter to current RD_ENTER_PAGE entry
-        now_page->prev_enter = &paral_group->items[paral_group->enter_count];
-
-        paral_group->items[paral_group->enter_count].page_index = index;
-        paral_group->items[paral_group->enter_count].slot = slot;
-        paral_group->items[paral_group->enter_count].next_bucket_id = OG_INVALID_ID8;
-        paral_group->enter_count++;
+        if (db_dual_cluster_enabled(session)) {
+            cm_spin_lock(&now_page->lock, NULL);
+        }
+        group_count = now_page->group_count;
+        slot = group_count;
+        now_page->group_count++;
+        item->slot = slot;
+        if (db_dual_cluster_enabled(session) && now_page->current_group < slot) {
+            knl_panic_log(now_page->prev_enter != NULL,
+                          "missing predecessor for page %u-%u slot %u current %u", page, file, slot,
+                          now_page->current_group);
+            now_page->prev_enter->next_bucket_id = (uint16)(paral_group->group->rmid % rcy->capacity);
+        }
+        now_page->prev_enter = item;
+        if (db_dual_cluster_enabled(session)) {
+            cm_spin_unlock(&now_page->lock);
+        }
     } else {
+        if (db_dual_cluster_enabled(session)) {
+            now_page->lock = 0;
+        }
         now_page->page = page;
         now_page->file = file;
         now_page->group_count = 1;
         now_page->current_group = 0;
         now_page->option = rd->options;
         now_page->gid = paral_group->id;
-        now_page->prev_enter = &paral_group->items[paral_group->enter_count];
-
-        paral_group->items[paral_group->enter_count].page_index = index;
-        paral_group->items[paral_group->enter_count].slot = 0;
-        paral_group->items[paral_group->enter_count].next_bucket_id = OG_INVALID_ID8;
-        paral_group->enter_count++;
+        now_page->prev_enter = item;
+        item->slot = 0;
     }
+    paral_group->enter_count++;
 }
 
 void rcy_record_batch_scn(log_entry_t *log, rcy_paral_group_t *paral_group)
@@ -767,14 +1086,60 @@ void rcy_record_batch_scn(log_entry_t *log, rcy_paral_group_t *paral_group)
     return;
 }
 
-void rcy_add_pages(rcy_paral_group_t *paral_group, log_group_t *group, uint32 group_slot, rcy_context_t *rcy,
-                   bool32 *logic, rcy_paral_group_t **next_group)
+static status_t rcy_group_buf_reserve(rcy_context_t *rcy, rcy_paral_group_t *paral_group, log_group_t *group)
+{
+    uint32 offset = sizeof(log_group_t);
+    uint32 end = LOG_GROUP_ACTUAL_SIZE(group);
+    uint32 enter_count = 0;
+
+    if (rcy->group_buf_base == NULL || rcy->group_buf_size == 0 ||
+        (uintptr_t)paral_group < (uintptr_t)rcy->group_buf_base) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, "invalid recovery group buffer bounds");
+        return OG_ERROR;
+    }
+    uint64 used = (uint64)((uintptr_t)paral_group - (uintptr_t)rcy->group_buf_base);
+
+    if (end < offset) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, "invalid recovery log group size");
+        return OG_ERROR;
+    }
+    while (offset < end) {
+        if (end - offset < LOG_ENTRY_SIZE) {
+            OG_THROW_ERROR(ERR_INVALID_OPERATION, "incomplete recovery log entry");
+            return OG_ERROR;
+        }
+        log_entry_t *log = (log_entry_t *)((char *)group + offset);
+        if (log->size < LOG_ENTRY_SIZE || log->size > end - offset ||
+            (RD_TYPE_IS_ENTER_PAGE(log->type) && log->size < LOG_ENTRY_SIZE + sizeof(rd_enter_page_t))) {
+            OG_THROW_ERROR(ERR_INVALID_OPERATION, "invalid recovery log entry size");
+            return OG_ERROR;
+        }
+        if (RD_TYPE_IS_ENTER_PAGE(log->type)) {
+            enter_count++;
+        }
+        offset += log->size;
+    }
+    uint64 need = sizeof(rcy_paral_group_t) + (uint64)enter_count * sizeof(rcy_paral_item_t);
+    if (used > rcy->group_buf_size || need > rcy->group_buf_size - used) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY] group buffer exhausted: %llu used + %llu required, %llu available",
+            used, need, rcy->group_buf_size);
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, "recovery group buffer exhausted");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t rcy_add_pages(knl_session_t *session, rcy_paral_group_t *paral_group, log_group_t *group, uint32 group_slot,
+                   rcy_context_t *rcy, bool32 *logic, rcy_paral_group_t **next_group)
 {
     rcy_page_t **pages = rcy->page_list;
     uint32 offset = sizeof(log_group_t);
     log_entry_t *log = NULL;
     rd_enter_page_t *rd = NULL;
     uint32 page_count = 0;
+
+    OG_RETURN_IFERR(rcy_group_buf_reserve(rcy, paral_group, group));
 
     paral_group->group = group;
     paral_group->curr_enter_id = 0;
@@ -788,16 +1153,24 @@ void rcy_add_pages(rcy_paral_group_t *paral_group, log_group_t *group, uint32 gr
         log = (log_entry_t *)((char *)group + offset);
         if (RD_TYPE_IS_ENTER_PAGE(log->type)) {
             rd = (rd_enter_page_t *)log->data;
-            rcy_add_page(pages, paral_group, rd, rcy);
+            rcy_add_page(session, pages, paral_group, rd, rcy);
             page_count++;
         }
         if (log->type == RD_TX_END || log->type == RD_XA_PHASE1) {
             paral_group->tx_id = rcy->tx_end_count;
-            paral_group->tx_next_bid = OG_INVALID_ID8;
+            paral_group->tx_next_bid = OG_INVALID_ID16;
             rcy->tx_end_count++;
             rcy_record_batch_scn(log, paral_group);
         }
-        if (log->type == RD_LOGIC_OPERATION || log->type == RD_LOGIC_REP_ALL_DDL || rcy_contain_spc_log(log->type)) {
+        /*
+         * Only the engine-inherent logical records keep the barrier path: they are replayed
+         * by handlers (DDL, space/datafile management) whose effect is not bounded by the
+         * enter-page set the standby can see, so a worker must not run one concurrently with
+         * anything else.  The handler classes that d1bd362 added to this list (btree/pcrb
+         * recycle, XA tail, rollback tail) are dispatched to the workers like any other group.
+         */
+        if (log->type == RD_LOGIC_OPERATION || log->type == RD_LOGIC_REP_ALL_DDL ||
+            rcy_contain_spc_log(log->type)) {
             *logic = OG_TRUE;
         }
         offset += log->size;
@@ -808,37 +1181,50 @@ void rcy_add_pages(rcy_paral_group_t *paral_group, log_group_t *group, uint32 gr
                   "panic info: page_count %u enter_count %u.",
                   page_count, paral_group->enter_count);
     *next_group = (rcy_paral_group_t *)(&paral_group->items[page_count]);
+    return OG_SUCCESS;
+}
+
+static void rcy_release_lock_pages(knl_session_t *session, rcy_paral_group_t *paral_group);
+
+/* Publish one group into a bucket ring (traditional FIFO enqueue). */
+static void rcy_bucket_push(rcy_context_t *rcy, uint32 id, rcy_paral_group_t *paral_group)
+{
+    rcy_bucket_t *bucket = &rcy->bucket[id];
+    uint32 free_slots;
+    uint32 tail;
+    timeval_t begin_time;
+    uint64 sleep_time = 0;
+
+    /* one slot of the ring is kept free so that head == tail means empty */
+    free_slots = (bucket->head + bucket->count - bucket->tail - 1) % bucket->count;
+    if (SECUREC_UNLIKELY(free_slots < 1)) {
+        ELAPSED_BEGIN(begin_time);
+        do {
+            rcy->wait_stats_view[BUCKET_OVERFLOW_COUNT]++;
+            cm_spin_sleep();
+            free_slots = (bucket->head + bucket->count - bucket->tail - 1) % bucket->count;
+        } while (free_slots < 1);
+        ELAPSED_END(begin_time, sleep_time);
+        bucket->rcy_stat.sleep_time_in_log_add_bucket += sleep_time;
+    }
+
+    cm_spin_lock(&bucket->lock, NULL);
+    tail = bucket->tail;
+    bucket->first[tail] = paral_group;
+    tail++;
+    if (SECUREC_UNLIKELY(tail == bucket->count)) {
+        tail = 0;
+    }
+    bucket->tail = tail;
+    cm_spin_unlock(&bucket->lock);
+    bucket->rcy_stat.session_replay_log_group_count++;
 }
 
 void rcy_add_replay_bucket(rcy_paral_group_t *paral_group, rcy_context_t *rcy)
 {
-    rcy_bucket_t *bucket = NULL;
-    uint32 id;
-    uint32 ctrl_id;
-    timeval_t begin_time;
-    uint64 sleep_time = 0;
+    uint32 id = paral_group->group->rmid % rcy->capacity;
 
-    id = paral_group->group->rmid % rcy->capacity;
-    bucket = &rcy->bucket[id];
-
-    ctrl_id = (bucket->tail + 1) % bucket->count;
-    ELAPSED_BEGIN(begin_time);
-    for (;;) {
-        if (SECUREC_UNLIKELY(ctrl_id == bucket->head)) {
-            rcy->wait_stats_view[BUCKET_OVERFLOW_COUNT]++;
-            cm_spin_sleep();
-        } else {
-            break;
-        }
-    }
-    ELAPSED_END(begin_time, sleep_time);
-    bucket->rcy_stat.sleep_time_in_log_add_bucket += sleep_time;
-    bucket->rcy_stat.session_replay_log_group_count += 1;
-
-    cm_spin_lock(&bucket->lock, NULL);
-    bucket->first[bucket->tail] = paral_group;
-    bucket->tail = ctrl_id;
-    cm_spin_unlock(&bucket->lock);
+    rcy_bucket_push(rcy, id, paral_group);
 }
 
 static void rcy_release_lock_pages(knl_session_t *session, rcy_paral_group_t *paral_group)
@@ -851,11 +1237,18 @@ static void rcy_release_lock_pages(knl_session_t *session, rcy_paral_group_t *pa
     for (i = 0; i < paral_group->enter_count; i++) {
         index = paral_group->items[i].page_index;
         page = &rcy->page_list[index >> RCY_PAGE_LIST_MOD_BITLEN][index & PCY_PAGE_LIST_MOD_MASK];
+
+        if (db_dual_cluster_enabled(session)) {
+            cm_spin_lock(&page->lock, NULL);
+        }
         knl_panic_log(page->group_count >= page->current_group,
                       "the page's group_count is smaller than current_group,"
                       " panic info: page %u-%u group_count %u current_group %u",
                       page->page, page->file, page->group_count, page->current_group);
         if (page->current_group > paral_group->items[i].slot) {
+            if (db_dual_cluster_enabled(session)) {
+                cm_spin_unlock(&page->lock);
+            }
             continue;
         }
         knl_panic_log(
@@ -863,6 +1256,10 @@ static void rcy_release_lock_pages(knl_session_t *session, rcy_paral_group_t *pa
             "page's current_group is not equal to paral_group's slot, panic info: page %u-%u current_group %u slot %u",
             page->page, page->file, page->current_group, paral_group->items[i].slot);
         page->current_group++;
+        if (db_dual_cluster_enabled(session)) {
+            cm_spin_unlock(&page->lock);
+            rcy_wakeup_next(rcy, paral_group->items[i].next_bucket_id, index);
+        }
     }
     paral_group->enter_count = 0;
 }
@@ -872,18 +1269,20 @@ status_t rcy_replay_logic_group(knl_session_t *session, rcy_paral_group_t *paral
     knl_instance_t *kernel = session->kernel;
     log_context_t *ogx = &kernel->redo_ctx;
     rcy_context_t *rcy = &kernel->rcy_ctx;
-    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    dtc_rcy_stat_t *stat = &dtc_rcy->rcy_stat;
+    const rcy_sched_ops_t *ops = rcy_sched_ops(session);
 
     timeval_t begin_time;
     uint64 used_time;
     status_t status;
+
     ELAPSED_BEGIN(begin_time);
     for (uint32 j = 0; j < rcy->capacity; j++) {
         while (rcy->bucket[j].head != rcy->bucket[j].tail) {
             if (rcy_rbp_fallback_required(session)) {
                 ELAPSED_END(begin_time, used_time);
-                stat->latc_rcy_logic_log_wait_time += used_time;
+                if (ops != NULL && ops->on_logic_group_wait != NULL) {
+                    ops->on_logic_group_wait(session, used_time);
+                }
                 rcy_release_lock_pages(session, paral_group);
                 return OG_ERROR;
             }
@@ -891,7 +1290,9 @@ status_t rcy_replay_logic_group(knl_session_t *session, rcy_paral_group_t *paral
         }
     }
     ELAPSED_END(begin_time, used_time);
-    stat->latc_rcy_logic_log_wait_time += used_time;
+    if (ops != NULL && ops->on_logic_group_wait != NULL) {
+        ops->on_logic_group_wait(session, used_time);
+    }
 
     ELAPSED_BEGIN(begin_time);
     status = rcy_paral_replay_group(session, NULL, ogx, paral_group);
@@ -899,12 +1300,13 @@ status_t rcy_replay_logic_group(knl_session_t *session, rcy_paral_group_t *paral
         rcy_release_lock_pages(session, paral_group);
     }
     ELAPSED_END(begin_time, used_time);
-    stat->last_rcy_logic_log_elapsed += used_time;
-    stat->last_rcy_logic_log_group_count += 1;
+    if (ops != NULL && ops->on_logic_group_done != NULL) {
+        ops->on_logic_group_done(session, used_time);
+    }
     return status;
 }
 
-static void rcy_paral_replay_batch(knl_session_t *session, log_cursor_t *cursor, log_batch_t *batch)
+static status_t rcy_paral_replay_batch(knl_session_t *session, log_cursor_t *cursor, log_batch_t *batch)
 {
     knl_instance_t *kernel = session->kernel;
     log_context_t *ogx = &kernel->redo_ctx;
@@ -916,6 +1318,9 @@ static void rcy_paral_replay_batch(knl_session_t *session, log_cursor_t *cursor,
     knl_session_t *redo_session = session->kernel->sessions[SESSION_ID_KERNEL];
     redo_session->dtc_session_type = session->dtc_session_type;
 
+    rcy->group_buf_base = (char *)rcy->group_list;
+    rcy->group_buf_size = OG_MAX_BATCH_SIZE;
+
     for (;;) {
         group = log_fetch_group(ogx, cursor);
         if (SECUREC_UNLIKELY(group == NULL)) {
@@ -924,7 +1329,7 @@ static void rcy_paral_replay_batch(knl_session_t *session, log_cursor_t *cursor,
         // record curr replay lsn in redo_session when paral recovery, it will be used in rbp_page_verify
         // because redo_curr_lsn must >= page lsn during lrpl, if rbp_page_lsn > redo_curr_lsn, means rbp page can used
         redo_session->curr_lsn = group->lsn;
-        rcy_add_pages(rcy->curr_group, group, group_slot, rcy, &logic, &next_paral_group);
+        OG_RETURN_IFERR(rcy_add_pages(session, rcy->curr_group, group, group_slot, rcy, &logic, &next_paral_group));
         group_slot++;
         rcy->curr_group_id = group_slot;
         cm_atomic_set(&rcy->preload_hwm, (int64)rcy->page_list_count);
@@ -940,7 +1345,7 @@ static void rcy_paral_replay_batch(knl_session_t *session, log_cursor_t *cursor,
     }
 
     DB_SET_LFN(&ogx->lfn, batch->head.point.lfn);
-    return;
+    return OG_SUCCESS;
 }
 
 void rcy_init_log_cursor(log_cursor_t *cursor, log_batch_t *batch)
@@ -959,7 +1364,7 @@ void rcy_init_log_cursor(log_cursor_t *cursor, log_batch_t *batch)
     }
 }
 
-void rcy_replay_batch(knl_session_t *session, log_batch_t *batch)
+status_t rcy_replay_batch(knl_session_t *session, log_batch_t *batch)
 {
     knl_instance_t *kernel = session->kernel;
     log_context_t *ogx = &kernel->redo_ctx;
@@ -968,7 +1373,7 @@ void rcy_replay_batch(knl_session_t *session, log_batch_t *batch)
 
     rcy_init_log_cursor(&cursor, batch);
     if (rcy->paral_rcy) {
-        rcy_paral_replay_batch(session, &cursor, batch);
+        OG_RETURN_IFERR(rcy_paral_replay_batch(session, &cursor, batch));
     } else {
         log_group_t *group = log_fetch_group(ogx, &cursor);
         while (group != NULL) {
@@ -981,6 +1386,7 @@ void rcy_replay_batch(knl_session_t *session, log_batch_t *batch)
             rbp_unsafe_redo_check(session);
         }
     }
+    return OG_SUCCESS;
 }
 
 /* when RBP enabled, analyze standby redo log batch */
@@ -1035,14 +1441,28 @@ static inline void rcy_next_file(knl_session_t *session, log_point_t *point, boo
     log_context_t *ogx = &session->kernel->redo_ctx;
     reset_log_t *reset_log = &session->kernel->db.ctrl.core.resetlogs;
     database_t *db = &session->kernel->db;
-    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+    lrcv_context_t *lrcv = NULL;
 
-    if (lrcv == NULL) {
-        *need_more_log = OG_FALSE;
-        return;
+    if (!db_dual_cluster_enabled(session)) {
+        lrcv = lrcv_get_local_stream(session);
     }
 
-    if (!lrcv->wait_info.waiting && LOG_POINT_FILE_EQUAL(*point, ogx->files[ogx->curr_file].head)) {
+    if ((db_dual_cluster_enabled(session) || !lrcv->wait_info.waiting) &&
+        LOG_POINT_FILE_EQUAL(*point, ogx->files[ogx->curr_file].head)) {
+        if (db_dual_cluster_enabled(session) && !DB_IS_PRIMARY(db) && !cm_dbs_is_enable_dbs()) {
+            char name[OG_FILE_NAME_BUFFER_SIZE] = {0};
+            if (!arch_get_archived_log_name(session, point->rst_id, point->asn + 1, ARCH_DEFAULT_DEST,
+                                           name, sizeof(name), session->kernel->id)) {
+                arch_set_archive_log_name(session, point->rst_id, point->asn + 1, ARCH_DEFAULT_DEST,
+                                          name, sizeof(name), session->kernel->id);
+            }
+            if (cm_exist_device(arch_get_device_type(name), name)) {
+                point->asn++;
+                point->block_id = 0;
+                *need_more_log = OG_TRUE;
+                return;
+            }
+        }
         *need_more_log = (db->status != DB_STATUS_RECOVERY) && db->status != DB_STATUS_REDO_ANALYSIS;
     } else if (point->rst_id < reset_log->rst_id && point->asn == reset_log->last_asn &&
                (uint64)point->lfn == reset_log->last_lfn) {
@@ -1281,6 +1701,8 @@ status_t rcy_replay(knl_session_t *session, log_point_t *point, uint32 data_size
             return OG_SUCCESS;
         }
 
+        log_point_t batch_start = *point;
+        knl_scn_t previous_scn = session->kernel->redo_ctx.curr_scn;
         point->lfn = batch->head.point.lfn;
         point->block_id += batch->space_size / block_size;
         rcy->cur_pos += batch->space_size;
@@ -1289,7 +1711,20 @@ status_t rcy_replay(knl_session_t *session, log_point_t *point, uint32 data_size
             log_reset_point(session, point);
         }
 
-        rcy_replay_batch(session, batch);
+        if (rcy_replay_batch(session, batch) != OG_SUCCESS) {
+            /* The batch was only partly dispatched; do not publish its end. */
+            *point = batch_start;
+            rcy->cur_pos -= batch->space_size;
+            if (!DB_IS_PRIMARY(&session->kernel->db)) {
+                log_reset_point(session, point);
+            }
+            /* Already published groups still refer to this batch's storage. */
+            rcy_wait_replay_complete(session);
+            session->kernel->redo_ctx.curr_scn = previous_scn;
+            *need_more_log = OG_FALSE;
+            CM_SET_VALUE_IF_NOTNULL(replay_fail, OG_TRUE);
+            return OG_ERROR;
+        }
         thread_closing = session->kernel->lrpl_ctx.is_closing;
 
         if (thread_closing) {
@@ -1716,36 +2151,2293 @@ static inline bool32 rcy_group_pages_preloaded(rcy_context_t *rcy, uint32 group_
     return (min > group_id);
 }
 
+/* Take the next group from this bucket in FIFO order (bucket head). */
+static rcy_paral_group_t *rcy_bucket_pick(rcy_bucket_t *bucket)
+{
+    rcy_paral_group_t *ctrl = NULL;
+
+    cm_spin_lock(&bucket->lock, NULL);
+    if (SECUREC_UNLIKELY(bucket->head == bucket->tail)) {
+        cm_spin_unlock(&bucket->lock);
+        return NULL;
+    }
+
+    ctrl = bucket->first[bucket->head];
+    cm_spin_unlock(&bucket->lock);
+    return ctrl;
+}
+
+/* the group is done (replayed or abandoned): release its pages and publish it */
+static void rcy_group_complete(knl_session_t *session, rcy_bucket_t *bucket, rcy_paral_group_t *ctrl)
+{
+    const rcy_sched_ops_t *ops = rcy_sched_ops(session);
+
+    rcy_release_lock_pages(session, ctrl);
+    if (ops != NULL && ops->on_group_complete != NULL) {
+        ops->on_group_complete(session, ctrl->group_list_idx, 1);
+    }
+
+    /* no access to ctrl past this point: its record may be recycled by another batch */
+    cm_spin_lock(&bucket->lock, NULL);
+    knl_panic(bucket->head != bucket->tail);
+    bucket->head = (bucket->head + 1) % bucket->count;
+    cm_spin_unlock(&bucket->lock);
+}
+
+/* ===========================================================================
+ * Page level parallel replay (standby): one parser thread, N replay workers.
+ *
+ * The parser cuts every log group into per-page fragments and pushes each fragment into
+ * the SPSC ring of the worker that owns that page.  A page always maps to the same
+ * worker, so a worker's FIFO order *is* "this page is replayed in LSN order" - the only
+ * ordering rule this mode keeps.  No log byte is copied: a fragment is a descriptor
+ * (group pointer + byte range) and the group stays alive in its batch slot until every
+ * fragment of that slot has been applied.
+ *
+ * Contention rules: every ring has exactly one producer (the dispatcher) and one
+ * consumer (its worker); head/tail/waiting of different workers never share a cache
+ * line; workers never touch a shared counter, they only bump their own `applied`
+ * watermark, and the dispatcher - the only thread that allocates and retires batch
+ * slots - polls those watermarks to decide when a batch slot can be recycled.
+ * =========================================================================== */
+
+static inline uint32 rcy_pp_shard(rcy_context_t *rcy, uint32 file, uint32 page)
+{
+    uint32 hash = (file + HASH_SEED * page) * HASH_SEED;
+
+    /* multiply-shift instead of a division: this runs once per page entry */
+    return (uint32)(((uint64)hash * (uint64)rcy->pp.worker_num) >> 32);
+}
+
+/* the replay worker that owns this session, NULL when the session is not a worker */
+static inline rcy_pp_worker_t *rcy_pp_worker_of(knl_session_t *session)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    uint32 id = session->rcy_pp_worker_id;
+
+    if (!pp->on || id >= pp->worker_num || pp->worker[id].session != session) {
+        return NULL;
+    }
+    return &pp->worker[id];
+}
+
+/* Grow/alloc parser shard tables to match live worker_num (up to OG_MAX_PARAL_RCY). */
+void rcy_pp_batch_free_shard_slots(rcy_pp_batch_result_t *batch)
+{
+    uint32 i;
+
+    if (batch == NULL) {
+        return;
+    }
+    if (batch->shard_segs != NULL) {
+        for (i = 0; i < batch->shard_slots; i++) {
+            CM_FREE_PTR(batch->shard_segs[i]);
+        }
+    }
+    CM_FREE_PTR(batch->shard_segs);
+    CM_FREE_PTR(batch->shard_seg_count);
+    CM_FREE_PTR(batch->shard_seg_capacity);
+    batch->shard_slots = 0;
+}
+
+status_t rcy_pp_batch_ensure_shard_slots(rcy_pp_batch_result_t *batch, uint32 worker_num)
+{
+    rcy_pp_seg_t **segs;
+    uint32 *counts;
+    uint32 *caps;
+    uint32 old;
+    errno_t ret;
+
+    if (batch == NULL || worker_num == 0 || worker_num > OG_MAX_PARAL_RCY) {
+        return OG_ERROR;
+    }
+    if (batch->shard_slots >= worker_num && batch->shard_segs != NULL && batch->shard_seg_count != NULL &&
+        batch->shard_seg_capacity != NULL) {
+        return OG_SUCCESS;
+    }
+
+    old = batch->shard_slots;
+    segs = (rcy_pp_seg_t **)realloc(batch->shard_segs, (size_t)worker_num * sizeof(rcy_pp_seg_t *));
+    counts = (uint32 *)realloc(batch->shard_seg_count, (size_t)worker_num * sizeof(uint32));
+    caps = (uint32 *)realloc(batch->shard_seg_capacity, (size_t)worker_num * sizeof(uint32));
+    if (segs == NULL || counts == NULL || caps == NULL) {
+        /* Leave prior pointers alone if realloc failed on a different vector; caller will
+         * release the batch on prepare failure.  Stash whatever succeeded so free is safe. */
+        if (segs != NULL) {
+            batch->shard_segs = segs;
+        }
+        if (counts != NULL) {
+            batch->shard_seg_count = counts;
+        }
+        if (caps != NULL) {
+            batch->shard_seg_capacity = caps;
+        }
+        return OG_ERROR;
+    }
+
+    if (worker_num > old) {
+        ret = memset_s(segs + old, (size_t)(worker_num - old) * sizeof(rcy_pp_seg_t *), 0,
+                       (size_t)(worker_num - old) * sizeof(rcy_pp_seg_t *));
+        knl_securec_check(ret);
+        ret = memset_s(counts + old, (size_t)(worker_num - old) * sizeof(uint32), 0,
+                       (size_t)(worker_num - old) * sizeof(uint32));
+        knl_securec_check(ret);
+        ret = memset_s(caps + old, (size_t)(worker_num - old) * sizeof(uint32), 0,
+                       (size_t)(worker_num - old) * sizeof(uint32));
+        knl_securec_check(ret);
+    }
+
+    batch->shard_segs = segs;
+    batch->shard_seg_count = counts;
+    batch->shard_seg_capacity = caps;
+    batch->shard_slots = worker_num;
+    return OG_SUCCESS;
+}
+
+/* parser thread body, defined with the multi parser dispatch below */
+static void rcy_pp_parser_proc(thread_t *thread);
+
+/*
+ * Remember that page `ctrl` was changed by the group currently being replayed, so its lsn
+ * can be written later with the lsn of *that* group and not with whatever group happens to
+ * be running when the fragment ends.
+ *
+ * A page that is changed, left and entered again inside the same group must keep the lsn it
+ * had when the group started, otherwise rd_enter_page_internal() sees redo_lsn <= page_lsn
+ * and skips the second visit - that page then stays one pcn behind and the pcn verifier
+ * panics.  So the lsn is written by rcy_pp_stamp_pending(), never here.
+ */
+void rcy_pp_note_changed_page(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    rcy_pp_worker_t *w = rcy_pp_worker_of(session);
+    uint32 slot = session->changed_count - 1;
+
+    if (w == NULL || session->changed_count == 0) {
+        return;
+    }
+    /* buf_leave_page() has just appended this page to the session's changed list */
+    if (SECUREC_UNLIKELY(slot >= RCY_PP_STAMP_MAX || session->changed_pages[slot] != ctrl)) {
+        return;
+    }
+    w->stamps[slot] = session->curr_lsn;
+}
+
+/*
+ * Write the lsn of every pending page of this worker.
+ *
+ * `below_lsn` flushes the pages changed by strictly older groups (called when a fragment of
+ * a new group starts: nothing of the old group can reach that page again), `flush_all` flushes
+ * everything (called at the end of the group's last fragment, and when the worker is drained).
+ * Both are safe for the current group: a page of the running group is never stamped before
+ * its last fragment is applied, so a page cannot look "already applied" to a later visit of
+ * the same group.
+ *
+ * No shared DIAG counters here: 128 workers hitting the same pp fields dominated CPU in
+ * profiling (false sharing on stamped_pages / stamp_carryovers).
+ */
+static void rcy_pp_stamp_pending(knl_session_t *session, rcy_pp_worker_t *w, uint64 below_lsn,
+                                 bool32 flush_all)
+{
+    uint32 i;
+    uint32 keep = 0;
+
+    if (session->changed_count == 0) {
+        return;
+    }
+    for (i = 0; i < session->changed_count; i++) {
+        buf_ctrl_t *ctrl = session->changed_pages[i];
+        uint64 lsn = w->stamps[i];
+
+        if (!flush_all && lsn >= below_lsn) {
+            session->changed_pages[keep] = ctrl;
+            w->stamps[keep] = lsn;
+            keep++;
+            continue;
+        }
+        log_set_page_lsn_one(session, ctrl, lsn, session->curr_lfn);
+    }
+    session->changed_count = keep;
+}
+
+bool32 rcy_pp_enabled(knl_session_t *session)
+{
+    knl_instance_t *kernel = session->kernel;
+
+    /*
+     * Standby only.  RBP needs the log group as the unit of work (it may abandon a group
+     * half way and unwind it), so those instances stay on the legacy scheduler.
+     */
+    return (bool32)(kernel->attr.rcy_page_parallel != RCY_PAGE_PARALLEL_OFF && DB_IS_CLUSTER(session) &&
+                    !KNL_RECOVERY_WITH_RBP(kernel) && db_dual_cluster_standby(session));
+}
+
+void rcy_pp_release(knl_session_t *session)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint32 i;
+
+    if (pp->worker_num == 0) {
+        return;
+    }
+    /* The pipeline is quiesced before release; now stop its control threads. */
+    if (pp->parser_num > 0) {
+        pp->parser_stop = 1;
+        for (i = 0; i < pp->parser_num; i++) {
+            if (pp->parser_thread[i].id != 0) {
+                cm_notify_eventfd(&pp->parser_eventfd[i]);
+                cm_close_thread(&pp->parser_thread[i]);
+            }
+        }
+        pp->parser_num = 0;
+    }
+    /* All parser eventfds are initialized together, including prepare's failure path. */
+    for (i = 0; i < RCY_PP_MAX_PARSERS; i++) {
+        if (pp->parser_eventfd[i].efd != -1) {
+            cm_release_eventfd(&pp->parser_eventfd[i]);
+            pp->parser_eventfd[i].efd = -1;
+            pp->parser_eventfd[i].epfd = -1;
+        }
+        if (pp->parser_arg[i].session != NULL) {
+            g_knl_callback.release_knl_session(pp->parser_arg[i].session);
+            pp->parser_arg[i].session = NULL;
+        }
+    }
+    pp->on = OG_FALSE;
+    for (i = 0; i < pp->worker_num; i++) {
+        rcy_pp_worker_t *w = &pp->worker[i];
+
+        /* the worker is stopped here: write the lsn of anything it left pending */
+        if (w->session != NULL && w->session->changed_count > 0) {
+            rcy_pp_stamp_pending(w->session, w, 0, OG_TRUE);
+            rcy_pp_dirty_end(w->session);
+        }
+        /* workers are stopped here: release any page they still hold */
+        if (w->session != NULL && w->session->page_stack.depth != 0) {
+            OG_LOG_RUN_WAR("[RCY PP] worker %u still holds %u page(s) at close, unwinding",
+                           i, w->session->page_stack.depth);
+            rcy_unwind_page_stack(w->session, 0);
+        }
+        if (w->session != NULL) {
+            w->session->rcy_pp_worker_id = RCY_PP_NO_WORKER;
+        }
+        if (w->eventfd.efd != -1) {
+            cm_release_eventfd(&w->eventfd);
+            w->eventfd.efd = -1;
+            w->eventfd.epfd = -1;
+        }
+        w->applied = 0;
+        w->waiting = 0;
+        rcy->bucket[i].pp = NULL;
+    }
+    CM_FREE_PTR(pp->owner_key);
+    CM_FREE_PTR(pp->owner_worker);
+    pp->owner_slots = 0;
+    CM_FREE_PTR(pp->events);
+    pp->event_slots = 0;
+    pp->event_head = 0;
+    if (pp->batch_ring != NULL) {
+        for (i = 0; i < pp->batch_ring_depth; i++) {
+            rcy_pp_batch_result_t *batch = &pp->batch_ring[i].result;
+
+            rcy_pp_batch_free_shard_slots(batch);
+            CM_FREE_PTR(batch->groups);
+            batch->group_capacity = 0;
+            CM_FREE_PTR(batch->tasks);
+            batch->group_count = 0;
+            batch->task_count = 0;
+            batch->task_capacity = 0;
+        }
+        CM_FREE_PTR(pp->batch_ring);
+    }
+    rcy_pp_buf_ring_fini(pp);
+    pp->batch_ring_depth = 0;
+    pp->worker_num = 0;
+}
+
+status_t rcy_pp_buf_ring_init(rcy_pp_ctx_t *pp, uint32 ring_mb)
+{
+    rcy_pp_buf_ring_t *ring = &pp->buf_ring;
+    int64 bytes;
+    errno_t ret;
+
+    rcy_pp_buf_ring_fini(pp);
+    if (ring_mb < RCY_PP_BUF_RING_MB_MIN) {
+        ring_mb = RCY_PP_BUF_RING_MB_DEFAULT;
+    } else if (ring_mb > RCY_PP_BUF_RING_MB_MAX) {
+        ring_mb = RCY_PP_BUF_RING_MB_MAX;
+    }
+    bytes = (int64)ring_mb * (int64)RCY_PP_BUF_MB_BYTES;
+    if (cm_aligned_malloc(bytes, "rcy pp buf ring", &ring->mem) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[RCY PP] failed to alloc buf ring %u MB", ring_mb);
+        return OG_ERROR;
+    }
+    ring->base = ring->mem.aligned_buf;
+    ring->capacity = (uint64)bytes;
+    ring->alloc_head = 0;
+    ring->free_tail = 0;
+    ret = memset_s(ring->base, (size_t)bytes, 0, (size_t)bytes);
+    knl_securec_check(ret);
+    OG_LOG_RUN_INF("[RCY PP] buf ring ready: %u MB byte-granularity (capacity=%llu)",
+                   ring_mb, (unsigned long long)ring->capacity);
+    return OG_SUCCESS;
+}
+
+void rcy_pp_buf_ring_fini(rcy_pp_ctx_t *pp)
+{
+    rcy_pp_buf_ring_t *ring = &pp->buf_ring;
+
+    if (ring->mem.aligned_buf != NULL) {
+        cm_aligned_free(&ring->mem);
+    }
+    ring->base = NULL;
+    ring->capacity = 0;
+    ring->alloc_head = 0;
+    ring->free_tail = 0;
+}
+
+bool32 rcy_pp_buf_ring_alloc(rcy_pp_ctx_t *pp, uint32 bytes, uint64 seq, rcy_pp_batch_span_t *span,
+                             char **out)
+{
+    rcy_pp_buf_ring_t *ring = &pp->buf_ring;
+    uint64 need;
+    uint64 head;
+    uint64 tail;
+    uint64 inuse;
+    uint64 free_b;
+    uint64 off;
+    uint64 to_end;
+    uint64 grant;
+
+    if (ring->base == NULL || ring->capacity == 0 || out == NULL || span == NULL || bytes == 0) {
+        return OG_FALSE;
+    }
+    need = (uint64)bytes;
+    if (need > ring->capacity) {
+        /* Permanent: batch larger than ring; caller must not spin. */
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                             "[RCY PP] batch %u bytes > ring capacity %llu",
+                             bytes, (unsigned long long)ring->capacity);
+        return OG_FALSE;
+    }
+
+    head = __atomic_load_n(&ring->alloc_head, __ATOMIC_RELAXED);
+    tail = __atomic_load_n(&ring->free_tail, __ATOMIC_ACQUIRE);
+    inuse = head - tail;
+    if (inuse > ring->capacity) {
+        return OG_FALSE;
+    }
+    free_b = ring->capacity - inuse;
+    off = head % ring->capacity;
+    to_end = ring->capacity - off;
+
+    /*
+     * Empty ring with a mid-ring cursor: normalize to offset 0 so a large batch does not
+     * charge (to_end + need) which can exceed capacity and deadlock the reader spin.
+     */
+    if (inuse == 0 && off != 0) {
+        head -= off;
+        __atomic_store_n(&ring->free_tail, head, __ATOMIC_RELAXED);
+        __atomic_store_n(&ring->alloc_head, head, __ATOMIC_RELAXED);
+        off = 0;
+        to_end = ring->capacity;
+        free_b = ring->capacity;
+    }
+
+    if (to_end < need) {
+        /* Wrap: skip to_end pad bytes + need data bytes at ring start. */
+        if (free_b < to_end + need) {
+            return OG_FALSE;
+        }
+        grant = to_end + need;
+        *out = ring->base;
+        span->byte_begin = head;
+        span->byte_count = grant;
+        span->bytes = bytes;
+        span->seq = seq;
+        __atomic_store_n(&ring->alloc_head, head + grant, __ATOMIC_RELEASE);
+    } else {
+        if (free_b < need) {
+            return OG_FALSE;
+        }
+        grant = need;
+        *out = ring->base + (size_t)off;
+        span->byte_begin = head;
+        span->byte_count = grant;
+        span->bytes = bytes;
+        span->seq = seq;
+        __atomic_store_n(&ring->alloc_head, head + grant, __ATOMIC_RELEASE);
+    }
+
+    return OG_TRUE;
+}
+
+void rcy_pp_buf_ring_free(rcy_pp_ctx_t *pp, const rcy_pp_batch_span_t *span)
+{
+    rcy_pp_buf_ring_t *ring = &pp->buf_ring;
+    uint64 tail;
+
+    if (ring->base == NULL || span == NULL || span->byte_count == 0) {
+        return;
+    }
+    tail = __atomic_load_n(&ring->free_tail, __ATOMIC_RELAXED);
+    if (tail != span->byte_begin) {
+        OG_LOG_RUN_ERR("[RCY PP] buf ring free out of order: tail=%llu begin=%llu count=%llu seq=%llu",
+                       (unsigned long long)tail, (unsigned long long)span->byte_begin,
+                       (unsigned long long)span->byte_count, (unsigned long long)span->seq);
+        return;
+    }
+    __atomic_store_n(&ring->free_tail, tail + span->byte_count, __ATOMIC_RELEASE);
+}
+
+void rcy_pp_buf_ring_abort(rcy_pp_ctx_t *pp, rcy_pp_batch_span_t *span)
+{
+    rcy_pp_buf_ring_t *ring = &pp->buf_ring;
+    uint64 head;
+    uint64 end;
+
+    if (ring->base == NULL || span == NULL || span->byte_count == 0) {
+        return;
+    }
+    head = __atomic_load_n(&ring->alloc_head, __ATOMIC_RELAXED);
+    end = span->byte_begin + span->byte_count;
+    if (head != end) {
+        OG_LOG_RUN_ERR("[RCY PP] buf ring abort not at tip: head=%llu end=%llu begin=%llu count=%llu",
+                       (unsigned long long)head, (unsigned long long)end,
+                       (unsigned long long)span->byte_begin, (unsigned long long)span->byte_count);
+        return;
+    }
+    __atomic_store_n(&ring->alloc_head, span->byte_begin, __ATOMIC_RELEASE);
+    span->byte_count = 0;
+    span->bytes = 0;
+}
+
+/*
+ * PP logic path: build a transient paral_group on a heap arena sized to the group's
+ * worst-case enter-page count, without touching the batch slot pool.
+ */
+status_t rcy_pp_replay_logic_group(knl_session_t *session, log_group_t *group)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_paral_group_t *paral = NULL;
+    rcy_paral_group_t *next = NULL;
+    bool32 logic = OG_FALSE;
+    char *saved_base = rcy->group_buf_base;
+    uint64 saved_size = rcy->group_buf_size;
+    status_t status;
+    uint32 max_items;
+    uint64 need;
+    char *arena = NULL;
+
+    if (group == NULL) {
+        return OG_ERROR;
+    }
+    if (LOG_GROUP_ACTUAL_SIZE(group) < sizeof(log_group_t)) {
+        return OG_ERROR;
+    }
+    max_items = (LOG_GROUP_ACTUAL_SIZE(group) - sizeof(log_group_t)) / sizeof(log_entry_t);
+    need = sizeof(rcy_paral_group_t) + (uint64)max_items * sizeof(rcy_paral_item_t);
+    if (need < sizeof(rcy_paral_group_t)) {
+        return OG_ERROR;
+    }
+    arena = (char *)malloc((size_t)need);
+    if (arena == NULL) {
+        OG_LOG_RUN_ERR("[RCY PP] failed to alloc logic group arena size=%llu", need);
+        return OG_ERROR;
+    }
+    (void)memset_s(arena, (size_t)need, 0, (size_t)need);
+    paral = (rcy_paral_group_t *)arena;
+    rcy->group_buf_base = arena;
+    rcy->group_buf_size = need;
+    status = rcy_add_pages(session, paral, group, 0, rcy, &logic, &next);
+    if (status == OG_SUCCESS) {
+        paral->group_list_idx = OG_INVALID_ID32;
+        paral->ddl_lsn_pitr = session->ddl_lsn_pitr;
+        status = rcy_replay_logic_group(session, paral);
+    }
+    rcy->group_buf_base = saved_base;
+    rcy->group_buf_size = saved_size;
+    CM_FREE_PTR(arena);
+    return status;
+}
+
+status_t rcy_pp_prepare(knl_session_t *session)
+{
+    knl_instance_t *kernel = session->kernel;
+    rcy_context_t *rcy = &kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint32 i;
+    errno_t ret;
+
+    if (pp->worker_num != 0) {
+        /* A prior replay cycle is quiesced before this path re-enables the pipeline. */
+        pp->on = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    if (rcy->capacity == 0 || rcy->capacity > OG_MAX_PARAL_RCY ||
+        rcy->bucket[0].session == NULL) {
+        OG_LOG_RUN_ERR("[RCY PP] invalid geometry: workers=%u", rcy->capacity);
+        return OG_ERROR;
+    }
+
+    pp->worker_num = rcy->capacity;
+    {
+        uint32 want = session->kernel->attr.rcy_pp_parsers;
+
+        if (want < RCY_PP_PARSERS_MIN) {
+            want = RCY_PP_PARSERS_MIN;
+        } else if (want > RCY_PP_MAX_PARSERS) {
+            want = RCY_PP_MAX_PARSERS;
+        }
+        /* Need at least as many workers as parsers to keep shard fan-out sensible. */
+        pp->parser_num = (pp->worker_num >= want) ? want : RCY_PP_PARSERS_MIN;
+    }
+    {
+        uint32 batch_ring_depth = session->kernel->attr.rcy_pp_batch_ring_depth;
+
+        if (batch_ring_depth < RCY_PP_BATCH_RING_DEPTH_MIN || batch_ring_depth > RCY_PP_BATCH_RING_DEPTH_MAX ||
+            (batch_ring_depth & (batch_ring_depth - 1)) != 0) {
+            batch_ring_depth = RCY_PP_BATCH_RING_DEPTH_DEFAULT;
+        }
+        pp->batch_ring_depth = batch_ring_depth;
+    }
+    {
+        uint32 bend = session->kernel->attr.rcy_pp_batch_end_n;
+
+        if (bend < RCY_PP_BATCH_END_N_MIN || bend > RCY_PP_BATCH_END_N_MAX) {
+            bend = RCY_PP_BATCH_END_N_DEFAULT;
+        }
+        pp->batch_end_n = bend;
+    }
+    pp->deferred_lsn = 0;
+    pp->deferred_scn = 0;
+    pp->pub_seq = 0;
+    pp->claim_seq = 0;
+    pp->commit_seq = 0;
+    pp->parser_stop = 0;
+    pp->pipeline_error = OG_SUCCESS;
+    for (i = 0; i < RCY_PP_MAX_PARSERS; i++) {
+        pp->parser_eventfd[i].efd = -1;
+        pp->parser_eventfd[i].epfd = -1;
+        cm_init_eventfd(&pp->parser_eventfd[i]);
+        pp->parser_arg[i].session = NULL;
+    }
+    for (i = 0; i < pp->worker_num; i++) {
+        rcy_pp_worker_t *w = &pp->worker[i];
+
+        (void)memset_s(w, sizeof(rcy_pp_worker_t), 0, sizeof(rcy_pp_worker_t));
+        w->eventfd.efd = -1;
+        w->eventfd.epfd = -1;
+        cm_init_eventfd(&w->eventfd);
+        w->shard = i;
+        w->worker_id = i;
+        w->session = rcy->bucket[i].session;
+        w->session->rcy_pp_worker_id = i;
+        w->session->changed_count = 0;
+        w->task_next = 0;
+        w->task_batch_seq = 0;
+    }
+
+    pp->batch_ring = (rcy_pp_batch_slot_t *)calloc(pp->batch_ring_depth, sizeof(rcy_pp_batch_slot_t));
+    if (pp->batch_ring == NULL) {
+        OG_LOG_RUN_ERR("[RCY PP] failed to allocate %u batch ring entries", pp->batch_ring_depth);
+        rcy_pp_release(session);
+        return OG_ERROR;
+    }
+    for (i = 0; i < pp->batch_ring_depth; i++) {
+        rcy_pp_batch_slot_t *slot = &pp->batch_ring[i];
+
+        slot->state = RCY_PP_BATCH_RETIRED;
+        slot->result.seq = OG_INVALID_ID64;
+        slot->result.slot = i;
+        slot->result.publish_visible = OG_TRUE;
+        if (rcy_pp_batch_ensure_shard_slots(&slot->result, pp->worker_num) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[RCY PP] failed to allocate parser shard tables for %u workers", pp->worker_num);
+            rcy_pp_release(session);
+            return OG_ERROR;
+        }
+    }
+    /* page event ring: last RCY_PP_EVENT_SLOTS enters/leaves, dumped on a pcn mismatch */
+    pp->event_slots = RCY_PP_EVENT_SLOTS;
+    pp->events = (rcy_pp_event_t *)malloc((size_t)pp->event_slots * sizeof(rcy_pp_event_t));
+    if (pp->events != NULL) {
+        ret = memset_s(pp->events, (size_t)pp->event_slots * sizeof(rcy_pp_event_t), 0,
+                       (size_t)pp->event_slots * sizeof(rcy_pp_event_t));
+        knl_securec_check(ret);
+    } else {
+        pp->event_slots = 0;
+    }
+    pp->event_head = 0;
+    pp->event_count = 0;
+    /* page owner table (falsifier): a page may only ever be applied by one worker */
+    pp->owner_slots = 1u << 17;
+    pp->owner_key = (uint64 *)malloc((size_t)pp->owner_slots * sizeof(uint64));
+    pp->owner_worker = (uint32 *)malloc((size_t)pp->owner_slots * sizeof(uint32));
+    if (pp->owner_key == NULL || pp->owner_worker == NULL) {
+        CM_FREE_PTR(pp->owner_key);
+        CM_FREE_PTR(pp->owner_worker);
+        pp->owner_slots = 0;
+    } else {
+        ret = memset_s(pp->owner_key, (size_t)pp->owner_slots * sizeof(uint64), 0,
+                       (size_t)pp->owner_slots * sizeof(uint64));
+        knl_securec_check(ret);
+    }
+    for (i = 0; i < pp->worker_num; i++) {
+        rcy->bucket[i].pp = &pp->worker[i];
+    }
+
+    /* Reader publishes batches; parsers build batch-local tasks; workers own
+     * SERIAL/BATCH_END. */
+    for (i = 0; i < pp->parser_num; i++) {
+        if (g_knl_callback.alloc_knl_session(OG_TRUE, (knl_handle_t *)&pp->parser_arg[i].session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[RCY PP] failed to allocate parser session %u", i);
+            rcy_pp_release(session);
+            return OG_ERROR;
+        }
+        pp->parser_arg[i].session->dtc_session_type = session->dtc_session_type;
+        pp->parser_ready[i] = 0;
+        pp->parser_arg[i].rcy = rcy;
+        pp->parser_arg[i].id = i;
+        if (cm_create_thread(rcy_pp_parser_proc, 0, &pp->parser_arg[i], &pp->parser_thread[i]) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[RCY PP] failed to create parser thread %u", i);
+            pp->parser_num = i;
+            rcy_pp_release(session);
+            return OG_ERROR;
+        }
+    }
+    OG_LOG_RUN_INF("[RCY PP] task pipeline: reader, %u parsers, %u workers "
+                   "(batch_ring_depth=%u batch_end_n=%u)",
+                   pp->parser_num, pp->worker_num, pp->batch_ring_depth,
+                   pp->batch_end_n);
+
+    {
+        uint32 ring_mb = kernel->attr.rcy_pp_buf_ring_mb;
+
+        if (ring_mb < RCY_PP_BUF_RING_MB_MIN || ring_mb > RCY_PP_BUF_RING_MB_MAX) {
+            ring_mb = RCY_PP_BUF_RING_MB_DEFAULT;
+        }
+        if (rcy_pp_buf_ring_init(pp, ring_mb) != OG_SUCCESS) {
+            rcy_pp_release(session);
+            return OG_ERROR;
+        }
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    pp->on = OG_TRUE;
+    OG_LOG_RUN_INF("[RCY PP] page parallel replay prepared: workers=%u "
+                   "batch_slots=%u buf_ring_mb=%llu",
+                   pp->worker_num, pp->batch_ring_depth,
+                   (unsigned long long)(pp->buf_ring.capacity / (uint64)RCY_PP_BUF_MB_BYTES));
+    return OG_SUCCESS;
+}
+
+void rcy_pp_quiesce(knl_session_t *session)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+
+    if (rcy->pp.worker_num == 0) {
+        rcy->pp.on = OG_FALSE;
+        return;
+    }
+    if (rcy->pp.on) {
+        rcy_pp_wait_pipeline(session);
+        rcy_pp_drain(session);
+        rcy->pp.on = OG_FALSE;
+    }
+}
+
+/*
+ * Fragment level page guard: while one fragment is applied, every page entered through
+ * the buffer layer must be the page the fragment belongs to.  A violation means the
+ * fragment's owner is not the only writer of that page - exactly the case that turns
+ * "page = scheduling unit" into a PCN disorder.  Diagnostic only, enabled by
+ * _RCY_CHECK_GROUP_PAGES.
+ */
+void rcy_pp_guard_begin(knl_session_t *session, uint32 file, uint32 page, uint32 worker, uint64 lsn)
+{
+    session->rcy_pp_guard_file = file;
+    session->rcy_pp_guard_page = page;
+    session->rcy_pp_guard_worker = worker;
+    session->rcy_pp_guard_lsn = lsn;
+    session->rcy_pp_guard_log_type = OG_INVALID_ID32;
+    session->rcy_pp_guard_active = 1;
+}
+
+void rcy_pp_guard_end(knl_session_t *session)
+{
+    session->rcy_pp_guard_active = 0;
+}
+
+/* trace only: used for the inline (dispatcher thread) groups, see rcy_pp_guard_check_page */
+void rcy_pp_guard_begin_trace(knl_session_t *session, uint32 worker, uint64 lsn)
+{
+    session->rcy_pp_guard_worker = worker;
+    session->rcy_pp_guard_lsn = lsn;
+    session->rcy_pp_guard_log_type = OG_INVALID_ID32;
+    session->rcy_pp_guard_active = 2;
+}
+
+/* append one page event; the ring is only read when a pcn mismatch is reported */
+static void rcy_pp_event_add_ex(knl_session_t *session, uint32 kind, uint32 file, uint32 page, uint32 pcn,
+                                uint64 lsn)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    rcy_pp_event_t *ev;
+    uint32 idx;
+
+    /*
+     * The event ring is a diagnostic; with the falsifier off it costs a shared atomic
+     * increment plus a 40 byte store per page event (in the profile: ~8% of the worker
+     * samples plus the atomic itself).  Only maintain it while _RCY_CHECK_GROUP_PAGES is on.
+     */
+    if (session->kernel->attr.rcy_check_group_pages == 0) {
+        return;
+    }
+    if (pp->events == NULL) {
+        return;
+    }
+    idx = (uint32)cm_atomic_inc((atomic_t *)&pp->event_head) - 1;
+    pp->event_count++;
+    ev = &pp->events[idx & (pp->event_slots - 1)];
+    ev->lsn = (lsn == 0) ? session->curr_lsn : lsn;
+    ev->file = file;
+    ev->page = page;
+    ev->log_type = kind;
+    ev->worker = (session->rcy_pp_guard_active != 0) ? session->rcy_pp_guard_worker : session->rcy_pp_worker_id;
+    ev->pcn = pcn;
+}
+
+static void rcy_pp_event_add(knl_session_t *session, uint32 kind, uint32 file, uint32 page, uint32 pcn)
+{
+    rcy_pp_event_add_ex(session, kind, file, page, pcn, 0);
+}
+
+/*
+ * Record the moment a page's lsn is raised (kind 5).  Together with the "leave incremented the
+ * pcn" events (kind 1) this shows whether a page ever gets its lsn raised without the matching
+ * pcn increment - the signature of the pcn mismatch this mode used to hit.
+ */
+void rcy_pp_note_lsn_stamp(knl_session_t *session, uint32 file, uint32 page, uint64 new_lsn, uint32 pcn)
+{
+    if (session->kernel->attr.rcy_check_group_pages == 0) {
+        return;
+    }
+    if (session->rcy_pp_guard_active == 0 && rcy_pp_worker_of(session) == NULL) {
+        return;
+    }
+    rcy_pp_event_add_ex(session, 5, file, page, pcn, new_lsn);
+}
+
+void rcy_pp_note_leave(knl_session_t *session, uint32 file, uint32 page, uint32 pcn)
+{
+    if (session->rcy_pp_guard_active == 0) {
+        return;
+    }
+    rcy_pp_event_add(session, 1, file, page, pcn);
+}
+
+/* dump the last events of one page, used right before the pcn verifier panics */
+static void rcy_pp_event_dump(knl_session_t *session, uint32 file, uint32 page)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint32 head;
+    uint32 i;
+    uint32 printed = 0;
+
+    if (pp->events == NULL) {
+        return;
+    }
+    head = (uint32)pp->event_head;
+    uint32 total = 0;
+    uint32 last_pos = 0;
+    bool32 have_last = OG_FALSE;
+
+    for (i = 0; i < pp->event_slots; i++) {
+        rcy_pp_event_t *ev = &pp->events[i];
+
+        if (ev->page == page && ev->file == file && ev->lsn != 0) {
+            total++;
+            last_pos = i;
+            have_last = OG_TRUE;
+        }
+    }
+    /* Rate-limit: unlimited dumps on soft PCN precheck fill the rlog and hide the real fault. */
+    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[RCY PP]   page %u-%u has %u traced events in the ring (capacity %u)",
+        file, page, total, pp->event_slots);
+    if (have_last) {
+        rcy_pp_event_t *ev = &pp->events[last_pos];
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY PP]   oldest still traced: kind %u lsn %llu worker %u pcn %u",
+            ev->log_type, (unsigned long long)ev->lsn, ev->worker, ev->pcn);
+    }
+    for (i = 0; i < pp->event_slots && printed < 32; i++) {
+        uint32 pos = (head - 1 - i) & (pp->event_slots - 1);
+        rcy_pp_event_t *ev = &pp->events[pos];
+
+        if (ev->page != page || ev->file != file || ev->lsn == 0) {
+            continue;
+        }
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[RCY PP]   event[-%u]: kind %u lsn %llu worker %u pcn %u",
+            i, ev->log_type, (unsigned long long)ev->lsn, ev->worker, ev->pcn);
+        printed++;
+    }
+}
+
+void rcy_pp_guard_set_log_type(knl_session_t *session, uint32 log_type)
+{
+    session->rcy_pp_guard_log_type = log_type;
+}
+
+void rcy_pp_guard_check_page(knl_session_t *session, page_id_t page_id)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+
+    if (session->rcy_pp_guard_active == 0) {
+        return;
+    }
+    /*
+     * mode 2 = trace only (used around the inline/barrier groups that run on the
+     * dispatcher thread): record the access so it shows up in the failing page's history,
+     * but do not count it as a fragment violation.
+     */
+    if (session->rcy_pp_guard_active == 2) {
+        rcy_pp_event_add(session, 3, (uint32)page_id.file, (uint32)page_id.page, 0);
+        return;
+    }
+    if ((uint32)page_id.file == session->rcy_pp_guard_file &&
+        (uint32)page_id.page == session->rcy_pp_guard_page) {
+        return;
+    }
+    (void)__atomic_fetch_add(&rcy->pp.foreign_page_touches, 1, __ATOMIC_RELAXED);
+    rcy_pp_event_add(session, 0, (uint32)page_id.file, (uint32)page_id.page, 0);
+    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[RCY PP] fragment entered a foreign page: touched %u-%u, owned %u-%u, worker %u, log_type %u, lsn %llu, "
+        "total %llu",
+        (uint32)page_id.file, (uint32)page_id.page, session->rcy_pp_guard_file, session->rcy_pp_guard_page,
+        session->rcy_pp_guard_worker, session->rcy_pp_guard_log_type,
+        (unsigned long long)session->rcy_pp_guard_lsn,
+        (unsigned long long)__atomic_load_n(&rcy->pp.foreign_page_touches, __ATOMIC_RELAXED));
+}
+
+/* page -> the first worker that applied a fragment for it; a second worker is a bug */
+static void rcy_pp_owner_check(knl_session_t *session, rcy_pp_seg_t *seg, rcy_pp_worker_t *w)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    uint64 key;
+    uint32 start;
+    uint32 i;
+
+    /*
+     * Falsifier for "a page is only ever applied by one worker": a hash plus up to eight probes
+     * per fragment, which the profile showed as 13% of the worker samples.  The mode does not
+     * depend on it, so run it only while the diagnostic switch is on.
+     */
+    if (session->kernel->attr.rcy_check_group_pages == 0) {
+        return;
+    }
+    if (seg->no_page != 0 || pp->owner_key == NULL || pp->owner_slots == 0) {
+        return;
+    }
+    key = ((uint64)seg->file << 32) | (uint64)seg->page;
+    if (key == 0) {
+        return;
+    }
+    start = (uint32)((key * 0x9E3779B97F4A7C15ULL) >> (64 - 17));
+    for (i = 0; i < 8; i++) {
+        uint32 slot = (start + i) & (pp->owner_slots - 1);
+
+        if (pp->owner_key[slot] == key) {
+            if (pp->owner_worker[slot] != w->worker_id) {
+                (void)__atomic_fetch_add(&pp->owner_conflicts, 1, __ATOMIC_RELAXED);
+                OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[RCY PP] page %u-%u applied by two workers: %u and %u, total %llu",
+                    seg->file, seg->page, pp->owner_worker[slot], w->worker_id,
+                    (unsigned long long)__atomic_load_n(&pp->owner_conflicts, __ATOMIC_RELAXED));
+            }
+            return;
+        }
+        if (pp->owner_key[slot] == 0) {
+            pp->owner_key[slot] = key;
+            pp->owner_worker[slot] = w->worker_id;
+            return;
+        }
+    }
+}
+
+/*
+ * Print the replay context *before* rcy_replay_pcn_verify() panics: which worker, which
+ * page, expected vs actual pcn, and the page stack that worker currently holds.
+ */
+static void rcy_pp_pcn_precheck(knl_session_t *session, rcy_pp_worker_t *w, log_entry_t *log)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    uint32 depth = session->page_stack.depth;
+    uint32 i;
+
+    if (depth == 0 || session->curr_page_ctrl == NULL) {
+        return;
+    }
+    if (!rcy_pcn_verifiable(session, log)) {
+        return;
+    }
+    if (w->pcn_stack[depth - 1].pcn == 0 ||
+        w->pcn_stack[depth - 1].pcn == session->curr_page_ctrl->page->pcn) {
+        return;
+    }
+    (void)__atomic_fetch_add(&pp->pcn_precheck_hits, 1, __ATOMIC_RELAXED);
+    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[RCY PP] pcn will mismatch: worker %u depth %u top %u-%u stack_top_pcn %u page_pcn %u "
+        "page_lsn %llu curr_lsn %llu is_skip %u skip_reason %u "
+        "entry_type %u lsn %llu fragment_page %u-%u, total %llu",
+        w->worker_id, depth, (uint32)session->curr_page_ctrl->page_id.file,
+        (uint32)session->curr_page_ctrl->page_id.page, w->pcn_stack[depth - 1].pcn,
+        (uint32)session->curr_page_ctrl->page->pcn,
+        (unsigned long long)session->curr_page_ctrl->page->lsn,
+        (unsigned long long)session->curr_lsn,
+        (uint32)session->page_stack.is_skip[depth - 1],
+        session->rcy_pp_skip_reason[depth - 1], (uint32)log->type,
+        (unsigned long long)session->curr_lsn, session->rcy_pp_guard_file, session->rcy_pp_guard_page,
+        (unsigned long long)__atomic_load_n(&pp->pcn_precheck_hits, __ATOMIC_RELAXED));
+    for (i = 0; i < depth; i++) {
+        buf_ctrl_t *ctrl = session->page_stack.pages[i];
+
+        if (ctrl == NULL) {
+            continue;
+        }
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[RCY PP]   page stack[%u]: %u-%u pcn %u expected_pcn %u page_lsn %llu is_skip %u skip_reason %u",
+            i, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page, (uint32)ctrl->page->pcn,
+            w->pcn_stack[i].pcn, (unsigned long long)ctrl->page->lsn,
+            (uint32)session->page_stack.is_skip[i], session->rcy_pp_skip_reason[i]);
+    }
+    rcy_pp_event_dump(session, (uint32)session->curr_page_ctrl->page_id.file,
+                      (uint32)session->curr_page_ctrl->page_id.page);
+}
+
+static void rcy_pp_apply_segment(knl_session_t *session, rcy_pp_seg_t *seg, rcy_pp_worker_t *w)
+{
+    char *entry = (char *)seg->group + seg->entry_off;
+    uint32 consumed = 0;
+    uint32 stack_depth = session->page_stack.depth;
+    bool32 guarded = (bool32)(session->kernel->attr.rcy_check_group_pages != 0 && seg->no_page == 0);
+
+    /*
+     * Group end marker (this worker got fragments of the group but not its last one): the
+     * group is fully applied for the pages of this worker, so write their lsn and hand them
+     * to the checkpoint thread.  There is no entry to replay.
+     */
+    if (SECUREC_UNLIKELY(seg->barrier != 0)) {
+        rcy_pp_stamp_pending(session, w, 0, OG_TRUE);
+        rcy_pp_dirty_end(session);
+        return;
+    }
+    /*
+     * Nothing of an older group can reach its pages any more (the worker applies fragments in
+     * log order), so their lsn may be written now, with the lsn of the group that changed them.
+     */
+    rcy_pp_stamp_pending(session, w, seg->lsn, OG_FALSE);
+    session->curr_lsn = seg->lsn;
+    session->rm->nolog_type = (nologing_type_t)seg->nolog_type;
+    if (guarded) {
+        rcy_pp_guard_begin(session, seg->file, seg->page, w->worker_id, seg->lsn);
+        rcy_pp_event_add(session, 2, seg->file, seg->page, 0);
+    }
+    rcy_pp_owner_check(session, seg, w);
+    while (consumed < seg->entry_len) {
+        log_entry_t *log = (log_entry_t *)(entry + consumed);
+
+        if (guarded) {
+            rcy_pp_guard_set_log_type(session, log->type);
+        }
+        /*
+         * The leave handler decides whether the page's pcn is incremented:
+         * rd_leave_page() calls buf_leave_page(changed) only when
+         * (!is_skip || soft_damage) && changed, and is_skip comes from the *current*
+         * top of the page stack.  Record the decision inputs so a page that ends up one
+         * pcn behind can be traced back to the exact leave that did not increment it.
+         */
+        if (guarded && RD_TYPE_IS_LEAVE_PAGE(log->type)) {
+            uint32 depth = session->page_stack.depth;
+            bool32 changed = *(bool32 *)log->data;
+            bool32 skip = (depth > 0) ? session->page_stack.is_skip[depth - 1] : OG_FALSE;
+            buf_ctrl_t *ctrl = (depth > 0) ? session->page_stack.pages[depth - 1] : NULL;
+
+            rcy_pp_event_add(session, 4, (ctrl == NULL) ? 0 : (uint32)ctrl->page_id.file,
+                             (ctrl == NULL) ? 0 : (uint32)ctrl->page_id.page,
+                             (uint32)((skip ? 1u : 0u) | (changed ? 2u : 0u)));
+            if (skip || !changed) {
+                (void)__atomic_fetch_add(&session->kernel->rcy_ctx.pp.leave_no_increment, 1,
+                                         __ATOMIC_RELAXED);
+                OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[RCY PP] leave without pcn: page %u-%u depth %u skip %u changed %u worker %u redo_lsn %llu "
+                    "page_lsn %llu pcn %u skip_reason %u, total %llu",
+                    (depth > 0) ? (uint32)ctrl->page_id.file : 0, (depth > 0) ? (uint32)ctrl->page_id.page : 0,
+                    depth, (uint32)skip, (uint32)changed, w->worker_id,
+                    (unsigned long long)seg->lsn,
+                    (unsigned long long)((depth > 0) ? session->rcy_pp_page_lsn[depth - 1] : 0),
+                    (depth > 0) ? (uint32)ctrl->page->pcn : 0,
+                    (depth > 0) ? session->rcy_pp_skip_reason[depth - 1] : 0,
+                    (unsigned long long)__atomic_load_n(&session->kernel->rcy_ctx.pp.leave_no_increment,
+                                                        __ATOMIC_RELAXED));
+            }
+        }
+        rcy_pp_pcn_precheck(session, w, log);
+        rcy_replay_entry(session, log, w->pcn_stack, KNL_MAX_PAGE_STACK_DEPTH);
+        consumed += log->size;
+    }
+    if (guarded) {
+        rcy_pp_guard_end(session);
+    }
+    /*
+     * A fragment may legitimately end with a non zero page stack depth: the page on top is
+     * latched by the enclosing fragment (nested latches are cut by stack top), and its
+     * leave comes in a later fragment of the same group.  Only count it; rcy_pp_drain()
+     * checks that the stack is empty again once every fragment has been applied.
+     */
+    if (SECUREC_UNLIKELY(session->page_stack.depth != stack_depth)) {
+        w->nested_fragments++;
+    }
+    session->rm->nolog_type = LOGGING_LEVEL;
+    if (seg->last_of_group != 0) {
+        /*
+         * Last fragment of the group: every page this group changed is done, whatever worker
+         * changed it (a worker only ever holds its own pages), so the rest of this worker's
+         * pending pages can be written now.
+         */
+        rcy_pp_stamp_pending(session, w, 0, OG_TRUE);
+        /*
+         * The pages are handed to the checkpoint thread only here, never while a lsn of a page
+         * is still unwritten: a page that reaches disk with a lsn older than the redo it
+         * already contains would be replayed again after a restart, and the pcn verifier would
+         * then panic on the page it finds already advanced.
+         */
+        rcy_pp_dirty_end(session);
+    }
+}
+
+void rcy_pp_task_wake_workers(rcy_pp_ctx_t *pp)
+{
+    uint32 i;
+
+    for (i = 0; i < pp->worker_num; i++) {
+        rcy_pp_worker_t *w = &pp->worker[i];
+
+        if (__atomic_load_n(&w->waiting, __ATOMIC_ACQUIRE) != 0) {
+            cm_notify_eventfd(&w->eventfd);
+        }
+    }
+}
+
+uint32 rcy_pp_task_arrive(rcy_pp_ctx_t *pp, rcy_pp_task_t *task)
+{
+    uint32 prev = __atomic_fetch_add(&task->arrive_cnt, 1, __ATOMIC_ACQ_REL);
+
+    /* SERIAL participants park while waiting for all arrivals.  BATCH_PASS/END never
+     * arrive here: workers continue immediately and the last depart finalizes. */
+    /* Only the final arrival makes the rendezvous condition true. Earlier
+     * arrivals must not wake participants that still cannot proceed. */
+    if (task->type == RCY_PP_TASK_SERIAL && prev + 1 == task->worker_num) {
+        rcy_pp_task_wake_workers(pp);
+    }
+    return prev;
+}
+
+void rcy_pp_task_wait_done(rcy_pp_ctx_t *pp, rcy_pp_task_t *task, knl_session_t *session)
+{
+    rcy_pp_worker_t *w = &pp->worker[session->rcy_pp_worker_id];
+
+    while (__atomic_load_n(&task->state, __ATOMIC_ACQUIRE) != RCY_PP_TASK_DONE) {
+        if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+            return;
+        }
+        __atomic_store_n(&w->waiting, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&task->state, __ATOMIC_ACQUIRE) != RCY_PP_TASK_DONE) {
+            cm_timedwait_eventfd(&w->eventfd, 1);
+        }
+        __atomic_store_n(&w->notified, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->waiting, 0, __ATOMIC_RELEASE);
+    }
+}
+
+void rcy_pp_task_complete(rcy_pp_ctx_t *pp, rcy_pp_task_t *task)
+{
+    __atomic_store_n(&task->state, RCY_PP_TASK_DONE, __ATOMIC_RELEASE);
+    rcy_pp_task_wake_workers(pp);
+}
+
+void rcy_sched_register_ops(knl_session_t *session, const rcy_sched_ops_t *ops)
+{
+    session->kernel->rcy_ctx.ops = ops;
+}
+
+/*
+ * Publish the applied LSN watermark through the registered hook.  A zero watermark
+ * carries no information (the implementations skip it too), so keep the guard here
+ * and stay silent when no orchestrator is registered.
+ */
+static void rcy_sched_publish_lsn(knl_session_t *session, uint64 lsn)
+{
+    const rcy_sched_ops_t *ops = session->kernel->rcy_ctx.ops;
+
+    if (ops != NULL && ops->publish_lsn != NULL && lsn != 0) {
+        ops->publish_lsn(session, lsn);
+    }
+}
+
+/*
+ * Apply the logic group a SERIAL task carries.  PP keeps no persistent
+ * rcy_paral_group_t, so the group is replayed straight from log_group_t; the LSN
+ * covering it is published through the hook.
+ */
+static status_t rcy_pp_commit_inline(knl_session_t *session, rcy_pp_group_result_t *result,
+                                     uint64 *published_lsn)
+{
+    rcy_sched_publish_lsn(session, *published_lsn);
+
+    /* Page-parallel: apply logic from log_group_t without group_list / persistent paral_group. */
+    rcy_pp_guard_begin_trace(session, 0xFFFF, result->group->lsn);
+    if (rcy_pp_replay_logic_group(session, result->group) != OG_SUCCESS) {
+        rcy_pp_guard_end(session);
+        return OG_ERROR;
+    }
+    rcy_pp_guard_end(session);
+    *published_lsn = result->group->lsn;
+    return OG_SUCCESS;
+}
+
+/*
+ * TASK sched barriers on workers (no coordinator):
+ *   SERIAL      - only place workers rendezvous: first arriver owns inline replay after
+ *                 all have arrived; others wait_done
+ *   BATCH_PASS  - no sync: each worker stamps/marks and continues; last depart updates
+ *                 deferred LSN/SCN and retires the slot
+ *   BATCH_END   - like PASS, but last depart also publishes kernel LSN/SCN
+ */
+void rcy_pp_task_barrier_step(knl_session_t *session, rcy_pp_task_t *task)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    rcy_pp_worker_t *w;
+    rcy_pp_batch_slot_t *batch_slot;
+    uint32 prev;
+
+    if (session->rcy_pp_worker_id >= pp->worker_num) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    /* Fences never rendezvous here; see rcy_pp_task_depart. */
+    if (task->type != RCY_PP_TASK_SERIAL) {
+        return;
+    }
+    w = &pp->worker[session->rcy_pp_worker_id];
+    if (task->batch_slot >= pp->batch_ring_depth) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    batch_slot = &pp->batch_ring[task->batch_slot];
+    if (batch_slot->seq != task->batch_seq ||
+        __atomic_load_n(&batch_slot->state, __ATOMIC_ACQUIRE) != RCY_PP_BATCH_PUBLISHED) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    prev = rcy_pp_task_arrive(pp, task);
+
+    {
+        bool32 is_owner = (prev == 0);
+
+        while (__atomic_load_n(&task->arrive_cnt, __ATOMIC_ACQUIRE) < task->worker_num) {
+            if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+                if (is_owner) {
+                    rcy_pp_task_complete(pp, task);
+                } else {
+                    rcy_pp_task_wait_done(pp, task, session);
+                }
+                return;
+            }
+            __atomic_store_n(&w->waiting, 1, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&task->arrive_cnt, __ATOMIC_ACQUIRE) < task->worker_num) {
+                cm_timedwait_eventfd(&w->eventfd, 1);
+            }
+            __atomic_store_n(&w->notified, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->waiting, 0, __ATOMIC_RELEASE);
+        }
+
+        if (is_owner) {
+            rcy_pp_batch_result_t *batch = task->batch;
+            rcy_pp_group_result_t *result;
+            uint64 committed_lsn = 0;
+            status_t status;
+
+            if (batch == NULL || task->group_begin >= batch->group_count) {
+                __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+                rcy_pp_task_complete(pp, task);
+                return;
+            }
+            result = &batch->groups[task->group_begin];
+            batch_slot->batch_scn = MAX(batch_slot->batch_scn, result->scn);
+            status = rcy_pp_commit_inline(session, result, &committed_lsn);
+
+            if (status != OG_SUCCESS) {
+                __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+            }
+            rcy_pp_task_complete(pp, task);
+        } else {
+            rcy_pp_task_wait_done(pp, task, session);
+        }
+    }
+}
+
+/*
+ * Last worker to leave a BATCH_PASS / BATCH_END fence: retire the slot and update
+ * (or publish) the LSN/SCN watermark.  Early workers never wait here.
+ */
+static void rcy_pp_task_fence_finalize(knl_session_t *session, rcy_pp_task_t *task)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    const rcy_sched_ops_t *ops = session->kernel->rcy_ctx.ops;
+    rcy_pp_batch_result_t *batch = task->batch;
+    rcy_pp_batch_slot_t *batch_slot;
+    uint64 committed_lsn = task->max_lsn;
+    bool32 publish_visible = (bool32)(task->type == RCY_PP_TASK_BATCH_END);
+
+    if (task->batch_slot >= pp->batch_ring_depth) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    batch_slot = &pp->batch_ring[task->batch_slot];
+    if (batch_slot->seq != task->batch_seq ||
+        __atomic_load_n(&batch_slot->state, __ATOMIC_ACQUIRE) != RCY_PP_BATCH_PUBLISHED) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (batch != NULL) {
+        publish_visible = batch->publish_visible || publish_visible;
+        batch->publish_visible = publish_visible;
+        for (uint32 i = 0; i < batch->group_count; i++) {
+            batch_slot->batch_scn = MAX(batch_slot->batch_scn, batch->groups[i].scn);
+        }
+        if (batch->group_count > 0 && committed_lsn == 0) {
+            committed_lsn = batch->groups[batch->group_count - 1].group->lsn;
+        }
+    }
+
+    /* At the last departure, all workers passed this batch. Earlier fences
+     * must have finished publishing before this completion can be visible. */
+    if (__atomic_load_n(&pp->commit_seq, __ATOMIC_ACQUIRE) != task->batch_seq) {
+        OG_LOG_RUN_ERR("[RCY PP] non-prefix completion: batch=%llu committed=%llu",
+            (unsigned long long)task->batch_seq,
+            (unsigned long long)__atomic_load_n(&pp->commit_seq, __ATOMIC_ACQUIRE));
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+
+    rcy_pp_end_batch(session, batch_slot);
+
+    /*
+     * A PP slot is retired only by its last batch fence.  Unlike the reader
+     * cursor, this is a true completion point and may safely release the
+     * source stream's old log files.
+     */
+    if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) == OG_SUCCESS && ops != NULL &&
+        ops->publish_stream_progress != NULL) {
+        ops->publish_stream_progress(session, batch_slot->trace.node_id, &batch_slot->trace.point,
+                                     batch_slot->trace.lsn);
+    }
+
+    if (publish_visible) {
+        uint64 def_lsn = __atomic_exchange_n(&pp->deferred_lsn, 0, __ATOMIC_ACQ_REL);
+        uint64 def_scn = __atomic_exchange_n(&pp->deferred_scn, 0, __ATOMIC_ACQ_REL);
+
+        if (def_lsn > committed_lsn) {
+            committed_lsn = def_lsn;
+        }
+        if (def_scn > batch_slot->batch_scn) {
+            batch_slot->batch_scn = def_scn;
+        }
+        rcy_sched_publish_lsn(session, committed_lsn);
+    } else {
+        uint64 old_lsn;
+        uint64 old_scn;
+        knl_scn_t batch_scn = batch_slot->batch_scn;
+
+        old_lsn = __atomic_load_n(&pp->deferred_lsn, __ATOMIC_RELAXED);
+        while (committed_lsn > old_lsn) {
+            if (__atomic_compare_exchange_n(&pp->deferred_lsn, &old_lsn, committed_lsn, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
+        old_scn = __atomic_load_n(&pp->deferred_scn, __ATOMIC_RELAXED);
+        while ((uint64)batch_scn > old_scn) {
+            if (__atomic_compare_exchange_n(&pp->deferred_scn, &old_scn, (uint64)batch_scn, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
+    }
+
+    if (publish_visible && ops != NULL && ops->publish_batch_scn != NULL) {
+        ops->publish_batch_scn(session, batch_slot);
+    }
+}
+
+/* Called after each worker advances past a fence and drops its ref on batch-local tasks. */
+void rcy_pp_task_depart(knl_session_t *session, rcy_pp_task_t *task)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    uint32 prev = __atomic_fetch_add(&task->depart_cnt, 1, __ATOMIC_ACQ_REL);
+
+    if (prev + 1 == task->worker_num) {
+        uint64 batch_seq = task->batch_seq;
+
+        /* Last leavers of PASS/END own LSN/SCN + slot retire; early workers already continued. */
+        if (rcy_pp_task_is_batch_fence(task->type)) {
+            rcy_pp_task_fence_finalize(session, task);
+        }
+
+        /* The slot is now safe to reuse. */
+        if (task->batch_slot >= pp->batch_ring_depth) {
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&pp->batch_ring[task->batch_slot].state, RCY_PP_BATCH_RETIRED, __ATOMIC_RELEASE);
+        __atomic_store_n(&pp->commit_seq, batch_seq + 1, __ATOMIC_RELEASE);
+        /* Workers wait for publication, parse completion or SERIAL state,
+         * not commit_seq. Ring-credit and drain waiters poll commit_seq;
+         * retirement therefore needs no broadcast to worker eventfds. */
+    }
+}
+
+void rcy_pp_task_worker_step(rcy_bucket_t *bucket)
+{
+    rcy_pp_worker_t *w = bucket->pp;
+    rcy_pp_ctx_t *pp;
+    knl_session_t *session;
+    uint64 batch_seq;
+    uint32 task_idx;
+    uint64 pub;
+    rcy_pp_batch_slot_t *batch_slot;
+    rcy_pp_batch_result_t *batch;
+    rcy_pp_task_t *task;
+    uint32 type;
+
+    if (w == NULL) {
+        cm_spin_sleep();
+        return;
+    }
+    session = bucket->session;
+    pp = &session->kernel->rcy_ctx.pp;
+    if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+        cm_spin_sleep();
+        return;
+    }
+    batch_seq = __atomic_load_n(&w->task_batch_seq, __ATOMIC_RELAXED);
+    task_idx = __atomic_load_n(&w->task_next, __ATOMIC_RELAXED);
+    pub = __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE);
+    if (batch_seq >= pub) {
+        w->idle_spins++;
+        if (w->idle_spins < RCY_PP_SPIN_LIMIT) {
+            cm_spin_sleep();
+            return;
+        }
+        __atomic_store_n(&w->waiting, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (batch_seq >= __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE)) {
+            cm_timedwait_eventfd(&w->eventfd, 1);
+        }
+        __atomic_store_n(&w->notified, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->waiting, 0, __ATOMIC_RELEASE);
+        w->idle_spins = 0;
+        return;
+    }
+
+    w->idle_spins = 0;
+    batch_slot = &pp->batch_ring[batch_seq % pp->batch_ring_depth];
+    if (batch_slot->seq != batch_seq) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    batch = &batch_slot->result;
+    if (batch_slot->seq != batch_seq || __atomic_load_n(&batch_slot->state, __ATOMIC_ACQUIRE) !=
+        RCY_PP_BATCH_PUBLISHED || batch->seq != batch_seq ||
+        __atomic_load_n(&batch->parse_done, __ATOMIC_ACQUIRE) == 0) {
+        w->idle_spins++;
+        if (w->idle_spins < RCY_PP_SPIN_LIMIT) {
+            cm_spin_sleep();
+            return;
+        }
+        __atomic_store_n(&w->waiting, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (batch_seq >= __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE) ||
+            batch_slot->seq != batch_seq || __atomic_load_n(&batch_slot->state, __ATOMIC_ACQUIRE) !=
+            RCY_PP_BATCH_PUBLISHED || batch->seq != batch_seq ||
+            __atomic_load_n(&batch->parse_done, __ATOMIC_ACQUIRE) == 0) {
+            cm_timedwait_eventfd(&w->eventfd, 1);
+        }
+        __atomic_store_n(&w->notified, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->waiting, 0, __ATOMIC_RELEASE);
+        w->idle_spins = 0;
+        return;
+    }
+    if (task_idx >= batch->task_count) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    task = &batch->tasks[task_idx];
+    if (task->seq != task_idx || task->batch_seq != batch_seq || task->batch != batch) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        cm_spin_sleep();
+        return;
+    }
+    type = task->type;
+    if (type == RCY_PP_TASK_PARALLEL) {
+        uint32 i;
+        uint32 seg_begin = task->shard.begin[w->shard];
+        uint32 seg_end = task->shard.end[w->shard];
+
+        /* Parser appended segments directly to shard buckets in log order. */
+        for (i = seg_begin; i < seg_end; i++) {
+            rcy_pp_seg_t *seg = &batch->shard_segs[w->shard][i];
+
+            rcy_pp_apply_segment(session, seg, w);
+            __atomic_store_n(&w->applied, w->applied + 1, __ATOMIC_RELEASE);
+            w->seg_count++;
+        }
+    } else {
+        /* SERIAL: stamp then all-worker barrier.  PASS/END: stamp/mark only — no sync. */
+        if (type == RCY_PP_TASK_SERIAL) {
+            rcy_pp_stamp_pending(session, w, 0, OG_TRUE);
+            rcy_pp_dirty_end(session);
+            rcy_pp_task_barrier_step(session, task);
+            if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+                return;
+            }
+            if (__atomic_load_n(&task->state, __ATOMIC_ACQUIRE) != RCY_PP_TASK_DONE) {
+                return;
+            }
+        } else if (rcy_pp_task_is_batch_fence(type)) {
+            /*
+             * No rendezvous on PASS/END.  Each worker stamps its pages, records the
+             * batch-local watermark, and continues to the next batch.  The last worker
+             * to depart updates deferred/published LSN/SCN and retires the slot.
+             */
+            rcy_pp_stamp_pending(session, w, 0, OG_TRUE);
+            rcy_pp_dirty_end(session);
+        } else {
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (rcy_pp_task_is_batch_fence(type)) {
+        __atomic_store_n(&w->task_next, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->task_batch_seq, batch_seq + 1, __ATOMIC_RELEASE);
+        /* Last departure finalizes LSN/SCN + commit_seq; early workers already moved on. */
+        rcy_pp_task_depart(session, task);
+    } else {
+        __atomic_store_n(&w->task_next, task_idx + 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void rcy_pp_perform(rcy_bucket_t *bucket)
+{
+    if (bucket->pp == NULL) {
+        cm_spin_sleep();
+        return;
+    }
+    rcy_pp_task_worker_step(bucket);
+}
+
+/* Parser output is private until workers consume the published batch.  Keeping the group
+ * bookkeeping thread-local removes the old cross-parser group_used race. */
+static __thread rcy_pp_group_result_t *rcy_pp_t_result = NULL;
+static __thread rcy_pp_batch_result_t *rcy_pp_t_batch = NULL;
+static __thread uint8 rcy_pp_t_group_used[OG_MAX_PARAL_RCY];
+static __thread uint32 rcy_pp_t_group_last_shard = OG_INVALID_ID32;
+
+static status_t rcy_pp_collect_seg(rcy_pp_batch_result_t *batch, rcy_pp_group_result_t *result,
+                                   const rcy_pp_seg_t *seg)
+{
+    rcy_pp_seg_t *new_segs;
+    uint32 shard = seg->shard;
+    uint32 capacity;
+
+    if (shard >= batch->shard_slots || batch->shard_segs == NULL || batch->shard_seg_count == NULL ||
+        batch->shard_seg_capacity == NULL) {
+        result->status = OG_ERROR;
+        return OG_ERROR;
+    }
+    if (batch->shard_seg_count[shard] == batch->shard_seg_capacity[shard]) {
+        capacity = (batch->shard_seg_capacity[shard] == 0) ? 64 : batch->shard_seg_capacity[shard] * 2;
+        new_segs = (rcy_pp_seg_t *)realloc(batch->shard_segs[shard],
+                                            (size_t)capacity * sizeof(rcy_pp_seg_t));
+        if (new_segs == NULL) {
+            result->status = OG_ERROR;
+            return OG_ERROR;
+        }
+        batch->shard_segs[shard] = new_segs;
+        batch->shard_seg_capacity[shard] = capacity;
+    }
+    batch->shard_segs[shard][batch->shard_seg_count[shard]++] = *seg;
+    return OG_SUCCESS;
+}
+
+static void rcy_pp_push_shard(log_group_t *group, uint32 shard, uint32 entry_off, uint32 entry_len,
+                              uint32 file, uint32 page, uint64 lsn, uint8 nolog_type, uint8 no_page,
+                              uint8 last_of_group, uint8 barrier)
+{
+    rcy_pp_seg_t seg = { 0 };
+
+    if (rcy_pp_t_result == NULL || rcy_pp_t_batch == NULL) {
+        return;
+    }
+
+    seg.lsn = lsn;
+    seg.group = group;
+    seg.entry_off = entry_off;
+    seg.entry_len = entry_len;
+    seg.file = file;
+    seg.page = page;
+    seg.nolog_type = nolog_type;
+    seg.no_page = no_page;
+    seg.last_of_group = last_of_group;
+    seg.barrier = barrier;
+    seg.shard = shard;
+    if (rcy_pp_collect_seg(rcy_pp_t_batch, rcy_pp_t_result, &seg) != OG_SUCCESS) {
+        return;
+    }
+    rcy_pp_t_group_used[shard] = 1;
+    if (last_of_group != 0) {
+        rcy_pp_t_group_last_shard = shard;
+    }
+}
+
+static void rcy_pp_push(rcy_context_t *rcy, log_group_t *group, uint32 entry_off, uint32 entry_len, uint32 file,
+                        uint32 page, uint64 lsn, uint8 nolog_type, uint8 no_page, uint8 last_of_group)
+{
+    /*
+     * A group without any enter-page entry touches no page at all (the declared page set is
+     * complete, see the group guard), so it cannot disturb any page order.  Keep it on a
+     * shard picked by rmid instead of a page, which is exactly the legacy bucket choice: all
+     * groups of one session stay on one worker, in log order.
+     */
+    uint32 shard = no_page ? (uint32)(((uint64)group->rmid * (uint64)rcy->pp.worker_num) >> 16)
+                           : rcy_pp_shard(rcy, file, page);
+
+    rcy_pp_push_shard(group, shard, entry_off, entry_len, file, page, lsn, nolog_type, no_page,
+                      last_of_group, OG_FALSE);
+}
+
+/*
+ * Tell one worker that the group is over for it.  A worker writes the page lsn of everything
+ * it changed for a group only at that group's end, so a page never looks "already applied"
+ * to a later visit of the same group.  Workers that changed something for the group but did
+ * not receive its last fragment need this explicit marker - without it their pages would sit
+ * in the "changed, lsn not written yet" list until the next group, and the checkpoint thread
+ * could flush a page whose lsn is still the one of an older group.
+ */
+static void rcy_pp_push_barrier(log_group_t *group, uint32 shard)
+{
+    rcy_pp_push_shard(group, shard, 0, 0, 0, 0, group->lsn, LOGGING_LEVEL, OG_TRUE, OG_FALSE,
+                      OG_TRUE);
+}
+
+/* hand a group end marker to every worker that got a fragment of the group */
+static void rcy_pp_close_group(rcy_context_t *rcy, log_group_t *group)
+{
+    rcy_pp_ctx_t *pp = &rcy->pp;
+
+    for (uint32 s = 0; s < pp->worker_num; s++) {
+        if (rcy_pp_t_group_used[s] != 0 && s != rcy_pp_t_group_last_shard) {
+            rcy_pp_push_barrier(group, s);
+        }
+    }
+}
+
+/*
+ * One-pass splitter records closed fragment ranges locally, then publishes once the group is
+ * known to stay on the page-parallel path.  The last recorded range carries the stamp flag.
+ */
+typedef struct st_rcy_pp_cut {
+    uint32 start;
+    uint32 len;
+    uint32 file;
+    uint32 page;
+} rcy_pp_cut_t;
+
+#define RCY_PP_LOCAL_CUTS 64
+
+typedef struct st_rcy_pp_cut_buf {
+    rcy_pp_cut_t local[RCY_PP_LOCAL_CUTS];
+    rcy_pp_cut_t *cuts;
+    uint32 count;
+    uint32 capacity;
+} rcy_pp_cut_buf_t;
+
+static void rcy_pp_cut_buf_init(rcy_pp_cut_buf_t *buf)
+{
+    buf->cuts = buf->local;
+    buf->count = 0;
+    buf->capacity = RCY_PP_LOCAL_CUTS;
+}
+
+static void rcy_pp_cut_buf_fini(rcy_pp_cut_buf_t *buf)
+{
+    if (buf->cuts != buf->local) {
+        free(buf->cuts);
+        buf->cuts = buf->local;
+    }
+    buf->count = 0;
+    buf->capacity = RCY_PP_LOCAL_CUTS;
+}
+
+static status_t rcy_pp_cut_buf_append(rcy_pp_cut_buf_t *buf, uint32 start, uint32 len, uint32 file, uint32 page)
+{
+    if (SECUREC_UNLIKELY(buf->count >= buf->capacity)) {
+        uint32 new_cap = buf->capacity * 2;
+        rcy_pp_cut_t *grown;
+
+        if (buf->cuts == buf->local) {
+            grown = (rcy_pp_cut_t *)malloc((size_t)new_cap * sizeof(rcy_pp_cut_t));
+            if (grown == NULL) {
+                return OG_ERROR;
+            }
+            MEMS_RETURN_IFERR(memcpy_s(grown, (size_t)new_cap * sizeof(rcy_pp_cut_t), buf->local,
+                                       (size_t)buf->count * sizeof(rcy_pp_cut_t)));
+        } else {
+            grown = (rcy_pp_cut_t *)realloc(buf->cuts, (size_t)new_cap * sizeof(rcy_pp_cut_t));
+            if (grown == NULL) {
+                return OG_ERROR;
+            }
+        }
+        buf->cuts = grown;
+        buf->capacity = new_cap;
+    }
+    buf->cuts[buf->count].start = start;
+    buf->cuts[buf->count].len = len;
+    buf->cuts[buf->count].file = file;
+    buf->cuts[buf->count].page = page;
+    buf->count++;
+    return OG_SUCCESS;
+}
+
+void rcy_pp_drain(knl_session_t *session)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint32 w;
+
+    if (pp->worker_num == 0) {
+        return;
+    }
+    for (w = 0; w < pp->worker_num; w++) {
+        rcy_pp_worker_t *wk = &pp->worker[w];
+
+        if (__atomic_load_n(&wk->waiting, __ATOMIC_ACQUIRE) != 0) {
+            cm_notify_eventfd(&wk->eventfd);
+        }
+        /*
+         * A non zero page stack here is EXPECTED: a page whose latch spans two fragments of
+         * the same group (nested latches are cut by the page on top of the stack) stays
+         * latched until the fragment carrying its leave is applied.  Unwinding it here would
+         * release the latch without the pcn increment that buf_leave_page performs, and the
+         * page would stay one pcn behind for the rest of the replay - that is exactly the
+         * "undo page one pcn behind" failure this counter used to hide.  Only report it.
+         */
+        if (SECUREC_UNLIKELY(wk->session != NULL && wk->session->page_stack.depth != 0)) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[RCY PP] worker %u holds %u page(s) at a drain point (kept latched on purpose)",
+                w, wk->session->page_stack.depth);
+        }
+        /*
+         * Every fragment pushed so far has been applied, so nothing can reach these pages
+         * again: write the lsn of whatever this worker still carries before the batch is
+         * published as replayed.
+         */
+        if (wk->session != NULL) {
+            rcy_pp_stamp_pending(wk->session, wk, 0, OG_TRUE);
+            rcy_pp_dirty_end(wk->session);
+        }
+        (void)memset_s(wk->pcn_stack, sizeof(wk->pcn_stack), 0, sizeof(wk->pcn_stack));
+    }
+}
+
+bool32 rcy_pp_idle(knl_session_t *session)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint32 w;
+    uint64 pub = __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE);
+
+    for (w = 0; w < pp->worker_num; w++) {
+        if (__atomic_load_n(&pp->worker[w].task_batch_seq, __ATOMIC_ACQUIRE) < pub) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
+void rcy_pp_end_batch(knl_session_t *session, rcy_pp_batch_slot_t *slot)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+    rcy_pp_batch_result_t *batch = &slot->result;
+
+    /* Account applied redo once per retired batch (space_size), independent of ckpt. */
+    {
+        uint32 bytes = batch->span.bytes;
+
+        if (bytes == 0 && batch->buf_base != NULL) {
+            bytes = ((log_batch_t *)batch->buf_base)->space_size;
+        }
+        rcy_throughput_note_apply((uint64)bytes);
+    }
+
+    /* The last worker to leave the batch fence calls here, so no worker can still
+     * access this batch's redo span. */
+    rcy_pp_buf_ring_free(pp, &batch->span);
+    batch->span.byte_count = 0;
+    batch->buf_base = NULL;
+}
+
+/* Reader -> parser pool (SPMC): publish one batch; parsers claim via claim_seq. */
+static void rcy_pp_publish_batch(rcy_context_t *rcy, rcy_pp_batch_slot_t *batch_slot)
+{
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint64 seq = __atomic_load_n(&pp->pub_seq, __ATOMIC_RELAXED);
+    uint32 p;
+
+    batch_slot->seq = seq;
+    __atomic_store_n(&batch_slot->state, RCY_PP_BATCH_PUBLISHED, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&pp->pub_seq, seq + 1, __ATOMIC_RELEASE);
+    for (p = 0; p < pp->parser_num; p++) {
+        if (__atomic_load_n(&pp->parser_ready[p], __ATOMIC_ACQUIRE) != 0) {
+            cm_notify_eventfd(&pp->parser_eventfd[p]);
+        }
+    }
+}
+
+static rcy_pp_task_t *rcy_pp_batch_add_task(rcy_pp_batch_result_t *batch, uint32 type, uint32 worker_num)
+{
+    rcy_pp_task_t *task;
+
+    if (batch->task_count >= batch->task_capacity) {
+        return NULL;
+    }
+    task = &batch->tasks[batch->task_count];
+    (void)memset_s(task, sizeof(*task), 0, sizeof(*task));
+    task->seq = batch->task_count;
+    task->type = type;
+    task->state = RCY_PP_TASK_OPEN;
+    task->worker_num = worker_num;
+    task->batch_slot = batch->slot;
+    task->batch_seq = batch->seq;
+    task->batch = batch;
+    batch->task_count++;
+    return task;
+}
+
+/* One parser builds immutable group results and the batch-local task schedule.
+ * It does not publish worker queues or advance completion watermarks. */
+static void rcy_pp_parser_process_batch(knl_session_t *session, rcy_context_t *rcy,
+                                        rcy_pp_batch_slot_t *batch_slot)
+{
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    rcy_pp_batch_result_t *batch = &batch_slot->result;
+    knl_scn_t batch_scn = 0;
+
+    if (rcy_pp_batch_ensure_shard_slots(batch, pp->worker_num) != OG_SUCCESS) {
+        __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        __atomic_store_n(&batch->parse_done, 1, __ATOMIC_RELEASE);
+        rcy_pp_task_wake_workers(pp);
+        return;
+    }
+
+    {
+        uint32 needed = batch->group_count + 1;
+
+        /* commit_seq guarantees the prior users of this slot have departed. Recycle its
+         * parser-owned vectors here, outside the worker's BATCH_END critical path. Keep
+         * capacities so consecutive batches on this slot do not churn the heap. */
+        batch->task_count = 0;
+        for (uint32 shard = 0; shard < pp->worker_num; shard++) {
+            batch->shard_seg_count[shard] = 0;
+        }
+        if (batch->task_capacity < needed) {
+            rcy_pp_task_t *tasks = (rcy_pp_task_t *)realloc(
+                batch->tasks, (size_t)needed * sizeof(rcy_pp_task_t));
+            if (tasks == NULL) {
+                __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+                __atomic_store_n(&batch->parse_done, 1, __ATOMIC_RELEASE);
+                rcy_pp_task_wake_workers(pp);
+                return;
+            }
+            batch->tasks = tasks;
+            batch->task_capacity = needed;
+        }
+        if (batch->tasks == NULL) {
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+            __atomic_store_n(&batch->parse_done, 1, __ATOMIC_RELEASE);
+            rcy_pp_task_wake_workers(pp);
+            return;
+        }
+    }
+
+    rcy_pp_t_batch = batch;
+    for (uint32 i = 0; i < batch->group_count; i++) {
+        rcy_pp_group_result_t *result = &batch->groups[i];
+        bool32 logic = OG_FALSE;
+        knl_scn_t group_scn = 0;
+        uint32 parallel_begin[OG_MAX_PARAL_RCY];
+        bool32 start_parallel = OG_FALSE;
+        rcy_pp_task_t *task;
+
+        result->status = OG_SUCCESS;
+        if (batch->task_count == 0 ||
+            batch->tasks[batch->task_count - 1].type != RCY_PP_TASK_PARALLEL) {
+            start_parallel = OG_TRUE;
+            for (uint32 shard = 0; shard < pp->worker_num; shard++) {
+                parallel_begin[shard] = batch->shard_seg_count[shard];
+            }
+        }
+        rcy_pp_t_result = result;
+        if (rcy_pp_add_group(session, result->group, &logic, &group_scn) != OG_SUCCESS) {
+            result->status = OG_ERROR;
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        }
+        rcy_pp_t_result = NULL;
+        result->logic = logic;
+        result->scn = group_scn;
+        __atomic_store_n(&result->ready, 1, __ATOMIC_RELEASE);
+        batch_scn = MAX(batch_scn, group_scn);
+
+        if (logic) {
+            task = rcy_pp_batch_add_task(batch, RCY_PP_TASK_SERIAL, pp->worker_num);
+            if (task == NULL) {
+                __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+                break;
+            }
+            task->group_begin = i;
+            task->group_end = i + 1;
+            task->max_lsn = result->group->lsn;
+            task->max_scn = group_scn;
+        } else {
+            if (start_parallel) {
+                task = rcy_pp_batch_add_task(batch, RCY_PP_TASK_PARALLEL, pp->worker_num);
+                if (task == NULL) {
+                    __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+                    break;
+                }
+                task->group_begin = i;
+                for (uint32 shard = 0; shard < pp->worker_num; shard++) {
+                    task->shard.begin[shard] = parallel_begin[shard];
+                }
+            } else {
+                task = &batch->tasks[batch->task_count - 1];
+            }
+            task->group_end = i + 1;
+            task->max_lsn = MAX(task->max_lsn, result->group->lsn);
+            task->max_scn = MAX(task->max_scn, group_scn);
+            for (uint32 shard = 0; shard < pp->worker_num; shard++) {
+                task->shard.end[shard] = batch->shard_seg_count[shard];
+            }
+        }
+    }
+    rcy_pp_t_batch = NULL;
+    if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) == OG_SUCCESS) {
+        bool32 has_logic = OG_FALSE;
+        bool32 need_end;
+        uint32 fence_kind;
+        rcy_pp_task_t *end_task;
+        uint32 n = pp->batch_end_n != 0 ? pp->batch_end_n : RCY_PP_BATCH_END_N_DEFAULT;
+
+        for (uint32 i = 0; i < batch->group_count; i++) {
+            if (batch->groups[i].logic) {
+                has_logic = OG_TRUE;
+                break;
+            }
+        }
+        /* Every N batches, or any logic/DDL batch, publishes kernel LSN/SCN. */
+        need_end = (bool32)(n <= 1 || ((batch_slot->seq + 1) % n) == 0 || has_logic);
+        fence_kind = need_end ? RCY_PP_TASK_BATCH_END : RCY_PP_TASK_BATCH_PASS;
+        batch->publish_visible = need_end;
+        end_task = rcy_pp_batch_add_task(batch, fence_kind, pp->worker_num);
+
+        if (end_task == NULL) {
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+        } else {
+            end_task->group_begin = 0;
+            end_task->group_end = batch->group_count;
+            end_task->max_lsn = batch->max_lsn;
+            end_task->max_scn = batch_scn;
+        }
+    } else {
+        batch->publish_visible = OG_TRUE;
+    }
+
+    __atomic_store_n(&batch->parse_done, 1, __ATOMIC_RELEASE);
+    rcy_pp_task_wake_workers(pp);
+}
+
+static void rcy_pp_parser_proc(thread_t *thread)
+{
+    rcy_pp_parser_arg_t *arg = (rcy_pp_parser_arg_t *)thread->argument;
+    rcy_context_t *rcy = arg->rcy;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    knl_session_t *session = arg->session;
+    uint32 id = arg->id;
+
+    cm_set_thread_name("rcy_pp_parse");
+    while (!thread->closed && !pp->parser_stop) {
+        uint64 pub;
+        uint64 claim;
+        rcy_pp_batch_slot_t *batch_slot;
+
+        pub = __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE);
+        claim = __atomic_load_n(&pp->claim_seq, __ATOMIC_RELAXED);
+        if (claim >= pub) {
+            __atomic_store_n(&pp->parser_ready[id], 1, __ATOMIC_RELEASE);
+            cm_timedwait_eventfd(&pp->parser_eventfd[id], 1);
+            __atomic_store_n(&pp->parser_ready[id], 0, __ATOMIC_RELEASE);
+            continue;
+        }
+        /* SPMC: claim exactly one published seq. */
+        if (!__atomic_compare_exchange_n(&pp->claim_seq, &claim, claim + 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            continue;
+        }
+        batch_slot = &pp->batch_ring[claim % pp->batch_ring_depth];
+        if (SECUREC_UNLIKELY(batch_slot->seq != claim)) {
+            __atomic_store_n(&pp->pipeline_error, OG_ERROR, __ATOMIC_RELEASE);
+            continue;
+        }
+        rcy_pp_parser_process_batch(session, rcy, batch_slot);
+    }
+}
+
+/*
+ * Reserve bounded-ring credit before touching a slot that may still contain the prior batch's
+ * parser output. The two entry checks are intentionally distinct: inflight constrains the
+ * contiguous commit watermark, while state protects the entry itself. Retire stores state
+ * before commit_seq, so the reader can observe a retired entry while the watermark still
+ * reports a full ring.
+ */
+bool32 rcy_pp_wait_batch_credit(knl_session_t *session, rcy_pp_batch_slot_t **slot)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint64 seq;
+
+    if (pp->parser_num == 0 || pp->batch_ring == NULL || pp->batch_ring_depth == 0 || slot == NULL) {
+        return OG_FALSE;
+    }
+    seq = __atomic_load_n(&pp->pub_seq, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64 head;
+        uint64 tail;
+        uint64 inuse;
+        uint64 buf_free;
+
+        if (session->canceled || session->killed ||
+            __atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+            return OG_FALSE;
+        }
+        uint64 commit_seq = __atomic_load_n(&pp->commit_seq, __ATOMIC_ACQUIRE);
+        uint64 inflight = seq - commit_seq;
+        rcy_pp_batch_slot_t *candidate = &pp->batch_ring[seq % pp->batch_ring_depth];
+        bool32 slot_busy = (__atomic_load_n(&candidate->state, __ATOMIC_ACQUIRE) != RCY_PP_BATCH_RETIRED);
+
+        head = __atomic_load_n(&pp->buf_ring.alloc_head, __ATOMIC_RELAXED);
+        tail = __atomic_load_n(&pp->buf_ring.free_tail, __ATOMIC_ACQUIRE);
+        inuse = head - tail;
+        buf_free = (inuse < pp->buf_ring.capacity) ? (pp->buf_ring.capacity - inuse) : 0;
+        /* Keep at least 1MB free so the next batch can allocate without spinning first. */
+        bool32 buf_ok = (bool32)(buf_free >= (uint64)RCY_PP_BUF_MB_BYTES || inflight == 0);
+
+        if (inflight < pp->batch_ring_depth && !slot_busy && buf_ok) {
+            *slot = candidate;
+            return OG_TRUE;
+        }
+        cm_spin_sleep_ex(10000);
+    }
+    return OG_FALSE;
+}
+
+/* Reader side: publish after the slot and bounded-ring credit are both available. */
+bool32 rcy_pp_dispatch_batch(knl_session_t *session, rcy_pp_batch_slot_t *slot)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    rcy_pp_ctx_t *pp = &rcy->pp;
+    uint64 seq;
+
+    if (pp->parser_num == 0 || pp->batch_ring == NULL || pp->batch_ring_depth == 0 || slot == NULL ||
+        __atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    seq = __atomic_load_n(&pp->pub_seq, __ATOMIC_RELAXED);
+    if (seq - __atomic_load_n(&pp->commit_seq, __ATOMIC_ACQUIRE) >= pp->batch_ring_depth) {
+        /* Credit must be reserved before the caller mutates parser output for this slot. */
+        return OG_FALSE;
+    }
+    if (slot != &pp->batch_ring[seq % pp->batch_ring_depth] ||
+        __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != RCY_PP_BATCH_RETIRED) {
+        return OG_FALSE;
+    }
+    /* The orchestrator supplies batch order. File/DSS batch maxima may
+     * decrease; publication, dependencies and retirement use seq instead. */
+    slot->result.seq = seq;
+    slot->result.slot = (uint32)(seq % pp->batch_ring_depth);
+    rcy_pp_publish_batch(rcy, slot);
+    return OG_TRUE;
+}
+
+void rcy_pp_wait_pipeline(knl_session_t *session)
+{
+    rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
+
+    while (__atomic_load_n(&pp->commit_seq, __ATOMIC_ACQUIRE) <
+           __atomic_load_n(&pp->pub_seq, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+            break;
+        }
+        cm_spin_sleep_ex(10000);
+    }
+    if (__atomic_load_n(&pp->pipeline_error, __ATOMIC_ACQUIRE) != OG_SUCCESS) {
+        return;
+    }
+    /* Flush LSN/SCN deferred by a trailing BATCH_PASS window. */
+    {
+        uint64 def_lsn = __atomic_exchange_n(&pp->deferred_lsn, 0, __ATOMIC_ACQ_REL);
+        uint64 def_scn = __atomic_exchange_n(&pp->deferred_scn, 0, __ATOMIC_ACQ_REL);
+
+        if (def_lsn != 0) {
+            dtc_update_lsn(session, (atomic_t)def_lsn);
+        }
+        if (def_scn > session->kernel->scn) {
+            KNL_SET_SCN(&session->kernel->scn, def_scn);
+        }
+    }
+}
+
+/*
+ * Split one log group into page-owned fragments (or mark it as logic/barrier).
+ *
+ * Single pass: classify logic/stray while cutting by owning page into a local fragment
+ * list.  Nothing is published until the walk finishes, so a late logic/stray decision
+ * never leaves half-pushed fragments on the page-parallel path.
+ *
+ * Cut rules: owning page is the stack top, or the page that was on top last while the
+ * stack is empty.  A fragment ends when the owning page changes.  Interleaving inside a
+ * group is not preserved across pages - see the entry-level falsifier in the design note.
+ */
+status_t rcy_pp_add_group(knl_session_t *session, log_group_t *group, bool32 *logic, knl_scn_t *group_scn)
+{
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    uint32 offset = sizeof(log_group_t);
+    uint32 end = LOG_GROUP_ACTUAL_SIZE(group);
+    uint32 seg_start = offset;
+    bool32 any_page = OG_FALSE;
+    bool32 has_stray = OG_FALSE;
+    bool32 split_abort = OG_FALSE;
+    uint8 nolog_type = (uint8)(group->nologging_insert ? TABLE_LEVEL : LOGGING_LEVEL);
+    uint32 stack_file[KNL_MAX_PAGE_STACK_DEPTH];
+    uint32 stack_page[KNL_MAX_PAGE_STACK_DEPTH];
+    uint32 depth = 0;
+    uint32 own_file = 0;
+    uint32 own_page = 0;
+    bool32 have_own = OG_FALSE;
+    uint32 open_start = 0;
+    uint32 open_len = 0;
+    uint32 open_file = 0;
+    uint32 open_page = 0;
+    bool32 open_valid = OG_FALSE;
+    uint32 pushed_bytes = 0;
+    rcy_pp_cut_buf_t cuts;
+    status_t status = OG_SUCCESS;
+
+    *logic = OG_FALSE;
+    *group_scn = 0;
+    (void)memset_s(rcy_pp_t_group_used, sizeof(rcy_pp_t_group_used), 0, sizeof(rcy_pp_t_group_used));
+    rcy_pp_t_group_last_shard = OG_INVALID_ID32;
+    rcy_pp_cut_buf_init(&cuts);
+
+    while (offset < end) {
+        log_entry_t *log = (log_entry_t *)((char *)group + offset);
+        uint32 entry_size = log->size;
+
+        if (log->type == RD_TX_END) {
+            *group_scn = MAX(*group_scn, ((rd_tx_end_t *)log->data)->scn);
+        } else if (log->type == RD_XA_PHASE1) {
+            *group_scn = MAX(*group_scn, ((rd_xa_phase1_t *)log->data)->scn);
+        } else if (log->type == RD_LOGIC_OPERATION || log->type == RD_LOGIC_REP_ALL_DDL ||
+                   rcy_contain_spc_log(log->type)) {
+            *logic = OG_TRUE;
+        }
+
+        if (RD_TYPE_IS_ENTER_PAGE(log->type)) {
+            rd_enter_page_t *rd = (rd_enter_page_t *)log->data;
+
+            any_page = OG_TRUE;
+            if (!(*logic) && !split_abort) {
+                if (depth >= KNL_MAX_PAGE_STACK_DEPTH) {
+                    split_abort = OG_TRUE;
+                    *logic = OG_TRUE;
+                } else {
+                    if (have_own && (rd->file != own_file || rd->page != own_page) && offset > seg_start) {
+                        if (open_valid) {
+                            if (rcy_pp_cut_buf_append(&cuts, open_start, open_len, open_file, open_page) !=
+                                OG_SUCCESS) {
+                                status = OG_ERROR;
+                                break;
+                            }
+                            pushed_bytes += open_len;
+                            open_valid = OG_FALSE;
+                        }
+                        open_start = seg_start;
+                        open_len = offset - seg_start;
+                        open_file = own_file;
+                        open_page = own_page;
+                        open_valid = OG_TRUE;
+                        seg_start = offset;
+                    }
+                    stack_file[depth] = rd->file;
+                    stack_page[depth] = rd->page;
+                    depth++;
+                    own_file = rd->file;
+                    own_page = rd->page;
+                    have_own = OG_TRUE;
+                }
+            } else if (depth < KNL_MAX_PAGE_STACK_DEPTH) {
+                depth++;
+            }
+        } else if (RD_TYPE_IS_LEAVE_PAGE(log->type)) {
+            if (!(*logic) && !split_abort) {
+                if (depth == 0) {
+                    split_abort = OG_TRUE;
+                    *logic = OG_TRUE;
+                } else {
+                    depth--;
+                    if (depth > 0) {
+                        if (stack_file[depth - 1] != own_file || stack_page[depth - 1] != own_page) {
+                            if (open_valid) {
+                                if (rcy_pp_cut_buf_append(&cuts, open_start, open_len, open_file, open_page) !=
+                                    OG_SUCCESS) {
+                                    status = OG_ERROR;
+                                    break;
+                                }
+                                pushed_bytes += open_len;
+                                open_valid = OG_FALSE;
+                            }
+                            open_start = seg_start;
+                            open_len = offset + entry_size - seg_start;
+                            open_file = own_file;
+                            open_page = own_page;
+                            open_valid = OG_TRUE;
+                            seg_start = offset + entry_size;
+                            own_file = stack_file[depth - 1];
+                            own_page = stack_page[depth - 1];
+                        }
+                    }
+                }
+            } else if (depth > 0) {
+                depth--;
+            }
+        } else if (depth == 0) {
+            has_stray = OG_TRUE;
+        }
+        offset += entry_size;
+    }
+
+    if (status != OG_SUCCESS) {
+        rcy_pp_cut_buf_fini(&cuts);
+        return OG_ERROR;
+    }
+
+    if (has_stray && any_page) {
+        *logic = OG_TRUE;
+    }
+    if (split_abort) {
+        *logic = OG_TRUE;
+    }
+    if (*logic) {
+        rcy_pp_cut_buf_fini(&cuts);
+        return OG_SUCCESS;
+    }
+    if (!any_page) {
+        rcy_pp_push(rcy, group, sizeof(log_group_t), end - (uint32)sizeof(log_group_t), 0, 0, group->lsn,
+                    nolog_type, OG_TRUE, OG_TRUE);
+        rcy_pp_cut_buf_fini(&cuts);
+        return OG_SUCCESS;
+    }
+
+    if (have_own && end > seg_start) {
+        if (open_valid) {
+            if (rcy_pp_cut_buf_append(&cuts, open_start, open_len, open_file, open_page) != OG_SUCCESS) {
+                rcy_pp_cut_buf_fini(&cuts);
+                return OG_ERROR;
+            }
+            pushed_bytes += open_len;
+            open_valid = OG_FALSE;
+        }
+        open_start = seg_start;
+        open_len = end - seg_start;
+        open_file = own_file;
+        open_page = own_page;
+        open_valid = OG_TRUE;
+    }
+    if (open_valid) {
+        if (rcy_pp_cut_buf_append(&cuts, open_start, open_len, open_file, open_page) != OG_SUCCESS) {
+            rcy_pp_cut_buf_fini(&cuts);
+            return OG_ERROR;
+        }
+        pushed_bytes += open_len;
+    }
+
+    for (uint32 i = 0; i < cuts.count; i++) {
+        rcy_pp_cut_t *cut = &cuts.cuts[i];
+        bool32 last = (bool32)(i + 1 == cuts.count);
+
+        rcy_pp_push(rcy, group, cut->start, cut->len, cut->file, cut->page, group->lsn, nolog_type,
+                    OG_FALSE, last);
+    }
+    rcy_pp_close_group(rcy, group);
+    if (SECUREC_UNLIKELY(pushed_bytes != end - sizeof(log_group_t))) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                             "[RCY PP] fragment coverage mismatch: group lsn %llu pushed %u of %u bytes", group->lsn,
+                             pushed_bytes, end - (uint32)sizeof(log_group_t));
+    }
+    rcy_pp_cut_buf_fini(&cuts);
+    if (rcy_pp_t_result != NULL && rcy_pp_t_result->status != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static void rcy_perform(knl_session_t *session, rcy_bucket_t *bucket, uint64 *rcy_perform_work_time)
 {
     log_context_t *ogx = &session->kernel->redo_ctx;
     rcy_context_t *rcy = &session->kernel->rcy_ctx;
     rcy_paral_group_t *ctrl = NULL;
+    timeval_t calc_work_time;
 
     if (bucket->head == bucket->tail) {
         rcy_flexible_sleep(session, rcy, bucket);
         return;
     }
 
-    cm_spin_lock(&bucket->lock, NULL);
-    if (SECUREC_UNLIKELY(bucket->head == bucket->tail)) {
-        cm_spin_unlock(&bucket->lock);
+    ctrl = rcy_bucket_pick(bucket);
+    if (ctrl == NULL) {
+        rcy_flexible_sleep(session, rcy, bucket);
         return;
     }
-    ctrl = bucket->first[bucket->head];
-    cm_spin_unlock(&bucket->lock);
 
     bucket->last_replay_time = g_timer()->now;
     if (rcy_rbp_fallback_required(session)) {
-        timeval_t calc_work_time;
         ELAPSED_BEGIN(calc_work_time);
-        rcy_release_lock_pages(session, ctrl);
-        if (session->kernel->attr.clustered) {
-            dtc_rcy_atomic_dec_group_num(session, ctrl->group_list_idx, 1);
-        }
-        if (bucket->head != bucket->tail) {
-            bucket->head = (bucket->head + 1) % bucket->count;
-        }
+        rcy_group_complete(session, bucket, ctrl);
         ELAPSED_END(calc_work_time, *rcy_perform_work_time);
         return;
     }
@@ -1755,30 +4447,16 @@ static void rcy_perform(knl_session_t *session, rcy_bucket_t *bucket, uint64 *rc
         return;
     }
 
-    timeval_t calc_work_time;
     ELAPSED_BEGIN(calc_work_time);
 
     if (rcy_paral_replay_group(session, bucket, ogx, ctrl) != OG_SUCCESS) {
         if (rcy_rbp_fallback_required(session)) {
-            rcy_release_lock_pages(session, ctrl);
-            if (session->kernel->attr.clustered) {
-                dtc_rcy_atomic_dec_group_num(session, ctrl->group_list_idx, 1);
-            }
-            if (bucket->head != bucket->tail) {
-                bucket->head = (bucket->head + 1) % bucket->count;
-            }
+            rcy_group_complete(session, bucket, ctrl);
             ELAPSED_END(calc_work_time, *rcy_perform_work_time);
         }
         return;
     }
-    rcy_release_lock_pages(session, ctrl);
-
-    if (session->kernel->attr.clustered) {
-        dtc_rcy_atomic_dec_group_num(session, ctrl->group_list_idx, 1);
-    }
-    if (bucket->head != bucket->tail) {
-        bucket->head = (bucket->head + 1) % bucket->count;
-    }
+    rcy_group_complete(session, bucket, ctrl);
     ELAPSED_END(calc_work_time, *rcy_perform_work_time);
 }
 
@@ -1815,6 +4493,17 @@ static void rcy_proc(thread_t *thread)
     KNL_SESSION_SET_CURR_THREADID(session, cm_get_current_thread_id());
     for (;;) {
         uint64 rcy_perform_work_time = 0;
+        if (rcy->pp.on) {
+            if (thread->closed && rcy_pp_idle(session)) {
+                break;
+            }
+            if (rcy->rcy_end) {
+                rcy_replay_group_end(session);
+                break;
+            }
+            rcy_pp_perform(bucket);
+            continue;
+        }
         if (thread->closed && bucket->head == bucket->tail) {
             break;
         }
@@ -1833,23 +4522,18 @@ static void rcy_proc(thread_t *thread)
     rcy_bucket_stat_update(bucket, rcy_disk_read, rcy_disk_read_time, work_time, used_time);
     rcy_release_session(session);
     KNL_SESSION_CLEAR_THREADID(session);
-
-    OG_LOG_RUN_INF("[DTC RCY] rcy_paral_proc end. session_id:%u, work_time(us):%llu, life_cycle(us):%llu,"
-                   " rate of utilization:%u%%, read_page_num:%llu, total_time(us):%llu, ave_time(us):%llu, "
-                   "sleep_time_in_log_add_bucket=%llu, session_replay_log_group_count=%llu,wait_cond_time=%llu",
-                   sid, work_time, used_time, bucket->rcy_stat.session_util_rate, rcy_disk_read, rcy_disk_read_time,
-                   bucket->rcy_stat.rcy_read_disk_avg_time, bucket->rcy_stat.sleep_time_in_log_add_bucket,
-                   bucket->rcy_stat.session_replay_log_group_count, bucket->rcy_stat.wait_cond_time);
 }
 
 static status_t rcy_alloc_buffer(rcy_context_t *rcy)
 {
+    errno_t ret;
+
     rcy->buf = (char *)malloc(OG_RCY_BUF_SIZE);  // 4M
     if (rcy->buf == NULL) {
         OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)OG_RCY_BUF_SIZE, "bucket");
         return OG_ERROR;
     }
-    errno_t ret = memset_sp(rcy->buf, OG_RCY_BUF_SIZE, 0, OG_RCY_BUF_SIZE);
+    ret = memset_sp(rcy->buf, OG_RCY_BUF_SIZE, 0, OG_RCY_BUF_SIZE);
     knl_securec_check(ret);
 
     rcy->group_list = (rcy_paral_group_t *)malloc(OG_MAX_BATCH_SIZE);  // 64M
@@ -1978,16 +4662,15 @@ status_t rcy_init(knl_session_t *session)
 
     rcy_eventfd_init(rcy);
 
-    rcy->capacity = OG_DEFAULT_PARAL_RCY;
+    rcy->capacity = kernel->attr.log_replay_processes;
     for (uint32 i = 0; i < RCY_WAIT_STATS_COUNT; i++) {
         rcy->wait_stats_view[i] = 0;
     }
 
     rcy_init_callback_proc(ogx);
     rcy->paral_rcy = OG_FALSE;
-    if (kernel->attr.log_replay_processes > OG_DEFAULT_PARAL_RCY) {
+    if (rcy->capacity > OG_MIN_PARAL_RCY) {
         rcy->paral_rcy = OG_TRUE;
-        rcy->capacity = kernel->attr.log_replay_processes;
     }
     if (rcy->read_buf.alloc_buf == NULL) {
         int64 size = (int64)LOG_LGWR_BUF_SIZE(session);
@@ -2133,6 +4816,30 @@ bool32 db_terminate_lfn_reached(knl_session_t *session, uint64 curr_lfn)
     return ((curr_lfn == db->terminate_lfn) ? OG_TRUE : OG_FALSE);
 }
 
+/*
+ * Prepare the per-cycle replay state (points, trunc point, lfn, recovery
+ * watermark) before a recovery cycle starts.  Both deployments need it: a
+ * clustered database is dispatched to the cluster module by the caller (see
+ * db_recover_dispatch in knl_database.c) and must start from the same state, a
+ * single-instance database continues into the local engine below.  Keeping it
+ * here -- instead of inside rcy_recover() -- is what lets the executor stay
+ * unaware of who drives it.
+ */
+void rcy_prepare_recover_cycle(knl_session_t *session)
+{
+    log_point_t curr_point = dtc_my_ctrl(session)->rcy_point;
+    log_point_t lrp_point = dtc_my_ctrl(session)->lrp_point;
+
+    log_reset_point(session, &lrp_point);
+    log_reset_analysis_point(session, &lrp_point);
+    ckpt_set_trunc_point(session, &curr_point);
+    session->kernel->redo_ctx.lfn = curr_point.lfn;
+    session->kernel->redo_ctx.analysis_lfn = curr_point.lfn;
+    session->kernel->redo_ctx.curr_replay_point = curr_point;
+    session->kernel->ckpt_ctx.trunc_lsn = (uint64)session->kernel->lsn;
+    session->kernel->rcy_ctx.rcy_end = OG_FALSE;
+}
+
 status_t rcy_recover(knl_session_t *session)
 {
     log_point_t curr_point = dtc_my_ctrl(session)->rcy_point;
@@ -2143,19 +4850,6 @@ status_t rcy_recover(knl_session_t *session)
     bool32 need_more_log = OG_FALSE;
     uint32 data_size = 0;
     uint32 block_size;
-
-    log_reset_point(session, &lrp_point);
-    log_reset_analysis_point(session, &lrp_point);
-    ckpt_set_trunc_point(session, &curr_point);
-    session->kernel->redo_ctx.lfn = curr_point.lfn;
-    session->kernel->redo_ctx.analysis_lfn = curr_point.lfn;
-    session->kernel->redo_ctx.curr_replay_point = curr_point;
-    session->kernel->ckpt_ctx.trunc_lsn = (uint64)session->kernel->lsn;
-    session->kernel->rcy_ctx.rcy_end = OG_FALSE;
-
-    if (session->kernel->attr.clustered) {
-        return dtc_recover(session);
-    }
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
         session->kernel->db.status = DB_STATUS_RECOVERY;
@@ -2173,7 +4867,6 @@ status_t rcy_recover(knl_session_t *session)
         OG_LOG_RUN_INF("[RCY] para recovery finished, recovered_end=%llu", curr_point.lsn);
         return OG_SUCCESS;
     }
-
     /* redo log analysis, if RBP is usable, move curr_point forward to rbp_rcy_point, skip some redo log */
     if (rcy_redo_analysis(session, &curr_point) != OG_SUCCESS) {
         rcy_close_file(session);
@@ -2378,9 +5071,9 @@ void rcy_init_proc(knl_session_t *session)
     uint32 i = 0;
     ELAPSED_BEGIN(rcy->paral_rcy_thread_start_work_time);
 
-    if (kernel->attr.log_replay_processes > OG_DEFAULT_PARAL_RCY) {
+    rcy->capacity = kernel->attr.log_replay_processes;
+    if (rcy->capacity > OG_MIN_PARAL_RCY) {
         rcy->paral_rcy = OG_TRUE;
-        rcy->capacity = kernel->attr.log_replay_processes;
         rcy->preload_proc_num = kernel->attr.rcy_preload_processes;
     } else {
         rcy->paral_rcy = OG_FALSE;
@@ -2444,7 +5137,7 @@ void rcy_init_proc(knl_session_t *session)
     }
 
     if (i < rcy->capacity) {
-        if (i > OG_DEFAULT_PARAL_RCY) {
+        if (i > OG_MIN_PARAL_RCY) {
             rcy->capacity = i;
             rcy->paral_rcy = OG_TRUE;
         } else {
@@ -2485,6 +5178,7 @@ void rcy_close_proc(knl_session_t *session)
     uint32 i;
 
     if (!rcy->paral_rcy) {
+        rcy->ops = NULL;
         return;
     }
 
@@ -2495,16 +5189,21 @@ void rcy_close_proc(knl_session_t *session)
         cm_spin_sleep();
     }
 
+    /* page parallel mode: let every queued fragment finish before the workers go away */
+    rcy_pp_quiesce(session);
     rcy->last_lrpl_time = 0;  // make sure parallel threads close immediately
     for (i = 0; i < rcy->capacity; i++) {
         bucket = &rcy->bucket[i];
         cm_close_thread(&bucket->thread);
         cm_release_eventfd(&bucket->eventfd);
     }
+    rcy_pp_release(session);
 
     for (i = 0; i < rcy->preload_proc_num; i++) {
         cm_close_thread(&rcy->preload_thread[i]);
     }
+    /* Keep the hooks available until all replay tasks and workers have stopped. */
+    rcy->ops = NULL;
     rcy->swich_buf = OG_FALSE;
     OG_LOG_RUN_INF("[RCY] replay processes closed");
 }

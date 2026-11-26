@@ -156,6 +156,7 @@ static dtc_switch_task_t g_dtc_switch_task;
 
 
 
+static bool32 dtc_failover_replay_busy(void);
 static status_t dtc_switch_cancel_on_coordinator(knl_session_t *session, const msg_dtc_switch_cancel_t *req);
 static void dtc_switch_reset_locked(void);
 static status_t dtc_switch_primary_view(knl_session_t *session, cluster_view_t *view, uint32 *reformer);
@@ -164,6 +165,44 @@ static bool32 dtc_switch_primary_view_changed(void);
 bool32 dtc_failover_active(void)
 {
     return __atomic_load_n(&g_failover.active, __ATOMIC_ACQUIRE);
+}
+
+bool32 dtc_failover_draining(void)
+{
+    return __atomic_load_n(&g_failover.draining, __ATOMIC_ACQUIRE);
+}
+
+bool32 dtc_failover_drain_finished(void)
+{
+    return __atomic_load_n(&g_failover.drain_finished, __ATOMIC_ACQUIRE);
+}
+
+static bool32 dtc_failover_replay_busy(void)
+{
+    return __atomic_load_n(&g_failover.replay_busy, __ATOMIC_ACQUIRE);
+}
+
+bool32 dtc_failover_drain_begin(void)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    bool32 begin = dtc_failover_draining() && !dtc_failover_drain_finished() &&
+        !dtc_failover_replay_busy();
+    if (begin) {
+        __atomic_store_n(&g_failover.replay_busy, OG_TRUE, __ATOMIC_RELEASE);
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return begin;
+}
+
+void dtc_failover_drain_complete(bool32 completed)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (dtc_failover_replay_busy()) {
+        /* A replay retry leaves the drain open for the next cycle. */
+        __atomic_store_n(&g_failover.drain_finished, completed && dtc_failover_draining(), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_failover.replay_busy, OG_FALSE, __ATOMIC_RELEASE);
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
 }
 
 static void dtc_switch_reset_locked(void)

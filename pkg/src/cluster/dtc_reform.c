@@ -367,6 +367,13 @@ static void rc_reform_init(reform_info_t *reform_info)
     dtc_remaster_init(reform_info);
 }
 
+void rc_release_standby_follower_ckpt(knl_session_t *session)
+{
+    if (g_rc_ctx != NULL) {
+        ckpt_release_hold(session, &g_rc_ctx->standby_follower_ckpt_held);
+    }
+}
+
 static status_t rc_follower_reform(reform_mode_t mode, reform_detail_t *detail)
 {
     OG_LOG_RUN_INF("[RC] reform for partial restart as follower.");
