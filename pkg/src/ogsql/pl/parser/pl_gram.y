@@ -186,6 +186,8 @@ static status_t compile_open_cursor_args_stmt(core_yyscan_t yyscanner, expr_node
     source_location_t loc, source_location_t stmt_loc);
 static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
     source_location_t stmt_loc);
+static status_t compile_fetch_into_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
+    source_location_t stmt_loc);
 static status_t compile_fetch_bulk_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
     source_location_t stmt_loc);
 static status_t pl_bison_identifier_at(core_yyscan_t yyscanner, int offset, char **name);
@@ -285,7 +287,7 @@ typedef struct st_pl_bison_end_name {
 %type <word> pragma_exception_name
 %type <ival> pragma_error_code
 %type <boolean> decl_notnull
-%type <list> record_attr_list into_var_list case_when_list exception_choice_list cursor_arg_decls cursor_arg_list
+%type <list> record_attr_list case_when_list exception_choice_list cursor_arg_decls cursor_arg_list
 %type <record_attr> record_attr
 
 %token <str>    IDENT FCONST SCONST XCONST Op CmpOp COMMENTSTRING SET_USER_IDENT SET_IDENT UNDERSCORE_CHARSET FCONST_F FCONST_D
@@ -1151,33 +1153,26 @@ cursor_query:
         ;
 
 stmt_fetch:
-            K_FETCH T_DATUM K_INTO into_var_list ';'
+            K_FETCH T_DATUM K_INTO
                 {
-                    pl_line_fetch_t *line = NULL;
-                    plv_decl_t *decl = NULL;
-                    expr_node_t *into_node = NULL;
-                    pl_compiler_t *compiler =
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
+                    int tok;
 
-                    BISON_ABORT_IFERR(find_cursor_decl_by_node(compiler, $2, @2.loc, &decl));
-                    BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_fetch_t), LINE_FETCH, @1.loc,
-                        (pl_line_ctrl_t **)&line));
-                    line->vid = decl->vid;
-                    line->into.output = $4;
-                    line->into.prefetch_rows = INTO_COMMON_PREFETCH_COUNT;
-                    line->into.into_type = INTO_AS_VALUE;
-                    line->into.is_bulk = OG_FALSE;
-                    if (line->into.output->count == 1) {
-                        into_node = (expr_node_t *)cm_galist_get(line->into.output, 0);
-                        if (NODE_DATATYPE(into_node) == OG_TYPE_RECORD) {
-                            line->into.into_type = INTO_AS_REC;
-                        } else if (NODE_DATATYPE(into_node) == OG_TYPE_OBJECT) {
-                            parser_yyerror("type mismatch found at OBJECT type between anonymous record and INTO variables");
-                        }
+                    /*
+                     * The INTO list is ordinary assignment text, so rd.id is one target.
+                     * Put the lookahead back before reading that text, then drop it so the
+                     * next statement is not parsed as the same token.
+                     */
+                    if (yychar == YYEMPTY) {
+                        tok = YYLEX;
+                    } else {
+                        tok = yychar;
                     }
-                    if (decl->cursor.ogx->is_sysref == OG_FALSE && decl->cursor.ogx->context != NULL) {
-                        BISON_ABORT_IFERR(plc_verify_into_clause(decl->cursor.ogx->context, &line->into, @1.loc));
+                    yychar = YYEMPTY;
+                    if (tok == LEX_ERROR_TOKEN) {
+                        YYABORT;
                     }
+                    plsql_push_back_token(tok, yyscanner);
+                    BISON_ABORT_IFERR(compile_fetch_into_stmt(yyscanner, $2, @2.loc, @1.loc));
                 }
             | K_FETCH T_DATUM K_BULK
                 {
@@ -1197,26 +1192,6 @@ stmt_close:
                     BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_close_t), LINE_CLOSE, @1.loc,
                         (pl_line_ctrl_t **)&line));
                     line->vid = decl->vid;
-                }
-        ;
-
-into_var_list:
-            T_DATUM
-                {
-                    galist_t *list = NULL;
-                    pl_compiler_t *compiler =
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
-
-                    BISON_ABORT_IFERR(plc_init_galist(compiler, &list));
-                    BISON_ABORT_IFERR(compile_into_var_list(compiler, list, $1, @1.loc));
-                    $$ = list;
-                }
-            | into_var_list ',' T_DATUM
-                {
-                    BISON_ABORT_IFERR(compile_into_var_list(
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler,
-                        $1, $3, @3.loc));
-                    $$ = $1;
                 }
         ;
 
@@ -5019,6 +4994,31 @@ static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *curs
     }
     if (endtoken != ';') {
         return pl_expected_token_error(yyscanner, loc, "';'", endtoken);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t compile_fetch_into_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
+    source_location_t stmt_loc)
+{
+    pl_line_fetch_t *line = NULL;
+    plv_decl_t *decl = NULL;
+    text_t *src = NULL;
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+
+    OG_RETURN_IFERR(find_cursor_decl_by_node(compiler, cursor_node, loc, &decl));
+    OG_RETURN_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_fetch_t), LINE_FETCH,
+        stmt_loc, (pl_line_ctrl_t **)&line));
+    line->vid = decl->vid;
+    src = read_sql_construct(';', 0, 0, 0, 0, 0, yyscanner, NULL);
+    if (src == NULL) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(pl_bison_compile_into_targets(stmt, src, &line->into, OG_FALSE, stmt_loc));
+    line->into.prefetch_rows = INTO_COMMON_PREFETCH_COUNT;
+    if (decl->cursor.ogx->is_sysref == OG_FALSE && decl->cursor.ogx->context != NULL) {
+        return plc_verify_into_clause(decl->cursor.ogx->context, &line->into, stmt_loc);
     }
     return OG_SUCCESS;
 }

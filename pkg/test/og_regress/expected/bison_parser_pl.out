@@ -5044,6 +5044,50 @@ SQL> drop table if exists #bison_pl_with_t;
 
 Succeed.
 
+SQL> 
+SQL> create or replace function bison_pl_fetch_field_f(num int) return clob
+  2 is
+  3     v_lang clob := '';
+  4 begin
+  5     for i in 1 .. num loop
+  6         v_lang := v_lang || 'e';
+  7     end loop;
+  8     return v_lang;
+  9 end;
+ 10 /
+
+Succeed.
+
+SQL> 
+SQL> declare
+  2     type type_name is record(id int, c_clob clob not null default bison_pl_fetch_field_f(20));
+  3     rd type_name;
+  4     c2 sys_refcursor;
+  5     cursor c is select 7 from sys_dummy;
+  6 begin
+  7     open c2 for select 10 from sys_dummy;
+  8     fetch c2 into rd.id;
+  9     close c2;
+ 10     dbe_output.print_line('result is ' || rd.id);
+ 11     dbe_output.print_line('result is ' || rd.c_clob);
+ 12     open c;
+ 13     fetch c into rd.id;
+ 14     close c;
+ 15     dbe_output.print_line('cursor is ' || rd.id);
+ 16 end;
+ 17 /
+
+result is 10
+result is eeeeeeeeeeeeeeeeeeee
+cursor is 7
+
+PL/SQL procedure successfully completed.
+
+SQL> 
+SQL> drop function bison_pl_fetch_field_f;
+
+Succeed.
+
 SQL> set serveroutput off;
 
 OFF
