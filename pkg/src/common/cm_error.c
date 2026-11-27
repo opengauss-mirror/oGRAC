@@ -1109,6 +1109,7 @@ const char *g_error_desc[] = {
     // BACKUP AND RESTORE
     [ERR_BACKUP_IN_STANDBY] = "The backup function is not supported by the standby node.",
     [ERR_BACKUP_INCREMENT_BLOCK] = "Incremental backup cannot be performed without full backup.",
+    [ERR_BUILD_BREAKPOINT_EXPIRED] = "build breakpoint expired because primary and standby start times differ",
     /*
      * NOTICE: the error code defined should be smaller than ERR_ERRNO_CEIL.
      */

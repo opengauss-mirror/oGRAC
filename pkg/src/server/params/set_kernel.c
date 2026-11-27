@@ -1256,14 +1256,15 @@ status_t sql_verify_als_dbwr_processes(void *se, void *lex, void *def)
 
 status_t sql_verify_als_rcy_params(void *se, void *lex, void *def)
 {
+    uint32 replay_process_limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
     uint32 num;
     if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
-    if (num > OG_MAX_PARAL_RCY || num < OG_DEFAULT_PARAL_RCY) {
+    if (num > replay_process_limit || num < OG_DEFAULT_PARAL_RCY) {
         OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_DEFAULT_PARAL_RCY,
-            (int64)OG_MAX_PARAL_RCY);
+            (int64)replay_process_limit);
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -1271,12 +1272,13 @@ status_t sql_verify_als_rcy_params(void *se, void *lex, void *def)
 
 status_t sql_verify_als_rcy_preload_process(void *se, void *lex, void *def)
 {
+    uint32 replay_process_limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
     uint32 num;
     if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    if (num > OG_MAX_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)OG_MAX_PARAL_RCY);
+    if (num > replay_process_limit) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)replay_process_limit);
         return OG_ERROR;
     }
     return OG_SUCCESS;

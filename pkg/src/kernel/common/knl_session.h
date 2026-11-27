@@ -43,6 +43,9 @@ extern "C" {
 
 #define KNL_MAX_PAGE_STACK_DEPTH 6
 #define KNL_MAX_ATOMIC_PAGES     145
+
+/* redo replay group enter-page guard, see rcy_group_guard_t in knl_recovery.h */
+struct st_rcy_group_guard;
 #define KNL_LOGIC_LOG_BUF_SIZE 800
 #define KNL_LOGIC_LOG_FLUSH_SIZE ((KNL_LOGIC_LOG_BUF_SIZE) / 2)
 #define KNL_INVALID_SERIAL_ID    0
@@ -425,6 +428,35 @@ typedef struct st_knl_session {
     temp_page_stack_t temp_page_stack;
     char *curr_page;
     struct st_buf_ctrl *curr_page_ctrl;
+    struct st_rcy_group_guard *rcy_group_guard;
+    /*
+     * Page level parallel replay, fragment level falsifier: while a fragment is being
+     * applied, any page entered through the buffer layer must be the page the fragment
+     * belongs to, otherwise the fragment is touching a page that its owner does not
+     * serialize.  Diagnostic only (see _RCY_CHECK_GROUP_PAGES).
+     */
+    uint32 rcy_pp_guard_file;
+    uint32 rcy_pp_guard_page;
+    uint32 rcy_pp_guard_active;
+    uint32 rcy_pp_guard_worker;
+    uint32 rcy_pp_guard_log_type;
+    uint64 rcy_pp_guard_lsn;
+    /*
+     * Page level parallel replay: which fragment replay worker owns this session.
+     * RCY_PP_NO_WORKER for every session that is not a replay worker (kernel/paral
+     * bucket sessions before rcy_pp_prepare(), the dispatcher, user sessions).  Used by
+     * the buffer layer to know that a page it just marked dirty belongs to a fragment
+     * and must carry the lsn of the group that changed it (see rcy_pp_note_changed_page).
+     */
+    uint32 rcy_pp_worker_id;
+    /*
+     * Why the page latched at this page-stack slot was marked "skip" (no replay) by
+     * rd_enter_page_internal(): 0 none, 1 datafile offline, 2 space offline, 3 file repair,
+     * 4 not in recovery set, 5 redo lsn <= page lsn, 6 page corrupted/hard damage.
+     * Diagnostic only, filled while the page parallel fragment guard is armed.
+     */
+    uint32 rcy_pp_skip_reason[KNL_MAX_PAGE_STACK_DEPTH];
+    uint64 rcy_pp_page_lsn[KNL_MAX_PAGE_STACK_DEPTH];
     char *curr_cr_page;
     struct st_pcrp_ctrl *curr_pcrp_ctrl;
     cm_stack_t *stack;
@@ -560,6 +592,22 @@ typedef struct st_knl_session {
     bool32 user_locked_ddl;
     uint32 *user_locked_lst;    // locked user lst: | lock user num | user_id_1 | user_id_2 | user_id_3 | ...
 } knl_session_t;
+
+/* Session predicates depend only on the session type, without cluster recovery context. */
+static inline bool32 OGRAC_FULL_RECOVER_SESSION(const knl_session_t *session)
+{
+    return session->dtc_session_type == DTC_FULL_RCY || session->dtc_session_type == DTC_FULL_RCY_PARAL;
+}
+
+static inline bool32 OGRAC_PARTIAL_RECOVER_SESSION(const knl_session_t *session)
+{
+    return session->dtc_session_type == DTC_PART_RCY || session->dtc_session_type == DTC_PART_RCY_PARAL;
+}
+
+static inline bool32 OGRAC_SESSION_IN_RECOVERY(const knl_session_t *session)
+{
+    return OGRAC_FULL_RECOVER_SESSION(session) || OGRAC_PARTIAL_RECOVER_SESSION(session);
+}
 
 #define KNL_SESSION_SET_CURR_THREADID(session, tid) \
     do {                                            \

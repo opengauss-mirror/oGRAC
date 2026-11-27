@@ -9,7 +9,6 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include "cm_common_module.h"
 #include "cm_checksum.h"
 
 #if defined(__x86_64) && !defined(__x86_64__)

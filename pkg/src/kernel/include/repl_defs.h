@@ -96,6 +96,8 @@ typedef struct st_build_param_ctrl {
 typedef struct st_knl_build_def {
     build_type_t build_type;
     build_param_ctrl_t param_ctrl;
+    void (*on_baseline)(void *arg);
+    void *on_baseline_arg;
 } knl_build_def_t;
 
 typedef enum en_encrypt_algorithm {
