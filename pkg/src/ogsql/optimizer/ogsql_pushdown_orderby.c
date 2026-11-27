@@ -42,6 +42,13 @@ static bool32 check_query_cond_valid_4_pushdown_orderby(sql_query_t *qry)
 
 static bool32 check_query_clause_valid_4_pushdown_orderby(sql_query_t *qry)
 {
+    /* WITH TIES consumes the physical keys at this query level. Keep ONLY's
+     * existing placement so its projection evaluation timing is unchanged. */
+    if (qry->limit.row_limit != NULL && qry->limit.row_limit->with_ties) {
+        OG_LOG_DEBUG_INF("[ORDERBY_PUSHDOWN] Parent qry has FETCH WITH TIES.");
+        return OG_FALSE;
+    }
+
     if (qry->has_distinct) {
         OG_LOG_DEBUG_INF("[ORDERBY_PUSHDOWN] Parent qry has distinct.");
         return OG_FALSE;

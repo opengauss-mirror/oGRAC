@@ -117,6 +117,7 @@ static status_t make_type_word(core_yyscan_t yyscanner, type_word_t **type, char
 static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int val, source_location_t loc);
 static bool check_in_rows_match(galist_t *rows, uint32 cols, expr_tree_t **expr);
 static void bison_set_select_type(sql_select_t *select_ctx, select_type_t type);
+static status_t bison_assign_select_limit(limit_item_t *target, const limit_item_t *source);
 static status_t bison_apply_table_pivot(sql_stmt_t *stmt, sql_table_t *table, galist_t *pivot_list);
 static status_t bison_apply_table_snapshot(core_yyscan_t yyscanner, int next_token, sql_table_t *table,
     sql_snapshot_type_t type, expr_tree_t *expr, source_location_t clause_loc, source_location_t end_loc);
@@ -470,7 +471,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
              directory_priv_spec arg_class opt_compress_level compress_algo lock_mode opt_set_scope opt_arch_set_type create_table_prefix
              trigger_timing opt_trigger_for_each_row
 %type <sortby>  sortby
-%type <limit_item> opt_limit limit_clause offset_clause select_limit
+%type <limit_item> opt_limit opt_select_limit limit_clause offset_clause select_limit
+%type <expr> limit_expr
 %type <alter_idx_act> alter_index_action
 %type <text> subprogram_body pl_as_is_body pl_type_body pl_trigger_block opt_dump_to_file
 %type <text> pl_program_source
@@ -1899,7 +1901,7 @@ select_no_parens:
                     }
                     $$ = select_ctx;
                 }
-            | select_clause_tail_head opt_sort_clause opt_limit for_locking_clause
+            | select_clause_tail_head opt_sort_clause opt_select_limit for_locking_clause
                 {
                     sql_select_t *select_ctx = $1;
                     bison_finish_select_tail(yyscanner, select_ctx);
@@ -1916,8 +1918,7 @@ select_no_parens:
                         parser_abort_or_yyerror("parse order by failed");
                     }
                     if ($3) {
-                        limit->count = $3->count;
-                        limit->offset = $3->offset;
+                        BISON_ABORT_IFERR(bison_assign_select_limit(limit, $3));
                     }
                     select_ctx->for_update = OG_TRUE;
                     select_ctx->for_update_cols = $4->for_update_cols;
@@ -1940,8 +1941,7 @@ select_no_parens:
                     if ($2 && cm_galist_copy(*sort_items, $2) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse order by failed");
                     }
-                    limit->count = $3->count;
-                    limit->offset = $3->offset;
+                    BISON_ABORT_IFERR(bison_assign_select_limit(limit, $3));
                     $$ = select_ctx;
                 }
             | select_clause_tail_head sort_clause sort_clause
@@ -2000,7 +2000,7 @@ select_no_parens:
                     }
                     $$ = select_ctx;
                 }
-            | with_clause select_clause_tail_head opt_sort_clause opt_limit for_locking_clause
+            | with_clause select_clause_tail_head opt_sort_clause opt_select_limit for_locking_clause
                 {
                     sql_select_t *select_ctx = $2;
                     bison_finish_select_tail(yyscanner, select_ctx);
@@ -2030,8 +2030,7 @@ select_no_parens:
                         parser_abort_or_yyerror("parse order by failed");
                     }
                     if ($4) {
-                        limit->count = $4->count;
-                        limit->offset = $4->offset;
+                        BISON_ABORT_IFERR(bison_assign_select_limit(limit, $4));
                     }
                     select_ctx->for_update = OG_TRUE;
                     select_ctx->for_update_cols = $5->for_update_cols;
@@ -2067,8 +2066,7 @@ select_no_parens:
                     if ($3 && cm_galist_copy(*sort_items, $3) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse order by failed");
                     }
-                    limit->count = $4->count;
-                    limit->offset = $4->offset;
+                    BISON_ABORT_IFERR(bison_assign_select_limit(limit, $4));
                     $$ = select_ctx;
                 }
         ;
@@ -2144,6 +2142,12 @@ for_locking_clause:
 select_limit:
             limit_clause                            { $$ = $1; }
             | offset_clause                         { $$ = $1; }
+/*$$include "gram-dialect-select-limit.y"*/
+        ;
+
+opt_select_limit:
+            select_limit                            { $$ = $1; }
+            | /* EMPTY */                           { $$ = NULL; }
         ;
 
 select_clause:
@@ -2676,6 +2680,9 @@ having_clause:
 select_scope:
             /* EMPTY */
                 {
+                    if (og_yyget_extra(yyscanner)->core_yy_extra.in_limit_expr) {
+                        parser_yyerror("subquery is not allowed in a row limit expression");
+                    }
                     $$ = bison_push_pending_ssa(yyscanner);
                     if ($$ == NULL) {
                         parser_abort_or_yyerror("create pending subselect scope failed");
@@ -3811,8 +3818,7 @@ DeleteStmt: DELETE_P hint_string FROM delete_target_list using_clause where_clau
                     parser_yyerror("multi delete do not support limit");
                 }
                 if ($8) {
-                    delete_ctx->query->limit.count = $8->count;
-                    delete_ctx->query->limit.offset = $8->offset;
+                    delete_ctx->query->limit = *$8;
                 }
 
                 delete_ctx->ret_columns = $9;
@@ -3883,8 +3889,7 @@ DeleteStmt: DELETE_P hint_string FROM delete_target_list using_clause where_clau
                 }
 
                 if ($7) {
-                    delete_ctx->query->limit.count = $7->count;
-                    delete_ctx->query->limit.offset = $7->offset;
+                    delete_ctx->query->limit = *$7;
                 }
 
                 delete_ctx->ret_columns = $8;
@@ -5981,14 +5986,30 @@ opt_limit:
             | /* EMPTY */                               { $$ = NULL; }
     ;
 
+limit_expr:
+            limit_expr_start a_expr
+                {
+                    og_yyget_extra(yyscanner)->core_yy_extra.in_limit_expr = OG_FALSE;
+                    $$ = $2;
+                }
+    ;
+
+limit_expr_start:
+            /* EMPTY */
+                {
+                    og_yyget_extra(yyscanner)->core_yy_extra.in_limit_expr = OG_TRUE;
+                }
+    ;
+
 limit_clause:
-            LIMIT a_expr OFFSET a_expr
+            LIMIT limit_expr OFFSET limit_expr
                 {
                     limit_item_t *limit_item = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     if (sql_alloc_mem(stmt->context, sizeof(limit_item_t), (void **)&limit_item) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
+                    sql_init_limit_item(limit_item);
                     limit_item->count = (void*)$2;
                     limit_item->offset = (void*)$4;
                     if (sql_verify_limit_offset(stmt, limit_item)) {
@@ -5996,7 +6017,7 @@ limit_clause:
                     }
                     $$ = limit_item;
                 }
-            | LIMIT a_expr ',' a_expr
+            | LIMIT limit_expr ',' limit_expr
                 {
                     /* MySQL LIMIT offset, row_count. Same assignment as the native parser. */
                     limit_item_t *limit_item = NULL;
@@ -6004,6 +6025,7 @@ limit_clause:
                     if (sql_alloc_mem(stmt->context, sizeof(limit_item_t), (void **)&limit_item) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
+                    sql_init_limit_item(limit_item);
                     limit_item->offset = (void*)$2;
                     limit_item->count = (void*)$4;
                     if (sql_verify_limit_offset(stmt, limit_item)) {
@@ -6011,13 +6033,14 @@ limit_clause:
                     }
                     $$ = limit_item;
                 }
-            | LIMIT a_expr
+            | LIMIT limit_expr
                 {
                     limit_item_t *limit_item = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     if (sql_alloc_mem(stmt->context, sizeof(limit_item_t), (void **)&limit_item) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
+                    sql_init_limit_item(limit_item);
                     limit_item->count = (void*)$2;
                     if (sql_verify_limit_offset(stmt, limit_item)) {
                         parser_abort_or_yyerror("verify limit clause failed");
@@ -6027,13 +6050,14 @@ limit_clause:
     ;
 
 offset_clause:
-            OFFSET a_expr LIMIT a_expr
+            OFFSET limit_expr LIMIT limit_expr
                 {
                     limit_item_t *limit_item = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     if (sql_alloc_mem(stmt->context, sizeof(limit_item_t), (void **)&limit_item) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
+                    sql_init_limit_item(limit_item);
                     limit_item->count = (void*)$4;
                     limit_item->offset = (void*)$2;
                     if (sql_verify_limit_offset(stmt, limit_item)) {
@@ -6041,13 +6065,14 @@ offset_clause:
                     }
                     $$ = limit_item;
                 }
-            | OFFSET a_expr
+            | OFFSET limit_expr
                 {
                     limit_item_t *limit_item = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     if (sql_alloc_mem(stmt->context, sizeof(limit_item_t), (void **)&limit_item) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
+                    sql_init_limit_item(limit_item);
                     limit_item->offset = (void*)$2;
                     if (sql_verify_limit_offset(stmt, limit_item)) {
                         parser_abort_or_yyerror("verify limit clause failed");
@@ -18520,6 +18545,17 @@ base_yyerror(YYLTYPE *yylloc, core_yyscan_t yyscanner, const char *msg)
     scanner_yyerror(msg, yyscanner);
 }
 
+/* A query block cannot replace an OFFSET/FETCH clause with another row limit. */
+static status_t bison_assign_select_limit(limit_item_t *target, const limit_item_t *source)
+{
+    if (LIMIT_CLAUSE_OCCUR(target) && (target->row_limit != NULL || source->row_limit != NULL)) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "multiple row limiting clauses in the same query block");
+        return OG_ERROR;
+    }
+    *target = *source;
+    return OG_SUCCESS;
+}
+
 static void bison_json_column_advance_loc(const char *begin, const char *end, source_location_t *loc)
 {
     for (const char *cursor = begin; cursor < end; cursor++) {
@@ -18605,6 +18641,7 @@ parser_init(base_yy_extra_type *yyext)
     yyext->parsetree = NULL;        /* in case grammar forgets to set it */
     //yyext->core_yy_extra.query_string_locationlist = NIL;
     yyext->core_yy_extra.paren_depth = 0;
+    yyext->core_yy_extra.in_limit_expr = OG_FALSE;
 }
 
 /*$$exclude in dialect end*/

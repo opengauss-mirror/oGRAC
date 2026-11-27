@@ -516,10 +516,30 @@ typedef struct st_select_sort_item {
     order_mode_t sort_mode;
 } select_sort_item_t;
 
+typedef enum en_row_limit_fetch_mode {
+    ROW_LIMIT_FETCH_NONE, /* OFFSET without FETCH */
+    ROW_LIMIT_FETCH_ROWS,
+    ROW_LIMIT_FETCH_PERCENT
+} row_limit_fetch_mode_t;
+
+typedef struct st_row_limit_spec {
+    row_limit_fetch_mode_t mode;
+    bool32 with_ties;
+} row_limit_spec_t;
+
 typedef struct st_limit_item {
     void *count;
     void *offset;
+    row_limit_spec_t *row_limit; /* NULL for legacy LIMIT/OFFSET syntax. */
 } limit_item_t;
+
+/* Initialize a limit descriptor with no count, offset or OFFSET/FETCH metadata. */
+static inline void sql_init_limit_item(limit_item_t *limit)
+{
+    limit->count = NULL;
+    limit->offset = NULL;
+    limit->row_limit = NULL;
+}
 
 typedef struct st_join_cond_map {
     uint32 table1_id;

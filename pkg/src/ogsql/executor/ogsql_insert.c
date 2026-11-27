@@ -1442,6 +1442,12 @@ status_t sql_calc_part_print(sql_stmt_t *stmt, char *buf, uint32 size)
 
 status_t sql_prepare_view_row_insteadof(sql_stmt_t *stmt, sql_table_cursor_t *tab_cursor, knl_cursor_t *knl_cursor)
 {
+    /* This path requires base-row identity, which a row-limit output frame
+     * does not provide. Do not dereference its non-existent table cursors. */
+    if (tab_cursor->sql_cur->row_limit_ctx != NULL) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "INSTEAD OF view DML with OFFSET/FETCH");
+        return OG_ERROR;
+    }
     rs_column_t *rs_column = NULL;
     variant_t value;
     sql_cursor_t *cursor = tab_cursor->sql_cur;

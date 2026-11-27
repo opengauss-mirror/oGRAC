@@ -610,6 +610,7 @@ typedef struct st_sql_cursor {
     join_data_t *m_join;
     found_rows_info_t found_rows; /* for the built-in "FOUND_ROWS()" */
     plan_exec_data_t exec_data;   // buffer in vma for union all/limit/group...
+    struct st_row_limit_ctx *row_limit_ctx;
     vmc_t vmc;
 
     hash_segment_t hash_seg;

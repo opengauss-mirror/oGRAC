@@ -40,7 +40,7 @@ extern "C" {
 
 /* by Liu Liang on XXXX.XX.XX */
 #ifndef LIMIT_CLAUSE_OCCUR
-#define LIMIT_CLAUSE_OCCUR(limit) ((limit)->count != NULL || (limit)->offset != NULL)
+#define LIMIT_CLAUSE_OCCUR(limit) ((limit)->count != NULL || (limit)->offset != NULL || (limit)->row_limit != NULL)
 #endif
 
 typedef enum en_sql_special_word {

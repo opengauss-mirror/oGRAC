@@ -13,6 +13,7 @@
 #include "ogsql_scan.h"
 #include "srv_instance.h"
 #include "pl_executor.h"
+#include "ogsql_row_limit.h"
 
 
 static status_t sql_get_rs_table_val(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
@@ -169,15 +170,10 @@ status_t sql_send_column(sql_stmt_t *stmt, sql_cursor_t *cursor, rs_column_t *rs
     }
 }
 
-status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
+/* Register and notify the client of an evaluated REF CURSOR result without evaluating the expression again. */
+static status_t sql_send_ref_cursor_result(sql_stmt_t *stmt, variant_t *value)
 {
     sql_stmt_t *sub_stmt = NULL;
-
-    value->is_null = OG_TRUE;
-
-    if (sql_exec_expr(stmt, rs_col->expr, value) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
 
     /* If the return type is cursor, send the cursor id to client. */
     if (value->type == OG_TYPE_CURSOR) {
@@ -193,6 +189,13 @@ status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *
     }
 
     return OG_SUCCESS;
+}
+
+status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
+{
+    value->is_null = OG_TRUE;
+    OG_RETURN_IFERR(sql_exec_expr(stmt, rs_col->expr, value));
+    return sql_send_ref_cursor_result(stmt, value);
 }
 
 static void sql_free_array_vm_list(sql_stmt_t *stmt, sql_cursor_t *cursor)
@@ -226,7 +229,10 @@ status_t sql_send_row(sql_stmt_t *stmt, sql_cursor_t *cursor, bool32 *is_full)
 
     for (i = 0; i < tmp_cursor->columns->count; i++) {
         rs_column = (rs_column_t *)cm_galist_get(tmp_cursor->columns, i);
-        if (rs_column->type == RS_COL_COLUMN) {
+        if (tmp_cursor->row_limit_ctx != NULL) {
+            OG_RETURN_IFERR(sql_get_row_limit_output_value(stmt, tmp_cursor, i, &value));
+            OG_RETURN_IFERR(sql_send_ref_cursor_result(stmt, &value));
+        } else if (rs_column->type == RS_COL_COLUMN) {
             OG_RETURN_IFERR(sql_send_column(stmt, tmp_cursor, rs_column, &value));
         } else {
             OG_RETURN_IFERR(sql_send_calc_column(stmt, rs_column, &value));
@@ -361,6 +367,9 @@ status_t sql_send_generated_key_row(sql_stmt_t *stmt, int64 *serial_val)
 
 status_t sql_get_rs_value(sql_stmt_t *stmt, sql_cursor_t *cursor, uint32 id, variant_t *value)
 {
+    if (cursor->row_limit_ctx != NULL) {
+        return sql_get_row_limit_output_value(stmt, cursor, id, value);
+    }
     status_t status;
     rs_column_t *rs_col = NULL;
 
@@ -400,7 +409,9 @@ static bool32 sql_can_fetch_child_array_element(sql_cursor_t *cursor, uint16 col
 {
     rs_column_t *rs_col = NULL;
 
-    if (!VAR_COL_IS_ARRAY_ELEMENT(v_col) || cursor->eof || cursor->columns == NULL || col >= cursor->columns->count) {
+    /* OFFSET/FETCH owns the output source; its saved row must be read through sql_get_rs_value. */
+    if (cursor->row_limit_ctx != NULL || !VAR_COL_IS_ARRAY_ELEMENT(v_col) || cursor->eof ||
+        cursor->columns == NULL || col >= cursor->columns->count) {
         return OG_FALSE;
     }
 

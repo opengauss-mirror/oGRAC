@@ -1148,7 +1148,9 @@ static bool32 sql_get_query_limit_rows(sql_query_t *query, int64 *limit_rows)
 {
     expr_tree_t *limit = (expr_tree_t *)query->limit.count;
 
-    if (limit == NULL || limit->root == NULL || limit->root->type != EXPR_NODE_CONST) {
+    /* OFFSET/FETCH count can be a percentage or include ties, not a hard row bound. */
+    if (query->limit.row_limit != NULL || limit == NULL || limit->root == NULL ||
+        limit->root->type != EXPR_NODE_CONST) {
         return OG_FALSE;
     }
 

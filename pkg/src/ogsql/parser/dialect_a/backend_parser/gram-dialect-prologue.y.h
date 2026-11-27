@@ -11,3 +11,5 @@
  */
 
 static void a_base_yyerror(YYLTYPE* yylloc, core_yyscan_t yyscanner, const char *msg);
+static status_t bison_create_row_limit(sql_stmt_t *stmt, expr_tree_t *count, row_limit_fetch_mode_t mode,
+    bool32 with_ties, limit_item_t **limit);

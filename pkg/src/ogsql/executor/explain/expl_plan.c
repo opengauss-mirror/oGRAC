@@ -1393,15 +1393,47 @@ static status_t expl_format_having_plan(sql_stmt_t *statement, expl_helper_t *he
     return expl_format_cond_node_plan(statement, helper, plan_node->having.cond->root, depth, NULL);
 }
 
+/*
+ * Display OFFSET/FETCH node information in EXPLAIN output.
+ * @statement: SQL statement object providing statement-level context, memory and resources.
+ * @helper: Auxiliary state for formatting EXPLAIN output.
+ * @plan_node: Current LIMIT plan node; limit.row_limit points to its OFFSET/FETCH plan description.
+ * @depth: Current node's depth in the plan tree, used for display nesting.
+ */
+static status_t expl_format_row_limit_plan(sql_stmt_t *statement, expl_helper_t *helper, plan_node_t *plan_node,
+    uint32 depth)
+{
+    const row_limit_plan_t *desc = plan_node->limit.row_limit;
+    const row_limit_spec_t *spec = desc->item->row_limit;
+    const char *mode = spec->mode == ROW_LIMIT_FETCH_NONE ? "OFFSET" :
+        (spec->mode == ROW_LIMIT_FETCH_PERCENT ? "FETCH PERCENT" : "FETCH ROWS");
+    const char *ties = spec->with_ties ? "WITH TIES" : "ONLY";
+    const char *execution = desc->exec_mode == ROW_LIMIT_EXEC_SPOOL ? "SPOOL" : "STREAM";
+    char operation[96];
+    if (spec->mode == ROW_LIMIT_FETCH_NONE) {
+        PRTS_RETURN_IFERR(snprintf_s(operation, sizeof(operation), sizeof(operation) - 1, "%s %s", mode, execution));
+    } else {
+        PRTS_RETURN_IFERR(snprintf_s(operation, sizeof(operation), sizeof(operation) - 1, "%s %s %s",
+            mode, ties, execution));
+    }
+    return expl_format_next_plan(statement, helper, plan_node, plan_node->limit.next, depth, operation);
+}
+
 static status_t expl_format_query_limit_plan(sql_stmt_t *statement, expl_helper_t *helper, plan_node_t *plan_node,
                                              uint32 depth)
 {
+    if (plan_node->limit.row_limit != NULL) {
+        return expl_format_row_limit_plan(statement, helper, plan_node, depth);
+    }
     return expl_format_next_plan(statement, helper, plan_node, plan_node->limit.next, depth, "QUERY LIMIT");
 }
 
 static status_t expl_format_select_limit_plan(sql_stmt_t *statement, expl_helper_t *helper, plan_node_t *plan_node,
                                               uint32 depth)
 {
+    if (plan_node->limit.row_limit != NULL) {
+        return expl_format_row_limit_plan(statement, helper, plan_node, depth);
+    }
     return expl_format_next_plan(statement, helper, plan_node, plan_node->limit.next, depth, "SELECT LIMIT");
 }
 

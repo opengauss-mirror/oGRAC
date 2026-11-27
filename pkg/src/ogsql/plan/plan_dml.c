@@ -252,7 +252,11 @@ static status_t sql_create_select_limit_plan(sql_stmt_t *stmt, sql_select_t *sel
     (*limit_plan)->limit.item = select_ctx->limit;
     (*limit_plan)->limit.next = plan;
     (*limit_plan)->limit.calc_found_rows = select_ctx->calc_found_rows;
-    return OG_SUCCESS;
+    if (select_ctx->limit.row_limit != NULL && select_ctx->first_query->calc_found_rows) {
+        /* Bison records the set query's SQL_CALC_FOUND_ROWS on its first SELECT. */
+        (*limit_plan)->limit.calc_found_rows = OG_TRUE;
+    }
+    return sql_create_row_limit_desc(stmt, select_ctx, NULL, &(*limit_plan)->limit);
 }
 
 static void sql_get_query_rs_type(sql_select_t *select_context, plan_node_t *plan)

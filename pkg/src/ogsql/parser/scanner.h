@@ -141,6 +141,7 @@ typedef struct core_yy_extra_type {
     bison_source_scope_t source_scope;
 
     sql_array_t ssa; /* for sub-selects */
+    bool32 in_limit_expr; /* A LIMIT/OFFSET/FETCH parameter cannot contain a SELECT. */
     sql_stmt_t *stmt;
     object_stack_t withas_stack;
     sql_withas_factor_t *pending_prev_cte;

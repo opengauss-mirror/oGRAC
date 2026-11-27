@@ -1,0 +1,393 @@
+
+
+SQL> CREATE TABLE og_fetch_offset_nulls_t (n INT);
+
+Succeed.
+
+SQL> INSERT INTO og_fetch_offset_nulls_t VALUES (1), (2), (NULL);
+
+3 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> ANALYZE TABLE og_fetch_offset_nulls_t COMPUTE STATISTICS;
+
+Succeed.
+
+SQL>
+SQL> -- Legacy LIMIT retains its original predicate text.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC LIMIT 1);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------
+| Id | Operation                        | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                 |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                  |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL            | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     QUERY LIMIT                  |       |                         | 1    | 0    | 0         |       |        |
+| 4  |       QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC LIMIT 1)
+
+13 rows fetched.
+
+SQL>
+SQL> -- Query-level FETCH preserves default and explicit NULL ordering.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------
+| Id | Operation                        | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                 |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                  |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL            | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM       |       |                         | 1    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC NULLS FIRST FETCH
+                FIRST 1 ROWS ONLY)
+
+14 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC NULLS LAST FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------
+| Id | Operation                        | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                 |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                  |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL            | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM       |       |                         | 1    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC NULLS LAST FETCH
+                FIRST 1 ROWS ONLY)
+
+14 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n NULLS FIRST FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------
+| Id | Operation                        | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                 |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                  |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL            | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM       |       |                         | 1    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N NULLS FIRST FETCH FIRST
+                1 ROWS ONLY)
+
+14 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n NULLS FIRST FETCH FIRST 1 ROW WITH TIES);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------
+| Id | Operation                       | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                 |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL           | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS WITH TIES STREAM |       |                         | 3    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY       |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL     | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N NULLS FIRST FETCH FIRST
+                1 ROWS WITH TIES)
+
+14 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC NULLS LAST FETCH FIRST 50 PERCENT ROWS ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------
+| Id | Operation                    | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT             |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER              |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL        | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH PERCENT ONLY SPOOL |       |                         | 2    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY    |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC NULLS LAST FETCH
+                FIRST 50 PERCENT ROWS ONLY)
+
+14 rows fetched.
+
+SQL>
+SQL> -- Set-level ordering uses the SELECT context, not its first query's LIMIT.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t UNION ALL SELECT n FROM og_fetch_offset_nulls_t ORDER BY 1 DESC LIMIT 1);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER               |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL         | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     SELECT LIMIT              |       |                         | 1    | 0    | 0         |       |        |
+| 4  |       SELECT SORT ORDER BY    |       |                         | 6    | 4    | 0         |       |        |
+| 5  |         UNION ALL             |       |                         | 6    | 2    | 0         |       |        |
+| 6  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 7  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = ((SELECT N FROM OG_FETCH_OFFSET_NULLS_T) UNION ALL (SELECT N FROM OG_FETCH_OFFSET_NULLS_T) ORDER
+                BY OG_FETCH_OFFSET_NULLS_T.N DESC LIMIT 1)
+
+16 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t UNION ALL SELECT n FROM og_fetch_offset_nulls_t ORDER BY 1 DESC NULLS LAST FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER               |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL         | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM    |       |                         | 1    | 4    | 4         |       |        |
+| 4  |       SELECT SORT ORDER BY    |       |                         | 6    | 4    | 0         |       |        |
+| 5  |         UNION ALL             |       |                         | 6    | 2    | 0         |       |        |
+| 6  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 7  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = ((SELECT N FROM OG_FETCH_OFFSET_NULLS_T) UNION ALL (SELECT N FROM OG_FETCH_OFFSET_NULLS_T) ORDER
+                BY OG_FETCH_OFFSET_NULLS_T.N DESC NULLS LAST FETCH FIRST 1 ROWS ONLY)
+
+16 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t UNION ALL SELECT n FROM og_fetch_offset_nulls_t ORDER BY 1 NULLS FIRST OFFSET 0 ROWS FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER               |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL         | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM    |       |                         | 1    | 4    | 4         |       |        |
+| 4  |       SELECT SORT ORDER BY    |       |                         | 6    | 4    | 0         |       |        |
+| 5  |         UNION ALL             |       |                         | 6    | 2    | 0         |       |        |
+| 6  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 7  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = ((SELECT N FROM OG_FETCH_OFFSET_NULLS_T) UNION ALL (SELECT N FROM OG_FETCH_OFFSET_NULLS_T) ORDER
+                BY OG_FETCH_OFFSET_NULLS_T.N NULLS FIRST OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY)
+
+16 rows fetched.
+
+SQL>
+SQL> -- OFFSET without FETCH is also the new row-limiting syntax.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n NULLS FIRST OFFSET 0 ROWS);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-----------------------------------------------------------------------------------------------------------------
+| Id | Operation                   | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+-----------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT            |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER             |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL       | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     OFFSET STREAM           |       |                         | 3    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY   |       |                         | 3    | 2    | 0         |       |        |
+| 5  |           TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+-----------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N NULLS FIRST OFFSET 0 ROWS)
+
+13 rows fetched.
+
+SQL>
+SQL> -- ONLY may push its ordering below the query holding FETCH.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM (SELECT n FROM og_fetch_offset_nulls_t CONNECT BY LEVEL <= 2) t ORDER BY n NULLS FIRST FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+| Id | Operation                          | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                   |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                    |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL              | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM         |       |                         | 1    | 10   | 10        |       |        |
+| 4  |         SUBSELECT                  | SYS   | T                       | 3    | 10   | 9         |       |        |
+| 5  |           QUERY SORT ORDER BY      |       |                         | 3    | 10   | 9         |       |        |
+| 6  |             CONNECT BY MATERIALIZE |       |                         | 3    | 9    | 9         |       |        |
+| 7  |                 TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT N FROM (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N NULLS
+                FIRST) T FETCH FIRST 1 ROWS ONLY)
+    6 - access: LEVEL <= 2
+
+17 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM (SELECT n FROM og_fetch_offset_nulls_t CONNECT BY LEVEL <= 2) t ORDER BY n DESC LIMIT 1);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+| Id | Operation                          | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                   |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                    |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL              | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     QUERY LIMIT                    |       |                         | 1    | 9    | 9         |       |        |
+| 4  |         SUBSELECT                  | SYS   | T                       | 3    | 10   | 9         |       |        |
+| 5  |           QUERY SORT ORDER BY      |       |                         | 3    | 10   | 9         |       |        |
+| 6  |             CONNECT BY MATERIALIZE |       |                         | 3    | 9    | 9         |       |        |
+| 7  |                 TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT N FROM (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC) T
+                LIMIT 1)
+    6 - access: LEVEL <= 2
+
+17 rows fetched.
+
+SQL>
+SQL> -- An outer FETCH must not change an inner legacy LIMIT's display.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT n FROM (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC LIMIT 2) t FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------------
+| Id | Operation                              | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                       |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                        |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL                  | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM             |       |                         | 1    | 1    | 1         |       |        |
+| 4  |         SUBSELECT                      | SYS   | T                       | 2    | 1    | 0         |       |        |
+| 5  |           QUERY LIMIT                  |       |                         | 2    | 1    | 0         |       |        |
+| 6  |             QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 7  |                 TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT N FROM (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC LIMIT
+                2) T FETCH FIRST 1 ROWS ONLY)
+
+16 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC LIMIT 1) AS n FROM og_fetch_offset_nulls_t ORDER BY n NULLS FIRST FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------------------
+| Id | Operation                            | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+--------------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                     |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER                      |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL                | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM           |       |                         | 1    | 2    | 2         |       |        |
+| 4  |       QUERY SORT ORDER BY            |       |                         | 3    | 2    | 0         |       |        |
+| 5  |         QUERY LIMIT                  |       |                         | 1    | 0    | 0         |       |        |
+| 6  |           QUERY SORT ORDER BY ROWNUM |       |                         | 3    | 2    | 0         |       |        |
+| 7  |               TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 8  |           TABLE ACCESS FULL          | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+--------------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC LIMIT 1)
+                AS N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T
+                ORDER BY N DESC LIMIT 1) NULLS FIRST FETCH FIRST 1 ROWS ONLY)
+
+18 rows fetched.
+
+SQL>
+SQL> -- Do not propagate FETCH display rules into independent scalar or set branches.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = (SELECT (SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC) AS n FROM og_fetch_offset_nulls_t FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+----------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER            |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     QUERY SORT ORDER BY    |       |                         | 3    | 2    | 0         |       |        |
+| 4  |         TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 5  |     FETCH ROWS ONLY STREAM |       |                         | 1    | 0    | 0         |       |        |
+| 6  |         TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+----------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = (SELECT (SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC) AS N FROM
+                OG_FETCH_OFFSET_NULLS_T FETCH FIRST 1 ROWS ONLY)
+
+15 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_nulls_t WHERE n = ((SELECT n FROM og_fetch_offset_nulls_t ORDER BY n DESC) UNION ALL SELECT n FROM og_fetch_offset_nulls_t FETCH FIRST 1 ROW ONLY);
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                    | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                         | 1    | 1    | 0         |       |        |
+| 1  |   KERNEL FILTER               |       |                         | 1    | 1    | 0         |       |        |
+| 2  |     TABLE ACCESS FULL         | SYS   | OG_FETCH_OFFSET_NULLS_T | 1    | 1    | 0         |       |        |
+| 3  |     FETCH ROWS ONLY STREAM    |       |                         | 1    | 3    | 3         |       |        |
+| 4  |       UNION ALL               |       |                         | 6    | 3    | 0         |       |        |
+| 5  |         QUERY SORT ORDER BY   |       |                         | 3    | 2    | 0         |       |        |
+| 6  |             TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+| 7  |           TABLE ACCESS FULL   | SYS   | OG_FETCH_OFFSET_NULLS_T | 3    | 1    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+Predicate Information (identified by id):
+-----------------------------------------
+    2 - filter: N = ((SELECT OG_FETCH_OFFSET_NULLS_T.N FROM OG_FETCH_OFFSET_NULLS_T ORDER BY N DESC) UNION ALL (SELECT
+                N FROM OG_FETCH_OFFSET_NULLS_T) FETCH FIRST 1 ROWS ONLY)
+
+16 rows fetched.
+
+SQL>
+SQL> DROP TABLE og_fetch_offset_nulls_t PURGE;
+
+Succeed.
+
+SQL>

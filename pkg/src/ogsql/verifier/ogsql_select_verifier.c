@@ -17,6 +17,7 @@
 #include "base_compiler.h"
 #include "expr_parser.h"
 #include "ogsql_limit.h"
+#include "ogsql_row_limit_num.h"
 #include "ogsql_hint_verifier.h"
 
 #ifdef __cplusplus
@@ -439,10 +440,65 @@ static status_t sql_verify_select_rs_columns(sql_verifier_t *verif, sql_query_t 
     return OG_SUCCESS;
 }
 
+/* Verify a limit expression and check constant quantities with the execution-time numeric rules. */
+static status_t sql_verify_row_limit_expr(sql_verifier_t *verif, expr_tree_t *expr, row_limit_num_role_t role)
+{
+    variant_t value;
+    row_limit_value_t normalized;
+    if (expr == NULL) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(sql_verify_expr(verif, expr));
+    if (expr->root->type == EXPR_NODE_CONST) {
+        OG_RETURN_IFERR(sql_exec_expr(verif->stmt, expr, &value));
+        if (sql_normalize_row_limit_value(&value, role, &normalized) != OG_SUCCESS) {
+            cm_try_set_error_loc(expr->root->loc);
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+/* Verify new OFFSET/FETCH expressions under the row-limit scope restrictions and the applicable numeric rules. */
+status_t sql_verify_row_limit(sql_verifier_t *verif, limit_item_t *limit)
+{
+    if (limit->row_limit == NULL) {
+        return OG_SUCCESS;
+    }
+
+    /* Keep the existing expression restrictions, but not legacy LIMIT's integer rules. */
+    sql_verifier_t limit_verif = *verif;
+    limit_verif.excl_flags = SQL_LIMIT_EXCL;
+    limit_verif.incl_flags = 0;
+    OG_RETURN_IFERR(sql_verify_row_limit_expr(&limit_verif, (expr_tree_t *)limit->offset, ROW_LIMIT_NUM_OFFSET));
+    row_limit_num_role_t role = limit->row_limit->mode == ROW_LIMIT_FETCH_PERCENT ? ROW_LIMIT_NUM_PERCENT :
+        (limit->row_limit->with_ties ? ROW_LIMIT_NUM_ROWS_TIES : ROW_LIMIT_NUM_ROWS_ONLY);
+    OG_RETURN_IFERR(sql_verify_row_limit_expr(&limit_verif, (expr_tree_t *)limit->count, role));
+    return OG_SUCCESS;
+}
+
+/* Reject OFFSET, PERCENT, WITH TIES and ordered FETCH combined with FOR UPDATE at this query level. */
+static status_t sql_verify_row_limit_for_update(const limit_item_t *limit, bool32 for_update, galist_t *sort_items)
+{
+    const row_limit_spec_t *spec = limit->row_limit;
+    if (spec == NULL || !for_update) {
+        return OG_SUCCESS;
+    }
+    if (limit->offset != NULL || spec->mode == ROW_LIMIT_FETCH_PERCENT || spec->with_ties ||
+        (spec->mode != ROW_LIMIT_FETCH_NONE && sort_items != NULL && sort_items->count != 0)) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "this OFFSET/FETCH combination with FOR UPDATE");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t sql_verify_query_limit(sql_verifier_t *verif, sql_query_t *query)
 {
     variant_t limit_offset_var;
     variant_t limit_count_var;
+    if (query->limit.row_limit != NULL) {
+        return sql_verify_row_limit(verif, &query->limit);
+    }
     OG_RETURN_IFERR(sql_verify_limit_offset(verif->stmt, &query->limit));
 
     if (query->limit.offset != NULL && ((expr_tree_t *)(query->limit.offset))->root->type == EXPR_NODE_CONST) {
@@ -1040,6 +1096,8 @@ static status_t sql_verify_query(sql_verifier_t *verif, sql_query_t *query)
     query->owner = verif->select_ctx;
     SET_NODE_STACK_CURR_QUERY(verif->stmt, query);
 
+    OG_RETURN_IFERR(sql_verify_row_limit_for_update(&query->limit, query->for_update, query->sort_items));
+
     OG_RETURN_IFERR(sql_verify_tables(verif, query));
 
     OG_RETURN_IFERR(sql_verify_query_group(verif, query));
@@ -1280,6 +1338,9 @@ static inline void sql_try_optmz_select_type(sql_verifier_t *verif, sql_select_t
         return;
     }
     query = select_ctx->first_query;
+    if (query->limit.row_limit != NULL || select_ctx->limit.row_limit != NULL) {
+        return;
+    }
     // ignore group or winsort
     if (query->group_sets->count != 0 || query->winsort_list->count != 0) {
         return;
@@ -1319,6 +1380,9 @@ status_t sql_verify_select_context(sql_verifier_t *verif, sql_select_t *select_c
 {
     verif->select_ctx = select_ctx;
 
+    OG_RETURN_IFERR(sql_verify_row_limit_for_update(&select_ctx->limit, select_ctx->for_update,
+        select_ctx->sort_items));
+
     if (select_ctx->withass != NULL) {
         OG_RETURN_IFERR(sql_verify_withas_ctx(verif->stmt, select_ctx->withass));
     }
@@ -1328,6 +1392,7 @@ status_t sql_verify_select_context(sql_verifier_t *verif, sql_select_t *select_c
     sql_set_query_rs_datatype(select_ctx->rs_columns, select_ctx->root);
     sql_record_pending_column(select_ctx);
     OG_RETURN_IFERR(sql_verify_select_order(verif, select_ctx));
+    OG_RETURN_IFERR(sql_verify_row_limit(verif, &select_ctx->limit));
     sql_try_optmz_select_type(verif, select_ctx);
 
     return OG_SUCCESS;
