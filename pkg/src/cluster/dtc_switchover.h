@@ -65,14 +65,29 @@ typedef struct st_dtc_switch_ctrl {
     volatile dtc_switch_state_t state;
     uint32 epoch;
     uint32 self_id;                   /* local instance id during a cluster switch */
+    uint64 request_id;                /* identifies the forwarded request within an epoch */
+    uint64 view_version;              /* fixed primary membership for this operation */
+    uint32 request_inst;              /* owns the cross-cluster LSND connection */
+    rep_state_t reply_state;          /* reformer's decision for the request owner */
+    bool32 reply_released;            /* request owner may send approval and demote */
+    bool32 committed;                 /* a demote decision has been issued */
     uint64 expected_nodes;            /* primary cluster nodes expected to demote */
     volatile uint64 demoted_nodes;    /* primary nodes that completed demote */
+    volatile uint64 prepared_nodes;   /* primary nodes with a durable switchover mailbox */
     uint32 coordinator_inst;          /* primary coordinator instance id */
     uint32 coordinator_rsn;           /* primary coordinator MES rsn (for demote ack) */
     uint32 coordinator_sid;           /* primary coordinator MES src sid */
     volatile rep_state_t resp_state;  /* REP_STATE_PROMOTE_APPROVE / REJECTED ... */
+    bool32 frontier_failed;           /* publication failed before accepting approval */
+    bool32 finals_pending;            /* primary approved; background task finishes sources */
+    uint64 finalized_nodes;           /* sources whose current FINAL is durable */
+    bool32 prepare_failed;            /* a primary node could not prepare its mailbox */
+    volatile uint32 demote_decision;  /* peer decision: 0 wait, 1 commit, 2 abort */
     volatile bool32 demote_in_progress;  /* local node is doing a cluster demote */
     volatile bool32 am_coordinator;      /* local node is the primary-side coordinator */
+    bool32 saved_readonly;
+    uint32 saved_readonly_reason;
+    bool32 saved_readonly_valid;
 } dtc_switch_ctrl_t;
 
 /*
@@ -86,6 +101,7 @@ status_t dtc_alter_failover(knl_session_t *session, knl_alterdb_def_t *def);
 
 /* dtc_context.c: initialize the cluster switch state at DTC startup */
 void dtc_switch_init(void);
+bool32 dtc_switch_demote_aborted(void);
 /* srv_instance.c: is a cluster demote in progress on this node? */
 bool32 dtc_switch_in_progress(void);
 /* standby side: is the cluster switchover waiting for the primary demote response? */

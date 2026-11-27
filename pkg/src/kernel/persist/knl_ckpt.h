@@ -94,6 +94,11 @@ typedef enum e_page_clean_mode {
     PAGE_CLEAN_MODE_ALLSET,
 } page_clean_t;
 
+typedef struct st_ckpt_completion {
+    status_t result;
+    bool32 done; /* release/acquire publication to the synchronous requester */
+} ckpt_completion_t;
+
 typedef struct st_trigger_task {
     bool32 guarantee; // If set, keep on trying assigning the task while condition is not satisfied.
     bool32 join;
@@ -106,6 +111,10 @@ typedef struct st_ckpt_queue {
     volatile uint32 count;
     uint32 curr_node_idx;
     log_point_t trunc_point;
+    /* Total pages ever appended to this queue.  A page with a higher sequence
+     * has not passed the queue head, so per-source watermarks use it as their
+     * flush boundary. */
+    uint64 enqueue_seq;
     buf_ctrl_t *first;
     buf_ctrl_t *last;
 } ckpt_queue_t;
@@ -139,6 +148,14 @@ typedef enum e_ckpt_status {
     CKPT_STATUS_PENDING = 1,
 } ckpt_status_e;
 
+typedef struct st_ckpt_source_rcy_snapshot {
+    uint64 source_rcy_generation;
+    log_point_t source_rcy_points[OG_MAX_INSTANCES];
+    uint64 source_rcy_epochs[OG_MAX_INSTANCES];
+    uint64 source_rcy_configs[OG_MAX_INSTANCES];
+    knl_scn_t source_rcy_scns[OG_MAX_INSTANCES];
+} ckpt_source_rcy_snapshot_t;
+
 typedef struct st_ckpt_group {
     ckpt_status_e status;
     bool8 has_compressed;
@@ -153,6 +170,7 @@ typedef struct st_ckpt_group {
     uint32 count;
     char *buf;
     char *iocbs_buf;
+    ckpt_source_rcy_snapshot_t source_rcy_snapshot;
     ckpt_sort_item items[OG_MAX_CKPT_GROUP_SIZE];
 } ckpt_group_t;
 
@@ -240,6 +258,21 @@ typedef struct st_ckpt_ctx {
 
     cm_sem_t flush_sem;
     volatile bool32 ckpt_enabled;
+    /* Dual-cluster standby: publish per-source ctrl RCY from checkpoint
+     * watermarks instead of the single global trunc point. */
+    volatile bool32 per_source_rcy_enabled;
+    /* In this generation checkpoint owns the steady LRPL control-point updates. */
+    bool32 standby_async_rcy;
+    /* Serializes ctrl-page watermark updates and their saves between the
+     * checkpoint publisher and the recovery cycle epilogue. */
+    latch_t source_rcy_latch;
+    uint64 source_rcy_generation;
+    ckpt_source_rcy_snapshot_t source_rcy_ready;
+    /* Oldest retained file requested by a receiver waiting to reuse its ring. */
+    log_point_t reuse_targets[OG_MAX_INSTANCES];
+    uint64 reuse_generations[OG_MAX_INSTANCES];
+    bool32 reuse_pending[OG_MAX_INSTANCES]; /* protected by lock */
+    ckpt_completion_t *trigger_completion; /* protected by lock; requester waits until done */
     volatile uint64 trigger_finish_num; // total number of all finished trigger task
     atomic_t full_trigger_active_num; // number of full trigger task in waiting and running
     volatile ckpt_mode_t trigger_task;
@@ -298,6 +331,8 @@ status_t dbwr_fdatasync(knl_session_t *session, dbwr_context_t *dbwr);
 status_t dbwr_save_page(knl_session_t *session, dbwr_context_t *dbwr, page_head_t *page);
 void dbwr_compress_checksum(knl_session_t *session, page_head_t *page);
 EXTER_ATTACK void ckpt_trigger(knl_session_t *session, bool32 wait, ckpt_mode_t mode);
+status_t ckpt_trigger_full_checked(knl_session_t *session, ckpt_mode_t mode);
+status_t ckpt_request_reuse(knl_session_t *session, uint32 node_id, const log_point_t *target);
 void ckpt_enque_page(knl_session_t *session);
 void ckpt_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl);
 void ckpt_get_trunc_point(knl_session_t *session, log_point_t *point);
@@ -312,6 +347,8 @@ void ckpt_reset_point(knl_session_t *session, log_point_t *point);
 void ckpt_publish_rcy_to_lrp(knl_session_t *session);
 page_id_t page_first_group_id(knl_session_t *session, page_id_t page_id);
 void ckpt_disable(knl_session_t *session);
+void ckpt_disable_with_hold(knl_session_t *session, bool32 *held);
+void ckpt_release_hold(knl_session_t *session, bool32 *held);
 void ckpt_block_new_tasks(knl_session_t *session);
 void ckpt_enable(knl_session_t *session);
 void ckpt_remove_df_page(knl_session_t *session, datafile_t *df, bool32 need_disable);

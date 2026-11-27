@@ -18,6 +18,11 @@
 #include "dtc_database.h"
 #include "dtc_dls.h"
 #include "repl_log_recv.h"
+#include "knl_database.h"
+#include "dtc_recovery.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
+#include "dtc_switchover.h"
 
 #define REPLAY_FAIL_THRESHOLD  100
 #define LOAD_FAIL_THRESHOLD    10
@@ -912,6 +917,27 @@ void lrpl_proc(thread_t *thread)
     lrpl_update_resetlog_scn(session);
     OG_LOG_RUN_INF("log replayer thread closed");
     KNL_SESSION_CLEAR_THREADID(session);
+}
+
+bool32 dtc_lrpl_uses_reform_owner(knl_session_t *session)
+{
+    return db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !DB_CLUSTER_NO_CMS &&
+        !cm_dbs_is_enable_dbs() &&
+        !session->kernel->db.recover_for_restore && !ENABLE_PARA_LOG_FLUSH(session);
+}
+
+bool32 dtc_lrpl_can_recover(knl_session_t *session)
+{
+    if (!dtc_lrpl_uses_reform_owner(session) || !DB_IS_OPEN(session)) {
+        return rc_is_master();
+    }
+    if (__atomic_load_n(&session->kernel->lrpl_ctx.reform_replay_owner, __ATOMIC_ACQUIRE)) {
+        return OG_TRUE;
+    }
+    /* Do not give the new master checkpoint access during the freeze, while
+     * a surviving old owner may still be draining its LRPL. */
+    reform_status_t status = g_rc_ctx->status;
+    return status >= REFORM_RECOVERING && status < REFORM_DONE && rc_is_master();
 }
 
 status_t lrpl_init(knl_session_t *session)

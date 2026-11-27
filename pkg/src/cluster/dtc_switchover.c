@@ -47,6 +47,9 @@
 #include "rc_reform.h"
 #include "mes_func.h"
 #include "dtc_switchover.h"
+#include "knl_ckpt.h"
+#include "knl_redo_source.h"
+#include "dtc_recovery.h"
 
 /* --------------------------------------------------------------------- */
 /*  MES message payloads                                                 */
@@ -372,6 +375,19 @@ static void dtc_switch_record_rpo(knl_session_t *session)
 /* --------------------------------------------------------------------- */
 /*  Primary side: coordinator starts in-cluster demote broadcast         */
 /* --------------------------------------------------------------------- */
+static bool32 dtc_switch_primary_view_changed(void)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    uint64 version = g_dtc_switch.view_version;
+    uint64 members = g_dtc_switch.expected_nodes;
+    uint32 coordinator = g_dtc_switch.coordinator_inst;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    cluster_view_t view;
+    rc_get_cluster_view(&view, OG_FALSE);
+    return !view.is_stable || view.version != version || view.bitmap != members ||
+        g_rc_ctx->info.master_id != coordinator;
+}
+
 void dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 expected_nodes)
 {
     knl_instance_t *kernel = session->kernel;
@@ -435,6 +451,15 @@ status_t dtc_switch_wait_peers_demoted(void)
 /* --------------------------------------------------------------------- */
 /*  Primary side: wait until every active stream is caught up            */
 /* --------------------------------------------------------------------- */
+bool32 dtc_switch_demote_aborted(void)
+{
+    bool32 aborted;
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    aborted = g_dtc_switch.demote_decision == 2 || g_dtc_switch.prepare_failed;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    return aborted || dtc_switch_primary_view_changed();
+}
+
 status_t dtc_switch_wait_local_sync(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;

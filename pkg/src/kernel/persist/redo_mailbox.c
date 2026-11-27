@@ -395,6 +395,64 @@ int redo_mb_read(const redo_mb_io_t *io, const redo_mb_identity_t *identity, red
     return result == REDO_MB_IDENTITY ? result : (selected != 0 ? REDO_MB_OK : result);
 }
 
+int redo_mb_read_first_valid(const redo_mb_io_t *io, const redo_mb_identity_t *identity,
+    redo_mb_snapshot_t *snapshot)
+{
+    if (!redo_mb_io_valid(io) || identity == NULL || identity->node_id >= REDO_MB_SOURCE_COUNT || snapshot == NULL) {
+        return REDO_MB_INVALID;
+    }
+    unsigned char *buffer = malloc(REDO_MB_BANK_SIZE);
+    redo_mb_snapshot_t *candidate = malloc(sizeof(*candidate));
+    if (buffer == NULL || candidate == NULL) {
+        free(buffer);
+        free(candidate);
+        return REDO_MB_IO_ERROR;
+    }
+    uint64_t offset = (uint64_t)redo_mb_page_id(identity->node_id) * REDO_MB_PAGE_SIZE;
+    int result = REDO_MB_EMPTY;
+    for (uint32_t mirror = 0; mirror < io->mirror_count; mirror++) {
+        uint64_t selected = 0;
+        for (uint32_t bank_id = 0; bank_id < 2; bank_id++) {
+            if (io->read(io->context, mirror, offset + bank_id * REDO_MB_BANK_SIZE,
+                buffer, REDO_MB_BANK_SIZE) != 0) {
+                result = REDO_MB_IO_ERROR;
+                continue;
+            }
+            if (redo_mb_decode(buffer, candidate) != REDO_MB_OK) {
+                unsigned char aggregate = 0;
+                for (size_t byte = 0; byte < REDO_MB_BANK_SIZE; byte++) {
+                    aggregate |= buffer[byte];
+                }
+                if (aggregate != 0 && result == REDO_MB_EMPTY) {
+                    result = REDO_MB_CORRUPT;
+                }
+                continue;
+            }
+            /* A different source lifetime must not fall back to stale evidence. */
+            if (!redo_mb_identity_equal(identity, &candidate->identity)) {
+                result = REDO_MB_IDENTITY;
+                goto finished;
+            }
+            if ((candidate->sequence & 1U) != bank_id) {
+                result = REDO_MB_CORRUPT;
+                continue;
+            }
+            if (candidate->sequence > selected) {
+                selected = candidate->sequence;
+                *snapshot = *candidate;
+            }
+        }
+        if (selected != 0) {
+            result = REDO_MB_OK;
+            break;
+        }
+    }
+finished:
+    free(buffer);
+    free(candidate);
+    return result;
+}
+
 int redo_mb_recover(const redo_mb_io_t *io, const redo_mb_identity_t *identity, redo_mb_snapshot_t *snapshot)
 {
     if (!redo_mb_io_valid(io) || io->write == NULL || io->sync == NULL || identity == NULL || snapshot == NULL ||
@@ -471,6 +529,63 @@ int redo_mb_recover(const redo_mb_io_t *io, const redo_mb_identity_t *identity, 
 finished:
     free(buffers);
     free(candidate);
+    return result;
+}
+
+int redo_mb_initialize(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)
+{
+    if (!redo_mb_io_valid(io) || io->write == NULL || io->sync == NULL || snapshot == NULL ||
+        snapshot->identity.node_id >= REDO_MB_SOURCE_COUNT ||
+        snapshot->flags != (REDO_MB_INITIALIZED | REDO_MB_CONTINUOUS) || snapshot->reuse.prepared ||
+        redo_mb_point_compare(&snapshot->receive_end, &snapshot->continuous_end) != 0 ||
+        snapshot->receive_end.lfn != snapshot->continuous_end.lfn) {
+        return REDO_MB_INVALID;
+    }
+    unsigned char *bank = malloc(REDO_MB_BANK_SIZE);
+    redo_mb_snapshot_t *verified = malloc(sizeof(*verified));
+    if (bank == NULL || verified == NULL) {
+        free(bank);
+        free(verified);
+        return REDO_MB_IO_ERROR;
+    }
+    /* Validate the freshly scanned baseline before destroying any old bank.
+     * Only the fenced primary demotion caller may start a new lifetime. */
+    snapshot->sequence = 1;
+    snapshot->owner_epoch = 1;
+    int result = redo_mb_encode(snapshot, bank);
+    if (result != REDO_MB_OK) {
+        goto done;
+    }
+    memset(bank, 0, REDO_MB_BANK_SIZE);
+    uint64_t offset = (uint64_t)redo_mb_page_id(snapshot->identity.node_id) * REDO_MB_PAGE_SIZE;
+    for (uint32_t mirror = 0; mirror < io->mirror_count; mirror++) {
+        for (uint32_t id = 0; id < 2; id++) {
+            if (io->write(io->context, mirror, offset + id * REDO_MB_BANK_SIZE, bank, REDO_MB_BANK_SIZE) != 0) {
+                result = REDO_MB_IO_ERROR;
+                goto done;
+            }
+        }
+        if (io->sync(io->context, mirror) != 0) {
+            result = REDO_MB_IO_ERROR;
+            goto done;
+        }
+    }
+    /* Interrupted initialization is retried by clearing all banks again;
+     * neither old identities nor surviving sequences authorize the baseline. */
+    snapshot->sequence = 0;
+    result = redo_mb_publish(io, snapshot);
+    if (result == REDO_MB_OK) {
+        result = redo_mb_publish(io, snapshot);
+    }
+    if (result == REDO_MB_OK) {
+        result = redo_mb_read(io, &snapshot->identity, verified);
+        if (result == REDO_MB_OK && verified->sequence != snapshot->sequence) {
+            result = REDO_MB_CONFLICT;
+        }
+    }
+done:
+    free(verified);
+    free(bank);
     return result;
 }
 

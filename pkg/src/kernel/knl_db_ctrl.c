@@ -16,6 +16,8 @@
 #include "knl_ctrl_restore.h"
 #include "dtc_database.h"
 #include "dtc_dls.h"
+#include "dtc_switchover.h"
+#include "knl_redo_source.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -530,6 +532,70 @@ status_t db_save_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 
     return OG_SUCCESS;
 }
 
+static status_t db_save_ctrl_page_internal(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id,
+    const dtc_node_ctrl_t *node)
+{
+    if (page_id == 0 || (session->kernel->attr.clustered && page_id >= CTRL_REDO_MAILBOX_BEGIN)) {
+        return OG_ERROR;
+    }
+    knl_instance_t *kernel = (knl_instance_t *)session->kernel;
+    database_t *db = &kernel->db;
+    char *page_buf = (char *)cm_push(session->stack, (uint32)ctrlfile->block_size + (uint32)OG_MAX_ALIGN_SIZE_4K);
+    ctrl_page_t *page = (ctrl_page_t *)cm_aligned_buf(page_buf);
+    errno_t ret;
+
+    knl_panic(page_id < CTRL_MAX_PAGES(session));
+    CM_ABORT(page_id < CTRL_MAX_PAGES(session),
+             "[DB] ABORT INFO: the count of control page has reached max control page %u",
+             CTRL_MAX_PAGES(session));
+    ret = memcpy_sp(page, ctrlfile->block_size, &db->ctrl.pages[page_id], ctrlfile->block_size);
+    knl_securec_check(ret);
+    if (node != NULL) {
+        ret = memcpy_sp(page->buf, sizeof(page->buf), node, sizeof(*node));
+        knl_securec_check(ret);
+    }
+
+    page->head.pcn++;
+    page->tail.pcn++;
+
+    db_calc_ctrl_checksum(session, page, (uint32)ctrlfile->block_size);
+
+    bool32 protect_readers = DB_IS_CLUSTER(session) && !DB_IS_PRIMARY(db) &&
+        page_id >= CTRL_LOG_SEGMENT && page_id < CTRL_LOG_SEGMENT + OG_MAX_INSTANCES;
+    uint32 source_id = protect_readers ? page_id - CTRL_LOG_SEGMENT : 0;
+    if (protect_readers && redo_source_checkpoint_lock(session, source_id,
+        &((dtc_node_ctrl_t *)page->buf)->rcy_point) != OG_SUCCESS) {
+        cm_pop(session->stack);
+        return OG_ERROR;
+    }
+    if (cm_write_device(ctrlfile->type, ctrlfile->handle, (int64)page_id * ctrlfile->block_size, (char *)page,
+                        ctrlfile->block_size) != OG_SUCCESS) {
+        if (protect_readers) {
+            redo_source_checkpoint_unlock(session, source_id);
+        }
+        cm_pop(session->stack);
+        OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
+        return OG_ERROR;
+    }
+
+    if (db_fdatasync_file(session, ctrlfile->handle) != OG_SUCCESS ||
+        (node != NULL && !session->kernel->attr.enable_fdatasync &&
+         cm_fdatasync_device(ctrlfile->type, ctrlfile->handle) != OG_SUCCESS)) {
+        if (protect_readers) {
+            redo_source_checkpoint_unlock(session, source_id);
+        }
+        OG_LOG_RUN_ERR("[DB] failed to fdatasync datafile %s", ctrlfile->name);
+        cm_pop(session->stack);
+        return OG_ERROR;
+    }
+
+    if (protect_readers) {
+        redo_source_checkpoint_unlock(session, source_id);
+    }
+    cm_pop(session->stack);
+    return OG_SUCCESS;
+}
+
 status_t db_read_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
@@ -570,6 +636,12 @@ status_t db_read_log_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 s
     }
 
     return OG_SUCCESS;
+}
+
+status_t db_save_standby_node_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 node_id,
+    const dtc_node_ctrl_t *node)
+{
+    return db_save_ctrl_page_internal(session, ctrlfile, CTRL_LOG_SEGMENT + node_id, node);
 }
 
 status_t db_save_core_ctrl(knl_session_t *session)

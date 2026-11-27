@@ -18,8 +18,18 @@
 #include "knl_create_space.h"
 #include "cm_dbs_intf.h"
 #include "rc_reform.h"
+#include "knl_redo_mailbox.h"
+#include "knl_redo_source.h"
 
 // build logfiles for each instance
+typedef enum en_standby_ctrl_update {
+    STANDBY_CTRL_CHECKPOINT,
+    STANDBY_CTRL_RECOVERY_LRP,
+    STANDBY_CTRL_LOG_LAYOUT,
+    STANDBY_CTRL_ARCHIVE_RANGE,
+    STANDBY_CTRL_DOUBLEWRITE_DONE,
+} standby_ctrl_update_t;
+
 status_t dtc_build_logfiles(knl_session_t *session, knl_database_def_t *def)
 {
     dtc_node_def_t *inst = NULL;
@@ -147,6 +157,130 @@ status_t dtc_build_completed(knl_session_t *session)
     }
 
     return OG_SUCCESS;
+}
+
+bool32 dtc_has_shared_standby_ctrl(knl_session_t *session)
+{
+    database_t *db = &session->kernel->db;
+    return DB_IS_CLUSTER(session) && redo_source_uses_recovery_lrp(session) &&
+        db->ctrl.core.build_completed && db->ctrl.core.redo_build_phase == REDO_BUILD_COMPLETE &&
+        !DB_IS_MAXFIX(session);
+}
+
+bool32 dtc_use_shared_standby_ctrl(knl_session_t *session)
+{
+    return DB_STATUS(session) >= DB_STATUS_MOUNT && dtc_has_shared_standby_ctrl(session);
+}
+
+static status_t dtc_merge_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
+    const log_point_t *lrp, uint32 first, uint32 last)
+{
+    database_t *db = &session->kernel->db;
+    dtc_node_ctrl_t persisted;
+    if (redo_mailbox_read_node(session, id, &persisted) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DB] failed to read shared standby control page for source %u", id);
+        return OG_ERROR;
+    }
+    if (update == STANDBY_CTRL_DOUBLEWRITE_DONE &&
+        (persisted.dw_start != first || persisted.dw_end != last)) {
+        OG_LOG_RUN_ERR("[DB] doublewrite range changed while recovering standby node %u", id);
+        return OG_ERROR;
+    }
+
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    dtc_node_ctrl_t *local = dtc_get_ctrl(session, id);
+    dtc_node_ctrl_t merged = persisted;
+    switch (update) {
+        case STANDBY_CTRL_CHECKPOINT:
+            merged.scn = MAX(local->scn, persisted.scn);
+            if (local->rcy_point.lfn >= persisted.rcy_point.lfn &&
+                redo_mb_point_compare(&local->rcy_point, &persisted.rcy_point) >= 0) {
+                merged.rcy_point = local->rcy_point;
+                merged.consistent_lfn = MAX(local->consistent_lfn, persisted.consistent_lfn);
+                merged.lsn = MAX(local->lsn, persisted.lsn);
+                merged.lfn = MAX(local->lfn, persisted.lfn);
+            }
+            if (id == session->kernel->id) {
+                merged.dw_start = local->dw_start;
+                merged.dw_end = local->dw_end;
+                merged.ckpt_id = MAX(local->ckpt_id, persisted.ckpt_id);
+                merged.shutdown_consistency = local->shutdown_consistency;
+                merged.open_inconsistency = local->open_inconsistency;
+            }
+            break;
+        case STANDBY_CTRL_RECOVERY_LRP:
+            if (lrp != NULL && lrp->lfn >= persisted.lrp_point.lfn &&
+                redo_mb_point_compare(lrp, &persisted.lrp_point) >= 0) {
+                merged.lrp_point = *lrp;
+            }
+            if (first) {
+                merged.dw_start = local->dw_start;
+                merged.dw_end = local->dw_end;
+            }
+            break;
+        case STANDBY_CTRL_LOG_LAYOUT:
+            merged.log_first = first;
+            merged.log_last = last;
+            break;
+        case STANDBY_CTRL_ARCHIVE_RANGE:
+            merged.archived_start = first;
+            merged.archived_end = last;
+            break;
+        case STANDBY_CTRL_DOUBLEWRITE_DONE:
+            merged.dw_start = last;
+            break;
+    }
+
+    status_t status = OG_SUCCESS;
+    for (uint32 i = 0; i < db->ctrlfiles.count; i++) {
+        ctrlfile_t *ctrlfile = &db->ctrlfiles.items[i];
+        if (cm_open_device(ctrlfile->name, ctrlfile->type, knl_io_flag(session), &ctrlfile->handle) != OG_SUCCESS ||
+            db_save_standby_node_ctrl_page(session, ctrlfile, id, &merged) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to save standby node %u control page to %s", id, ctrlfile->name);
+            status = OG_ERROR;
+            break;
+        }
+    }
+    if (status == OG_SUCCESS) {
+        if (update == STANDBY_CTRL_CHECKPOINT) {
+            local->rcy_point = merged.rcy_point;
+            local->scn = merged.scn;
+            local->consistent_lfn = merged.consistent_lfn;
+            local->lsn = merged.lsn;
+            local->lfn = merged.lfn;
+            if (id == session->kernel->id) {
+                local->ckpt_id = MAX(local->ckpt_id, merged.ckpt_id);
+            }
+        } else if (update == STANDBY_CTRL_RECOVERY_LRP) {
+            local->lrp_point = merged.lrp_point;
+        } else if (update == STANDBY_CTRL_LOG_LAYOUT) {
+            local->log_first = first;
+            local->log_last = last;
+        } else if (update == STANDBY_CTRL_ARCHIVE_RANGE) {
+            local->archived_start = first;
+            local->archived_end = last;
+        } else {
+            local->dw_start = last;
+            local->dw_end = last;
+        }
+    }
+    cm_spin_unlock(&db->ctrl_lock);
+    return status;
+}
+
+static status_t dtc_update_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
+    uint32 first, uint32 last)
+{
+    drlatch_t *latch = &session->kernel->redo_source_ctx.recovery_lrp_latch[id];
+    dls_latch_x(session, latch, session->id, NULL);
+    status_t status = dtc_merge_standby_ctrl(session, id, update, NULL, first, last);
+    dls_unlatch(session, latch, NULL);
+    return status;
+}
+
+status_t dtc_save_standby_log_layout(knl_session_t *session, uint32 id, uint32 first, uint32 last)
+{
+    return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_LOG_LAYOUT, first, last);
 }
 
 status_t dtc_save_ctrl(knl_session_t *session, uint32 id)
