@@ -31,6 +31,12 @@
 #include "srv_view.h"
 #include "cm_ubs_mem.h"
 #include "dtc_shmem_scn.h"
+#include "dtc_recovery.h"
+#include "dtc_reform.h"
+#include "dtc_switchover.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
+#include "repl_log_replay.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,14 +46,17 @@ extern "C" {
 #define DB_DSS_RECOVER_CTRL_RETRY_TIMES 7
 #define DB_DSS_RECOVER_CTRL_RETRY_INTERVAL 5000
 
-static status_t db_start_daemon(knl_session_t *session);
 static char *db_get_role(database_t *db);
-static void db_wait_repl_ready(knl_session_t *session);
 
 uint32 g_local_inst_id = OG_INVALID_ID32;
 bool8 g_local_set_disaster_cluster_role = OG_FALSE;
 bool32 g_get_role_from_dbs = OG_FALSE;
 bool8 g_standby_will_promote = OG_FALSE;
+
+static char *db_get_role(database_t *db);
+
+static status_t db_start_daemon(knl_session_t *session);
+static void db_wait_repl_ready(knl_session_t *session);
 
 bool32 db_dual_cluster_enabled(knl_session_t *session)
 {
@@ -1778,6 +1787,10 @@ status_t db_build_baseline(knl_session_t *session, knl_build_def_t *def)
                    "build_completed:%u, log_mode:%u", DB_ATTR_CLUSTER(session), db->ctrl.core.node_count,
                    db->ctrl.core.db_role, db->ctrl.core.build_completed, db->ctrl.core.log_mode);
 
+    if (def->on_baseline != NULL) {
+        def->on_baseline(def->on_baseline_arg);
+    }
+
     if (!def->param_ctrl.is_increment && !def->param_ctrl.is_repair) {
         if (db_mount(session) != OG_SUCCESS) {
             if (lrcv != NULL) {
@@ -1812,7 +1825,10 @@ status_t db_build_baseline(knl_session_t *session, knl_build_def_t *def)
     if (lrcv != NULL) {
         lrcv->is_building = OG_FALSE;
     }
-    lrcv_seed_primary_resume_points(session);
+    if (db->ctrl.core.redo_build_phase == REDO_BUILD_HANDOFF) {
+        db->ctrl.core.redo_build_phase = REDO_BUILD_COMPLETE;
+        OG_RETURN_IFERR(db_save_core_ctrl(session));
+    }
     OG_LOG_RUN_INF("database build successfully");
     return OG_SUCCESS;
 }

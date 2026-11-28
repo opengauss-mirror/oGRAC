@@ -23,6 +23,9 @@
 #include "dtc_backup.h"
 #include "knl_lrepl_meta.h"
 #include "cm_malloc.h"
+#include "knl_database.h"
+#include "knl_redo_mailbox.h"
+#include "cm_checksum.h"
 
 #define OG_MIN_FREE_LOGS 2
 
@@ -58,6 +61,21 @@ typedef struct st_arch_file_attr {
     int32 dst_file;
     log_file_head_t *log_head;
 } arch_file_attr_t;
+
+
+typedef struct st_arch_build_hold {
+    uint32 checksum;
+    uint32 dbid;
+    uint64 build_id;
+    log_point_t point;
+    uint32 history;
+    char peer_host[OG_HOST_NAME_BUFFER_SIZE];
+} arch_build_hold_t;
+
+
+static status_t arch_build_pending(knl_session_t *session, uint32 node_id, arch_build_hold_t *hold);
+static status_t arch_build_hold_io(knl_session_t *session, uint32 node_id, const char *suffix,
+    arch_build_hold_t *hold, bool32 write);
 
 uint32 arch_get_arch_start(knl_session_t *session, uint32 node_id)
 {
@@ -2262,6 +2280,101 @@ bool32 arch_can_be_cleaned(arch_check_log_point check_log_point_func, arch_ctrl_
         }
     }
     return check_log_point_func(curr_rcy_point, rcy_point, backup_rcy, def->force_delete);
+}
+
+static status_t arch_build_hold_io(knl_session_t *session, uint32 node_id, const char *suffix,
+    arch_build_hold_t *hold, bool32 write)
+{
+    char path[OG_FILE_NAME_BUFFER_SIZE];
+    const char *ctrl = session->kernel->db.ctrlfiles.items[0].name;
+    if (snprintf_s(path, sizeof(path), sizeof(path) - 1, "%s.build_%u_%s", ctrl, node_id, suffix) < 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "build archive hold path");
+        return OG_ERROR;
+    }
+    device_type_t type = cm_device_type(path);
+    bool32 exists = cm_exist_device(type, path);
+    if (!write && !exists) {
+        hold->build_id = 0;
+        return OG_SUCCESS;
+    }
+
+    aligned_buf_t buf = {0};
+    OG_RETURN_IFERR(cm_aligned_malloc(OG_DFLT_CTRL_BLOCK_SIZE, "build archive hold", &buf));
+    int32 handle = OG_INVALID_HANDLE;
+    uint32 flags = O_BINARY | O_SYNC | (write ? O_RDWR : O_RDONLY);
+    status_t status = write && !exists ? cm_create_device(path, type, flags | O_EXCL, &handle) :
+        cm_open_device(path, type, flags, &handle);
+    if (status == OG_SUCCESS) {
+        arch_build_hold_t *data = (arch_build_hold_t *)buf.aligned_buf;
+        if (write) {
+            errno_t ret = memset_s(data, OG_DFLT_CTRL_BLOCK_SIZE, 0, OG_DFLT_CTRL_BLOCK_SIZE);
+            knl_securec_check(ret);
+            data->dbid = hold->dbid;
+            data->build_id = hold->build_id;
+            data->point = hold->point;
+            data->history = hold->history;
+            ret = memcpy_s(data->peer_host, sizeof(data->peer_host), hold->peer_host, sizeof(hold->peer_host));
+            knl_securec_check(ret);
+            data->checksum = cm_get_checksum(&data->dbid, sizeof(*data) - sizeof(data->checksum));
+            status = cm_write_device(type, handle, 0, data, OG_DFLT_CTRL_BLOCK_SIZE);
+            if (status == OG_SUCCESS) {
+                status = cm_fdatasync_device(type, handle);
+            }
+        } else {
+            status = cm_read_device(type, handle, 0, data, OG_DFLT_CTRL_BLOCK_SIZE);
+            if (status == OG_SUCCESS) {
+                if (data->checksum != cm_get_checksum(&data->dbid, sizeof(*data) - sizeof(data->checksum)) ||
+                    data->peer_host[sizeof(data->peer_host) - 1] != '\0') {
+                    OG_LOG_RUN_ERR("[ARCH] invalid build archive hold record %s", path);
+                    status = OG_ERROR;
+                } else {
+                    *hold = *data;
+                }
+            }
+        }
+        cm_close_device(type, &handle);
+    }
+    cm_aligned_free(&buf);
+    return status;
+}
+
+static status_t arch_build_pending(knl_session_t *session, uint32 node_id, arch_build_hold_t *hold)
+{
+    OG_RETURN_IFERR(arch_build_hold_io(session, node_id, "hold", hold, OG_FALSE));
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    if (hold->build_id == 0 || hold->dbid != core->dbid || hold->history != core->resetlogs.rst_id) {
+        hold->build_id = 0;
+        return OG_SUCCESS;
+    }
+    arch_build_hold_t ack = {0};
+    /* The coordinator owns the hold and the source sender owns the ACK.
+     * A late ACK can never remove a newer hold written by the coordinator. */
+    if (arch_build_hold_io(session, node_id, "ack", &ack, OG_FALSE) != OG_SUCCESS) {
+        /* An unreadable acknowledgment is equivalent to no handoff. */
+        cm_reset_error();
+    } else if (ack.build_id == hold->build_id && ack.dbid == hold->dbid && ack.history == hold->history) {
+        hold->build_id = 0;
+    }
+    return OG_SUCCESS;
+}
+
+bool32 arch_build_handoff(knl_session_t *session, uint64 build_id)
+{
+    uint32 node_id = session->kernel->id;
+    arch_build_hold_t hold = {0};
+    if (arch_build_pending(session, node_id, &hold) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    if (hold.build_id != build_id) {
+        return OG_TRUE;
+    }
+    if (arch_build_hold_io(session, node_id, "ack", &hold, OG_TRUE) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    OG_LOG_RUN_INF("[ARCH] hand off BUILD %llu node %u to redo sender", (unsigned long long)build_id, node_id);
+    return OG_TRUE;
 }
 
 static bool32 arch_needed_by_backup(knl_session_t *session, uint32 asn)

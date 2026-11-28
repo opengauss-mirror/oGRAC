@@ -17,6 +17,8 @@
 #include "srv_agent.h"
 #include "srv_instance.h"
 #include "dtc_switchover.h"
+#include "knl_database.h"
+#include "knl_redo_source.h"
 
 typedef enum en_replica_type {
     REPLICA_LRCV = 0,
@@ -25,9 +27,40 @@ typedef enum en_replica_type {
     REPLICA_INVALID,
 } replica_type_t;
 
+
+
+static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv);
+
 static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
 {
     knl_instance_t *kernel = lrcv->session->kernel;
+    /*
+     * Whether this connection was preempted has to be sampled before the
+     * per-connection state is reset below.  A preempted context that managed to
+     * re-publish itself before it noticed (the takeover and its bind overlap)
+     * must release only its own writer generation, preserving ownership of
+     * the incoming connection.
+     */
+    bool32 preempted = lrcv->taken_over;
+
+    /* Only an actual primary approval authorizes FINAL. Set terminal before
+     * quiescing so local streams seal and drain before publishing/releasing. */
+    if (!preempted && lrcv->stream_bound && dtc_switch_source_approved(lrcv->src_node_id)) {
+        lrcv->terminal = OG_TRUE;
+    }
+
+    /* Stop the async redo writer (double-buffer pipeline) if one was started. */
+    bool32 seal = lrcv->terminal || g_instance->shutdown_ctx.phase != SHUTDOWN_PHASE_NOT_BEGIN;
+    status_t quiesced = lrcv_file_quiesce(lrcv, seal);
+    cm_spin_lock(&kernel->lrcv_mgr.lock, NULL);
+    if (quiesced == OG_SUCCESS && !preempted && !lrcv->taken_over &&
+        lrcv->stream_bound && lrcv->private_file_set != NULL) {
+        /* No writer resumes after teardown. This also certifies ordinary
+         * disconnects for a coordinator that later acquires the source lock. */
+        redo_source_set_drained(lrcv->session, lrcv->src_node_id, lrcv->storage_generation, OG_TRUE);
+    }
+    cm_spin_unlock(&kernel->lrcv_mgr.lock);
+    lrcv_async_writer_stop(lrcv);
 
     cm_spin_lock(&lrcv->lock, NULL);
     cm_aligned_free(&lrcv->send_buf.read_buf);
@@ -44,7 +77,7 @@ static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
     }
 
     /*
-     * Always reset per-connection state on cleanup.  A preserved
+     * Dual-cluster connections reset per-connection state on cleanup.  A preserved
      * LRCV_NEED_REPAIR (plus PEER_PRIMARY) used to survive into the next
      * connection that reused this slot: its lrcv_proc immediately fell into
      * the lrcv_need_suspend() sleep loop and never processed the fresh
@@ -54,33 +87,14 @@ static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
      * primary's notify_repair flag on the next handshake, so nothing is lost
      * by clearing it here.
      */
-    lrcv->status = LRCV_DISCONNECTED;
-    lrcv->peer_role = PEER_UNKNOWN;
+    if (db_dual_cluster_enabled(lrcv->session) || lrcv->status != LRCV_NEED_REPAIR) {
+        lrcv->status = LRCV_DISCONNECTED;
+        lrcv->peer_role = PEER_UNKNOWN;
+    }
     lrcv->taken_over = OG_FALSE;
 
-    /*
-     * During a cluster switchover handshake, a stream disconnect means the
-     * source primary node has finished demoting (each demoting node waits for
-     * the standby replay point before closing its sender).  Mark the stream
-     * terminal so the replay drain barrier stops gating the other streams on
-     * its frozen frontier; otherwise the coordinator's own stream can never
-     * drain and the handshake deadlocks.
-     *
-     * The terminal flag alone is not enough: this context is cleared right
-     * below (stream_bound = FALSE, src_node_id = 0), and the drain barrier
-     * resolves streams through lrcv_get_stream(), which only returns bound
-     * streams.  Record the node in the persistent source-absent bitmap too,
-     * so the barrier can skip it until a new stream binds (which clears the
-     * bit).  Without this the demoted node's frozen received watermark keeps
-     * gating every other stream and standby replay stalls forever.
-     */
-    if (dtc_switch_in_demote_wait()) {
-        lrcv->terminal = OG_TRUE;
-        lrcv->session->kernel->lrcv_mgr.source_absent |= ((uint64)1 << lrcv->src_node_id);
-        OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] stream %u marked terminal on disconnect during demote",
-            lrcv->src_node_id);
-    }
-
+    /* A completed demote handshake requests durable FINAL publication below.
+     * Ordinary disconnects only release the writer; they never terminate a source. */
     errno_t err = memset_sp(&lrcv->wait_info, sizeof(log_switch_wait_info_t), 0, sizeof(log_switch_wait_info_t));
     knl_securec_check(err);
     lrcv->reset_asn = OG_INVALID_ASN;
@@ -89,16 +103,26 @@ static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
     lrcv->is_building = OG_FALSE;
     lrcv_close_stream_files(lrcv);
 
+    if (lrcv->storage_generation != 0 && lrcv->src_node_id < OG_MAX_INSTANCES) {
+        bool32 final = !preempted && lrcv->stream_bound && lrcv->terminal && quiesced == OG_SUCCESS;
+        if (redo_source_finish_write(lrcv->session, lrcv->src_node_id, lrcv->storage_generation, final) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[CLUSTER SWITCHOVER] final redo frontier queued for retry, source %u",
+                           lrcv->src_node_id);
+        } else if (final) {
+            OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] final redo frontier published, source %u", lrcv->src_node_id);
+        }
+    }
+
     /* Publish stream identity and session teardown atomically with lookups. */
     cm_spin_lock(&kernel->lrcv_mgr.lock, NULL);
-    if (lrcv->stream_bound && lrcv->src_node_id < OG_MAX_INSTANCES) {
+    if (lrcv->stream_bound && !preempted && lrcv->src_node_id < OG_MAX_INSTANCES) {
         kernel->lrcv_mgr.bound_mask &= ~((uint64)1 << lrcv->src_node_id);
+        redo_source_end_write(lrcv->session, lrcv->src_node_id, lrcv->storage_generation);
     }
     lrcv->stream_bound = OG_FALSE;
     lrcv->src_dbid = 0;
     lrcv->src_node_id = 0;
     lrcv->file_set = NULL;
-    lrcv->lsn_frontier = 0;
     lrcv->stream_flushed_lfn = 0;
     lrcv->pipe = NULL;
     lrcv->session = NULL;
@@ -237,7 +261,7 @@ static status_t srv_replica_prepare_lrcv(session_t *session, text_t *host_text)
     lrcv_context_t *ogx = NULL;
 
     /* Before MOUNT, cluster_ready is not set yet; use the configured topology. */
-    if (!DB_ATTR_CLUSTER(&session->knl_session)) {
+    if (!db_dual_cluster_enabled(&session->knl_session)) {
         ogx = &kernel->lrcv_mgr.streams[0];
         if (!cm_spin_try_lock(&ogx->lock)) {
             OG_THROW_ERROR(ERR_DB_TOO_MANY_PRIMARY, "can not start log receiver thread concurrently");

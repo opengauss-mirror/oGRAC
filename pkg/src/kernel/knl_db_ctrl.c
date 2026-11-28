@@ -23,6 +23,11 @@
 extern "C" {
 #endif
 
+
+
+static status_t db_save_ctrl_page_internal(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id,
+    const dtc_node_ctrl_t *node);
+
 void db_init_logfile_ctrl(knl_session_t *session, uint32 *offset)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;

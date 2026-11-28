@@ -210,14 +210,21 @@ typedef enum en_mes_command {
     MES_CMD_SET_INCREMENT_UNBLOCK,
     MES_CMD_SET_INCREMENT_UNBLOCK_ACK,
     MES_CMD_VERIFY_REMASTER_PARAM,
-    MES_CMD_DTC_SWITCH_DEMOTE_REQ,   // primary coordinator -> primary peers: demote now
-    MES_CMD_DTC_SWITCH_DEMOTE_ACK,   // primary peer -> coordinator: demote done
-    MES_CMD_DTC_SWITCH_PROMOTE_NOTIFY, // standby master -> standby followers: start promote
 
     MES_CMD_BROADCAST_REMOTE_BUF_MMAP,
     MES_CMD_MASTER_ACK_ALREADY_IN_GBP,
 
     MES_CMD_SHMEM_SCN_FALLBACK_NOTIFY,
+    /* Append extensions so existing message numbers stay compatible. */
+    MES_CMD_DTC_SWITCH_DEMOTE_REQ,   // primary coordinator -> primary peers: demote now
+    MES_CMD_DTC_SWITCH_DEMOTE_ACK,   // primary peer -> coordinator: demote done
+    MES_CMD_DTC_SWITCH_PROMOTE_NOTIFY, // standby master -> standby followers: start promote
+    MES_CMD_DTC_SWITCH_PREPARE_ACK,  // primary peer -> coordinator: mailbox baseline prepared
+    MES_CMD_DTC_SWITCH_DEMOTE_DECISION, // primary coordinator -> peers: commit or abort demote
+    MES_CMD_DTC_SWITCH_COORDINATE_REQ, // request owner -> primary reformer
+    MES_CMD_DTC_SWITCH_REQUEST_REPLY,  // primary reformer -> request owner: approve or reject
+    MES_CMD_DTC_SWITCH_STANDBY_CHECK, // standby master -> peers: check readiness before demote
+    MES_CMD_DTC_SWITCH_CANCEL, // request owner -> reformer: cancel before demote commit
 
     MES_CMD_CEIL
 } mes_command_t;

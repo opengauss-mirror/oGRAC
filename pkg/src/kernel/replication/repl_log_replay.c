@@ -797,12 +797,15 @@ void dtc_lrpl_proc_loop(thread_t *thread)
     uint64 last_flushed[OG_MAX_INSTANCES];
     bool32 last_bound[OG_MAX_INSTANCES];
     bool32 first_cycle = OG_TRUE;
+    bool32 dual_cluster = db_dual_cluster_enabled(session);
 
     for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
         node_ctrl = dtc_get_ctrl(session, i);
         lrpl->dtc_curr_point[i] = node_ctrl->rcy_point;
     }
-    dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+    if (dual_cluster) {
+        dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+    }
 
     while (!thread->closed) {
         if (rc_is_master() == OG_TRUE && lrpl->is_done == OG_FALSE) {
@@ -828,7 +831,7 @@ void dtc_lrpl_proc_loop(thread_t *thread)
              * checkpoint, then the loop goes back to sleep until the next
              * watermark movement.
              */
-            bool32 need_cycle = first_cycle;
+            bool32 need_cycle = !dual_cluster || first_cycle;
             first_cycle = OG_FALSE;
             if (!need_cycle) {
                 uint64 flushed[OG_MAX_INSTANCES];
@@ -861,8 +864,10 @@ void dtc_lrpl_proc_loop(thread_t *thread)
                  * arrives later is still applied; the frontier comparison
                  * above keeps an idle standby from rebuilding the cycle.
                  */
-                lrpl->is_done = OG_FALSE;
-                dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+                if (dual_cluster) {
+                    lrpl->is_done = OG_FALSE;
+                    dtc_lrpl_snapshot_frontier(session, last_flushed, last_bound);
+                }
             }
         }
         cm_sleep(STANDBY_LRPL_WAIT_SLEEP_TIME);

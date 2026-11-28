@@ -23,6 +23,22 @@
 #include "dtc_buffer.h"
 #include "knl_rbp.h"
 #include "knl_parallel_log.h"
+#include "dtc_database.h"
+#include "dtc_recovery.h"
+
+
+
+
+
+rcy_throughput_t g_rcy_throughput = { 0 };
+
+void rcy_throughput_note_recv(uint64 bytes)
+{
+    if (bytes == 0) {
+        return;
+    }
+    (void)cm_atomic_add(&g_rcy_throughput.recv_bytes, (int64)bytes);
+}
 
 void log_get_manager(log_manager_t **lmgr, uint32 *count)
 {
