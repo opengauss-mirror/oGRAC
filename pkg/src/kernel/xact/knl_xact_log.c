@@ -323,6 +323,7 @@ void rd_tx_end(knl_session_t *session, log_entry_t *log)
     if (!redo->is_auton && txn->scn > undo->ow_scn && !SESSION_IS_LOG_ANALYZE(session) &&
         txn->status != (uint8)XACT_PHASE1) {
         KNL_SET_SCN(&undo->ow_scn, txn->scn);
+        dtc_txn_hot_raise_ow_scn(session, tx_id.seg_id, undo->ow_scn);
     }
 
     if (!is_skip) {
@@ -404,6 +405,7 @@ void rd_xa_phase1(knl_session_t *session, log_entry_t *log)
 
     if (txn->scn > undo->ow_scn && !SESSION_IS_LOG_ANALYZE(session)) {
         KNL_SET_SCN(&undo->ow_scn, txn->scn);
+        dtc_txn_hot_raise_ow_scn(session, tx_id.seg_id, undo->ow_scn);
     }
 
     if (!is_skip) {

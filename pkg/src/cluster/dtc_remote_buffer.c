@@ -674,11 +674,15 @@ status_t drc_init_remote_buffer()
         OG_LOG_RUN_INF("[UB-SGA-LAYOUT] shmem_scn: slot_size=%llu, region_size=%llu, offset=%llu, addr=%p",
             (uint64)SHMEM_SCN_SIZE, (uint64)DRC_SHMEM_SCN_SIZE, shmem_scn_offset, sga->shmem_scn);
         if (g_instance->kernel.attr.enable_gbp && sga->txn_hot_region_size > 0) {
-            uint32 hot_cap = (uint32)(sga->txn_hot_region_size > sizeof(dtc_txn_hot_hdr_t) ?
-                (sga->txn_hot_region_size - sizeof(dtc_txn_hot_hdr_t)) / sizeof(dtc_txn_hot_t) : 0);
-            OG_LOG_RUN_INF("[UB-SGA-LAYOUT] txn_hot: count=%u, slot_size=%llu, header_size=%llu, "
-                "total_size=%llu, offset=%llu",
-                hot_cap, (uint64)sizeof(dtc_txn_hot_t), (uint64)sizeof(dtc_txn_hot_hdr_t),
+            uint32 segs = g_instance->kernel.attr.undo_segments;
+            uint32 prefix = (uint32)(sizeof(dtc_txn_hot_hdr_t) +
+                CM_CALC_ALIGN((uint64)segs * sizeof(atomic_t), 64));
+            uint32 hot_cap = (uint32)(sga->txn_hot_region_size > prefix ?
+                (sga->txn_hot_region_size - prefix) / sizeof(dtc_txn_hot_t) : 0);
+            OG_LOG_RUN_INF("[UB-SGA-LAYOUT] txn_hot: layout_ver=%u, count=%u, slot_size=%llu, "
+                "header_size=%llu, prefix_size=%u, ow_scn_segs=%u, total_size=%llu, offset=%llu",
+                DTC_TXN_HOT_LAYOUT_VER, hot_cap, (uint64)sizeof(dtc_txn_hot_t),
+                (uint64)sizeof(dtc_txn_hot_hdr_t), prefix, segs,
                 sga->txn_hot_region_size, sga->txn_hot_offset);
         }
         OG_LOG_RUN_INF("[UB-SGA-LAYOUT] used=%llu, remain=%llu",

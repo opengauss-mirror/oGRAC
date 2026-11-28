@@ -788,6 +788,7 @@ knl_scn_t tx_inc_scn(knl_session_t *session, uint32 seg_id, txn_t *txn, knl_scn_
     }
 
     cm_spin_unlock(&area->scn_lock);
+    dtc_txn_hot_raise_ow_scn(session, seg_id, undo->ow_scn);
 
     return scn;
 }

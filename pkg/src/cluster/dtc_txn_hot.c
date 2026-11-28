@@ -11,6 +11,7 @@
  */
 
 #include "knl_tran.h"
+#include "cm_date.h"
 #include "dtc_txn_hot.h"
 #include "dtc_drc.h"
 #include "dtc_context.h"
@@ -19,8 +20,10 @@
 #include "knl_database.h"
 #include "rc_reform.h"
 #include "mes_func.h"
+#include "dtc_tran.h"
 
 #define DTC_TXN_HOT_WAIT_FLUSH_INTERVAL 1  /* unit: ms */
+#define DTC_TXN_HOT_LAG_RETRY 8
 
 /* txn_hot_offset is 64B aligned; header and slot must each be exactly one cache line */
 CM_STATIC_ASSERT(sizeof(dtc_txn_hot_t) == 64);
@@ -93,9 +96,9 @@ static inline dtc_txn_hot_hdr_t *hot_hdr(remote_sga_t *sga, uint32 inst)
 }
 
 /*
- * Layout validated once per owner. Hit path compares the local mapping only
- * and does not load the remote header.
- * base is published last; readers copy then recheck base.
+ * Layout filled once per owner (region_init or first resolve). Hot path trusts
+ * g_hot_layout[inst].base != NULL and does not re-validate mapping/header.
+ * store still publishes base last for the one-time writer.
  */
 typedef struct st_hot_layout {
     char *base;
@@ -137,31 +140,40 @@ static void hot_layout_store(uint32 inst, char *base, uint64 offset, uint32 segs
     view->base = base;
 }
 
-static bool32 hot_layout_hit(remote_sga_t *sga, uint32 inst, hot_layout_t *out)
+/*
+ * Fast path: trust cache after init/first resolve.
+ * No base/offset re-check, no remote header read (reliability deferred).
+ */
+static inline bool32 hot_layout_hit(uint32 inst, hot_layout_t *out)
 {
-    hot_layout_t *view;
-    hot_layout_t snap;
-    char *base;
-    uint64 offset;
-
-    if (inst >= OG_MAX_INSTANCES || sga->txn_hot_offset == 0 || sga->remote_buf_addr[inst] == NULL) {
+    if (inst >= OG_MAX_INSTANCES || g_hot_layout[inst].base == NULL) {
         return OG_FALSE;
     }
-    base = sga->remote_buf_addr[inst];
-    offset = sga->txn_hot_offset;
-    view = &g_hot_layout[inst];
-    if (view->base != base) {
-        return OG_FALSE;
-    }
-    CM_MFENCE;
-    snap = *view;
-    CM_MFENCE;
-    if (snap.base != base || snap.offset != offset || snap.header_size != sizeof(dtc_txn_hot_hdr_t) ||
-        snap.txn_cap == 0 || snap.capacity_per_seg == 0) {
-        return OG_FALSE;
-    }
-    *out = snap;
+    *out = g_hot_layout[inst];
     return OG_TRUE;
+}
+
+static inline uint64 hot_ow_scn_bytes(uint32 undo_segments)
+{
+    return CM_CALC_ALIGN((uint64)undo_segments * sizeof(atomic_t), 64);
+}
+
+static inline uint32 hot_prefix_size(uint32 undo_segments)
+{
+    return (uint32)(sizeof(dtc_txn_hot_hdr_t) + hot_ow_scn_bytes(undo_segments));
+}
+
+static inline atomic_t *hot_ow_scn_vec(const hot_layout_t *lay)
+{
+    return (atomic_t *)(lay->base + lay->offset + sizeof(dtc_txn_hot_hdr_t));
+}
+
+static inline knl_scn_t hot_load_ow_scn(const hot_layout_t *lay, uint32 seg_id)
+{
+    if (seg_id >= lay->undo_segments) {
+        return 0;
+    }
+    return (knl_scn_t)cm_atomic_get(&hot_ow_scn_vec(lay)[seg_id]);
 }
 
 static inline dtc_txn_hot_t *hot_slot_from_layout(const hot_layout_t *lay, uint32 index)
@@ -190,7 +202,7 @@ static bool32 hot_header_valid(knl_session_t *session, remote_sga_t *sga, dtc_tx
     }
     cap = total_cap / segs;
     offset = CM_CALC_ALIGN(drc_get_shmem_scn_offset(sga) + drc_get_gbp_shmem_scn_size(), 64);
-    size = sizeof(dtc_txn_hot_hdr_t) + (uint64)total_cap * sizeof(dtc_txn_hot_t);
+    size = (uint64)hot_prefix_size(segs) + (uint64)total_cap * sizeof(dtc_txn_hot_t);
 
     return h->magic == DTC_TXN_HOT_MAGIC && h->layout_ver == DTC_TXN_HOT_LAYOUT_VER &&
         h->header_size == sizeof(dtc_txn_hot_hdr_t) && h->hot_slot_size == sizeof(dtc_txn_hot_t) &&
@@ -201,13 +213,16 @@ static bool32 hot_header_valid(knl_session_t *session, remote_sga_t *sga, dtc_tx
             session->kernel->attr.page_size);
 }
 
-/* Miss path reads and checks the remote header once, then publishes the local view. */
+/*
+ * Miss-only: read remote header once, then publish local cache.
+ * After that, hot paths use hot_layout_hit / hot_layout_get without re-validate.
+ */
 static bool32 hot_layout_resolve(knl_session_t *session, remote_sga_t *sga, uint32 inst, hot_layout_t *out)
 {
     dtc_txn_hot_hdr_t *h;
 
-    if (hot_layout_hit(sga, inst, out)) {
-        return OG_TRUE;
+    if (inst >= OG_MAX_INSTANCES || sga->remote_buf_addr[inst] == NULL || sga->txn_hot_offset == 0) {
+        return OG_FALSE;
     }
     h = hot_hdr(sga, inst);
     if (!hot_header_valid(session, sga, h)) {
@@ -215,8 +230,17 @@ static bool32 hot_layout_resolve(knl_session_t *session, remote_sga_t *sga, uint
         return OG_FALSE;
     }
     hot_layout_store(inst, sga->remote_buf_addr[inst], sga->txn_hot_offset, h->undo_segments, h->capacity_per_seg,
-        h->txn_cap_per_inst, h->header_size);
-    return hot_layout_hit(sga, inst, out);
+        h->txn_cap_per_inst, hot_prefix_size(h->undo_segments));
+    return hot_layout_hit(inst, out);
+}
+
+/* Cache hit → direct use; resolve only when base still NULL (init/first peer touch). */
+static inline bool32 hot_layout_get(knl_session_t *session, remote_sga_t *sga, uint32 inst, hot_layout_t *out)
+{
+    if (hot_layout_hit(inst, out)) {
+        return OG_TRUE;
+    }
+    return hot_layout_resolve(session, sga, inst, out);
 }
 
 bool32 dtc_txn_hot_enabled(knl_session_t *session)
@@ -297,7 +321,7 @@ void dtc_txn_hot_publish_item_locked(knl_session_t *session, tx_item_t *item, tx
         return;
     }
     sga = &DRC_RES_CTX->remote_sga;
-    if (!hot_layout_resolve(session, sga, session->kernel->id, &lay)) {
+    if (!hot_layout_get(session, sga, session->kernel->id, &lay)) {
         OG_LOG_RUN_ERR("[TXN_HOT] publish skipped: invalid header, inst_id=%u", session->kernel->id);
         return;
     }
@@ -331,6 +355,29 @@ void dtc_txn_hot_publish_item(knl_session_t *session, tx_item_t *item, txn_t *tx
     cm_spin_unlock(&item->lock);
 }
 
+void dtc_txn_hot_raise_ow_scn(knl_session_t *session, uint32 seg_id, knl_scn_t scn)
+{
+    remote_sga_t *sga;
+    hot_layout_t lay;
+    atomic_t *cell;
+    int64 old_v;
+
+    if (!dtc_txn_hot_enabled(session) || scn == 0) {
+        return;
+    }
+    sga = &DRC_RES_CTX->remote_sga;
+    if (!hot_layout_get(session, sga, session->kernel->id, &lay) || seg_id >= lay.undo_segments) {
+        return;
+    }
+    cell = &hot_ow_scn_vec(&lay)[seg_id];
+    do {
+        old_v = cm_atomic_get(cell);
+        if ((int64)scn <= old_v) {
+            return;
+        }
+    } while (!cm_atomic_cas(cell, old_v, (int64)scn));
+}
+
 static uint64 hot_region_size_bytes(uint32 undo_segments, uint64 tran_buf_size)
 {
     uint32 total_cap;
@@ -344,7 +391,7 @@ static uint64 hot_region_size_bytes(uint32 undo_segments, uint64 tran_buf_size)
         return 0;
     }
     cap = total_cap / undo_segments;
-    return sizeof(dtc_txn_hot_hdr_t) + (uint64)cap * undo_segments * sizeof(dtc_txn_hot_t);
+    return (uint64)hot_prefix_size(undo_segments) + (uint64)cap * undo_segments * sizeof(dtc_txn_hot_t);
 }
 
 uint64 dtc_txn_hot_pool_layout_end(const remote_sga_t *sga, uint32 undo_segments, uint64 tran_buf_size)
@@ -367,7 +414,7 @@ void dtc_txn_hot_rebuild(knl_session_t *session, undo_set_t *set, uint32 lseg_no
         return;
     }
     sga = &DRC_RES_CTX->remote_sga;
-    if (!hot_layout_resolve(session, sga, session->kernel->id, &lay)) {
+    if (!hot_layout_get(session, sga, session->kernel->id, &lay)) {
         return;
     }
     for (seg = lseg_no; seg < rseg_no; seg++) {
@@ -381,6 +428,7 @@ void dtc_txn_hot_rebuild(knl_session_t *session, undo_set_t *set, uint32 lseg_no
                 hot_publish_locked(slot, txn, &undo->items[id], 0);
             }
         }
+        dtc_txn_hot_raise_ow_scn(session, seg, undo->ow_scn);
     }
     if (rseg_no == session->kernel->attr.undo_segments) {
         (void)shmem_scn_rebind_if_needed();
@@ -390,6 +438,7 @@ void dtc_txn_hot_rebuild(knl_session_t *session, undo_set_t *set, uint32 lseg_no
 typedef struct st_txn_hot_read {
     txn_snapshot_t snap;
     uint64 end_lsn;
+    dtc_txn_hot_t *slot;
 } txn_hot_read_t;
 
 static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
@@ -418,7 +467,7 @@ static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
 
 static bool32 hot_need_wait_flush_log(xid_t xid, const txn_snapshot_t *snap, const txn_info_t *info)
 {
-    if (info->status == (uint8)XACT_BEGIN) {
+    if (info->status == (uint8)XACT_BEGIN || info->is_owscn) {
         return OG_FALSE;
     }
     /* one-generation reuse: old xid END is inferred from the next BEGIN slot. */
@@ -428,47 +477,81 @@ static bool32 hot_need_wait_flush_log(xid_t xid, const txn_snapshot_t *snap, con
     return OG_TRUE;
 }
 
-static status_t hot_wait_flush_log(knl_session_t *session, uint8 owner, uint64 end_lsn)
+typedef enum en_hot_flush_wait {
+    HOT_FLUSH_OK = 0,
+    HOT_FLUSH_RETRY,
+    HOT_FLUSH_FAIL
+} hot_flush_wait_t;
+
+static bool32 hot_owner_reachable(uint8 owner)
+{
+    cluster_view_t view;
+
+    if (RC_REFORM_IN_PROGRESS) {
+        return OG_FALSE;
+    }
+    rc_get_cluster_view(&view, OG_FALSE);
+    return rc_bitmap64_exist(&view.bitmap, owner);
+}
+
+/* Wait T2→T3 for a real end_lsn, then wait owner node_flush_lsn. */
+static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 owner, dtc_txn_hot_t *slot,
+    uint32 expect_xnum, uint64 end_lsn)
 {
     remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
-    cluster_view_t view;
+    txn_hot_read_t cur;
+    date_t begin;
     uint64 flush_lsn;
 
-    if (end_lsn == 0) {
-        return OG_ERROR;
+    if (slot == NULL) {
+        return HOT_FLUSH_FAIL;
     }
-    /* node_flush_lsn is not maintained in no-CMS mode */
     if (DB_CLUSTER_NO_CMS) {
-        return OG_ERROR;
+        return HOT_FLUSH_FAIL;
     }
     if (!sga->map_success[owner] && dtc_mmap_remote_data_buf(sga, owner) != OG_SUCCESS) {
-        return OG_ERROR;
+        return HOT_FLUSH_FAIL;
+    }
+    if (!hot_owner_reachable(owner)) {
+        return HOT_FLUSH_FAIL;
     }
 
-    rc_get_cluster_view(&view, OG_FALSE);
-    if (!rc_bitmap64_exist(&view.bitmap, owner)) {
-        return OG_ERROR;
-    }
-
+    begin = cm_monotonic_now();
     knl_begin_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN, OG_TRUE);
+    while (end_lsn == 0) {
+        if ((uint64)(cm_monotonic_now() - begin) >= (uint64)TXN_REQ_TIMEOUT * MICROSECS_PER_MILLISEC) {
+            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            return HOT_FLUSH_FAIL;
+        }
+        if (!hot_owner_reachable(owner)) {
+            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            return HOT_FLUSH_FAIL;
+        }
+        if (hot_read(slot, &cur) != OG_SUCCESS) {
+            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            return HOT_FLUSH_FAIL;
+        }
+        if (cur.snap.xnum != expect_xnum) {
+            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            return HOT_FLUSH_RETRY;
+        }
+        end_lsn = cur.end_lsn;
+        if (end_lsn == 0) {
+            cm_sleep(DTC_TXN_HOT_WAIT_FLUSH_INTERVAL);
+        }
+    }
+
     for (;;) {
         flush_lsn = drc_get_node_flush_lsn(sga, owner);
         if (flush_lsn >= end_lsn) {
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            return OG_SUCCESS;
+            return HOT_FLUSH_OK;
         }
-
-        if (RC_REFORM_IN_PROGRESS) {
+        if (!hot_owner_reachable(owner) ||
+            (uint64)(cm_monotonic_now() - begin) >= (uint64)TXN_REQ_TIMEOUT * MICROSECS_PER_MILLISEC) {
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            return OG_ERROR;
+            return HOT_FLUSH_FAIL;
         }
-
-        rc_get_cluster_view(&view, OG_FALSE);
-        if (!rc_bitmap64_exist(&view.bitmap, owner)) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            return OG_ERROR;
-        }
-
         cm_sleep(DTC_TXN_HOT_WAIT_FLUSH_INTERVAL);
     }
 }
@@ -483,7 +566,7 @@ status_t dtc_txn_hot_region_init(remote_sga_t *sga)
     dtc_txn_hot_hdr_t *h;
     if (sga == NULL || sga->remote_buf_addr[self] == NULL || segs == 0 || cap == 0 || cap * segs != total_cap) return OG_ERROR;
     hot_layout_clear(self);
-    sga->txn_hot_offset = CM_CALC_ALIGN(drc_get_shmem_scn_offset(sga) + DRC_SHMEM_SCN_SIZE, 64);
+    sga->txn_hot_offset = CM_CALC_ALIGN(drc_get_shmem_scn_offset(sga) + drc_get_gbp_shmem_scn_size(), 64);
     if (sga->txn_hot_offset + size > sga->remote_total_pool_size) return OG_ERROR;
     h = hot_hdr(sga, self);
     knl_reset_large_memory((char *)h, size);
@@ -494,14 +577,24 @@ status_t dtc_txn_hot_region_init(remote_sga_t *sga)
     h->layout_fingerprint = hot_layout_fingerprint(sga->txn_hot_offset, size, segs, cap, h->page_size);
     sga->txn_hot_region_size = size;
     hot_layout_store(self, sga->remote_buf_addr[self], sga->txn_hot_offset, segs, cap, cap * segs,
-        sizeof(dtc_txn_hot_hdr_t));
+        hot_prefix_size(segs));
+    {
+        hot_layout_t lay;
+        uint32 i;
+        if (hot_layout_hit(self, &lay)) {
+            undo_set_t *uset = &g_instance->kernel.undo_ctx.undo_sets[self];
+            for (i = 0; i < segs; i++) {
+                (void)cm_atomic_set(&hot_ow_scn_vec(&lay)[i], (int64)uset->undos[i].ow_scn);
+            }
+        }
+    }
     sga->remote_pool_reserve_offset = sga->txn_hot_offset + size;
     (void)shmem_scn_rebind_if_needed();
     return OG_SUCCESS;
 }
 
 static status_t hot_get_info_from_snapshot(knl_session_t *session, bool32 is_scan, xid_t xid,
-    const txn_snapshot_t *snapshot, txn_info_t *info)
+    const txn_snapshot_t *snapshot, knl_scn_t ow_scn, txn_info_t *info)
 {
     info->xid.xmap = xid.xmap;
     info->xid.xnum = snapshot->xnum;
@@ -522,8 +615,10 @@ static status_t hot_get_info_from_snapshot(knl_session_t *session, bool32 is_sca
         info->scn = snapshot->scn;
         info->status = (uint8)XACT_END;
     } else {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_INFO_RESOLVE_FAIL);
-        return OG_ERROR;
+        /* >=2-gen reuse: same as tx_get_info else (END + is_owscn + undo->ow_scn). */
+        info->status = (uint8)XACT_END;
+        info->is_owscn = OG_TRUE;
+        info->scn = ow_scn;
     }
     return OG_SUCCESS;
 }
@@ -542,7 +637,7 @@ static status_t hot_fetch_by_xmap(knl_session_t *session, xmap_t xmap, uint8 own
     if (!sga->map_success[owner] && dtc_mmap_remote_data_buf(sga, owner) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    if (!hot_layout_resolve(session, sga, owner, &lay) || id.seg_id >= lay.undo_segments ||
+    if (!hot_layout_get(session, sga, owner, &lay) || id.seg_id >= lay.undo_segments ||
         id.item_id >= lay.capacity_per_seg) {
         return OG_ERROR;
     }
@@ -550,6 +645,7 @@ static status_t hot_fetch_by_xmap(knl_session_t *session, xmap_t xmap, uint8 own
     if (slot == NULL || hot_read(slot, out) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    out->slot = slot;
     return OG_SUCCESS;
 }
 
@@ -569,22 +665,42 @@ status_t dtc_get_txn_snapshot_from_hot(knl_session_t *session, xmap_t xmap, uint
 status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t xid, uint8 owner, txn_info_t *info)
 {
     txn_hot_read_t hot_read_out;
-    txn_snapshot_t *snap = &hot_read_out.snap;
+    txn_snapshot_t *snap;
+    hot_layout_t lay;
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    knl_scn_t ow_scn;
+    uint32 lag = 0;
+    hot_flush_wait_t wret;
 
-    if (hot_fetch_by_xmap(session, xid.xmap, owner, &hot_read_out) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-    /* A slot that has advanced by more than one generation cannot identify
-     * this xid from HOT safely; let the MES path resolve the old transaction. */
-    if (xid.xnum > snap->xnum ||
-        (snap->xnum > xid.xnum && snap->xnum - xid.xnum > 1)) {
-        return OG_ERROR;
-    }
-    if (hot_get_info_from_snapshot(session, is_scan, xid, snap, info) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-    if (hot_need_wait_flush_log(xid, snap, info) &&
-        hot_wait_flush_log(session, owner, hot_read_out.end_lsn) != OG_SUCCESS) {
+    for (;;) {
+        if (hot_fetch_by_xmap(session, xid.xmap, owner, &hot_read_out) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        snap = &hot_read_out.snap;
+        /* Slot lag: xid not published yet. Retry; do not use ow_scn (would fake END). */
+        if (xid.xnum > snap->xnum) {
+            if (lag++ < DTC_TXN_HOT_LAG_RETRY) {
+                continue;
+            }
+            return OG_ERROR;
+        }
+        if (!hot_layout_get(session, sga, owner, &lay)) {
+            return OG_ERROR;
+        }
+        ow_scn = hot_load_ow_scn(&lay, XID_SEG_ID(xid));
+        if (hot_get_info_from_snapshot(session, is_scan, xid, snap, ow_scn, info) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (!hot_need_wait_flush_log(xid, snap, info)) {
+            break;
+        }
+        wret = hot_wait_same_gen_redo(session, owner, hot_read_out.slot, xid.xnum, hot_read_out.end_lsn);
+        if (wret == HOT_FLUSH_OK) {
+            break;
+        }
+        if (wret == HOT_FLUSH_RETRY && lag++ < DTC_TXN_HOT_LAG_RETRY) {
+            continue;
+        }
         return OG_ERROR;
     }
     if (info->status == XACT_BEGIN) {
@@ -610,7 +726,7 @@ static dtc_txn_hot_t *hot_slot_by_xid(knl_session_t *session, xid_t xid, uint8 o
         return NULL;
     }
     id = tx_xmap_get_txid(session, xid.xmap);
-    if (!hot_layout_resolve(session, sga, owner, &lay) || id.seg_id >= lay.undo_segments ||
+    if (!hot_layout_get(session, sga, owner, &lay) || id.seg_id >= lay.undo_segments ||
         id.item_id >= lay.capacity_per_seg) {
         return NULL;
     }
