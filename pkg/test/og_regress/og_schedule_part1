@@ -75,3 +75,11 @@ test: og_nanvl_remainder_a
 test: og_initcap_nchr_a
 test: og_dialect_a_order_by
 test: bison_parser_toggle
+test: og_fetch_offset_a
+test: og_fetch_offset_a_plan
+test: og_fetch_offset_a_array
+test: og_fetch_offset_a_explain
+test: og_fetch_offset_a_context
+test: og_fetch_offset_a_found_rows
+test: og_fetch_offset_a_integration
+test: og_fetch_offset_a_cost

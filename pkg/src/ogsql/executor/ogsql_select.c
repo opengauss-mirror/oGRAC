@@ -23,6 +23,7 @@
 #include "ogsql_distinct.h"
 #include "ogsql_nl_join.h"
 #include "ogsql_limit.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_connect.h"
 #include "ogsql_filter.h"
 #include "ogsql_minus.h"
@@ -42,6 +43,9 @@
 
 static inline status_t sql_check_node_pending(sql_cursor_t *parent_cursor, uint32 tab, bool32 *pending)
 {
+    if (parent_cursor->row_limit_ctx != NULL && parent_cursor->row_limit_ctx->output.valid) {
+        return OG_SUCCESS;
+    }
     sql_table_cursor_t *table_cur = &parent_cursor->tables[tab];
 
     if (parent_cursor->table_count > 1 && table_cur->table->plan_id > parent_cursor->last_table) {
@@ -1274,6 +1278,10 @@ status_t sql_execute_query(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *
 {
     plan_node_t *next = plan->query.next;
 
+    if (next->type == PLAN_NODE_QUERY_LIMIT && next->limit.row_limit != NULL) {
+        return sql_execute_query_limit(stmt, cursor, next);
+    }
+
     OG_RETURN_IFERR(sql_open_query_cursor(stmt, cursor, plan->query.ref));
 
     return sql_execute_query_plan(stmt, cursor, next);
@@ -1338,6 +1346,9 @@ sql_send_row_func_t sql_get_send_row_func(sql_stmt_t *stmt, plan_node_t *plan)
 
         case PLAN_NODE_SELECT_LIMIT:
         case PLAN_NODE_QUERY_LIMIT:
+            if (plan->limit.row_limit != NULL) {
+                return sql_send_row;
+            }
             return sql_get_send_row_func(stmt, plan->limit.next);
 
         case PLAN_NODE_REMOTE_SCAN:

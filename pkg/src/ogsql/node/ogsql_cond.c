@@ -1142,7 +1142,11 @@ static status_t build_hash_table_from_subselect(sql_stmt_t *stmt, hash_view_ctx_
             OG_BREAK_IF_ERROR(prepare_hash_join_keys(cursor, node->left, cursor->columns, &local_keys, &peer_keys));
         }
 
-        OG_BREAK_IF_ERROR(sql_make_hash_key(stmt, &ra, buf, &local_keys, hash_ctx->types, &has_null));
+        /* OFFSET/FETCH may keep the current row in its input cursor or spool. */
+        status_t key_status = cursor->row_limit_ctx == NULL ?
+            sql_make_hash_key(stmt, &ra, buf, &local_keys, hash_ctx->types, &has_null) :
+            sql_make_hash_key_from_rs(stmt, &ra, buf, cursor, hash_ctx->types, &has_null);
+        OG_BREAK_IF_ERROR(key_status);
 
         if (!has_null) {
             size = ra.head->size;

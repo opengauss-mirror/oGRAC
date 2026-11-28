@@ -82,7 +82,8 @@ static inline bool32 judge_sort_items(plan_assist_t *pa)
 
 static inline bool32 if_need_get_sort_index(plan_assist_t *pa, sql_table_t *table)
 {
-    if (!LIMIT_CLAUSE_OCCUR(&pa->query->limit) || table->equal_cols > 0 || INDEX_SORT_SCAN(table->scan_flag) ||
+    if (pa->query->limit.row_limit != NULL || !LIMIT_CLAUSE_OCCUR(&pa->query->limit) ||
+        table->equal_cols > 0 || INDEX_SORT_SCAN(table->scan_flag) ||
         judge_sort_items(pa) || table->cost <= RBO_COST_INDEX_LIST_SCAN ||
         table->opt_match_mode <= COLUMN_MATCH_2_BORDER_RANGE) {
         return OG_FALSE;

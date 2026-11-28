@@ -22,6 +22,7 @@
 #include "plan_scan.h"
 #include "ogsql_cbo_cost.h"
 #include "ogsql_join_path.h"
+#include "ogsql_row_limit_num.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -3499,6 +3500,10 @@ static double sql_estimate_num_groups(plan_node_t *plan)
 static status_t sql_get_limit_const_value(plan_node_t *plan, int64 *limit_count_var,
     int64 *limit_offset_var)
 {
+    if ((plan->type != PLAN_NODE_QUERY_LIMIT && plan->type != PLAN_NODE_SELECT_LIMIT) ||
+        plan->limit.item.row_limit != NULL) {
+        return OG_SUCCESS;
+    }
     if (plan->limit.item.offset != NULL) {
         expr_tree_t* offset_expr = (expr_tree_t *)plan->limit.item.offset;
         if (offset_expr->root->type == EXPR_NODE_CONST) {
@@ -3821,10 +3826,258 @@ static status_t sql_estimate_scan_cost(sql_stmt_t *stmt, plan_node_t *plan)
     return OG_SUCCESS;
 }
 
+/*
+ * Normalize NULL and non-REAL numeric constants using the execution-time row-limit rules.
+ * Leave the caller's estimate unchanged for other expressions so cached costs do not depend on bind values.
+ */
+static status_t sql_get_row_limit_cost_const(sql_stmt_t *stmt, expr_tree_t *expr, row_limit_num_role_t role,
+    row_limit_value_t *value)
+{
+    /* OFFSET was omitted; keep the default. */
+    if (expr == NULL) {
+        return OG_SUCCESS;
+    }
+    /* SQL NULL uses a reserved node; typed/folded NULL may instead be a constant. */
+    if (NODE_IS_RES_NULL(expr->root)) {
+        value->kind = ROW_LIMIT_NULL_VALUE;
+        return OG_SUCCESS;
+    }
+    /* Use the caller's default for nonconstant expressions. */
+    if (expr->root->type != EXPR_NODE_CONST) {
+        return OG_SUCCESS;
+    }
+    const variant_t *literal = &expr->root->value;
+    if (!literal->is_null && (!OG_IS_NUMERIC_TYPE(literal->type) || literal->type == OG_TYPE_REAL)) {
+        return OG_SUCCESS;
+    }
+    /* Only literal numbers/NULL: do not evaluate binds, functions or implicit conversions for costing. */
+    variant_t number;
+    OG_RETURN_IFERR(sql_exec_expr(stmt, expr, &number));
+    return sql_normalize_row_limit_value(&number, role, value);
+}
+
+/*
+ * Find the input cost that a row limit cannot save. Follow wrappers and views to the underlying plan:
+ * for a normal scan, keep its startup cost; at a sort or another plan that cannot be safely prorated,
+ * keep the full cost of that node. Only the remaining input cost scales with rows consumed.
+ */
+static double sql_row_limit_input_start_cost(const plan_node_t *input)
+{
+    double total = MAX(input->cost, input->start_cost);
+    double startup = 0;
+    while (input != NULL) {
+        startup = MAX(startup, input->start_cost);
+        switch (input->type) {
+            case PLAN_NODE_QUERY:
+                input = input->query.next;
+                break;
+            case PLAN_NODE_SELECT:
+                input = input->select_p.next;
+                break;
+            case PLAN_NODE_FILTER:
+                input = input->filter.next;
+                break;
+            case PLAN_NODE_HAVING:
+                input = input->having.next;
+                break;
+            case PLAN_NODE_ROWNUM:
+                input = input->rownum_p.next;
+                break;
+            case PLAN_NODE_SCAN: {
+                const sql_table_t *table = input->scan_p.table;
+                if (table != NULL && table->type == NORMAL_TABLE) {
+                    return MIN(total, startup);
+                }
+                if (table != NULL && (table->type == VIEW_AS_TABLE || table->type == SUBSELECT_AS_TABLE) &&
+                    table->select_ctx != NULL) {
+                    input = table->select_ctx->plan;
+                    break;
+                }
+                return MIN(total, MAX(startup, input->cost));
+            }
+            default:
+                /* Sort/aggregation must prepare input. Unknown or multi-input plans keep the full cost. */
+                return MIN(total, MAX(startup, input->cost));
+        }
+    }
+    return total;
+}
+
+/*
+ * For OFFSET and ROWS ONLY, estimate remaining rows after OFFSET and cap them at a known FETCH count.
+ * Ordered WITH TIES uses all remaining rows as an upper estimate when peer-group sizes are unknown.
+ * Charge fixed input preparation in full. Prorate the remaining cost by skipped rows for startup
+ * and by consumed rows for total cost. FOUND_ROWS requires consuming all input.
+ */
+static status_t sql_estimate_rows_limit_cost(sql_stmt_t *stmt, plan_node_t *plan)
+{
+    const row_limit_plan_t *desc = plan->limit.row_limit;
+    plan_node_t *input = plan->limit.next;
+    /* Populate the child estimate before using its row count and costs. */
+    if (input->cost == 0 && input->start_cost == 0) {
+        OG_RETURN_IFERR(sql_estimate_node_cost(stmt, input));
+    }
+    double input_rows = MAX(input->rows, 0);
+    double input_cost = MAX(input->cost, input->start_cost);
+    /* WITH TIES applies only when there are ORDER BY keys to compare. */
+    bool32 has_ties = desc->item->row_limit->with_ties && desc->key_count != 0;
+    row_limit_value_t offset, count;
+    sql_row_limit_set_uint64(&offset, 0);
+    sql_row_limit_set_uint64(&count, 0);
+    /* Missing/unknown FETCH is unbounded for estimation, never a zero derived from estimated input rows. */
+    count.kind = ROW_LIMIT_ABSENT_FETCH;
+    OG_RETURN_IFERR(sql_get_row_limit_cost_const(stmt, (expr_tree_t *)desc->item->offset,
+        ROW_LIMIT_NUM_OFFSET, &offset));
+    if (desc->item->row_limit->mode != ROW_LIMIT_FETCH_NONE) {
+        OG_RETURN_IFERR(sql_get_row_limit_cost_const(stmt, (expr_tree_t *)desc->item->count,
+            has_ties ? ROW_LIMIT_NUM_ROWS_TIES : ROW_LIMIT_NUM_ROWS_ONLY, &count));
+    }
+    /* NULL yields no rows; a nonpositive count can still return peer rows with WITH TIES. */
+    bool32 early_empty = offset.kind == ROW_LIMIT_NULL_VALUE || count.kind == ROW_LIMIT_NULL_VALUE ||
+        (!has_ties && sql_compare_row_limit_uint64(&count, 0) <= 0);
+    double read_per_row = CBO_DEFAULT_CPU_OPERATOR_COST * (1 + (has_ties ? desc->key_count : 0));
+    /* Zero estimated rows do not prove empty input, and FOUND_ROWS still needs to count it. */
+    if (early_empty || input_rows == 0) {
+        plan->rows = 0;
+        plan->cost = early_empty && !plan->limit.calc_found_rows ? 0 :
+            input_cost + input_rows * read_per_row;
+        plan->start_cost = plan->cost;
+        return OG_SUCCESS;
+    }
+    /* Cap OFFSET at the input size before converting the decimal value. */
+    double skipped = sql_compare_row_limit_uint64(&offset, (uint64)input_rows) >= 0 ? input_rows :
+        cm_dec8_to_real(&offset.value.v_dec);
+    double output_rows = input_rows - skipped;
+    /* Only a known count without ties can cap the remaining output rows. */
+    if (!has_ties && sql_compare_row_limit_uint64(&count, (uint64)input_rows) < 0) {
+        output_rows = MIN(output_rows, cm_dec8_to_real(&count.value.v_dec));
+    }
+    /* No full-key peer statistics: keep the remaining-input upper estimate, including signed TIES counts. */
+    plan->rows = (int64)ceil(output_rows);
+    /* FOUND_ROWS reads all input; otherwise count skips, output rows and any peer lookahead. */
+    double read_rows = plan->limit.calc_found_rows ? input_rows :
+        MIN(input_rows, skipped + output_rows + (has_ties ? 1 : 0));
+    /* Keep fixed preparation in both costs; prorate the rest by skips or total rows read. */
+    double startup = sql_row_limit_input_start_cost(input);
+    double run_cost = input_cost - startup;
+    plan->start_cost = startup + run_cost * (skipped / input_rows) + skipped * read_per_row;
+    plan->cost = startup + run_cost * (read_rows / input_rows) + read_rows * read_per_row;
+    return OG_SUCCESS;
+}
+
+/* Estimate stored bytes from the declared or fallback width, capped at a row's limit, plus value metadata. */
+static double sql_percent_cost_value_width(const typmode_t *typmod)
+{
+    uint32 size = typmod->size == 0 ? cm_get_datatype_strlen(typmod->datatype, OG_MAX_COLUMN_SIZE) : typmod->size;
+    return MIN(size, OG_MAX_ROW_SIZE) + sizeof(uint16);
+}
+
+/*
+ * Estimate bytes materialized per input row across the result, dependency and optional WITH TIES key segments.
+ * Deferred outputs use placeholders; their saved inputs are counted in the dependency segment.
+ * Return segment and column counts separately for estimating materialization and encoding costs.
+ */
+static double sql_percent_cost_spool_width(const row_limit_plan_t *desc, uint32 *segments, uint32 *columns)
+{
+    double rows = sizeof(row_head_t);
+    double deps = sizeof(row_head_t);
+    double keys = sizeof(row_head_t);
+    bool32 has_keys = desc->item->row_limit->with_ties && desc->key_count != 0;
+    *segments = 1 + (desc->dependency_count != 0) + has_keys;
+    *columns = desc->output_count + desc->dependency_count + (has_keys ? desc->key_count : 0);
+    for (uint32 i = 0; i < desc->output_count; ++i) {
+        rows += desc->outputs[i].mode == ROW_LIMIT_OUTPUT_DEFERRED ? sizeof(uint16) :
+            sql_percent_cost_value_width(&desc->outputs[i].value.typmod);
+    }
+    for (uint32 i = 0; i < desc->dependency_count; ++i) {
+        deps += sql_percent_cost_value_width(&desc->dependencies[i].value.typmod);
+    }
+    if (has_keys) {
+        for (uint32 i = 0; i < desc->key_count; ++i) {
+            keys += sql_percent_cost_value_width(&desc->keys[i].value.typmod);
+        }
+    }
+    return MIN(rows, OG_MAX_ROW_SIZE) + (desc->dependency_count == 0 ? 0 : MIN(deps, OG_MAX_ROW_SIZE)) +
+        (has_keys ? MIN(keys, OG_MAX_ROW_SIZE) : 0);
+}
+
+/*
+ * Apply PERCENT to the estimated input before OFFSET, then cap output by the rows left after OFFSET.
+ * Ordered WITH TIES uses the remaining-row upper estimate rather than assuming a known peer-group size.
+ * For a nonempty result, startup includes full input consumption and traversal of the skipped rows.
+ * A new spool adds materialization and estimated spill writes to startup, and readback to traversal costs.
+ * Reusing a sort result does not charge the child sort's storage again.
+ */
+static status_t sql_estimate_percent_limit_cost(sql_stmt_t *stmt, plan_node_t *plan)
+{
+    const row_limit_plan_t *desc = plan->limit.row_limit;
+    plan_node_t *input = plan->limit.next;
+    /* Estimate the child plan if both cost fields are still zero. */
+    if (input->cost == 0 && input->start_cost == 0) {
+        OG_RETURN_IFERR(sql_estimate_node_cost(stmt, input));
+    }
+    double input_rows = MAX(input->rows, 0);
+    bool32 has_ties = desc->item->row_limit->with_ties && desc->key_count != 0;
+    row_limit_value_t offset, percent, count;
+    /* Unknown parameters conservatively keep all input rows; cached plans never depend on a bind value. */
+    sql_row_limit_set_uint64(&offset, 0);
+    sql_row_limit_set_uint64(&percent, 100);
+    OG_RETURN_IFERR(sql_get_row_limit_cost_const(stmt, (expr_tree_t *)desc->item->offset,
+        ROW_LIMIT_NUM_OFFSET, &offset));
+    OG_RETURN_IFERR(sql_get_row_limit_cost_const(stmt, (expr_tree_t *)desc->item->count,
+        ROW_LIMIT_NUM_PERCENT, &percent));
+    bool32 early_empty = offset.kind == ROW_LIMIT_NULL_VALUE || percent.kind == ROW_LIMIT_NULL_VALUE ||
+        (!has_ties && sql_compare_row_limit_uint64(&percent, 0) <= 0);
+    if (early_empty || input_rows == 0) {
+        plan->rows = 0;
+        /* Skip spool costing; waive the input cost only for a known-empty result without FOUND_ROWS. */
+        plan->start_cost = early_empty && !plan->limit.calc_found_rows ? 0 : input->cost;
+        plan->cost = plan->start_cost;
+        return OG_SUCCESS;
+    }
+    double skipped = sql_compare_row_limit_uint64(&offset, (uint64)input_rows) >= 0 ? input_rows :
+        cm_dec8_to_real(&offset.value.v_dec);
+    double output_rows = input_rows - skipped;
+    /* Convert PERCENT against all input rows; WITH TIES keeps the post-OFFSET upper bound. */
+    if (!has_ties) {
+        OG_RETURN_IFERR(sql_calc_percent_count((uint64)input_rows, &percent, OG_FALSE, &count));
+        output_rows = MIN(output_rows, cm_dec8_to_real(&count.value.v_dec));
+    }
+    plan->rows = (int64)ceil(output_rows);
+    double read_rows = MIN(input_rows, skipped + output_rows + (has_ties ? 1 : 0));
+    double read_per_row = CBO_DEFAULT_CPU_OPERATOR_COST * (1 + (has_ties ? desc->key_count : 0));
+    double read_io = 0;
+    plan->start_cost = input->cost;
+    /* Size and charge a new spool only when the child sort result cannot be reused. */
+    if (input->type != PLAN_NODE_QUERY_SORT && input->type != PLAN_NODE_SELECT_SORT) {
+        uint32 segments, columns;
+        double width = sql_percent_cost_spool_width(desc, &segments, &columns);
+        /* Same per-worker memory-share heuristic as sort costing; it does not reserve execution memory. */
+        double memory = MAX((double)g_instance->kernel.attr.temp_buf_size /
+            MAX(g_instance->attr.max_worker_count, 1), 6.0 * OG_VMEM_PAGE_SIZE);
+        double spill_pages = MAX(ceil(input_rows * width / OG_VMEM_PAGE_SIZE) -
+            floor(memory / OG_VMEM_PAGE_SIZE), 0);
+        double write_io = spill_pages * CBO_DEFAULT_SEQ_PAGE_COST;
+        plan->start_cost += segments * init_mtrl_cost() + input_rows *
+            (segments * CBO_DEFAULT_CPU_SCAN_TUPLE_COST + columns * CBO_DEFAULT_CPU_PJ_ENCODE_COST) + write_io;
+        read_per_row += segments * CBO_DEFAULT_CPU_SCAN_TUPLE_COST;
+        read_io = write_io * (read_rows / input_rows);
+    }
+    double read_cost = read_rows * read_per_row + read_io;
+    plan->cost = plan->start_cost + read_cost;
+    plan->start_cost += skipped * read_per_row + (read_rows == 0 ? 0 : read_io * skipped / read_rows);
+    return OG_SUCCESS;
+}
+
 static status_t sql_estimate_limit_cost(sql_stmt_t *stmt, plan_node_t *plan)
 {
     if (plan == NULL || plan->limit.next == NULL)
         return OG_ERROR;
+
+    if (plan->limit.row_limit != NULL) {
+        return plan->limit.item.row_limit->mode == ROW_LIMIT_FETCH_PERCENT ?
+            sql_estimate_percent_limit_cost(stmt, plan) : sql_estimate_rows_limit_cost(stmt, plan);
+    }
 
     int64 limit_count_var = 0;
     int64 limit_offset_var = 0;
@@ -3867,6 +4120,11 @@ static status_t sql_estimate_select_limit_cost(sql_stmt_t *stmt, plan_node_t *pl
 {
     if (plan == NULL || plan->limit.next == NULL)
         return OG_ERROR;
+
+    if (plan->limit.row_limit != NULL) {
+        return plan->limit.item.row_limit->mode == ROW_LIMIT_FETCH_PERCENT ?
+            sql_estimate_percent_limit_cost(stmt, plan) : sql_estimate_rows_limit_cost(stmt, plan);
+    }
 
     int64 limit_count_var = 0;
     int64 limit_offset_var = 0;

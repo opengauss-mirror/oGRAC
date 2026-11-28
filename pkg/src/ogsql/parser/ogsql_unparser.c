@@ -252,10 +252,10 @@ static status_t ogsql_unparse_pivot_or_unpivot_table(sql_table_t *tbl, sql_query
     return cm_concat_n_var_string(result, tbl->alias.str, tbl->alias.len);
 }
 
-static status_t ogsql_unparse_subselect_table(select_node_t *node, var_text_t *result)
+static status_t ogsql_unparse_subselect_table(sql_select_t *select_ctx, var_text_t *result)
 {
     OG_RETURN_IFERR(cm_concat_var_string(result, " ("));
-    OG_RETURN_IFERR(ogsql_unparse_select_info(node, result, OG_FALSE));
+    OG_RETURN_IFERR(ogsql_unparse_select_context(select_ctx, result, OG_FALSE));
     return cm_concat_var_string(result, ")");
 }
 
@@ -304,7 +304,7 @@ static status_t ogsql_unparse_table_info(sql_query_t *qry, sql_table_t *tbl, var
         if (root->type == SELECT_NODE_QUERY && root->query->pivot_items != NULL) {
             return ogsql_unparse_pivot_or_unpivot_table(tbl, root->query, result);
         }
-        OG_RETURN_IFERR(ogsql_unparse_subselect_table(root, result));
+        OG_RETURN_IFERR(ogsql_unparse_subselect_table(tbl->select_ctx, result));
     } else {
         OG_RETURN_IFERR(cm_concat_var_string(result, " "));
         OG_RETURN_IFERR(ogsql_unparse_user_table_name(qry, tbl, result));
@@ -434,21 +434,28 @@ static status_t ogsql_unparse_query_having(sql_query_t *qry, var_text_t *result)
     return ogsql_unparse_cond_node(qry, qry->having_cond->root, OG_FALSE, result);
 }
 
-static status_t ogsql_unparse_query_sort(sql_query_t *qry, var_text_t *result)
+/* Render ORDER BY for a query block or set result, optionally including NULL placement. */
+static status_t ogsql_unparse_sort_clause(sql_query_t *qry, galist_t *sort_items, bool32 show_nulls_pos,
+    var_text_t *result)
 {
-    if (qry->sort_items == NULL || qry->sort_items->count == 0) {
+    if (sort_items == NULL || sort_items->count == 0) {
         return OG_SUCCESS;
     }
     sort_item_t *item = NULL;
     OG_RETURN_IFERR(cm_concat_var_string(result, " ORDER BY "));
     uint32 i = 0;
-    while (i < qry->sort_items->count) {
-        item = (sort_item_t *)cm_galist_get(qry->sort_items, i);
+    while (i < sort_items->count) {
+        item = (sort_item_t *)cm_galist_get(sort_items, i);
         OG_RETURN_IFERR(ogsql_unparse_expr_node(qry, item->expr->root, result, OG_FALSE));
         if (item->direction == SORT_MODE_DESC) {
             OG_RETURN_IFERR(cm_concat_var_string(result, " DESC"));
         }
-        if (i < qry->sort_items->count - 1) {
+        if (show_nulls_pos && item->nulls_pos == SORT_NULLS_FIRST) {
+            OG_RETURN_IFERR(cm_concat_var_string(result, " NULLS FIRST"));
+        } else if (show_nulls_pos && item->nulls_pos == SORT_NULLS_LAST) {
+            OG_RETURN_IFERR(cm_concat_var_string(result, " NULLS LAST"));
+        }
+        if (i < sort_items->count - 1) {
             OG_RETURN_IFERR(cm_concat_var_string(result, ","));
         }
         i++;
@@ -456,20 +463,80 @@ static status_t ogsql_unparse_query_sort(sql_query_t *qry, var_text_t *result)
     return OG_SUCCESS;
 }
 
+/* Decide whether to emit NULL placement, including when OFFSET/FETCH sort keys were pushed into a derived table. */
+static bool32 ogsql_show_row_limit_nulls(sql_query_t *qry)
+{
+    while (qry != NULL) {
+        if (qry->limit.row_limit != NULL) {
+            return OG_TRUE;
+        }
+        if (qry->limit.count != NULL || qry->limit.offset != NULL) {
+            return OG_FALSE;
+        }
+
+        /* ONLY may push ORDER BY into its single derived-table input. Do not
+         * inherit this display rule through scalar subqueries or set branches. */
+        sql_select_t *owner = qry->owner;
+        if (owner == NULL || owner->root == NULL || owner->root->type != SELECT_NODE_QUERY ||
+            owner->root->query != qry || owner->limit.count != NULL || owner->limit.offset != NULL ||
+            (owner->sort_items != NULL && owner->sort_items->count != 0)) {
+            return OG_FALSE;
+        }
+        sql_query_t *parent = owner->parent;
+        if (parent == NULL || parent->tables.count != 1 ||
+            (parent->sort_items != NULL && parent->sort_items->count != 0)) {
+            return OG_FALSE;
+        }
+        sql_table_t *table = (sql_table_t *)sql_array_get(&parent->tables, 0);
+        if ((table->type != SUBSELECT_AS_TABLE && table->type != VIEW_AS_TABLE) || table->select_ctx != owner) {
+            return OG_FALSE;
+        }
+        qry = parent;
+    }
+    return OG_FALSE;
+}
+
+static status_t ogsql_unparse_query_sort(sql_query_t *qry, var_text_t *result)
+{
+    /* Keep legacy ORDER BY text unchanged outside OFFSET/FETCH. */
+    return ogsql_unparse_sort_clause(qry, qry->sort_items, ogsql_show_row_limit_nulls(qry), result);
+}
+
+/* Render new OFFSET/FETCH clauses or preserve the legacy LIMIT/OFFSET text. */
+static status_t ogsql_unparse_limit(sql_query_t *qry, const limit_item_t *limit, var_text_t *result)
+{
+    expr_tree_t *count = (expr_tree_t *)limit->count;
+    expr_tree_t *offset = (expr_tree_t *)limit->offset;
+    if (limit->row_limit != NULL) {
+        if (offset != NULL) {
+            OG_RETURN_IFERR(cm_concat_var_string(result, " OFFSET "));
+            OG_RETURN_IFERR(ogsql_unparse_expr_tree(qry, offset, result));
+            OG_RETURN_IFERR(cm_concat_var_string(result, " ROWS"));
+        }
+        if (limit->row_limit->mode == ROW_LIMIT_FETCH_NONE) {
+            return OG_SUCCESS;
+        }
+        OG_RETURN_IFERR(cm_concat_var_string(result, " FETCH FIRST "));
+        OG_RETURN_IFERR(ogsql_unparse_expr_tree(qry, count, result));
+        if (limit->row_limit->mode == ROW_LIMIT_FETCH_PERCENT) {
+            OG_RETURN_IFERR(cm_concat_var_string(result, " PERCENT"));
+        }
+        return cm_concat_var_string(result, limit->row_limit->with_ties ? " ROWS WITH TIES" : " ROWS ONLY");
+    }
+    if (count != NULL) {
+        OG_RETURN_IFERR(cm_concat_var_string(result, " LIMIT "));
+        OG_RETURN_IFERR(ogsql_unparse_expr_tree(qry, count, result));
+    }
+    if (offset != NULL) {
+        OG_RETURN_IFERR(cm_concat_var_string(result, " OFFSET "));
+        OG_RETURN_IFERR(ogsql_unparse_expr_tree(qry, offset, result));
+    }
+    return OG_SUCCESS;
+}
+
 static status_t ogsql_unparse_query_limit(sql_query_t *qry, var_text_t *result)
 {
-    if (qry->limit.count == NULL) {
-        return OG_SUCCESS;
-    }
-    OG_RETURN_IFERR(cm_concat_var_string(result, " LIMIT "));
-    expr_tree_t *count_exprtr = (expr_tree_t *)qry->limit.count;
-    expr_tree_t *offset_exprtr = (expr_tree_t *)qry->limit.offset;
-    OG_RETURN_IFERR(ogsql_unparse_expr_tree(qry, count_exprtr, result));
-    if (offset_exprtr == NULL) {
-        return OG_SUCCESS;
-    }
-    OG_RETURN_IFERR(cm_concat_var_string(result, " OFFSET "));
-    return ogsql_unparse_expr_tree(qry, offset_exprtr, result);
+    return ogsql_unparse_limit(qry, &qry->limit, result);
 }
 
 static ogsql_unparse_query g_unparse_query[] = {
@@ -545,8 +612,24 @@ static status_t ogsql_unparse_select_node(expr_node_t *exprn, var_text_t *result
 {
     sql_select_t *slct = (sql_select_t *)exprn->value.v_obj.ptr;
     OG_RETURN_IFERR(cm_concat_var_string(result, "("));
-    OG_RETURN_IFERR(ogsql_unparse_select_info(slct->root, result, OG_FALSE));
+    OG_RETURN_IFERR(ogsql_unparse_select_context(slct, result, OG_FALSE));
     return cm_concat_var_string(result, ")");
+}
+
+/* Render the SELECT tree and append its outer ORDER BY and row limit at the same query level. */
+status_t ogsql_unparse_select_context(sql_select_t *select_ctx, var_text_t *result, bool32 add_brkt)
+{
+    if (add_brkt) {
+        OG_RETURN_IFERR(cm_concat_var_string(result, "("));
+    }
+    OG_RETURN_IFERR(ogsql_unparse_select_info(select_ctx->root, result, OG_FALSE));
+    OG_RETURN_IFERR(ogsql_unparse_sort_clause(select_ctx->first_query, select_ctx->sort_items,
+        select_ctx->limit.row_limit != NULL, result));
+    OG_RETURN_IFERR(ogsql_unparse_limit(select_ctx->first_query, &select_ctx->limit, result));
+    if (add_brkt) {
+        OG_RETURN_IFERR(cm_concat_var_string(result, ")"));
+    }
+    return OG_SUCCESS;
 }
 
 static status_t ogsql_unparse_seq_mode(seq_mode_t mode, var_text_t *result)

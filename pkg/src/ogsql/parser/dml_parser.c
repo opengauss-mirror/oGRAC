@@ -1305,7 +1305,8 @@ static inline void raw_parser_init_extra(base_yy_extra_type *yyextra, const sql_
     state->prev_returned_token_offset = -1;
 }
 
-static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source)
+static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source,
+    bool32 in_view_query)
 {
     core_yyscan_t yyscanner;
     base_yy_extra_type yyextra;
@@ -1315,6 +1316,7 @@ static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **co
 
     CM_SAVE_STACK(stmt->session->stack);
     raw_parser_init_extra(&yyextra, sql, pl_source);
+    yyextra.raw_parse.in_view_query = in_view_query;
 
     /* initialize the flex scanner */
     yyscanner = a_scanner_init(sql, &yyextra.core_yy_extra, &dialect_a_ScanKeywords, a_format_ScanKeywordTokens, stmt);
@@ -1443,7 +1445,8 @@ static status_t c_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **co
     return OG_SUCCESS;
 }
 
-static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source)
+static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source,
+    bool32 in_view_query)
 {
     sql_text_t parser_text_bak = stmt->parser_text;
     bool32 parser_text_valid_bak = stmt->parser_text_valid;
@@ -1458,13 +1461,13 @@ static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **co
     stmt->parser_text_valid = OG_TRUE;
 
     if (stmt->session->dbcompatibility == 'A') {
-        status = a_format_raw_parser(stmt, sql, context, pl_source);
+        status = a_format_raw_parser(stmt, sql, context, pl_source, in_view_query);
     } else if (stmt->session->dbcompatibility == 'B') {
         status = b_format_raw_parser(stmt, sql, context, pl_source);
     } else if (stmt->session->dbcompatibility == 'C') {
         status = c_format_raw_parser(stmt, sql, context, pl_source);
     } else {
-        status = a_format_raw_parser(stmt, sql, context, pl_source);
+        status = a_format_raw_parser(stmt, sql, context, pl_source, OG_FALSE);
     }
 
     bison_source_scope_leave(&source_scope);
@@ -1475,7 +1478,7 @@ static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **co
 
 status_t raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context)
 {
-    return raw_parser_internal(stmt, sql, context, OG_FALSE);
+    return raw_parser_internal(stmt, sql, context, OG_FALSE, OG_FALSE);
 }
 
 bool32 pl_bison_take_stored_error_frame(sql_stmt_t *stmt)
@@ -1501,7 +1504,7 @@ status_t raw_parser_pl_source(sql_stmt_t *stmt, sql_text_t *sql, void **context)
     g_bison_stored_error_owner = stmt;
     set_inter_plc_cnt();
     plc_set_tls_plc_error();
-    status = raw_parser_internal(stmt, sql, context, OG_TRUE);
+    status = raw_parser_internal(stmt, sql, context, OG_TRUE, OG_FALSE);
     if (g_bison_stored_error_owner == stmt) {
         if (status != OG_SUCCESS) {
             plc_set_compiling_errors(stmt, &entity->def);
@@ -2102,6 +2105,22 @@ bool32 sql_check_equal_join_cond(join_cond_t *join_cond)
     return OG_FALSE;
 }
 
+/* Mark view set operands as table SELECTs, stopping at each query leaf. */
+static void sql_set_view_select_node_type(select_node_t *node)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (node->type == SELECT_NODE_QUERY) {
+        if (node->query != NULL && node->query->owner != NULL) {
+            node->query->owner->type = SELECT_AS_TABLE;
+        }
+        return;
+    }
+    sql_set_view_select_node_type(node->left);
+    sql_set_view_select_node_type(node->right);
+}
+
 status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **select_ctx, source_location_t *loc)
 {
     sql_text_t sql_text;
@@ -2111,6 +2130,20 @@ status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **
 
     sql_text.value = *sql;
     sql_text.loc = *loc;
+
+    if (g_instance->sql.use_bison_parser && stmt->session->dbcompatibility == 'A') {
+        OG_RETURN_IFERR(sql_stack_safe(stmt));
+        /* Reparsed view text must retain the grammar's FOR UPDATE restriction. */
+        OG_RETURN_IFERR(raw_parser_internal(stmt, &sql_text, (void **)select_ctx, OG_FALSE, OG_TRUE));
+        if (*select_ctx == NULL) {
+            OG_SRC_THROW_ERROR(*loc, ERR_SQL_SYNTAX_ERROR, "SELECT expected in view definition");
+            return OG_ERROR;
+        }
+        /* View definitions use table semantics, including each set operand. */
+        (*select_ctx)->type = SELECT_AS_TABLE;
+        sql_set_view_select_node_type((*select_ctx)->root);
+        return OG_SUCCESS;
+    }
 
     saved_parser_text = stmt->parser_text;
     saved_parser_text_valid = stmt->parser_text_valid;

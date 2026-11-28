@@ -18,6 +18,7 @@
 #include "var_defs.h"
 #include "ogsql_expr.h"
 #include "ogsql_expr_datatype.h"
+#include "ogsql_row_limit.h"
 
 static char g_null_row[OG_MAX_ROW_SIZE];
 static rowid_t *g_null_rowid;
@@ -757,6 +758,13 @@ status_t sql_make_mtrl_rs_row(sql_stmt_t *stmt, char *pending_buf, galist_t *col
 
     for (uint32 i = 0; i < columns->count; i++) {
         rs_col = (rs_column_t *)cm_galist_get(columns, i);
+        sql_cursor_t *cursor = OGSQL_CURR_CURSOR(stmt);
+        if (cursor->row_limit_ctx != NULL && columns == cursor->columns) {
+            variant_t value;
+            OG_RETURN_IFERR(sql_get_row_limit_output_value(stmt, cursor, i, &value));
+            OG_RETURN_IFERR(sql_put_row_value(stmt, pending_buf, &ra, rs_col->datatype, &value));
+            continue;
+        }
         if (sql_make_mtrl_rs_one_row(stmt, pending_buf, &ra, rs_col) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -888,7 +896,9 @@ status_t sql_make_mtrl_select_sort_row(sql_stmt_t *stmt, char *pending_buf, sql_
     for (i = 0; i < sort_items->count; i++) {
         item = (select_sort_item_t *)cm_galist_get(sort_items, i);
         rs_column = (rs_column_t *)cm_galist_get(cursor->columns, item->rs_columns_id);
-        if (rs_column->type == RS_COL_CALC) {
+        if (cursor->row_limit_ctx != NULL) {
+            OG_RETURN_IFERR(sql_get_row_limit_output_value(stmt, cursor, item->rs_columns_id, &value));
+        } else if (rs_column->type == RS_COL_CALC) {
             OG_RETURN_IFERR(sql_exec_expr(stmt, rs_column->expr, &value));
         } else {
             OG_RETURN_IFERR(sql_get_table_value(stmt, &rs_column->v_col, &value));
@@ -1417,17 +1427,22 @@ status_t sql_get_hash_key_types(sql_stmt_t *stmt, sql_query_t *query, galist_t *
     return OG_SUCCESS;
 }
 
-status_t sql_make_hash_key(sql_stmt_t *stmt, row_assist_t *ra, char *buf, galist_t *local_keys, og_type_t *types,
-    bool32 *has_null)
+/* Encode a hash key from either a list of expressions or the current row of a result cursor. */
+static status_t sql_make_hash_key_core(sql_stmt_t *stmt, row_assist_t *ra, char *buf, galist_t *local_keys,
+    sql_cursor_t *cursor, og_type_t *types, bool32 *has_null)
 {
     variant_t value;
-    expr_tree_t *local_expr = NULL;
+    uint32 key_count = cursor == NULL ? local_keys->count : cursor->columns->count;
 
-    row_init(ra, buf, OG_MAX_ROW_SIZE, local_keys->count);
+    row_init(ra, buf, OG_MAX_ROW_SIZE, key_count);
 
-    for (uint32 i = 0; i < local_keys->count; i++) {
-        local_expr = (expr_tree_t *)cm_galist_get(local_keys, i);
-        OG_RETURN_IFERR(sql_exec_expr(stmt, local_expr, &value));
+    for (uint32 i = 0; i < key_count; i++) {
+        if (cursor == NULL) {
+            expr_tree_t *local_expr = (expr_tree_t *)cm_galist_get(local_keys, i);
+            OG_RETURN_IFERR(sql_exec_expr(stmt, local_expr, &value));
+        } else {
+            OG_RETURN_IFERR(sql_get_rs_value(stmt, cursor, i, &value));
+        }
         if (OG_IS_LOB_TYPE(value.type)) {
             OG_RETURN_IFERR(sql_get_lob_value(stmt, &value));
         }
@@ -1443,6 +1458,19 @@ status_t sql_make_hash_key(sql_stmt_t *stmt, row_assist_t *ra, char *buf, galist
 
     *has_null = OG_FALSE;
     return OG_SUCCESS;
+}
+
+status_t sql_make_hash_key(sql_stmt_t *stmt, row_assist_t *ra, char *buf, galist_t *local_keys, og_type_t *types,
+    bool32 *has_null)
+{
+    return sql_make_hash_key_core(stmt, ra, buf, local_keys, NULL, types, has_null);
+}
+
+/* Build a hash key from the current output columns without advancing the result cursor. */
+status_t sql_make_hash_key_from_rs(sql_stmt_t *stmt, row_assist_t *ra, char *buf, sql_cursor_t *cursor,
+    og_type_t *types, bool32 *has_null)
+{
+    return sql_make_hash_key_core(stmt, ra, buf, NULL, cursor, types, has_null);
 }
 
 static inline bool32 og_validate_mtrl_col_count(galist_t *col_lst)
@@ -1473,7 +1501,11 @@ status_t ogsql_make_mtrl_row_for_hash_union(sql_stmt_t *statement, char *pending
     while (idx < col_lst->count) {
         variant_t val = { 0 };
         rs_column_t *rs_col = (rs_column_t *)cm_galist_get(col_lst, idx++);
-        if (og_get_mtrl_rs_col(statement, rs_col, &val) != OG_SUCCESS) {
+        sql_cursor_t *cursor = OGSQL_CURR_CURSOR(statement);
+        status_t status = cursor->row_limit_ctx != NULL && col_lst == cursor->columns ?
+            sql_get_row_limit_output_value(statement, cursor, idx - 1, &val) :
+            og_get_mtrl_rs_col(statement, rs_col, &val);
+        if (status != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[HASH UNION]: getting rs col %s value failed.", T2S(&rs_col->name));
             return OG_ERROR;
         }

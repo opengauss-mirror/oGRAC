@@ -702,6 +702,7 @@ status_t sql_parse_limit_offset(sql_stmt_t *stmt, limit_item_t *limit_item, word
 {
     status_t status;
 
+    sql_init_limit_item(limit_item);
     if (word->id == KEY_WORD_LIMIT) {
         status = sql_parse_limit_head(stmt, limit_item, word);
     } else {
@@ -728,6 +729,7 @@ status_t sql_init_join_assist(sql_stmt_t *stmt, sql_join_assist_t *join_ass)
 
 status_t sql_init_query(sql_stmt_t *stmt, sql_select_t *select_ctx, source_location_t loc, sql_query_t *sql_query)
 {
+    sql_init_limit_item(&sql_query->limit);
     OG_RETURN_IFERR(sql_create_list(stmt, &sql_query->aggrs));
 
     OG_RETURN_IFERR(sql_create_list(stmt, &sql_query->cntdis_columns));
@@ -1122,6 +1124,7 @@ status_t sql_alloc_select_context(sql_stmt_t *stmt, select_type_t type, sql_sele
     }
 
     (*select_ctx)->type = type;
+    sql_init_limit_item(&(*select_ctx)->limit);
     (*select_ctx)->for_update = OG_FALSE;
     (*select_ctx)->pending_col_count = 0;
 #ifdef OG_RAC_ING
@@ -1180,8 +1183,7 @@ static status_t sql_create_select_limit(sql_select_t *select_ctx, sql_query_t *q
     }
 
     select_ctx->limit = query->limit;
-    query->limit.count = NULL;
-    query->limit.offset = NULL;
+    sql_init_limit_item(&query->limit);
 
     return OG_SUCCESS;
 }
@@ -1676,10 +1678,40 @@ static status_t put_subctx_withas_into_parent(sql_select_t *parent_ctx, sql_sele
     return OG_SUCCESS;
 }
 
+/* Wrap an operand with OFFSET/FETCH as a derived table so its limit stays below the enclosing set. */
+static status_t sql_preserve_set_row_limit(sql_stmt_t *stmt, sql_select_t **select_ctx)
+{
+    sql_select_t *inner = *select_ctx;
+    if (inner->limit.row_limit == NULL) {
+        return OG_SUCCESS;
+    }
+
+    /* A set operand's outer limit must stay below the enclosing set operation. */
+    sql_table_t *table = NULL;
+    sql_join_node_t *join_node = NULL;
+    query_column_t *column = NULL;
+    galist_t *columns = NULL;
+    lex_location_t loc = { 0 };
+    loc.loc = inner->first_query->loc;
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(sql_table_t), (void **)&table));
+    table->type = SUBSELECT_AS_TABLE;
+    table->select_ctx = inner;
+    cm_str2text(stmt->session->curr_schema, &table->user.value);
+    table->user.loc = loc.loc;
+    inner->type = SELECT_AS_TABLE;
+    OG_RETURN_IFERR(sql_create_join_node(stmt, JOIN_TYPE_NONE, table, NULL, NULL, NULL, &join_node));
+    OG_RETURN_IFERR(sql_create_list(stmt, &columns));
+    OG_RETURN_IFERR(cm_galist_new(columns, sizeof(query_column_t), (void **)&column));
+    OG_RETURN_IFERR(sql_create_star_expr(stmt, &column->expr, loc));
+    return sql_build_select_context(stmt, select_ctx, columns, join_node, loc.loc, loc.loc);
+}
+
 status_t sql_build_set_select_context(sql_stmt_t *stmt, sql_select_t **ctx, sql_select_t *left_ctx,
     sql_select_t *right_ctx, select_node_type_t type)
 {
     select_node_t *node = NULL;
+    OG_RETURN_IFERR(sql_preserve_set_row_limit(stmt, &left_ctx));
+    OG_RETURN_IFERR(sql_preserve_set_row_limit(stmt, &right_ctx));
     OG_RETURN_IFERR(sql_alloc_select_context(stmt, SELECT_AS_RESULT, (sql_select_t **)ctx));
     sql_select_t *select_ctx = *ctx;
 

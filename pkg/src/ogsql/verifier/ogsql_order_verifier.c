@@ -515,6 +515,9 @@ static status_t sql_verify_sort_item(sql_verifier_t *verif, sql_query_t *query, 
 
 static inline bool32 if_query_order_can_eliminate(sql_query_t *sql_qry, uint32 old_aggr_count)
 {
+    if (sql_qry->limit.row_limit != NULL) {
+        return OG_FALSE;
+    }
     // Has aggr func but no group, order can be eliminated
     if (old_aggr_count > 0 && sql_qry->group_sets->count == 0) {
         return OG_TRUE;

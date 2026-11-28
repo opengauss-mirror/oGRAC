@@ -129,6 +129,18 @@ add_custom_command(
 
 
 ####### a format database #####
+# Dialect grammars are assembled at configure time. Regenerate them when row-limit sources change.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/gram.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/gram-dialect-decl.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/gram-dialect-rule.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/gram-dialect-prologue.y.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/gram-dialect-epilogue.y.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/gram-dialect-select-limit.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_b/backend_parser/gram-dialect-select-limit.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_c/backend_parser/gram-dialect-select-limit.y
+)
+
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/kwlist_d.h
     COMMAND perl -I ${CMAKE_CURRENT_SOURCE_DIR}/parser/ ${CMAKE_CURRENT_SOURCE_DIR}/parser/gen_keywordlist.pl --extern ${CMAKE_CURRENT_SOURCE_DIR}/parser/dialect_a/backend_parser/kwlist.h --varname dialect_a_ScanKeywords --dialect a

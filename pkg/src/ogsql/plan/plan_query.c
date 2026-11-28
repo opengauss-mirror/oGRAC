@@ -20,6 +20,7 @@
 #include "ogsql_cond_rewrite.h"
 #include "ogsql_connect_rewrite.h"
 #include "ogsql_limit.h"
+#include "ogsql_row_limit_num.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,229 @@ static inline void set_filter_plan_pptr(plan_assist_t *plan_ass, plan_node_t **p
     if (next_plan->type == PLAN_NODE_FILTER) {
         plan_ass->filter_node_pptr = pred_plan;
     }
+}
+
+/* Initialize value type metadata with no assigned materialization slot. */
+static void sql_init_row_limit_map(row_limit_value_map_t *map, typmode_t typmod)
+{
+    map->typmod = typmod;
+    map->owned_slot.kind = ROW_LIMIT_STORE_NONE;
+    map->owned_slot.column_id = OG_INVALID_ID32;
+}
+
+/* Identify output columns whose values should be saved while the input row is current. */
+static bool32 sql_row_limit_saved_output(const rs_column_t *column)
+{
+    if (column->type == RS_COL_COLUMN) {
+        return OG_TRUE;
+    }
+    if (column->expr->root->unary != UNARY_OPER_NONE) {
+        return OG_FALSE;
+    }
+    switch (column->expr->root->type) {
+        case EXPR_NODE_GROUP:
+        case EXPR_NODE_AGGR:
+        case EXPR_NODE_OVER:
+        case EXPR_NODE_RS_COLUMN:
+        case EXPR_NODE_DIRECT_COLUMN:
+        case EXPR_NODE_COLUMN:
+            return OG_TRUE;
+        default:
+            return OG_FALSE;
+    }
+}
+
+/* Register a spool dependency once and prepare its capture reference for the input cursor. */
+static status_t sql_add_row_limit_dependency(visit_assist_t *va, expr_node_t *node, bool32 correlated)
+{
+    galist_t *dependencies = (galist_t *)va->param0;
+    row_limit_dependency_desc_t *dependency = NULL;
+    for (uint32 i = 0; i < dependencies->count; ++i) {
+        dependency = (row_limit_dependency_desc_t *)cm_galist_get(dependencies, i);
+        if (dependency->ref == node) {
+            return OG_SUCCESS;
+        }
+    }
+    OG_RETURN_IFERR(cm_galist_new(dependencies, sizeof(row_limit_dependency_desc_t), (void **)&dependency));
+    dependency->ref = node;
+    dependency->capture_ref = node;
+    if (correlated || node->unary != UNARY_OPER_NONE) {
+        expr_node_t *capture = NULL;
+        /* Only root metadata differs. Deep cloning would register ancestor
+         * references again at the planner's current query level. */
+        OG_RETURN_IFERR(sql_alloc_mem(va->stmt->context, sizeof(expr_node_t), (void **)&capture));
+        *capture = *node;
+        if (correlated) {
+            if (capture->type == EXPR_NODE_COLUMN || capture->type == EXPR_NODE_DIRECT_COLUMN) {
+                NODE_ANCESTOR(capture) = 0;
+            } else if (capture->type == EXPR_NODE_GROUP) {
+                NODE_VM_ANCESTOR(capture) = 0;
+            } else if (NODE_IS_RES_ROWID(capture) || NODE_IS_RES_ROWNODEID(capture)) {
+                ROWID_NODE_ANCESTOR(capture) = 0;
+            }
+        }
+        /* Save the source value; numeric unary conversion remains deferred. */
+        capture->unary = UNARY_INCLUDE_ROOT(node) ? UNARY_OPER_ROOT : UNARY_OPER_NONE;
+        dependency->capture_ref = capture;
+    }
+    sql_init_row_limit_map(&dependency->value, node->typmod);
+    dependency->value.owned_slot.kind = ROW_LIMIT_STORE_DEPS;
+    dependency->value.owned_slot.column_id = dependencies->count - 1;
+    return OG_SUCCESS;
+}
+
+/* Find values that a deferred output must capture before the input row or its execution context changes. */
+static status_t sql_collect_row_limit_dependency(visit_assist_t *va, expr_node_t **node)
+{
+    OG_RETURN_IFERR(sql_stack_safe(va->stmt));
+    if (UNARY_INCLUDE_ROOT(*node)) {
+        /* ROOT may qualify a composite expression; preserve its owning root cursor. */
+        return sql_add_row_limit_dependency(va, *node, OG_FALSE);
+    }
+    switch ((*node)->type) {
+        case EXPR_NODE_COLUMN:
+        case EXPR_NODE_DIRECT_COLUMN:
+        case EXPR_NODE_RS_COLUMN:
+        case EXPR_NODE_GROUP:
+        case EXPR_NODE_AGGR:
+        case EXPR_NODE_OVER:
+        case EXPR_NODE_PRIOR:
+            return sql_add_row_limit_dependency(va, *node, OG_FALSE);
+        case EXPR_NODE_FUNC: {
+            const sql_func_t *func = sql_get_func(&(*node)->value.v_func);
+            if ((*node)->value.v_func.pack_id == OG_INVALID_ID32 &&
+                (func->builtin_func_id == ID_FUNC_ITEM_GROUPING ||
+                    func->builtin_func_id == ID_FUNC_ITEM_GROUPING_ID ||
+                    func->builtin_func_id == ID_FUNC_ITEM_SYS_CONNECT_BY_PATH)) {
+                /* These values need the current group/path, not only their arguments. */
+                return sql_add_row_limit_dependency(va, *node, OG_FALSE);
+            }
+            return visit_func_node(va, *node, sql_collect_row_limit_dependency);
+        }
+        case EXPR_NODE_RESERVED:
+            switch ((*node)->value.v_int) {
+                case RES_WORD_ROWNUM:
+                case RES_WORD_ROWID:
+                case RES_WORD_ROWNODEID:
+                case RES_WORD_ROWSCN:
+                case RES_WORD_LEVEL:
+                case RES_WORD_CONNECT_BY_ISLEAF:
+                case RES_WORD_CONNECT_BY_ISCYCLE:
+                    return sql_add_row_limit_dependency(va, *node, OG_FALSE);
+                default:
+                    return OG_SUCCESS;
+            }
+        case EXPR_NODE_SELECT: {
+            sql_select_t *subselect = (sql_select_t *)(*node)->value.v_obj.ptr;
+            for (uint32 i = 0; i < subselect->parent_refs->count; ++i) {
+                parent_ref_t *parent = (parent_ref_t *)cm_galist_get(subselect->parent_refs, i);
+                for (uint32 j = 0; j < parent->ref_columns->count; ++j) {
+                    expr_node_t *ref = (expr_node_t *)cm_galist_get(parent->ref_columns, j);
+                    OG_RETURN_IFERR(sql_add_row_limit_dependency(va, ref, OG_TRUE));
+                }
+            }
+            return OG_SUCCESS;
+        }
+        default:
+            return OG_SUCCESS;
+    }
+}
+
+/* Choose which outputs to store and which inputs to capture for evaluation after row limiting. */
+static status_t sql_create_row_limit_outputs(sql_stmt_t *stmt, row_limit_plan_t *desc)
+{
+    row_limit_output_desc_t *outputs = NULL;
+    row_limit_dependency_desc_t *dependencies = NULL;
+    galist_t refs;
+    visit_assist_t va;
+    cm_galist_init(&refs, stmt->context, sql_alloc_mem);
+    sql_init_visit_assist(&va, stmt, desc->query);
+    va.excl_flags = VA_EXCL_FUNC | VA_EXCL_WIN_SORT | VA_EXCL_PRIOR | VA_EXCL_ROOT;
+    va.param0 = &refs;
+    desc->output_count = desc->rs_columns->count;
+    if (desc->output_count == 0) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, desc->output_count * sizeof(row_limit_output_desc_t),
+        (void **)&outputs));
+    desc->outputs = outputs;
+    for (uint32 i = 0; i < desc->output_count; ++i) {
+        const rs_column_t *column = (rs_column_t *)cm_galist_get(desc->rs_columns, i);
+        outputs[i].column = column;
+        sql_init_row_limit_map(&outputs[i].value, column->typmod);
+        if (desc->level == ROW_LIMIT_LEVEL_SELECT || sql_row_limit_saved_output(column)) {
+            outputs[i].mode = ROW_LIMIT_OUTPUT_SAVED;
+            outputs[i].value.owned_slot.kind = ROW_LIMIT_STORE_ROWS;
+            outputs[i].value.owned_slot.column_id = i;
+        } else {
+            outputs[i].mode = ROW_LIMIT_OUTPUT_DEFERRED;
+            OG_RETURN_IFERR(visit_expr_tree(&va, column->expr, sql_collect_row_limit_dependency));
+        }
+    }
+    desc->dependency_count = refs.count;
+    if (refs.count != 0) {
+        OG_RETURN_IFERR(sql_alloc_mem(stmt->context, refs.count * sizeof(row_limit_dependency_desc_t),
+            (void **)&dependencies));
+        for (uint32 i = 0; i < refs.count; ++i) {
+            dependencies[i] = *(row_limit_dependency_desc_t *)cm_galist_get(&refs, i);
+        }
+    }
+    desc->dependencies = dependencies;
+    return OG_SUCCESS;
+}
+
+/* Describe the complete ORDER BY key list, comparison types and sort rules at the row limit's query level. */
+static status_t sql_create_row_limit_keys(sql_stmt_t *stmt, row_limit_plan_t *desc)
+{
+    galist_t *items = desc->query == NULL ? desc->select_ctx->select_sort_items : desc->query->sort_items;
+    row_limit_key_desc_t *keys = NULL;
+    desc->key_count = items->count;
+    if (items->count == 0) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, items->count * sizeof(row_limit_key_desc_t), (void **)&keys));
+    desc->keys = keys;
+    for (uint32 i = 0; i < items->count; ++i) {
+        if (desc->level == ROW_LIMIT_LEVEL_QUERY) {
+            const sort_item_t *item = (sort_item_t *)cm_galist_get(items, i);
+            sql_init_row_limit_map(&keys[i].value, item->expr->root->typmod);
+            keys[i].cmp_type = CM_IS_DATABASE_DATATYPE(item->cmp_type) ? item->cmp_type : item->expr->root->datatype;
+            keys[i].sort_mode = item->sort_mode;
+        } else {
+            const select_sort_item_t *item = (select_sort_item_t *)cm_galist_get(items, i);
+            const rs_column_t *column = (rs_column_t *)cm_galist_get(desc->rs_columns, item->rs_columns_id);
+            sql_init_row_limit_map(&keys[i].value, column->typmod);
+            keys[i].cmp_type = item->datatype;
+            keys[i].sort_mode = item->sort_mode;
+        }
+        keys[i].value.owned_slot.kind = ROW_LIMIT_STORE_KEYS;
+        keys[i].value.owned_slot.column_id = i;
+    }
+    return OG_SUCCESS;
+}
+
+/* Attach the execution mode, output layout and sort keys for new OFFSET/FETCH; leave legacy LIMIT unchanged. */
+status_t sql_create_row_limit_desc(sql_stmt_t *stmt, sql_select_t *select_ctx, sql_query_t *query,
+    limit_plan_t *limit)
+{
+    row_limit_plan_t *desc = NULL;
+    limit->row_limit = NULL;
+    if (limit->item.row_limit == NULL) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(row_limit_plan_t), (void **)&desc));
+    MEMS_RETURN_IFERR(memset_s(desc, sizeof(row_limit_plan_t), 0, sizeof(row_limit_plan_t)));
+    desc->level = query == NULL ? ROW_LIMIT_LEVEL_SELECT : ROW_LIMIT_LEVEL_QUERY;
+    desc->item = &limit->item;
+    desc->select_ctx = select_ctx;
+    desc->query = query;
+    desc->rs_columns = query == NULL ? select_ctx->rs_columns : query->rs_columns;
+    desc->exec_mode = limit->item.row_limit->mode == ROW_LIMIT_FETCH_PERCENT ?
+        ROW_LIMIT_EXEC_SPOOL : ROW_LIMIT_EXEC_STREAM;
+    OG_RETURN_IFERR(sql_create_row_limit_outputs(stmt, desc));
+    OG_RETURN_IFERR(sql_create_row_limit_keys(stmt, desc));
+    limit->row_limit = desc;
+    return OG_SUCCESS;
 }
 
 static status_t sql_create_winsort_plan(sql_stmt_t *stmt, sql_query_t *query, plan_assist_t *plan_ass,
@@ -91,6 +315,7 @@ static status_t sql_create_query_limit_plan(sql_stmt_t *stmt, sql_query_t *query
     (*limit_plan)->limit.item = query->limit;
     (*limit_plan)->limit.next = plan;
     (*limit_plan)->limit.calc_found_rows = query->calc_found_rows;
+    OG_RETURN_IFERR(sql_create_row_limit_desc(stmt, query->owner, query, &(*limit_plan)->limit));
     set_filter_plan_pptr(plan_ass, &(*limit_plan)->limit.next, plan);
     return OG_SUCCESS;
 }
@@ -523,7 +748,7 @@ static status_t sql_get_distinct_plan_type(sql_stmt_t *stmt, sql_query_t *query,
     if (query->connect_by_cond != NULL) {
         OG_RETURN_IFERR(sql_generate_btree_sort(stmt, query, plan->distinct.columns->count, &plan->distinct.btree_sort,
             &eliminate_sort));
-        if (eliminate_sort) {
+        if (eliminate_sort && query->limit.row_limit == NULL) {
             cm_galist_reset(query->sort_items);
         }
         *plan_type = PLAN_NODE_SORT_DISTINCT;
@@ -531,7 +756,7 @@ static status_t sql_get_distinct_plan_type(sql_stmt_t *stmt, sql_query_t *query,
     }
 
     uint16 scan_flag = sql_get_index_match_flag(plan_ass);
-    if (CAN_INDEX_DISTINCT(scan_flag) && CAN_INDEX_SORT(scan_flag)) {
+    if (CAN_INDEX_DISTINCT(scan_flag) && CAN_INDEX_SORT(scan_flag) && query->limit.row_limit == NULL) {
         cm_galist_reset(query->sort_items);
         *plan_type = PLAN_NODE_INDEX_DISTINCT;
         return OG_SUCCESS;
@@ -540,7 +765,7 @@ static status_t sql_get_distinct_plan_type(sql_stmt_t *stmt, sql_query_t *query,
     if (query->sort_items->count >= plan->distinct.columns->count * SORT_DISTINCT_FACTOR) {
         OG_RETURN_IFERR(sql_generate_btree_sort(stmt, query, plan->distinct.columns->count, &plan->distinct.btree_sort,
             &eliminate_sort));
-        if (eliminate_sort) {
+        if (eliminate_sort && query->limit.row_limit == NULL) {
             cm_galist_reset(query->sort_items);
             *plan_type = PLAN_NODE_SORT_DISTINCT;
             return OG_SUCCESS;
@@ -960,8 +1185,101 @@ static status_t gen_mtrl_expr_by_pending_rownum(sql_stmt_t *stmt, galist_t *colu
     return visit_expr_tree(&visit_as, expr, gen_group_expr_except_rownum);
 }
 
+/* Check whether an expression can move past sorting and whether it needs captured inputs for later evaluation. */
+static status_t sql_check_expr_can_eval_on_output(visit_assist_t *va, expr_node_t **node)
+{
+    if (UNARY_INCLUDE_ROOT(*node)) {
+        va->result0 = OG_FALSE;
+        return OG_SUCCESS;
+    }
+    switch ((*node)->type) {
+        case EXPR_NODE_CONST:
+        case EXPR_NODE_PARAM:
+            return OG_SUCCESS;
+        case EXPR_NODE_COLUMN:
+        case EXPR_NODE_DIRECT_COLUMN:
+        case EXPR_NODE_GROUP:
+        case EXPR_NODE_AGGR:
+        case EXPR_NODE_OVER:
+            va->result1 = OG_TRUE;
+            return OG_SUCCESS;
+        case EXPR_NODE_RESERVED:
+            if (!sql_is_const_expr_node(*node)) {
+                va->result0 = OG_FALSE;
+            }
+            return OG_SUCCESS;
+        case EXPR_NODE_FUNC: {
+            const sql_func_t *func = sql_get_func(&(*node)->value.v_func);
+            /* Do not move volatile or context-dependent functions across sort. */
+            if ((*node)->value.v_func.pack_id == OG_INVALID_ID32 &&
+                (func->indexable || (func->options == FO_NORMAL && func->builtin_func_id != ID_FUNC_ITEM_RAND))) {
+                return visit_func_node(va, *node, sql_check_expr_can_eval_on_output);
+            }
+            va->result0 = OG_FALSE;
+            return OG_SUCCESS;
+        }
+        default:
+            va->result0 = OG_FALSE;
+            return OG_SUCCESS;
+    }
+}
+
+/* Save an expression input in the sort row and replace it with a reference, preserving deferred unary conversion. */
+static status_t sql_replace_expr_input_with_sort_column_ref(visit_assist_t *va, expr_node_t **node)
+{
+    if (sql_is_const_expr_node(*node) || (*node)->type == EXPR_NODE_PARAM) {
+        return OG_SUCCESS;
+    }
+    galist_t *columns = (galist_t *)va->param0;
+    rs_column_t *source = NULL;
+    rs_column_t result = { 0 };
+    expr_node_t *ref = *node;
+    OG_RETURN_IFERR(cm_galist_new(columns, sizeof(rs_column_t), (void **)&source));
+    source->type = RS_COL_CALC;
+    source->typmod = ref->typmod;
+    OG_RETURN_IFERR(sql_alloc_mem(va->stmt->context, sizeof(expr_tree_t), (void **)&source->expr));
+    OG_RETURN_IFERR(sql_alloc_mem(va->stmt->context, sizeof(expr_node_t), (void **)&source->expr->root));
+    source->expr->owner = va->stmt->context;
+    *source->expr->root = *ref;
+    /* Save the dependency without moving its unary conversion before FETCH. */
+    source->expr->root->unary = UNARY_INCLUDE_ROOT(ref) ? UNARY_OPER_ROOT : UNARY_OPER_NONE;
+    OG_RETURN_IFERR(sql_create_group_rs_from_column(va->stmt, source, &result, columns->count - 1));
+    result.expr->root->unary = ref->unary;
+    *node = result.expr->root;
+    return OG_SUCCESS;
+}
+
+/* Defer an eligible computed column until output by saving its inputs in the sort row. */
+static status_t sql_try_defer_expr_eval_until_output(sql_stmt_t *stmt, query_sort_plan_t *sort_plan,
+    rs_column_t *column, bool32 *deferred)
+{
+    *deferred = OG_FALSE;
+    if (column->type != RS_COL_CALC || sql_row_limit_saved_output(column)) {
+        return OG_SUCCESS;
+    }
+    visit_assist_t va;
+    sql_init_visit_assist(&va, stmt, NULL);
+    /* ROOT may qualify a whole expression, whose inputs must retain the root cursor. */
+    va.excl_flags = VA_EXCL_FUNC | VA_EXCL_PROC | VA_EXCL_WIN_SORT | VA_EXCL_PRIOR | VA_EXCL_ROOT;
+    va.result0 = OG_TRUE;
+    va.result1 = OG_FALSE;
+    OG_RETURN_IFERR(visit_expr_tree(&va, column->expr, sql_check_expr_can_eval_on_output));
+    /* Keep constant/parameter-only outputs in the existing row layout. In
+     * particular, projection pruning for COUNT(*) must not leave a zero-column
+     * materialized row, which the row encoder does not support. */
+    if (!va.result0 || !va.result1) {
+        return OG_SUCCESS;
+    }
+    va.excl_flags = VA_EXCL_WIN_SORT;
+    va.param0 = sort_plan->select_columns;
+    OG_RETURN_IFERR(visit_expr_tree(&va, column->expr, sql_replace_expr_input_with_sort_column_ref));
+    sort_plan->has_pending_rs = OG_TRUE;
+    *deferred = OG_TRUE;
+    return OG_SUCCESS;
+}
+
 static status_t sql_create_sort_plan_mtrl_columns(sql_stmt_t *stmt, galist_t *query_rs_columns, plan_node_t *plan,
-    galist_t *sort_items)
+    galist_t *sort_items, const row_limit_spec_t *row_limit)
 {
     rs_column_t *query_rs_col = NULL;
     rs_column_t *plan_rs_col = NULL;
@@ -970,6 +1288,16 @@ static status_t sql_create_sort_plan_mtrl_columns(sql_stmt_t *stmt, galist_t *qu
     OG_RETURN_IFERR(sql_create_list(stmt, &sort_plan->select_columns));
     for (uint32 i = 0; i < query_rs_columns->count; i++) {
         query_rs_col = (rs_column_t *)cm_galist_get(query_rs_columns, i);
+        /* Sibling sorting uses the same pending-column reader. Keep its PERCENT
+         * materialization and existing ROWNUM/context-dependent handling unchanged. */
+        if (row_limit != NULL && (plan->type == PLAN_NODE_QUERY_SORT ||
+            (plan->type == PLAN_NODE_QUERY_SIBL_SORT && row_limit->mode == ROW_LIMIT_FETCH_ROWS))) {
+            bool32 deferred;
+            OG_RETURN_IFERR(sql_try_defer_expr_eval_until_output(stmt, sort_plan, query_rs_col, &deferred));
+            if (deferred) {
+                continue;
+            }
+        }
         if (check_rs_has_pending_rownum(plan, query_rs_col)) {
             sort_plan->has_pending_rs = OG_TRUE;
             OG_RETURN_IFERR(gen_mtrl_expr_by_pending_rownum(stmt, sort_plan->select_columns, query_rs_col->expr));
@@ -1028,10 +1356,36 @@ static bool32 check_siblings_order_can_eliminated(sql_stmt_t *stmt, sql_query_t 
     return (i == query->rs_columns->count);
 }
 
+/* Gate sort elimination and Top-N on simple single-table ROWS ONLY queries with direct output columns. */
+static bool32 sql_row_limit_allows_sort_opt(sql_query_t *query)
+{
+    const row_limit_spec_t *spec = query->limit.row_limit;
+    if (spec->mode != ROW_LIMIT_FETCH_ROWS || spec->with_ties || query->calc_found_rows ||
+        query->tables.count != 1 || query->connect_by_cond != NULL || query->rs_columns->count == 0) {
+        return OG_FALSE;
+    }
+    sql_table_t *table = (sql_table_t *)sql_array_get(&query->tables, 0);
+    if (table->type != NORMAL_TABLE) {
+        return OG_FALSE;
+    }
+    /* Start with direct outputs: pruning sort candidates must not change when
+     * projection expressions are evaluated or discard per-row execution state. */
+    for (uint32 i = 0; i < query->rs_columns->count; ++i) {
+        rs_column_t *column = (rs_column_t *)cm_galist_get(query->rs_columns, i);
+        if (column->type != RS_COL_COLUMN) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
 static bool32 if_sort_can_eliminated(sql_stmt_t *stmt, sql_query_t *query, galist_t *sort_items, plan_node_t *next_plan)
 {
     if (sort_items->count == 0) {
         return OG_TRUE;
+    }
+    if (query->limit.row_limit != NULL && !sql_row_limit_allows_sort_opt(query)) {
+        return OG_FALSE;
     }
 
     if (IS_SIBLINGS_SORT(query) && check_siblings_order_can_eliminated(stmt, query)) {
@@ -1052,12 +1406,50 @@ static bool32 if_sort_can_eliminated(sql_stmt_t *stmt, sql_query_t *query, galis
     return sql_sort_index_matched(query, sort_items, next_plan);
 }
 
+/* Use the sum of normalized constant OFFSET and FETCH values when it fits the existing Top-N threshold. */
+static status_t sql_get_row_limit_topn(sql_stmt_t *stmt, sql_query_t *query, uint32 *rownum_upper)
+{
+    if (query->limit.count == NULL || !sql_row_limit_allows_sort_opt(query)) {
+        return OG_SUCCESS;
+    }
+    expr_tree_t *exprs[] = { (expr_tree_t *)query->limit.offset, (expr_tree_t *)query->limit.count };
+    row_limit_value_t values[2];
+    row_limit_value_t total;
+    for (uint32 i = 0; i < ELEMENT_COUNT(exprs); ++i) {
+        sql_row_limit_set_uint64(&values[i], 0);
+        if (exprs[i] == NULL) {
+            continue;
+        }
+        /* Do not evaluate binds, conversions, REAL special values or functions early. */
+        expr_node_t *root = exprs[i]->root;
+        if (root->type != EXPR_NODE_CONST || root->value.is_null || !OG_IS_NUMERIC_TYPE(root->value.type) ||
+            root->value.type == OG_TYPE_REAL) {
+            return OG_SUCCESS;
+        }
+        variant_t value;
+        OG_RETURN_IFERR(sql_exec_expr(stmt, exprs[i], &value));
+        OG_RETURN_IFERR(sql_normalize_row_limit_value(&value,
+            i == 0 ? ROW_LIMIT_NUM_OFFSET : ROW_LIMIT_NUM_ROWS_ONLY, &values[i]));
+        if (sql_compare_row_limit_uint64(&values[i], OG_MAX_TOPN_THRESHOLD) > 0) {
+            return OG_SUCCESS;
+        }
+    }
+    OG_RETURN_IFERR(sql_add_row_limit_values(&values[0], &values[1], &total));
+    if (sql_compare_row_limit_uint64(&total, OG_MAX_TOPN_THRESHOLD) > 0) {
+        return OG_SUCCESS;
+    }
+    return cm_dec8_to_uint32(&total.value.v_dec, rownum_upper, ROUND_TRUNC);
+}
+
 status_t get_limit_total_value(sql_stmt_t *stmt, sql_query_t *query, uint32 *rownum_upper)
 {
     variant_t limit_offset_var;
     variant_t limit_count_var;
     uint32 row_count = 0;
 
+    if (query->limit.row_limit != NULL) {
+        return sql_get_row_limit_topn(stmt, query, rownum_upper);
+    }
     if (query->limit.count == NULL) {
         return OG_SUCCESS;
     }
@@ -1195,7 +1587,8 @@ static status_t sql_create_query_sort_plan(sql_stmt_t *stmt, sql_query_t *query,
     if (query->rs_columns->count == 0) {
         OG_RETURN_IFERR(sql_create_rowid_rs_columns(stmt, query));
     }
-    return sql_create_sort_plan_mtrl_columns(stmt, query->rs_columns, *sort_plan, query->sort_items);
+    return sql_create_sort_plan_mtrl_columns(stmt, query->rs_columns, *sort_plan, query->sort_items,
+        query->limit.row_limit);
 }
 
 static status_t sql_clone_join_root_table(void *ogx, sql_stmt_t *stmt, sql_join_node_t *src_join_root, sql_array_t **tables,

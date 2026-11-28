@@ -18,6 +18,7 @@
 #include "ogsql_mtrl.h"
 #include "ogsql_scan.h"
 #include "ogsql_proj.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_privilege.h"
 #include "pl_lock.h"
 #include "ogsql_select.h"
@@ -1373,6 +1374,13 @@ status_t sql_get_table_value(sql_stmt_t *stmt, var_column_t *v_col, variant_t *v
     }
 
     OG_RETURN_IFERR(sql_get_ancestor_cursor(cursor, v_col->ancestor, &cursor));
+    if (cursor->row_limit_ctx != NULL) {
+        bool32 found = OG_FALSE;
+        OG_RETURN_IFERR(sql_get_row_limit_column(stmt, cursor, v_col, value, &found));
+        if (found) {
+            return OG_SUCCESS;
+        }
+    }
     tab_cur = &cursor->tables[v_col->tab];
     if (tab_cur->table == NULL) {
         OG_THROW_ERROR(ERR_ASSERT_ERROR, "table cannot be NULL");

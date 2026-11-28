@@ -2967,6 +2967,12 @@ status_t sql_try_get_value_from_index(sql_stmt_t *stmt, expr_node_t *node, varia
     cursor = sql_get_proj_cursor(cursor);
     OG_RETURN_IFERR(sql_get_ancestor_cursor(cursor, v_col.ancestor, &cursor));
 
+    /* Materialized OFFSET/FETCH projections read captured dependencies, not
+     * the scan cursor's function-index cache. */
+    if (cursor->row_limit_ctx != NULL) {
+        return OG_SUCCESS;
+    }
+
     tab_cursor = &cursor->tables[v_col.tab];
     OG_RETURN_IFERR(sql_try_get_result_from_cache(stmt, cursor, tab_cursor, node, result, ready));
     if (*ready) {

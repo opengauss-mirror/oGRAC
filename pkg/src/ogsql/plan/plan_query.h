@@ -36,6 +36,8 @@ bool32 sql_sort_index_matched(sql_query_t *query, galist_t *sort_items, plan_nod
 bool32 if_parent_changes_rows_count(sql_query_t *query, uint32 *rownum_upper);
 status_t get_limit_total_value(sql_stmt_t *stmt, sql_query_t *query, uint32 *rownum_upper);
 status_t sql_create_mtrl_plan_rs_columns(sql_stmt_t *stmt, sql_query_t *query, galist_t **plan_rs_columns);
+status_t sql_create_row_limit_desc(sql_stmt_t *stmt, sql_select_t *select_ctx, sql_query_t *query,
+    limit_plan_t *limit);
 status_t sql_create_query_plan(sql_stmt_t *stmt, sql_query_t *query, sql_node_type_t type, plan_node_t **query_plan,
     plan_assist_t *parent);
 cond_tree_t *sql_get_rownum_cond(sql_stmt_t *stmt, sql_query_t *query);

@@ -11,6 +11,7 @@
  */
 #include "ogsql_limit.h"
 #include "ogsql_select.h"
+#include "ogsql_row_limit.h"
 
 status_t sql_convert_limit_num(variant_t *var)
 {
@@ -125,6 +126,9 @@ static status_t sql_init_limit_exec_data(sql_stmt_t *stmt, sql_cursor_t *cursor,
 
 status_t sql_execute_select_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan)
 {
+    if (plan->limit.row_limit != NULL) {
+        return sql_execute_row_limit(stmt, cursor, plan);
+    }
     if (cursor->is_open) {
         sql_close_cursor(stmt, cursor);
     }
@@ -138,6 +142,9 @@ status_t sql_execute_select_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_n
 
 status_t sql_execute_query_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan)
 {
+    if (plan->limit.row_limit != NULL) {
+        return sql_execute_row_limit(stmt, cursor, plan);
+    }
     bool32 finished = OG_FALSE;
     OG_RETURN_IFERR(sql_init_limit_exec_data(stmt, cursor, plan, &cursor->exec_data.query_limit, &finished));
     if (finished) {
@@ -146,8 +153,65 @@ status_t sql_execute_query_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_no
     return sql_execute_query_plan(stmt, cursor, plan->limit.next);
 }
 
+/* Both LIMIT and OFFSET/FETCH count unread input through the existing fetch path. */
+static status_t sql_fetch_limit_remaining(sql_stmt_t *stmt, sql_cursor_t *input, plan_node_t *next, uint64 *rows)
+{
+    bool32 eof = OG_FALSE;
+    for (;;) {
+        OGSQL_SAVE_STACK(stmt);
+        status_t status = sql_fetch_cursor(stmt, input, next, &eof);
+        OGSQL_RESTORE_STACK(stmt);
+        OG_RETURN_IFERR(status);
+        if (eof) {
+            return OG_SUCCESS;
+        }
+        if (*rows == OG_INVALID_ID64) {
+            OG_THROW_ERROR(ERR_TYPE_OVERFLOW, "LIMIT/OFFSET row counter");
+            return OG_ERROR;
+        }
+        ++(*rows);
+    }
+}
+
+/* Update FOUND_ROWS counters for OFFSET skips and rows excluded by FETCH, reusing the PERCENT count when available. */
+static status_t sql_record_row_limit_found_rows(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan,
+    uint64 previous_rows, bool32 eof)
+{
+    row_limit_ctx_t *ctx = cursor->row_limit_ctx;
+    uint64 skipped = ctx->seen_rows - previous_rows - (eof ? 0 : 1);
+    /* WITH TIES may read the first row of the next group. It is not an OFFSET skip. */
+    if (eof && skipped != 0 && sql_compare_row_limit_uint64(&ctx->offset, ctx->seen_rows) < 0) {
+        --skipped;
+    }
+    cursor->found_rows.offset_skipcount += skipped;
+    uint64 total = ctx->seen_rows;
+    if (eof) {
+        if (ctx->spool.ready) {
+            /* PERCENT already counted the complete input; do not read its spool again. */
+            total = ctx->total_rows;
+        } else if (!ctx->input_eof) {
+            OG_RETURN_IFERR(SQL_CURSOR_PUSH(stmt, ctx->input_cursor));
+            status_t status = sql_fetch_limit_remaining(stmt, ctx->input_cursor, plan->limit.next, &ctx->seen_rows);
+            SQL_CURSOR_POP(stmt);
+            OG_RETURN_IFERR(status);
+            ctx->input_eof = OG_TRUE;
+            total = ctx->seen_rows;
+        }
+    }
+    cursor->found_rows.limit_skipcount = total - ctx->returned_rows - cursor->found_rows.offset_skipcount;
+    return OG_SUCCESS;
+}
+
 status_t sql_fetch_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan_node, bool32 *eof)
 {
+    if (plan_node->limit.row_limit != NULL) {
+        uint64 previous_rows = cursor->row_limit_ctx->seen_rows;
+        OG_RETURN_IFERR(sql_fetch_row_limit(stmt, cursor, plan_node, eof));
+        if (plan_node->limit.calc_found_rows) {
+            return sql_record_row_limit_found_rows(stmt, cursor, plan_node, previous_rows, *eof);
+        }
+        return OG_SUCCESS;
+    }
     limit_data_t **limit_data =
         plan_node->type == PLAN_NODE_SELECT_LIMIT ? &cursor->exec_data.select_limit : &cursor->exec_data.query_limit;
     uint64 limit_offset;
@@ -177,17 +241,8 @@ status_t sql_fetch_limit(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *pl
 
     if ((*limit_data)->fetch_row_count == (*limit_data)->limit_count) {
         if (plan_node->limit.calc_found_rows) {
-            bool32 fetch_end = OG_FALSE;
-
-            /* continue to fetch the rest rows to calculate the total rows */
-            while (!fetch_end) {
-                if (sql_fetch_cursor(stmt, cursor, plan_node->limit.next, &fetch_end) != OG_SUCCESS) {
-                    return OG_ERROR;
-                }
-                if (!fetch_end) {
-                    cursor->found_rows.limit_skipcount++;
-                }
-            }
+            OG_RETURN_IFERR(sql_fetch_limit_remaining(stmt, cursor, plan_node->limit.next,
+                &cursor->found_rows.limit_skipcount));
         }
         *eof = OG_TRUE;
         return OG_SUCCESS;

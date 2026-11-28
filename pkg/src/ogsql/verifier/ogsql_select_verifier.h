@@ -43,6 +43,7 @@ status_t sql_verify_query_group(sql_verifier_t *verif, sql_query_t *query);
 status_t sql_verify_query_having(sql_verifier_t *verif, sql_query_t *query);
 status_t sql_verify_query_where(sql_verifier_t *verif, sql_query_t *query);
 status_t sql_verify_query_connect(sql_verifier_t *verf, sql_query_t *query);
+status_t sql_verify_row_limit(sql_verifier_t *verif, limit_item_t *limit);
 status_t sql_verify_query_limit(sql_verifier_t *verif, sql_query_t *query);
 
 #ifdef __cplusplus

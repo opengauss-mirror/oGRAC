@@ -600,6 +600,7 @@ static inline bool32 chk_if_reserved_word_constant(reserved_wid_t type)
 #define VA_EXCL_PROC     0x00000008
 #define VA_EXCL_CASE     0x00000010
 #define VA_EXCL_ARRAY    0x00000020
+#define VA_EXCL_ROOT     0x00000040
 
 #define ANCESTOR_IDX 0
 #define PARENT_IDX 1
