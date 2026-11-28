@@ -121,7 +121,7 @@ typedef struct st_rep_batch_req {
     compress_algo_e compress_alg;
     uint32 src_dbid;    // source database id (redo stream identity)
     uint32 src_node_id; // source node id (redo stream identity)
-    uint64 probe_send_seq; // probe: send-side per-message sequence, echoed by standby in batch ACK
+    uint64 reserved_perf_seq; // Reserved wire slot; zero when performance diagnostics are absent.
 } rep_batch_req_t;
 
 typedef struct st_rep_batch_resp {
@@ -131,11 +131,11 @@ typedef struct st_rep_batch_resp {
     knl_scn_t flush_scn;
     knl_scn_t current_scn;
     log_point_t contflush_point;
-    uint64 probe_send_seq;       // probe: echo of rep_batch_req.probe_send_seq
-    uint64 probe_recv2flush_us;  // probe: standby us from full receive to local flush done
+    uint64 reserved_perf_seq; // Reserved wire slot; zero when performance diagnostics are absent.
+    uint64 reserved_perf_us; // Reserved wire slot; zero when performance diagnostics are absent.
 } rep_batch_resp_t;
 
-#define REP_BATCH_RESP_V1_SIZE OFFSET_OF(rep_batch_resp_t, probe_send_seq)
+#define REP_BATCH_RESP_V1_SIZE OFFSET_OF(rep_batch_resp_t, reserved_perf_seq)
 
 /* Original V0/V1 request: do not add fields or change its reserved area. */
 typedef struct st_rep_query_status_req_v1 {

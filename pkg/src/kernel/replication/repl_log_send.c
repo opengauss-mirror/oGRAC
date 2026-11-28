@@ -15,12 +15,23 @@
 #include "cs_protocol.h"
 #include "knl_context.h"
 #include "knl_abr.h"
+#include "dtc_database.h"
 #include "dtc_dls.h"
 #include "dtc_switchover.h"
 #include "rc_reform.h"
+#include "knl_redo_mailbox.h"
 
 #define LSND_TID(ogx)           ((ogx)->thread.id)
 #define LOGIN_CS_RETRY_COUNT    10 // login cascaded standby retry count
+/*
+ * Upper bound of redo bytes sent in one lsnd_send_log_sync call.  The sender
+ * yields to the outer loop at this boundary so heartbeat, ABR, backup and
+ * switch responses are not starved when the redo ring stays continuously full.
+ */
+#define LSND_MAX_SEND_BYTES_PER_ROUND (uint32)SIZE_M(256)
+
+/* Capacity of one normal send ring slot (runtime-tunable for tests). */
+uint32 g_lsnd_send_slot_size = LSND_SEND_SLOT_SIZE_DEFAULT;
 
 /* Check whether LOG_ARCHIVE_DEST_n is set both SYNC and AFFIRM */
 #define LSND_SYNC_AFFIRM(ogx)   ((ogx)->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC && \
@@ -64,8 +75,146 @@ typedef enum en_degrade_type {
     DEGRADE_SESSION_KILL = 3,
 } degrade_type_t;
 
+
+
+typedef struct st_lsnd_rebalance_candidate {
+    uint32 dest_idx;
+    uint32 standby_node_id;
+    uint32 active_stream_count;
+    log_point_t contflush_point;
+} lsnd_rebalance_candidate_t;
+
+#define LSND_REBALANCE_RETRY_SECS 30
+
+
 static void lsnd_set_tmp_async(lsnd_t *lsnd, degrade_type_t type);
 static bool32 lsnd_flush_need_exit(knl_session_t *session);
+static void lsnd_ack_recv_proc(thread_t *thread);
+static void lsnd_ack_report_error(lsnd_t *lsnd);
+static void lsnd_start_recv_thread(knl_session_t *session);
+static void lsnd_stop_recv_thread(knl_session_t *session);
+static bool32 lsnd_recv_busy(lsnd_t *lsnd);
+static inline bool32 lsnd_is_running(lsnd_context_t *ogx, arch_attr_t *arch_attr);
+static void lsnd_mark_route_failed(lsnd_t *lsnd);
+static status_t lsnd_process_query_route(lsnd_t *lsnd);
+static bool32 lsnd_select_alternate_target(lsnd_t *lsnd);
+static void lsnd_set_rebalance_destination(lsnd_t *lsnd, uint32 dest_idx, uint32 node_id);
+static bool32 lsnd_try_rebalance(lsnd_t *lsnd);
+static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *active_stream_count,
+                                         uint32 *standby_node_id, uint32 *cluster_epoch,
+                                         uint64 *alive_bitmap, uint64 *view_version, bool32 rebalance_probe,
+                                         uint64 *source_stream_bitmap, log_point_t *contflush_point);
+static void lsnd_refresh_route_failure_view(lsnd_t *lsnd, uint32 cluster_epoch, uint64 alive_bitmap,
+                                            uint64 view_version, time_t now);
+static bool32 lsnd_rebalance_disconnect_to_target(lsnd_t *lsnd, lsnd_rebalance_candidate_t *target,
+                                                  uint32 epoch, uint64 bitmap, uint64 version);
+static inline bool32 lsnd_recv_busy(lsnd_t *lsnd);
+static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file, log_point_t *point);
+static inline bool32 lsnd_flush_need_exit(knl_session_t *session);
+
+/* Slot 0 is the legacy single buffer, or the dual-cluster async/oversized buffer. */
+static inline rep_buffer_t *lsnd_io_buf(lsnd_t *lsnd)
+{
+    return &lsnd->send_bufs[0];
+}
+
+static inline void lsnd_ring_reset_unlocked(lsnd_t *lsnd)
+{
+    /* A zero ring size selects the legacy single buffer at slot 0. */
+    for (uint32 i = 0; i <= lsnd->send_slot_num; i++) {
+        lsnd->send_bufs[i].read_pos = 0;
+        lsnd->send_bufs[i].write_pos = 0;
+        lsnd->send_bufs[i].illusion_count = 0;
+    }
+    lsnd->send_prod = 0;
+    lsnd->send_cons = 0;
+    lsnd->big_len = 0;
+}
+
+static inline void lsnd_ring_reset(lsnd_t *lsnd)
+{
+    if (!db_dual_cluster_enabled(lsnd->session)) {
+        lsnd_ring_reset_unlocked(lsnd);
+        return;
+    }
+    cm_spin_lock(&lsnd->lock, NULL);
+    lsnd_ring_reset_unlocked(lsnd);
+    cm_spin_unlock(&lsnd->lock);
+}
+
+static inline rep_buffer_t *lsnd_prod_slot(lsnd_t *lsnd)
+{
+    return &lsnd->send_bufs[lsnd->send_slot_num == 0 ? 0 : lsnd->send_prod + 1];
+}
+
+static inline rep_buffer_t *lsnd_cons_slot(lsnd_t *lsnd)
+{
+    return &lsnd->send_bufs[lsnd->send_slot_num == 0 ? 0 : lsnd->send_cons + 1];
+}
+
+/*
+ * Move producer to the next empty slot.  Returns OG_FALSE if every other slot
+ * still holds unsent data (ring full).
+ */
+static bool32 lsnd_ring_advance_prod(lsnd_t *lsnd)
+{
+    if (lsnd->send_slot_num == 0) {
+        return OG_FALSE;
+    }
+    uint32 next = (lsnd->send_prod + 1) % lsnd->send_slot_num;
+    rep_buffer_t *slot = NULL;
+
+    if (next == lsnd->send_cons) {
+        slot = &lsnd->send_bufs[next + 1];
+        if (slot->write_pos != slot->read_pos) {
+            return OG_FALSE;
+        }
+        /*
+         * Consumer is parked exactly on the next slot while it is empty.  This
+         * should not happen under the ring invariants (consumer only stays on a
+         * slot that holds data or equals send_prod); keep the recycling for
+         * robustness and surface the anomaly instead of silently hiding it.
+         */
+        OG_LOG_RUN_WAR("[Log Sender] ring advance hit empty consumer slot (prod=%u cons=%u)",
+                       lsnd->send_prod, lsnd->send_cons);
+        slot->write_pos = 0;
+        slot->read_pos = 0;
+        lsnd->send_prod = next;
+        return OG_TRUE;
+    }
+
+    slot = &lsnd->send_bufs[next + 1];
+    if (slot->write_pos != slot->read_pos) {
+        return OG_FALSE;
+    }
+    slot->write_pos = 0;
+    slot->read_pos = 0;
+    lsnd->send_prod = next;
+    return OG_TRUE;
+}
+
+/* After a slot is fully drained, advance consumer to the next occupied slot. */
+static void lsnd_ring_advance_cons(lsnd_t *lsnd)
+{
+    rep_buffer_t *slot = lsnd_cons_slot(lsnd);
+
+    slot->write_pos = 0;
+    slot->read_pos = 0;
+
+    if (lsnd->send_cons == lsnd->send_prod) {
+        return;
+    }
+
+    uint32 next = (lsnd->send_cons + 1) % lsnd->send_slot_num;
+    lsnd->send_cons = next;
+}
+
+static void lsnd_free_send_bufs(lsnd_t *lsnd)
+{
+    for (uint32 i = 0; i <= lsnd->send_slot_num; i++) {
+        cm_aligned_free(&lsnd->send_bufs[i].read_buf);
+    }
+}
 
 static void lsnd_close_single_thread(lsnd_t *lsnd)
 {
@@ -101,7 +250,7 @@ static void lsnd_close_single_thread(lsnd_t *lsnd)
             }
         }
     }
-    cm_aligned_free(&lsnd->send_buf.read_buf);
+    lsnd_free_send_bufs(lsnd);
     cm_aligned_free(&lsnd->recv_buf.read_buf);
     if (lsnd->dest_info.compress_alg != COMPRESS_NONE) {
         cm_aligned_free(&lsnd->c_ctx.compress_buf);
@@ -123,7 +272,7 @@ static void lsnd_free_single_proc_context(lsnd_t *lsnd)
     log_file_t *logfile = NULL;
     logfile_set_t *logfile_set = MY_LOGFILE_SET(session);
 
-    cm_aligned_free(&lsnd->send_buf.read_buf);
+    lsnd_free_send_bufs(lsnd);
     cm_aligned_free(&lsnd->recv_buf.read_buf);
     if (lsnd->dest_info.compress_alg != COMPRESS_NONE) {
         cm_aligned_free(&lsnd->c_ctx.compress_buf);
@@ -167,11 +316,55 @@ static bool32 lsnd_connecting_primary(knl_session_t *session, const char *host, 
     return OG_FALSE;
 }
 
+static inline bool32 lsnd_cluster_route_enabled(knl_session_t *session)
+{
+    return db_dual_cluster_primary(session) && DB_IS_CLUSTER(session);
+}
+
+/*
+ * A routed sender still belongs to its preferred slot. Its current slot must
+ * also permit the connection, even when it is an ALTERNATE without enable set.
+ */
+static bool32 lsnd_stream_is_unused(knl_session_t *session, lsnd_t *lsnd)
+{
+    if (lsnd == NULL || lsnd->is_disable) {
+        return OG_FALSE;
+    }
+
+    if (lsnd_connecting_primary(session, lsnd->dest_info.peer_host, lsnd->dest_info.peer_port) ||
+        arch_dest_state_disabled(session, lsnd->dest_info.attr_idx) ||
+        DB_IS_CASCADED_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return OG_TRUE;
+    }
+    if (!lsnd_cluster_route_enabled(session)) {
+        return OG_FALSE;
+    }
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    uint32 active_idx = lsnd->active_dest_idx;
+    arch_attr_t *active = &session->kernel->attr.arch_attr[active_idx];
+    uint32 state = session->kernel->arch_ctx.arch_proc[active_idx].dest_status;
+    bool32 unused = active_idx != lsnd->dest_info.attr_idx &&
+        (!active->used || active->dest_mode != LOG_ARCH_DEST_SERVICE ||
+         (state != STATE_ALTERNATE && state != STATE_ENABLE) ||
+         strcmp(active->service.host, lsnd->dest_info.peer_host) != 0 ||
+         active->service.port != lsnd->dest_info.peer_port);
+    cm_spin_unlock(&lsnd->lock);
+    return unused;
+}
+
 void lsnd_close_all_thread(knl_session_t *session)
 {
     lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
-    cm_latch_x(&ogx->latch, session->id, NULL);
 
+    /*
+     * Stop the global ACK receiver before taking the exclusive latch: the
+     * receiver takes the shared latch in every poll cycle, so joining it while
+     * holding the exclusive latch would self-deadlock.
+     */
+    lsnd_stop_recv_thread(session);
+
+    cm_latch_x(&ogx->latch, session->id, NULL);
     for (uint16 i = 0; i < ogx->standby_num; i++) {
         if (ogx->lsnd[i] == NULL || ogx->lsnd[i]->is_disable) {
             continue;
@@ -191,25 +384,44 @@ void lsnd_close_all_thread(knl_session_t *session)
 void lsnd_close_disabled_thread(knl_session_t *session)
 {
     lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
+    bool32 need_close = OG_FALSE;
+
+    /*
+     * lsnd_close_disabled_thread is polled by the instance loop every few
+     * milliseconds.  Stopping and re-creating the global ACK receiver on every
+     * poll would tear down and respawn the thread dozens of times per second
+     * even when no stream actually needs closing, so first check whether any
+     * stream is unused and only touch the receiver when one is found.
+     */
+    cm_latch_s(&ogx->latch, session->id, OG_FALSE, NULL);
+    for (uint16 i = 0; i < ogx->standby_num; i++) {
+        if (lsnd_stream_is_unused(session, ogx->lsnd[i])) {
+            need_close = OG_TRUE;
+            break;
+        }
+    }
+    cm_unlatch(&ogx->latch, NULL);
+
+    if (!need_close) {
+        return;
+    }
+
+    lsnd_stop_recv_thread(session);
 
     cm_latch_x(&ogx->latch, session->id, NULL);
-
     for (uint16 i = 0; i < ogx->standby_num; i++) {
-        if (ogx->lsnd[i] == NULL || ogx->lsnd[i]->is_disable) {
+        if (!lsnd_stream_is_unused(session, ogx->lsnd[i])) {
             continue;
         }
 
-        if (lsnd_connecting_primary(session, ogx->lsnd[i]->dest_info.peer_host, ogx->lsnd[i]->dest_info.peer_port) ||
-            arch_dest_state_disabled(session, ogx->lsnd[i]->dest_info.attr_idx) ||
-            DB_IS_CASCADED_PHYSICAL_STANDBY(&session->kernel->db)) {
-            OG_LOG_RUN_INF("[Log Sender] close unused log sender thread");
-            ogx->lsnd[i]->is_deferred = OG_TRUE;
+        OG_LOG_RUN_INF("[Log Sender] close unused log sender thread");
+        ogx->lsnd[i]->is_deferred = OG_TRUE;
 
-            lsnd_close_single_thread(ogx->lsnd[i]);
-        }
+        lsnd_close_single_thread(ogx->lsnd[i]);
     }
 
     cm_unlatch(&ogx->latch, NULL);
+    lsnd_start_recv_thread(session);
 }
 
 void lsnd_mark_reconnect(knl_session_t *session, bool32 resetid_changed, bool32 host_changed)
@@ -253,9 +465,13 @@ static bool32 lsnd_rcv_msg_is_valid(lsnd_t *lsnd, uint32 type)
         case REP_LOG_SWITCH_WAIT_REQ:
         case REP_QUERY_STATUS_RESP:
         case REP_SWITCH_REQ:
-        case REP_CLUSTER_SWITCH_REQ:
         case REP_ABR_RESP: {
             break;
+        }
+
+        case REP_CLUSTER_SWITCH_REQ:
+        case REP_CLUSTER_SWITCH_CANCEL: {
+            return db_dual_cluster_enabled(lsnd->session);
         }
 
         case REP_RECORD_BACKUPSET_REQ: {
@@ -295,7 +511,22 @@ static status_t lsnd_receive(lsnd_t *lsnd, uint32 timeout, uint32 *type, int32 *
     }
 
     *type = message_header.type;
+    lsnd->last_recv_msg_size = message_header.size;
     uint32 remain_size = message_header.size - (uint32)*recv_size;
+
+    if (*type == REP_QUERY_STATUS_RESP && remain_size != REP_QUERY_STATUS_RESP_V2_SIZE &&
+        remain_size != REP_QUERY_STATUS_RESP_V3_SIZE && remain_size != sizeof(rep_query_status_resp_t)) {
+        OG_LOG_RUN_ERR("[Log Sender] invalid query status response size %u", remain_size);
+        return OG_ERROR;
+    }
+
+    if ((*type == REP_CLUSTER_SWITCH_REQ &&
+         message_header.size != sizeof(rep_msg_header_t) + sizeof(rep_cluster_switch_req_t)) ||
+        (*type == REP_CLUSTER_SWITCH_CANCEL &&
+         message_header.size != sizeof(rep_msg_header_t) + sizeof(rep_cluster_switch_cancel_t))) {
+        OG_LOG_RUN_ERR("[Log Sender] invalid cluster switch message size %u", message_header.size);
+        return OG_ERROR;
+    }
 
     if (message_header.size < (uint32)*recv_size || remain_size > lsnd->recv_buf.read_buf.buf_size) {
         OG_LOG_RUN_ERR("[Log Sender] invalid message_header size %u received, buf_size is %u, recv_size is %u",
@@ -303,6 +534,17 @@ static status_t lsnd_receive(lsnd_t *lsnd, uint32 timeout, uint32 *type, int32 *
         return OG_ERROR;
     }
 
+    if (*type == REP_BATCH_RESP) {
+        uint32 expected = db_dual_cluster_enabled(lsnd->session) ?
+            (uint32)sizeof(rep_batch_resp_t) : REP_BATCH_RESP_V1_SIZE;
+        if (remain_size != expected) {
+            OG_LOG_RUN_ERR("[Log Sender] invalid batch response size %u, expected %u", remain_size, expected);
+            return OG_ERROR;
+        }
+        errno_t cleared = memset_sp(lsnd->recv_buf.read_buf.aligned_buf, sizeof(rep_batch_resp_t), 0,
+            sizeof(rep_batch_resp_t));
+        knl_securec_check(cleared);
+    }
     if (remain_size > 0) {
         if (cs_read_stream(&lsnd->pipe, lsnd->recv_buf.read_buf.aligned_buf, REPL_RECV_TIMEOUT, remain_size,
                            recv_size) != OG_SUCCESS) {
@@ -319,6 +561,11 @@ static status_t lsnd_receive(lsnd_t *lsnd, uint32 timeout, uint32 *type, int32 *
         return OG_ERROR;
     }
 
+    if (*type == REP_QUERY_STATUS_RESP && message_header.size == sizeof(rep_msg_header_t) +
+        REP_QUERY_STATUS_RESP_V2_SIZE) {
+        rep_query_status_resp_t *resp = (rep_query_status_resp_t *)lsnd->recv_buf.read_buf.aligned_buf;
+        resp->redo_build_id = 0;
+    }
     if (!lsnd_rcv_msg_is_valid(lsnd, *type)) {
         OG_LOG_RUN_ERR("[Log Sender] invalid message %u received", *type);
         return OG_ERROR;
@@ -341,6 +588,8 @@ static status_t lsnd_send_switch_response(lsnd_t *lsnd)
         cluster_resp.state = REP_STATE_PROMOTE_APPROVE;
         cluster_resp.reserved = 0;
         dtc_switch_fill_resp(&cluster_resp);
+        cluster_resp.request_id = lsnd->cluster_switch_remote_id;
+        cluster_resp.epoch = lsnd->cluster_switch_epoch;
 
         if (cs_write_stream(&lsnd->pipe, (char *)&cluster_hdr, sizeof(rep_msg_header_t),
             (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
@@ -355,6 +604,8 @@ static status_t lsnd_send_switch_response(lsnd_t *lsnd)
 
         lsnd->state = REP_STATE_NORMAL;
         lsnd->cluster_switch = OG_FALSE;
+        lsnd->cluster_switch_id = 0;
+        lsnd->cluster_switch_remote_id = 0;
         OG_LOG_RUN_INF("[Log Sender] send cluster switchover response to standby, demoted=%llx",
             cluster_resp.demoted_nodes);
         return OG_SUCCESS;
@@ -514,6 +765,49 @@ static void lsnd_process_abr_resp(lsnd_t *lsnd)
     abr_finish_task(task, OG_TRUE, page, task->buf_size);
 }
 
+static void lsnd_finish_build_handoff(lsnd_t *lsnd)
+{
+    if (lsnd->peer_redo_build_id == 0 || lsnd->status != LSND_LOG_SHIFTING ||
+        !DB_IS_PRIMARY(&lsnd->session->kernel->db) ||
+        lsnd->peer_contflush_point.rst_id != lsnd->peer_build_flush_point.rst_id ||
+        lsnd->peer_contflush_point.asn < lsnd->peer_build_flush_point.asn ||
+        lsnd->peer_flush_point.lfn < lsnd->peer_build_flush_point.lfn) {
+        return;
+    }
+    if (lsnd->session->kernel->attr.arch_ignore_standby &&
+        LOG_POINT_FILE_LT(lsnd->peer_contflush_point, dtc_my_ctrl(lsnd->session)->rcy_point)) {
+        return;
+    }
+    if (arch_build_handoff(lsnd->session, lsnd->peer_redo_build_id)) {
+        lsnd->peer_redo_build_id = 0;
+    }
+}
+
+static void lsnd_update_peer_contflush_point(lsnd_t *lsnd, const log_point_t *contflush_point)
+{
+    if (!lsnd_cluster_route_enabled(lsnd->session)) {
+        lsnd->peer_contflush_point = *contflush_point;
+        return;
+    }
+    cm_spin_lock(&lsnd->lock, NULL);
+    /* Ignore an ACK already in flight after the sender has paused this pipe. */
+    if (!lsnd->recv_paused) {
+        lsnd->peer_contflush_point = *contflush_point;
+    }
+    cm_spin_unlock(&lsnd->lock);
+}
+
+static inline void lsnd_wakeup_waiters(knl_session_t *session, cm_thread_eventfd_t *eventfd)
+{
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+        /* ACK can arrive after the commit waiter checks progress but before
+         * it enters epoll_wait. Preserve this notification for dual clusters. */
+        cm_notify_eventfd(eventfd);
+    } else {
+        cm_wakeup_eventfd(eventfd);
+    }
+}
+
 static inline void lsnd_process_batch_resp(lsnd_t *lsnd)
 {
     rep_batch_resp_t *batch_resp = (rep_batch_resp_t *)lsnd->recv_buf.read_buf.aligned_buf;
@@ -521,21 +815,123 @@ static inline void lsnd_process_batch_resp(lsnd_t *lsnd)
     lsnd->peer_flush_point = batch_resp->flush_point;
 
     cm_thread_eventfd_t *eventfd = &lsnd->session->kernel->lsnd_ctx.eventfd;
-    cm_wakeup_eventfd(eventfd);
+    lsnd_wakeup_waiters(lsnd->session, eventfd);
 
     lsnd->peer_rcy_point = batch_resp->rcy_point;
     lsnd->peer_replay_lsn = batch_resp->replay_lsn;
     lsnd->peer_flush_scn = batch_resp->flush_scn;
     lsnd->peer_current_scn = batch_resp->current_scn;
     if (lsnd->pipe.version >= CS_VERSION_13) {
-        lsnd->peer_contflush_point = batch_resp->contflush_point;
+        lsnd_update_peer_contflush_point(lsnd, &batch_resp->contflush_point);
+        lsnd_finish_build_handoff(lsnd);
     }
+
 
     OG_LOG_DEBUG_INF("[Log Sender] peer flush point [%u-%u/%u/%llu], peer rcy point [%u-%u/%u/%llu]",
                      lsnd->peer_flush_point.rst_id, lsnd->peer_flush_point.asn,
                      lsnd->peer_flush_point.block_id, (uint64)lsnd->peer_flush_point.lfn,
                      lsnd->peer_rcy_point.rst_id, lsnd->peer_rcy_point.asn,
                      lsnd->peer_rcy_point.block_id, (uint64)lsnd->peer_rcy_point.lfn);
+}
+
+#define LSND_ROUTE_FAILURE_RETRY_SECS 30
+
+static bool32 lsnd_route_view_matches(uint32 left_epoch, uint64 left_bitmap, uint64 left_version,
+                                      uint32 right_epoch, uint64 right_bitmap, uint64 right_version)
+{
+    return left_epoch == right_epoch && left_bitmap == right_bitmap &&
+        (left_version == OG_INVALID_ID64 || right_version == OG_INVALID_ID64 || left_version == right_version);
+}
+
+static uint64 lsnd_get_route_failed_bitmap(lsnd_t *lsnd, uint32 cluster_epoch, uint64 alive_bitmap,
+                                           uint64 view_version, time_t now)
+{
+    uint64 failed_bitmap = 0;
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->route_failed_expire_time > now &&
+        lsnd_route_view_matches(lsnd->route_failed_cluster_epoch, lsnd->route_failed_alive_bitmap,
+                                lsnd->route_failed_view_version, cluster_epoch, alive_bitmap, view_version)) {
+        failed_bitmap = lsnd->route_failed_node_bitmap;
+    }
+    cm_spin_unlock(&lsnd->lock);
+    return failed_bitmap;
+}
+
+static void lsnd_refresh_route_failure_view(lsnd_t *lsnd, uint32 cluster_epoch, uint64 alive_bitmap,
+                                            uint64 view_version, time_t now)
+{
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->route_failed_expire_time <= now ||
+        !lsnd_route_view_matches(lsnd->route_failed_cluster_epoch, lsnd->route_failed_alive_bitmap,
+                                 lsnd->route_failed_view_version, cluster_epoch, alive_bitmap, view_version)) {
+        lsnd->route_failed_node_bitmap = 0;
+        lsnd->route_failed_cluster_epoch = cluster_epoch;
+        lsnd->route_failed_alive_bitmap = alive_bitmap;
+        lsnd->route_failed_view_version = view_version;
+        lsnd->route_failed_expire_time = 0;
+    }
+    cm_spin_unlock(&lsnd->lock);
+}
+
+static void lsnd_mark_route_failed(lsnd_t *lsnd)
+{
+    if (!DB_IS_PRIMARY(&lsnd->session->kernel->db)) {
+        return;
+    }
+
+    time_t now = cm_current_time();
+    uint32 failed_node_id;
+    uint32 cluster_epoch;
+    uint64 alive_bitmap;
+    uint64 view_version;
+    cm_spin_lock(&lsnd->lock, NULL);
+    failed_node_id = lsnd->route_target_node_id;
+    cluster_epoch = lsnd->route_target_cluster_epoch;
+    alive_bitmap = lsnd->route_target_alive_bitmap;
+    view_version = lsnd->route_target_view_version;
+    if (failed_node_id >= 64 || alive_bitmap == 0 ||
+        (alive_bitmap & ((uint64)1 << failed_node_id)) == 0) {
+        failed_node_id = lsnd->peer_node_id;
+        cluster_epoch = lsnd->peer_cluster_epoch;
+        alive_bitmap = lsnd->peer_stable_bitmap;
+        view_version = lsnd->peer_view_version;
+    }
+    if (failed_node_id < 64 && alive_bitmap != 0 &&
+        (alive_bitmap & ((uint64)1 << failed_node_id)) != 0) {
+        if (lsnd->route_failed_expire_time <= now ||
+            !lsnd_route_view_matches(lsnd->route_failed_cluster_epoch, lsnd->route_failed_alive_bitmap,
+                                     lsnd->route_failed_view_version, cluster_epoch, alive_bitmap, view_version)) {
+            lsnd->route_failed_node_bitmap = 0;
+            lsnd->route_failed_cluster_epoch = cluster_epoch;
+            lsnd->route_failed_alive_bitmap = alive_bitmap;
+            lsnd->route_failed_view_version = view_version;
+        }
+        lsnd->route_failed_node_bitmap |= ((uint64)1 << failed_node_id);
+        lsnd->route_failed_expire_time = now + LSND_ROUTE_FAILURE_RETRY_SECS;
+    } else {
+        failed_node_id = OG_INVALID_ID32;
+    }
+    cm_spin_unlock(&lsnd->lock);
+
+    if (failed_node_id < 64) {
+        OG_LOG_RUN_WAR("[Log Sender] exclude failed standby node %u from this route view for %u seconds "
+                       "(epoch %u, view version %llu, bitmap %llx)", failed_node_id,
+                       LSND_ROUTE_FAILURE_RETRY_SECS, cluster_epoch, view_version, alive_bitmap);
+    }
+}
+
+static bool32 lsnd_current_route_is_temporarily_failed(lsnd_t *lsnd, time_t now)
+{
+    bool32 is_failed = OG_FALSE;
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->route_target_node_id < 64 && lsnd->route_failed_expire_time > now &&
+        lsnd_route_view_matches(lsnd->route_failed_cluster_epoch, lsnd->route_failed_alive_bitmap,
+                                lsnd->route_failed_view_version, lsnd->route_target_cluster_epoch,
+                                lsnd->route_target_alive_bitmap, lsnd->route_target_view_version)) {
+        is_failed = (lsnd->route_failed_node_bitmap & ((uint64)1 << lsnd->route_target_node_id)) != 0;
+    }
+    cm_spin_unlock(&lsnd->lock);
+    return is_failed;
 }
 
 static inline void lsnd_process_hb_resp(lsnd_t *lsnd)
@@ -554,22 +950,37 @@ static inline void lsnd_process_hb_resp(lsnd_t *lsnd)
 
 static void lsnd_try_exit_catchup(lsnd_t *lsnd)
 {
+    if (!db_dual_cluster_enabled(lsnd->session)) {
+        return;
+    }
     knl_instance_t *knl = lsnd->session->kernel;
+    log_point_t current;
 
+    cm_spin_lock(&lsnd->lock, NULL);
     if (!lsnd->catchup_mode) {
+        cm_spin_unlock(&lsnd->lock);
         return;
     }
-    if (log_cmp_point(&lsnd->send_point, &knl->redo_ctx.curr_point) < 0) {
+    current = knl->redo_ctx.curr_point;
+    if (log_cmp_point(&lsnd->send_point, &current) < 0) {
+        cm_spin_unlock(&lsnd->lock);
         return;
     }
 
+    /*
+     * lgwr checks catchup_mode while enqueueing a batch.  Keep the final
+     * current-point comparison and the mode transition under the same lock,
+     * otherwise a batch can be produced between the check and this store and
+     * be discarded by lsnd_copy_batch(), leaving the receiver with an LFN
+     * hole when the ring resumes at the next batch.
+     */
     lsnd->catchup_mode = OG_FALSE;
+    cm_spin_unlock(&lsnd->lock);
     OG_LOG_RUN_INF("[Log Sender] catch-up complete for %s, send_point [%u-%u/%u/%llu] reached curr_point "
                    "[%u-%u/%u/%llu], ARCHIVE_DEST mode now effective",
                    lsnd->dest_info.peer_host, lsnd->send_point.rst_id, lsnd->send_point.asn,
-                   lsnd->send_point.block_id, (uint64)lsnd->send_point.lfn, knl->redo_ctx.curr_point.rst_id,
-                   knl->redo_ctx.curr_point.asn, knl->redo_ctx.curr_point.block_id,
-                   (uint64)knl->redo_ctx.curr_point.lfn);
+                   lsnd->send_point.block_id, (uint64)lsnd->send_point.lfn, current.rst_id,
+                   current.asn, current.block_id, (uint64)current.lfn);
 }
 
 static void lsnd_process_query_status_ready(lsnd_t *lsnd)
@@ -582,6 +993,26 @@ static void lsnd_process_query_status_ready(lsnd_t *lsnd)
     lsnd->peer_rcy_point = query_resp->rcy_point;
     lsnd->peer_replay_lsn = query_resp->replay_lsn;
     lsnd->send_point = lsnd->peer_flush_point;
+    /*
+     * Flush is the receiver's durable watermark, not its applied point.
+     * After a standby restart the local online files that covered
+     * [replay, flush] may already have been recycled; starting the resend at
+     * flush then leaves replay permanently behind its LRP.  Rewind to the
+     * earlier replay point in the same reset stream so the sender can serve
+     * the missing range from its archive.  A zero/foreign-rst replay point is
+     * not a usable cursor and keeps the original flush semantics.
+     */
+    if (db_dual_cluster_enabled(lsnd->session) && !query_resp->local_replay_covered &&
+        query_resp->rcy_point.lfn != 0 && query_resp->rcy_point.rst_id == query_resp->flush_point.rst_id &&
+        log_cmp_point(&query_resp->rcy_point, &query_resp->flush_point) < 0) {
+        lsnd->send_point = query_resp->rcy_point;
+        OG_LOG_RUN_INF("[Log Sender] rewind send point from peer flush [%u-%u/%u/%llu] to peer replay "
+                       "[%u-%u/%u/%llu] for standby catch-up",
+                       query_resp->flush_point.rst_id, query_resp->flush_point.asn,
+                       query_resp->flush_point.block_id, (uint64)query_resp->flush_point.lfn,
+                       query_resp->rcy_point.rst_id, query_resp->rcy_point.asn,
+                       query_resp->rcy_point.block_id, (uint64)query_resp->rcy_point.lfn);
+    }
     OG_LOG_RUN_INF("[Log Sender] received message REP_QUERY_STATUS_RESP, peer flush point "
                    "[%u-%u/%u/%llu], peer rcy point [%u-%u/%u/%llu]",
                    lsnd->peer_flush_point.rst_id, lsnd->peer_flush_point.asn,
@@ -600,8 +1031,8 @@ static void lsnd_process_query_status_ready(lsnd_t *lsnd)
                        lsnd->send_point.block_id, (uint64)lsnd->send_point.lfn);
     }
 
-    lsnd->catchup_mode = (log_cmp_point(&lsnd->send_point, &lsnd->session->kernel->redo_ctx.curr_point) < 0) ?
-        OG_TRUE : OG_FALSE;
+    lsnd->catchup_mode = db_dual_cluster_enabled(lsnd->session) &&
+        log_cmp_point(&lsnd->send_point, &lsnd->session->kernel->redo_ctx.curr_point) < 0;
     if (lsnd->catchup_mode) {
         OG_LOG_RUN_INF("[Log Sender] enter catch-up mode for %s until send_point reaches curr_point "
                        "(peer flush [%u-%u/%u/%llu], curr [%u-%u/%u/%llu])",
@@ -613,8 +1044,9 @@ static void lsnd_process_query_status_ready(lsnd_t *lsnd)
                        (uint64)lsnd->session->kernel->redo_ctx.curr_point.lfn);
     }
 
-    lsnd->send_buf.read_pos = 0;
-    lsnd->send_buf.write_pos = 0;
+    /* Query-status handler runs on the lsnd thread; take the lock in case the
+     * flush path is concurrently touching the ring (e.g., during reconnect). */
+    lsnd_ring_reset(lsnd);
     lsnd->status = LSND_LOG_SHIFTING;
 
     lsnd_ctx->est_standby_num++;
@@ -626,11 +1058,106 @@ static void lsnd_process_query_status_ready(lsnd_t *lsnd)
     }
 }
 
+static status_t lsnd_process_query_route(lsnd_t *lsnd)
+{
+    rep_query_status_resp_t *query_resp = (rep_query_status_resp_t *)lsnd->recv_buf.read_buf.aligned_buf;
+    bool32 standby_view_stable = OG_FALSE;
+    uint64 standby_alive_bitmap = 0;
+    uint64 standby_view_version = OG_INVALID_ID64;
+    uint32 standby_cluster_epoch = OG_INVALID_ID32;
+    uint32 standby_node_id = OG_INVALID_ID32;
+    bool32 standby_node_not_member = OG_FALSE;
+
+    uint32 legacy_size = sizeof(rep_msg_header_t) + OFFSET_OF(rep_query_status_resp_t, standby_view_version);
+    if (lsnd->last_recv_msg_size >= legacy_size) {
+        standby_view_stable = query_resp->standby_view_stable;
+        standby_alive_bitmap = query_resp->standby_alive_bitmap;
+        if (lsnd->last_recv_msg_size >= sizeof(rep_msg_header_t) +
+            OFFSET_OF(rep_query_status_resp_t, standby_view_version) + sizeof(query_resp->standby_view_version)) {
+            standby_view_version = query_resp->standby_view_version;
+        }
+        if (lsnd->last_recv_msg_size >= sizeof(rep_msg_header_t) +
+            OFFSET_OF(rep_query_status_resp_t, standby_cluster_epoch) + sizeof(query_resp->standby_cluster_epoch)) {
+            standby_cluster_epoch = query_resp->standby_cluster_epoch;
+        }
+        standby_node_id = query_resp->standby_node_id;
+    }
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->rebalance_previous_dest != OG_INVALID_ID32 &&
+        (!standby_view_stable || standby_node_id != lsnd->route_target_node_id ||
+         standby_cluster_epoch != lsnd->route_target_cluster_epoch ||
+         standby_alive_bitmap != lsnd->route_target_alive_bitmap ||
+         standby_view_version != lsnd->route_target_view_version)) {
+        cm_spin_unlock(&lsnd->lock);
+        OG_LOG_RUN_WAR("[Log Sender] standby view changed before completing stream rebalancing");
+        return OG_ERROR;
+    }
+    lsnd->peer_node_id = standby_node_id;
+    standby_node_not_member = standby_view_stable &&
+        (standby_node_id >= 64 || (standby_alive_bitmap & ((uint64)1 << standby_node_id)) == 0);
+    bool32 view_changed = standby_view_stable &&
+        (!lsnd->peer_view_stable || lsnd->peer_stable_bitmap != standby_alive_bitmap ||
+         (standby_cluster_epoch != OG_INVALID_ID32 && lsnd->peer_cluster_epoch != standby_cluster_epoch) ||
+         (standby_view_version != OG_INVALID_ID64 && lsnd->peer_view_version != standby_view_version));
+    bool32 view_became_unstable = lsnd->peer_view_stable && !standby_view_stable;
+    if (view_changed || view_became_unstable) {
+        lsnd->peer_view_generation++;
+    }
+    lsnd->peer_view_stable = standby_view_stable;
+    if (standby_view_stable) {
+        if (view_changed) {
+            lsnd->route_failed_node_bitmap = 0;
+            lsnd->route_failed_cluster_epoch = standby_cluster_epoch;
+            lsnd->route_failed_alive_bitmap = standby_alive_bitmap;
+            lsnd->route_failed_view_version = standby_view_version;
+            lsnd->route_failed_expire_time = 0;
+        }
+        lsnd->peer_stable_bitmap = standby_alive_bitmap;
+        lsnd->peer_view_version = standby_view_version;
+        if (standby_cluster_epoch != OG_INVALID_ID32) {
+            lsnd->peer_cluster_epoch = standby_cluster_epoch;
+        }
+        if (standby_node_id < 64 && (standby_alive_bitmap & ((uint64)1 << standby_node_id)) != 0) {
+            lsnd->route_target_node_id = standby_node_id;
+            lsnd->route_target_cluster_epoch = standby_cluster_epoch;
+            lsnd->route_target_alive_bitmap = standby_alive_bitmap;
+            lsnd->route_target_view_version = standby_view_version;
+            lsnd->route_failed_node_bitmap &= ~((uint64)1 << standby_node_id);
+        }
+    }
+    if (standby_cluster_epoch == OG_INVALID_ID32) {
+        lsnd->peer_cluster_epoch = OG_INVALID_ID32; // learned from heartbeat metadata on legacy peers
+    }
+    if (DB_IS_PRIMARY(&lsnd->session->kernel->db) && lsnd->peer_view_stable &&
+        lsnd->active_dest_idx != lsnd->dest_info.attr_idx) {
+        lsnd->rebalance_pending = OG_TRUE;
+        lsnd->last_rebalance_check_time = 0;
+    }
+    cm_spin_unlock(&lsnd->lock);
+
+    if (standby_node_not_member) {
+        OG_LOG_RUN_WAR("[Log Sender] reject standby node %u because it is absent from its stable membership view "
+                       "(epoch %u, view version %llu, bitmap %llx)", standby_node_id, standby_cluster_epoch,
+                       standby_view_version, standby_alive_bitmap);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t lsnd_process_query_status_resp(lsnd_t *lsnd)
 {
     rep_query_status_resp_t *query_resp = (rep_query_status_resp_t *)lsnd->recv_buf.read_buf.aligned_buf;
-
+    if (lsnd_cluster_route_enabled(lsnd->session)) {
+        OG_RETURN_IFERR(lsnd_process_query_route(lsnd));
+        if (lsnd->rebalance_previous_dest != OG_INVALID_ID32 && !query_resp->is_ready) {
+            return OG_ERROR;
+        }
+        lsnd->rebalance_previous_dest = OG_INVALID_ID32;
+    }
     if (query_resp->is_ready) {
+        lsnd->peer_redo_build_id = db_dual_cluster_enabled(lsnd->session) ? query_resp->redo_build_id : 0;
+        lsnd->peer_build_flush_point = query_resp->flush_point;
         lsnd_process_query_status_ready(lsnd);
     } else {
         OG_LOG_DEBUG_INF("[Log Sender] Receive message REP_QUERY_STATUS_RESP, standby is not ready.");
@@ -696,6 +1223,17 @@ static status_t lsnd_process_message(lsnd_t *lsnd, uint32 type)
             }
             break;
         }
+        case REP_CLUSTER_SWITCH_CANCEL: {
+            rep_cluster_switch_cancel_t *cancel = (rep_cluster_switch_cancel_t *)lsnd->recv_buf.read_buf.aligned_buf;
+            if (lsnd->cluster_switch && cancel->request_id == lsnd->cluster_switch_remote_id &&
+                cancel->epoch == lsnd->cluster_switch_epoch &&
+                dtc_switch_cancel_primary_demote(lsnd->session, cancel->epoch,
+                    lsnd->cluster_switch_id) != OG_SUCCESS) {
+                /* LRCV retries cancellation; keep the handshake alive for its final decision. */
+                OG_LOG_RUN_WAR("[Log Sender] could not forward cluster switch cancellation");
+            }
+            break;
+        }
         case REP_ABR_RESP: {
             lsnd_process_abr_resp(lsnd);
             break;
@@ -719,31 +1257,31 @@ static status_t lsnd_process_message(lsnd_t *lsnd, uint32 type)
     return OG_SUCCESS;
 }
 
+/* Ordinary replication owns receive processing in the sender thread. Drain
+ * queued responses before applying its original no-response timeout check. */
 static status_t lsnd_process_message_if_any(lsnd_t *lsnd)
 {
     int32 recv_size;
     uint32 type;
 
-    while (1) {
+    for (;;) {
         if (lsnd_receive(lsnd, 0, &type, &recv_size) != OG_SUCCESS) {
             return OG_ERROR;
         }
-
         if (recv_size == 0) {
             break;
         }
-
         if (lsnd_process_message(lsnd, type) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Sender] failed to process message from standby");
             return OG_ERROR;
         }
     }
 
-    if (lsnd->state == REP_STATE_NORMAL && ((cm_current_time() - lsnd->last_recv_time) >= lsnd->timeout)) {
+    if (lsnd->state == REP_STATE_NORMAL &&
+        (cm_current_time() - lsnd->last_recv_time) >= lsnd->timeout) {
         OG_LOG_RUN_ERR("[Log Sender] %lu has not received response more than %u s", LSND_TID(lsnd), lsnd->timeout);
         return OG_ERROR;
     }
-
     return OG_SUCCESS;
 }
 
@@ -803,22 +1341,6 @@ static void lsnd_process_abr_task(lsnd_t *lsnd)
     cm_spin_unlock(&task->lock);
 }
 
-static status_t lsnd_process_message_once(lsnd_t *lsnd)
-{
-    int32 recv_size;
-    uint32 type;
-
-    if (lsnd_receive(lsnd, 0, &type, &recv_size) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-
-    if (recv_size > 0) {
-        return lsnd_process_message(lsnd, type);
-    }
-
-    return OG_SUCCESS;
-}
-
 static inline bool32 lsnd_need_notify_repair(lsnd_t *lsnd)
 {
     lrcv_context_t *lrcv = lrcv_get_local_stream(lsnd->session);
@@ -844,13 +1366,7 @@ static status_t lsnd_put_batch_message(lsnd_t *lsnd, log_point_t *point, uint32 
     log_file_t *file = NULL;
     uint32 new_compress_buf_size = 0;
 
-    /*
-     * Archived redo is sent with the file id of the online file that the asn
-     * maps to (redo files are assigned to asns in round-robin order).  On a
-     * fresh standby connection the sender may have no last_read_file_id yet,
-     * so guard against an out-of-range index and fall back to the archived
-     * file's block size.
-     */
+
     if (file_id < redo_ctx->logfile_hwm) {
         file = &redo_ctx->files[file_id];
         block_size = file->ctrl->block_size;
@@ -858,9 +1374,13 @@ static status_t lsnd_put_batch_message(lsnd_t *lsnd, log_point_t *point, uint32 
         file = NULL;
         block_size = lsnd->arch_file.block_size;
     }
+    if (block_size == 0) {
+        OG_LOG_RUN_ERR("[Log Sender] invalid block size for source point [%u-%u/%u/%llu]",
+                       point->rst_id, point->asn, point->block_id, (uint64)point->lfn);
+        return OG_ERROR;
+    }
 
-    lsnd->send_buf.read_pos = 0;
-    lsnd->send_buf.write_pos = 0;
+    lsnd_ring_reset(lsnd);
 
     rep_msg_header = (rep_msg_header_t *)(lsnd->extra_head);
     rep_msg_header->size = (uint32)size + lsnd->header_size;
@@ -873,9 +1393,10 @@ static status_t lsnd_put_batch_message(lsnd_t *lsnd, log_point_t *point, uint32 
     rep_batch_req->compress_alg = lsnd->dest_info.compress_alg;
     rep_batch_req->src_dbid = lsnd->session->kernel->db.ctrl.core.dbid;
     rep_batch_req->src_node_id = lsnd->session->kernel->id;
+    rep_batch_req->reserved_perf_seq = 0;
 
-    batch = (log_batch_t *)lsnd->send_buf.read_buf.aligned_buf;
-    if (log_need_realloc_buf(batch, &lsnd->send_buf.read_buf, "lsnd batch buffer", OG_MAX_BATCH_SIZE + SIZE_K(4))) {
+    batch = (log_batch_t *)lsnd->send_bufs[0].read_buf.aligned_buf;
+    if (log_need_realloc_buf(batch, &lsnd->send_bufs[0].read_buf, "lsnd batch buffer", OG_MAX_BATCH_SIZE + SIZE_K(4))) {
         if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
             return OG_SUCCESS;
         } else if (lsnd->dest_info.compress_alg == COMPRESS_ZSTD) {
@@ -905,11 +1426,35 @@ static status_t lsnd_put_batch_message(lsnd_t *lsnd, log_point_t *point, uint32 
         return OG_ERROR;
     }
 
+    if (db_dual_cluster_enabled(lsnd->session) &&
+        (batch->head.point.rst_id != point->rst_id || batch->head.point.asn != point->asn ||
+         batch->head.point.block_id != point->block_id)) {
+        lsnd->notify_repair = lsnd_need_notify_repair(lsnd);
+        OG_LOG_RUN_ERR("[Log Sender] source cursor [%u-%u/%u] does not match batch [%u-%u/%u, lfn %llu]; "
+                       "refusing to scan or reposition the send point",
+                       point->rst_id, point->asn, point->block_id,
+                       batch->head.point.rst_id, batch->head.point.asn, batch->head.point.block_id,
+                       (uint64)batch->head.point.lfn);
+        return OG_ERROR;
+    }
+
     while (left_size >= sizeof(log_batch_t)) {
         if (!rcy_validate_batch(batch, tail)) {
             lsnd->notify_repair = lsnd_need_notify_repair(lsnd);
             OG_LOG_RUN_ERR("[Log Sender] Invalid batch with lfn %llu read, size is [%u/%llu]",
                            (uint64)batch->head.point.lfn, left_size, size);
+            return OG_ERROR;
+        }
+
+        if (db_dual_cluster_enabled(lsnd->session) && (uint64)left_size == size &&
+            lsnd->catchup_mode && lsnd->peer_flush_point.lfn != 0 &&
+            lsnd->send_point.lfn <= lsnd->peer_flush_point.lfn &&
+            batch->head.point.lfn > lsnd->peer_flush_point.lfn + 1) {
+            lsnd->notify_repair = lsnd_need_notify_repair(lsnd);
+            OG_LOG_RUN_ERR("[Log Sender] source point [%u-%u/%u] has a logical gap: peer flush lfn %llu, "
+                           "next batch lfn %llu; refusing to rewind to another file, standby must be re-synced",
+                           point->rst_id, point->asn, point->block_id,
+                           (uint64)lsnd->peer_flush_point.lfn, (uint64)batch->head.point.lfn);
             return OG_ERROR;
         }
 
@@ -937,7 +1482,7 @@ static status_t lsnd_put_batch_message(lsnd_t *lsnd, log_point_t *point, uint32 
         }
     }
 
-    lsnd->send_buf.write_pos = (uint32)(size - left_size);
+    lsnd->send_bufs[0].write_pos = (uint32)(size - left_size);
     return OG_SUCCESS;
 }
 
@@ -968,8 +1513,8 @@ static status_t lsnd_read_online_logfile(lsnd_t *lsnd, uint32 file_id)
         cm_unlatch(&file->latch, NULL);
         return OG_SUCCESS;
     }
-    size = (size > (uint64)lsnd->send_buf.read_buf.buf_size) ? (uint64)lsnd->send_buf.read_buf.buf_size : size;
-    if (cm_read_device(file->ctrl->type, lsnd->log_handle[file_id], offset, lsnd->send_buf.read_buf.aligned_buf,
+    size = (size > (uint64)lsnd->send_bufs[0].read_buf.buf_size) ? (uint64)lsnd->send_bufs[0].read_buf.buf_size : size;
+    if (cm_read_device(file->ctrl->type, lsnd->log_handle[file_id], offset, lsnd->send_bufs[0].read_buf.aligned_buf,
                        (uint32)size) != OG_SUCCESS) {
         log_unlatch_file(session, file_id);
         OG_LOG_RUN_ERR("[Log Sender] failed to read %s ", file->ctrl->name);
@@ -993,9 +1538,22 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
     device_type_t type = cm_device_type(file->file_name);
 
     if (file->asn > point->asn) {
-        OG_LOG_RUN_ERR("[Log Sender] invalid send point [%u-%u/%u/%llu], arch file asn is %u, name %s",
-                       point->rst_id, point->asn, point->block_id, (uint64)point->lfn, file->asn, file->file_name);
-        return OG_ERROR;
+        /*
+         * A standby switch-wait release may rewind send_point to the batch
+         * that could not be appended while the receiver rotated its file.
+         * The currently open archive can therefore be ahead of the requested
+         * ASN.  This is a valid archive cursor move, not a corrupt send
+         * point: close the current archive and let the normal != branch below
+         * reopen the requested ASN and validate its header and identity.
+         */
+        OG_LOG_RUN_INF("[Log Sender] archive rewind from asn=%u to asn=%u send_point=%u/%u/%llu file=%s",
+                       file->asn, point->asn, point->rst_id, point->block_id,
+                       (uint64)point->lfn, file->file_name);
+        if (file->handle != OG_INVALID_HANDLE) {
+            cm_close_device(type, &file->handle);
+        }
+        file->handle = OG_INVALID_HANDLE;
+        file->asn = OG_INVALID_ASN;
     }
 
     if (file->asn != point->asn) {
@@ -1024,7 +1582,7 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
         file->asn = point->asn;
         file->block_size = (uint32)arch_ctrl->block_size;
 
-        log_file_head_t *head = (log_file_head_t *)lsnd->send_buf.read_buf.aligned_buf;
+        log_file_head_t *head = (log_file_head_t *)lsnd->send_bufs[0].read_buf.aligned_buf;
         size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->block_size);
         if (cm_read_device(type, file->handle, 0, head, size) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Sender] failed to read %s, handle %d", file->file_name, file->handle);
@@ -1036,22 +1594,62 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
         }
 
         file->write_pos = head->write_pos;
+        file->source_file_id = log_head_file_id(head);
+        OG_LOG_RUN_INF(
+            "[Log Sender] archive source selected asn=%u rst=%u file=%s source_file_id=%d write_pos=%llu "
+            "send_point=%u/%u/%llu",
+            point->asn, point->rst_id, file->file_name,
+            (file->source_file_id == OG_INVALID_ID32) ? -1 : (int32)file->source_file_id,
+            (uint64)file->write_pos, point->asn, point->block_id, (uint64)point->lfn);
+        /*
+         * Older archives may have been written before the source file id was
+         * copied into the archived header.  If the peer's flush point is
+         * already at the archive end there is no body left to send, so the
+         * missing id cannot select data and the sender can safely advance to
+         * the next asn.  Never skip when unread body remains.
+         */
+        if (db_dual_cluster_enabled(session) && file->source_file_id == OG_INVALID_ID32 &&
+            (uint64)point->block_id * file->block_size >= file->write_pos) {
+            cm_close_device(type, &file->handle);
+            file->handle = OG_INVALID_HANDLE;
+            lsnd->last_read_asn = point->asn;
+            lsnd->last_read_file_id = (int32)OG_INVALID_ID32;
+            OG_LOG_RUN_WAR("[Log Sender] archive asn %u has no source file id but has no unread body; "
+                           "advance to the next asn", point->asn);
+            return OG_SUCCESS;
+        }
+        if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && (file->source_file_id >= session->kernel->redo_ctx.logfile_hwm ||
+            LOG_IS_DROPPED(session->kernel->redo_ctx.files[file->source_file_id].ctrl->flg) ||
+            (uint32)head->rst_id != (uint32)point->rst_id || head->asn != point->asn)) {
+            lsnd->notify_repair = OG_TRUE;
+            return OG_ERROR;
+        }
     }
 
     if (point->block_id == 0) {
         point->block_id = 1;
     }
 
+    if (file->write_pos < (uint64)point->block_id * file->block_size) {
+        cm_close_device(type, &file->handle);
+        file->handle = OG_INVALID_HANDLE;
+        lsnd->notify_repair = lsnd_need_notify_repair(lsnd);
+        OG_LOG_RUN_ERR("[Log Sender] found corrupted archive %s, write pos is %llu, expected read offset is %llu",
+                       file->file_name, file->write_pos, (uint64)point->block_id * file->block_size);
+        return OG_ERROR;
+    }
+
     size = file->write_pos - (uint64)point->block_id * file->block_size;
     if (size == 0) {
         cm_close_device(type, &file->handle);
+        file->handle = OG_INVALID_HANDLE;
         return OG_SUCCESS;
     }
 
-    if (size <= (uint64)lsnd->send_buf.read_buf.buf_size) {
+    if (size <= (uint64)lsnd->send_bufs[0].read_buf.buf_size) {
         read_end = OG_TRUE;
     } else {
-        size = (uint64)lsnd->send_buf.read_buf.buf_size;
+        size = (uint64)lsnd->send_bufs[0].read_buf.buf_size;
     }
 
     if (cm_open_device(file->file_name, type, knl_redo_io_flag(session),
@@ -1061,28 +1659,20 @@ static status_t lsnd_read_arch_logfile(lsnd_t *lsnd)
     }
 
     if (cm_read_device(type, file->handle, (int64)point->block_id * file->block_size,
-                       lsnd->send_buf.read_buf.aligned_buf, (int32)size) != OG_SUCCESS) {
+                       lsnd->send_bufs[0].read_buf.aligned_buf, (int32)size) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Sender] failed to read %s ", file->file_name);
         return OG_ERROR;
     }
 
     if (read_end) {
         cm_close_device(type, &file->handle);
+        file->handle = OG_INVALID_HANDLE;
     }
 
-    /*
-     * Archived redo belongs to the online file that was assigned this asn.
-     * The standby mirrors the primary's file layout, so translate the asn to
-     * the primary's file id (files are assigned to asns round-robin) instead
-     * of relying on last_read_file_id, which is still invalid on a fresh
-     * standby connection and would crash the batch message assembly.
-     */
-    lsnd->last_read_asn = point->asn;
-    uint32 arch_file_id = (uint32)point->asn - 1;
-    if (lsnd->session->kernel->redo_ctx.logfile_hwm > 0) {
-        arch_file_id %= lsnd->session->kernel->redo_ctx.logfile_hwm;
+    if (db_dual_cluster_enabled(session)) {
+        lsnd->last_read_asn = point->asn;
+        lsnd->last_read_file_id = (int32)file->source_file_id;
     }
-    lsnd->last_read_file_id = (int32)arch_file_id;
 
     return lsnd_put_batch_message(lsnd, point, (uint32)lsnd->last_read_file_id, size);
 }
@@ -1120,16 +1710,14 @@ static bool32 lsnd_read_log_precheck(lsnd_t *lsnd, log_point_t *target_point)
     }
 
     /*
-     * Do NOT treat "same LFN" as caught up.  A multi-stream standby that
-     * restarts can legitimately resume from a point inside the batch that is
-     * still the primary's current batch: its redo file is reset to the file
-     * header, so it reports a flush point with the same lfn but a LOWER block
-     * than the primary's current point (e.g. [0-3/1/8387] vs [0-3/377/8387]).
-     * The file-position comparison above already covers the "caught up" case
-     * (cmp >= 0); skipping on equal lfn here would silently drop the re-send
-     * and leave the standby's receiver stuck in CONNECTED forever.
+     * Use the full source cursor to decide whether the peer reached the target.
+     * LFN is the logical continuity watermark; by itself it does not identify
+     * the source batch boundary. If the physical cursor is inconsistent, the
+     * exact source-point check in lsnd_put_batch_message reports it instead of
+     * relocating the sender by scanning local redo files.
      */
-    if (log_cmp_point(send_point, target_point) >= 0) {
+    if (log_cmp_point(send_point, target_point) >= 0 ||
+        (!db_dual_cluster_enabled(lsnd->session) && LOG_POINT_LFN_EQUAL(send_point, target_point))) {
         return OG_FALSE;
     }
 
@@ -1239,8 +1827,11 @@ static status_t lsnd_read_log(lsnd_t *lsnd)
              * try the archive first and only skip to the next online file when
              * no archived file exists for this asn.
              */
-            arch_ctrl_t *arch_ctrl = arch_get_archived_log_info(lsnd->session, (uint32)send_point->rst_id,
-                                                                send_point->asn, 1, lsnd->session->kernel->id);
+            arch_ctrl_t *arch_ctrl = NULL;
+            if (db_dual_cluster_enabled(lsnd->session)) {
+                arch_ctrl = arch_get_archived_log_info(lsnd->session, (uint32)send_point->rst_id,
+                    send_point->asn, 1, lsnd->session->kernel->id);
+            }
             if (arch_ctrl != NULL) {
                 if (lsnd_read_arch_logfile(lsnd) != OG_SUCCESS) {
                     OG_LOG_RUN_ERR("[Log Sender] failed to read archived log file with asn %u id %u ",
@@ -1264,8 +1855,35 @@ static status_t lsnd_read_log(lsnd_t *lsnd)
                  * else is a real gap, so fail loudly and let the standby be
                  * rebuilt instead of silently corrupting it.
                  */
-                if (send_point->asn < file->head.asn &&
+                if (db_dual_cluster_enabled(lsnd->session) && send_point->asn < file->head.asn &&
                     !(send_point->rst_id < reset_log->rst_id && send_point->asn == reset_log->last_asn)) {
+                    log_point_t *curr = &lsnd->session->kernel->redo_ctx.curr_point;
+                    /*
+                     * The peer can be caught up even if this primary has
+                     * already recycled the asn named by its applied point.  If
+                     * the primary rotated without generating redo (lfn
+                     * unchanged, asn + 1), the peer's point still names the
+                     * previous asn.  Avoid looping on that stale file name
+                     * when its LFN has reached the current point.
+                     *
+                     * lfn is the authoritative watermark: a peer whose flush
+                     * lfn has reached our current point has nothing left to
+                     * receive, whatever asn it named.  Park the send point on
+                     * the current point (the same state the caught-up path
+                     * reaches) instead of failing, and let the stream resume
+                     * normally as soon as new redo is generated.
+                     */
+                    if (lsnd->peer_flush_point.lfn >= curr->lfn) {
+                        OG_LOG_RUN_WAR("[Log Sender] peer flush point [%u-%u/%u/%llu] names an asn this primary "
+                                       "no longer has (active file asn %u), but the peer's flush lfn has reached "
+                                       "curr_point [%u-%u/%u/%llu]: peer is caught up, parking the send point",
+                                       lsnd->peer_flush_point.rst_id, lsnd->peer_flush_point.asn,
+                                       lsnd->peer_flush_point.block_id, (uint64)lsnd->peer_flush_point.lfn,
+                                       file->head.asn, curr->rst_id, curr->asn, curr->block_id, (uint64)curr->lfn);
+                        lsnd->send_point = *curr;
+                        lsnd->send_bufs[0].write_pos = 0;
+                        return OG_SUCCESS;
+                    }
                     lsnd->notify_repair = lsnd_need_notify_repair(lsnd);
                     OG_LOG_RUN_ERR("[Log Sender] redo at peer point [%u-%u/%u/%llu] is missing: no online file "
                                    "holds asn %u (active file asn %u) and it is not archived. The standby cannot "
@@ -1305,7 +1923,7 @@ static status_t lsnd_read_log(lsnd_t *lsnd)
     }
 
     // If there is no more log in this file, just return and try to read next time.
-    if (lsnd->send_buf.write_pos == 0) {
+    if (lsnd->send_bufs[0].write_pos == 0) {
         if (file_id == OG_INVALID_ID32 || !loading_curr_file) {
             OG_LOG_DEBUG_INF("[Log Sender] send point [%u-%u/%u/%llu], target point [%u-%u/%u/%llu], "
                              "resetlog [%u-%u/%llu], asn will move next",
@@ -1328,15 +1946,30 @@ static status_t lsnd_read_log(lsnd_t *lsnd)
 static bool32 lsnd_need_send_batch(lsnd_t *lsnd, uint32 *read_pos, uint32 *write_pos)
 {
     cm_spin_lock(&lsnd->lock, NULL);
-    if (lsnd->send_buf.write_pos > lsnd->send_buf.read_pos) {
-        *read_pos = lsnd->send_buf.read_pos;
-        *write_pos = lsnd->send_buf.write_pos;
-        cm_spin_unlock(&lsnd->lock);
-        return OG_TRUE;
-    }
 
-    cm_spin_unlock(&lsnd->lock);
-    return OG_FALSE;
+    for (;;) {
+        rep_buffer_t *slot = lsnd_cons_slot(lsnd);
+        if (slot->write_pos > slot->read_pos) {
+            *read_pos = slot->read_pos;
+            *write_pos = slot->write_pos;
+            cm_spin_unlock(&lsnd->lock);
+            return OG_TRUE;
+        }
+
+        if (lsnd->send_cons == lsnd->send_prod) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+
+        /*
+         * Consumer slot is empty while producer has moved on.  This should not
+         * happen under the ring invariants; advancing keeps the stream moving
+         * and the warning makes a state corruption visible.
+         */
+        OG_LOG_RUN_WAR("[Log Sender] send scan hit empty consumer slot (prod=%u cons=%u)",
+                       lsnd->send_prod, lsnd->send_cons);
+        lsnd_ring_advance_cons(lsnd);
+    }
 }
 
 static inline status_t lsnd_zstd_compress(lsnd_t *lsnd, const char *buf, uint32 data_size)
@@ -1362,15 +1995,61 @@ static inline status_t lsnd_lz4_compress(lsnd_t *lsnd, const char *buf, uint32 d
 }
 
 
+/* Internal buffers retain the extended layout; serialize V1 at the pipe boundary. */
+static status_t lsnd_write_batch_header(lsnd_t *lsnd, const rep_msg_header_t *header)
+{
+    int32 pkg_size = (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size);
+    if (db_dual_cluster_enabled(lsnd->session)) {
+        return cs_write_stream(&lsnd->pipe, (char *)header, lsnd->header_size, pkg_size);
+    }
+    const rep_batch_req_t *request = (const rep_batch_req_t *)((const char *)header + sizeof(*header));
+    struct {
+        rep_msg_header_t header;
+        rep_batch_req_v1_t request;
+    } legacy = {0};
+    legacy.header = *header;
+    legacy.header.size -= (uint32)(sizeof(rep_batch_req_t) - sizeof(rep_batch_req_v1_t));
+    legacy.request.log_file_id = request->log_file_id;
+    legacy.request.log_point = request->log_point;
+    legacy.request.curr_point = request->curr_point;
+    legacy.request.scn = request->scn;
+    legacy.request.compress_alg = request->compress_alg;
+    return cs_write_stream(&lsnd->pipe, (char *)&legacy, sizeof(legacy), pkg_size);
+}
+
+static status_t lsnd_write_batch_messages(lsnd_t *lsnd, char *buffer, uint32 size)
+{
+    int32 pkg_size = (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size);
+    if (db_dual_cluster_enabled(lsnd->session)) {
+        return cs_write_stream(&lsnd->pipe, buffer, size, pkg_size);
+    }
+    uint32 offset = 0;
+    while (offset < size) {
+        if (size - offset < lsnd->header_size) {
+            return OG_ERROR;
+        }
+        rep_msg_header_t *header = (rep_msg_header_t *)(buffer + offset);
+        if (header->size <= lsnd->header_size || header->size > size - offset) {
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(lsnd_write_batch_header(lsnd, header));
+        OG_RETURN_IFERR(cs_write_stream(&lsnd->pipe, buffer + offset + lsnd->header_size,
+            header->size - lsnd->header_size, pkg_size));
+        offset += header->size;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t lsnd_compress_send_log(lsnd_t *lsnd, bool32 is_sync)
 {
-    char *buf = lsnd->send_buf.read_buf.aligned_buf;
+    rep_buffer_t *slot = is_sync ? lsnd_cons_slot(lsnd) : lsnd_io_buf(lsnd);
+    char *buf = slot->read_buf.aligned_buf;
     rep_msg_header_t *rep_msg_header = NULL;
     char *batches = NULL;
 
     if (is_sync) {
-        rep_msg_header = (rep_msg_header_t *)(buf + lsnd->send_buf.read_pos);
-        batches = buf + lsnd->send_buf.read_pos + sizeof(rep_msg_header_t) + sizeof(rep_batch_req_t);
+        rep_msg_header = (rep_msg_header_t *)(buf + slot->read_pos);
+        batches = buf + slot->read_pos + sizeof(rep_msg_header_t) + sizeof(rep_batch_req_t);
     } else {
         rep_msg_header = (rep_msg_header_t *)lsnd->extra_head;
         batches = buf;
@@ -1393,8 +2072,7 @@ static status_t lsnd_compress_send_log(lsnd_t *lsnd, bool32 is_sync)
 
     // modify the value of rep_msg_header->size to the sum of lsnd->header_size and the compressed data size
     rep_msg_header->size = lsnd->header_size + lsnd->c_ctx.data_size;
-    if (cs_write_stream(&lsnd->pipe, (char *)rep_msg_header, lsnd->header_size,
-                        (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) == OG_SUCCESS) {
+    if (lsnd_write_batch_header(lsnd, rep_msg_header) == OG_SUCCESS) {
         if (cs_write_stream(&lsnd->pipe, lsnd->c_ctx.compress_buf.aligned_buf, lsnd->c_ctx.data_size,
                             (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Sender] failed to send log batch message to standby sync");
@@ -1408,7 +2086,44 @@ static status_t lsnd_compress_send_log(lsnd_t *lsnd, bool32 is_sync)
     return OG_SUCCESS;
 }
 
-/* merge multiple batch together for lsnd send performance, return last batch's offset */
+static inline bool32 lsnd_read_pos_updated(lsnd_t *lsnd, uint32 read_pos)
+{
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->tmp_async) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+
+    rep_buffer_t *slot = lsnd_cons_slot(lsnd);
+    slot->read_pos = read_pos;
+    /* The single-buffer producer may be appending outside the lock. Only
+     * that producer resets a drained buffer, before starting its next copy. */
+    if (lsnd->send_slot_num != 0 && slot->read_pos >= slot->write_pos) {
+        lsnd_ring_advance_cons(lsnd);
+    }
+    cm_spin_unlock(&lsnd->lock);
+    return OG_TRUE;
+}
+
+/*
+ * True when the global ACK receiver has parked a non-ACK message for the
+ * sender thread or hit an error on this stream.  The sender checks this
+ * between ring writes so rare control messages (switch/backup/ABR requests)
+ * are answered promptly instead of after the whole ring has been drained.
+ */
+static inline bool32 lsnd_recv_busy(lsnd_t *lsnd)
+{
+    bool32 busy;
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    busy = lsnd->pending_ready || lsnd->recv_error;
+    cm_spin_unlock(&lsnd->lock);
+    return busy;
+}
+
+/* Merge multiple batch messages together for send performance; return the
+ * offset of the last complete message so the slot is sent in one write while
+ * the send point is advanced to the last batch. */
 static inline uint32 lsnd_merge_multiple_batches(char *buf, uint32 read_pos, uint32 write_pos)
 {
     rep_msg_header_t *rep_msg_header = NULL;
@@ -1420,19 +2135,6 @@ static inline uint32 lsnd_merge_multiple_batches(char *buf, uint32 read_pos, uin
     }
     knl_panic(write_pos == (offset + read_pos));
     return (offset - rep_msg_header->size);
-}
-
-static inline bool32 lsnd_read_pos_updated(lsnd_t *lsnd, uint32 read_pos)
-{
-    cm_spin_lock(&lsnd->lock, NULL);
-    if (lsnd->tmp_async) {
-        cm_spin_unlock(&lsnd->lock);
-        return OG_FALSE;
-    }
-
-    lsnd->send_buf.read_pos = read_pos;
-    cm_spin_unlock(&lsnd->lock);
-    return OG_TRUE;
 }
 
 /*
@@ -1456,21 +2158,111 @@ static inline void lsnd_update_send_point(lsnd_t *lsnd, log_batch_t *batch, uint
     lsnd->send_point.block_id += (uint32)(batch->space_size / file->ctrl->block_size);
 }
 
+/* Send the single oversized batch staged in send_bufs[0].  The caller must
+ * hold no lsnd lock; big_len stays set for the whole send so the producer
+ * cannot overwrite the buffer, and is cleared only after the TCP write. */
+static status_t lsnd_send_big_log(lsnd_t *lsnd, bool32 *sent)
+{
+    char *buf;
+    rep_msg_header_t *rep_msg_header;
+    rep_batch_req_t *rep_batch_req;
+    log_point_t sent_point;
+    uint32 big_len;
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->big_len == 0 || lsnd->tmp_async) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_SUCCESS;
+    }
+    big_len = lsnd->big_len;
+    cm_spin_unlock(&lsnd->lock);
+
+    buf = lsnd->send_bufs[0].read_buf.aligned_buf;
+    rep_msg_header = (rep_msg_header_t *)buf;
+    rep_batch_req = (rep_batch_req_t *)(buf + sizeof(rep_msg_header_t));
+
+
+    if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
+        if (lsnd_write_batch_messages(lsnd, buf, big_len) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[Log Sender] failed to send oversized log batch to standby sync");
+            return OG_ERROR;
+        }
+    } else {
+        uint32 data_size = big_len - lsnd->header_size;
+        status_t st = OG_SUCCESS;
+        if (lsnd->dest_info.compress_alg == COMPRESS_ZSTD) {
+            lsnd->c_ctx.data_size = (uint32)ZSTD_compressCCtx(lsnd->c_ctx.zstd_cctx,
+                lsnd->c_ctx.compress_buf.aligned_buf, lsnd->c_ctx.buf_size, buf + lsnd->header_size,
+                data_size, 1);
+            if (ZSTD_isError(lsnd->c_ctx.data_size)) {
+                st = OG_ERROR;
+            }
+        } else {
+            lsnd->c_ctx.data_size = (uint32)LZ4_compress_default(buf + lsnd->header_size,
+                lsnd->c_ctx.compress_buf.aligned_buf, (int32)data_size, (int32)lsnd->c_ctx.buf_size);
+            if (lsnd->c_ctx.data_size == 0) {
+                st = OG_ERROR;
+            }
+        }
+        if (st == OG_ERROR) {
+            OG_LOG_RUN_ERR("[Log Sender] failed to compress oversized log batch");
+            return OG_ERROR;
+        }
+        rep_msg_header->size = lsnd->header_size + lsnd->c_ctx.data_size;
+        if (lsnd_write_batch_header(lsnd, rep_msg_header) != OG_SUCCESS ||
+            cs_write_stream(&lsnd->pipe, lsnd->c_ctx.compress_buf.aligned_buf, (int32)lsnd->c_ctx.data_size,
+                            (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[Log Sender] failed to send compressed oversized log batch to standby");
+            return OG_ERROR;
+        }
+    }
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    sent_point = rep_batch_req->log_point;
+    lsnd->send_point = sent_point;
+    /* Publish the buffer as reusable only after its send point is saved. */
+    lsnd->big_len = 0;
+    cm_spin_unlock(&lsnd->lock);
+
+    lsnd->last_send_time = cm_current_time();
+    *sent = OG_TRUE;
+    OG_LOG_DEBUG_INF("[Log Sender] Send oversized batch size %u at log point [%u-%u/%u/%llu]",
+                     big_len, sent_point.rst_id, sent_point.asn,
+                     sent_point.block_id, (uint64)sent_point.lfn);
+    return OG_SUCCESS;
+}
+
 static status_t lsnd_send_log_sync(lsnd_t *lsnd, bool32 *sent)
 {
     rep_msg_header_t *rep_msg_header = NULL;
     rep_batch_req_t *rep_batch_req = NULL;
-    char *buf = lsnd->send_buf.read_buf.aligned_buf;
     log_batch_t *batch = NULL;
     log_batch_tail_t *tail = NULL;
     uint32 ori_size;
     uint32 offset;
     uint32 read_pos;
     uint32 write_pos;
+    uint64 sent_bytes = 0;
 
+    bool32 is_dual_cluster = db_dual_cluster_enabled(lsnd->session);
     *sent = OG_FALSE;
 
     while (lsnd_need_send_batch(lsnd, &read_pos, &write_pos)) {
+        if (lsnd->tmp_async) {
+            break;
+        }
+        if (is_dual_cluster && lsnd_recv_busy(lsnd)) {
+            /* Let the sender loop handle a parked message / error first. */
+            break;
+        }
+        rep_buffer_t *slot = lsnd_cons_slot(lsnd);
+        char *buf = slot->read_buf.aligned_buf;
+
+        /*
+         * ACKs are drained concurrently by the global receiver thread, so the
+         * sender can pipeline: send every complete message in the slot with
+         * one write (no compression) without waiting for the standby reply.
+         */
         offset = 0;
         if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
             offset = lsnd_merge_multiple_batches(buf, read_pos, write_pos);
@@ -1480,9 +2272,9 @@ static status_t lsnd_send_log_sync(lsnd_t *lsnd, bool32 *sent)
 
         batch = (log_batch_t *)(buf + offset + read_pos + sizeof(rep_msg_header_t) + sizeof(rep_batch_req_t));
         tail = (log_batch_tail_t *)((char *)batch + batch->size - sizeof(log_batch_tail_t));
-        OG_LOG_DEBUG_INF("[Log Sender] Ready to Send batch SYNC from read pos %u write pos %u with size %u "
+        OG_LOG_DEBUG_INF("[Log Sender] Ready to Send batch SYNC slot %u from read pos %u write pos %u with size %u "
                          "on log file[%d] at log point [%u-%u/%u/%llu] size %u head [%llu/%llu/%llu] tail [%llu/%llu]",
-                         read_pos, lsnd->send_buf.write_pos, rep_msg_header->size,
+                         lsnd->send_cons, read_pos, write_pos, rep_msg_header->size,
                          rep_batch_req->log_file_id, rep_batch_req->log_point.rst_id, rep_batch_req->log_point.asn,
                          rep_batch_req->log_point.block_id, (uint64)rep_batch_req->log_point.lfn,
                          batch->size, batch->head.magic_num, (uint64)batch->head.point.lfn, batch->raft_index,
@@ -1490,20 +2282,38 @@ static status_t lsnd_send_log_sync(lsnd_t *lsnd, bool32 *sent)
 
         if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
             ori_size = write_pos - read_pos;
-            if (cs_write_stream(&lsnd->pipe, buf + read_pos, ori_size,
-                                (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
+        } else {
+            ori_size = rep_msg_header->size;
+        }
+
+        /*
+         * Yield back to lsnd_proc periodically.  Do not send a package that
+         * would cross the byte budget: the remaining ring data is sent in the
+         * next call after heartbeat/ABR/backup/switch work has had a chance to
+         * run.
+         */
+        if (is_dual_cluster && sent_bytes + ori_size > LSND_MAX_SEND_BYTES_PER_ROUND) {
+            break;
+        }
+
+
+        if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
+            if (lsnd_write_batch_messages(lsnd, buf + read_pos, ori_size) != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[Log Sender] failed to send log batch message to standby sync");
                 return OG_ERROR;
             }
         } else {
-            ori_size = rep_msg_header->size;
             if (lsnd_compress_send_log(lsnd, OG_TRUE) != OG_SUCCESS) {
                 return OG_ERROR;
             }
         }
 
+        if (is_dual_cluster) {
+            sent_bytes += ori_size;
+        }
         *sent = OG_TRUE;
         lsnd->last_send_time = cm_current_time();
+
         OG_LOG_DEBUG_INF("[Log Sender] Send batch SYNC from read pos %u with size %u on log file[%d] "
                          "at log point [%u-%u/%u/%llu]",
                          read_pos, rep_msg_header->size, rep_batch_req->log_file_id,
@@ -1516,10 +2326,25 @@ static status_t lsnd_send_log_sync(lsnd_t *lsnd, bool32 *sent)
         if (!lsnd_read_pos_updated(lsnd, read_pos)) {
             lsnd_update_send_point(lsnd, batch, rep_batch_req->log_file_id);
         }
+        if (!is_dual_cluster) {
+            /* Ordinary replication has no ACK receiver thread. Poll after each send. */
+            uint32 type = 0;
+            int32 recv_size = 0;
+            if (lsnd_receive(lsnd, 0, &type, &recv_size) != OG_SUCCESS ||
+                (recv_size > 0 && lsnd_process_message(lsnd, type) != OG_SUCCESS)) {
+                return OG_ERROR;
+            }
+        }
+    }
 
-        if (lsnd_process_message_once(lsnd) != OG_SUCCESS) {
-            OG_LOG_RUN_ERR("[Log Sender] failed to process message in send batch sync");
-            return OG_ERROR;
+    /* Oversized batch staged while the ring was empty: drain it in order. */
+    if (is_dual_cluster && !lsnd->tmp_async) {
+        uint32 ring_read_pos;
+        uint32 ring_write_pos;
+        if (!lsnd_need_send_batch(lsnd, &ring_read_pos, &ring_write_pos) && !lsnd_recv_busy(lsnd)) {
+            if (lsnd_send_big_log(lsnd, sent) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
         }
     }
 
@@ -1532,16 +2357,15 @@ static status_t lsnd_send_log_async(lsnd_t *lsnd, bool32 *sent)
     uint32 ori_size;
 
     *sent = OG_FALSE;
-    if (lsnd->send_buf.write_pos > lsnd->send_buf.read_pos && lsnd->in_async) {
+    if (lsnd->send_bufs[0].write_pos > lsnd->send_bufs[0].read_pos && lsnd->in_async) {
         rep_msg_header = (rep_msg_header_t *)lsnd->extra_head;
         ori_size = rep_msg_header->size;
         if (lsnd->dest_info.compress_alg == COMPRESS_NONE) {
-            if (cs_write_stream(&lsnd->pipe, lsnd->extra_head, lsnd->header_size,
-                                (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
+            if (lsnd_write_batch_header(lsnd, rep_msg_header) != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[Log Sender] failed to send log batch header message to standby");
                 return OG_ERROR;
             }
-            if (cs_write_stream(&lsnd->pipe, lsnd->send_buf.read_buf.aligned_buf,
+            if (cs_write_stream(&lsnd->pipe, lsnd->send_bufs[0].read_buf.aligned_buf,
                                 rep_msg_header->size - lsnd->header_size,
                                 (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[Log Sender] failed to send log batch message to standby async");
@@ -1554,9 +2378,9 @@ static status_t lsnd_send_log_async(lsnd_t *lsnd, bool32 *sent)
         }
 
         lsnd->last_send_time = cm_current_time();
-        lsnd->send_buf.read_pos += ori_size - lsnd->header_size;
-        lsnd->send_buf.write_pos = 0;
-        lsnd->send_buf.read_pos = 0;
+        lsnd->send_bufs[0].read_pos += ori_size - lsnd->header_size;
+        lsnd->send_bufs[0].write_pos = 0;
+        lsnd->send_bufs[0].read_pos = 0;
         cm_spin_lock(&lsnd->lock, NULL);
         lsnd->in_async = OG_FALSE;
         cm_spin_unlock(&lsnd->lock);
@@ -1567,7 +2391,7 @@ static status_t lsnd_send_log_async(lsnd_t *lsnd, bool32 *sent)
         lsnd->send_point.lfn = lsnd->last_put_point.lfn;
         lsnd->send_point.block_id = lsnd->last_put_point.block_id;
         OG_LOG_DEBUG_INF("[Log Sender] Send batch ASYNC from read pos %u with size %u at log point [%u-%u/%u/%llu]",
-                         lsnd->send_buf.read_pos, rep_msg_header->size,
+                         lsnd->send_bufs[0].read_pos, rep_msg_header->size,
                          lsnd->send_point.rst_id, lsnd->send_point.asn,
                          lsnd->send_point.block_id, (uint64)lsnd->send_point.lfn);
     }
@@ -1618,6 +2442,9 @@ static status_t lsnd_connect(lsnd_t *lsnd, uint32 *cs_fail_cnt)
 
     if (knl_login(lsnd->session, &lsnd->pipe, REP_LOGIN_REPL,
         (const char *)info->local_host, &login_err) != OG_SUCCESS) {
+        if (lsnd_cluster_route_enabled(lsnd->session)) {
+            knl_disconnect(&lsnd->pipe);
+        }
         if (DB_IS_PRIMARY(&lsnd->session->kernel->db) && login_err == ERR_CASCADED_STANDBY_CONNECTED) {
             if ((*cs_fail_cnt)++ >= LOGIN_CS_RETRY_COUNT) {
                 lsnd->is_deferred = OG_TRUE;
@@ -1634,6 +2461,7 @@ static status_t lsnd_connect(lsnd_t *lsnd, uint32 *cs_fail_cnt)
 
     *cs_fail_cnt = 0;
     lsnd->status = LSND_STATUS_QUERYING;
+    lsnd->last_heartbeat_us = 0;
     lsnd->last_recv_time = cm_current_time();
     cm_reset_error();
     OG_LOG_RUN_INF("[Log Sender] Standby[%s] connected", url);
@@ -1671,14 +2499,12 @@ static status_t lsnd_wait_query_resp(lsnd_t *lsnd)
 static status_t lsnd_query_standby_status(lsnd_t *lsnd)
 {
     log_context_t *log_ctx = &lsnd->session->kernel->redo_ctx;
-    char *buf = lsnd->send_buf.read_buf.aligned_buf;
+    char *buf = lsnd->send_bufs[0].read_buf.aligned_buf;
     log_file_t *logfile = NULL;
 
-    lsnd->send_buf.read_pos = 0;
-    lsnd->send_buf.write_pos = 0;
+    lsnd_ring_reset(lsnd);
 
     rep_msg_header_t *msg_hdr = (rep_msg_header_t *)buf;
-    msg_hdr->size = sizeof(rep_msg_header_t) + sizeof(rep_query_status_req_t);
     msg_hdr->type = REP_QUERY_STATUS_REQ;
 
     rep_query_status_req_t *req = (rep_query_status_req_t *)(buf + sizeof(rep_msg_header_t));
@@ -1692,7 +2518,13 @@ static status_t lsnd_query_standby_status(lsnd_t *lsnd)
     req->repl_port = lsnd->session->kernel->attr.repl_port;
     bool32 cluster_repl = db_dual_cluster_enabled(lsnd->session);
     req->version = cluster_repl ?
-        ST_VERSION_2 : ST_VERSION_1;
+        (DB_IS_PRIMARY(&lsnd->session->kernel->db) ? ST_VERSION_3 : ST_VERSION_2) : ST_VERSION_1;
+    if (lsnd_cluster_route_enabled(lsnd->session)) {
+        req->version = ST_VERSION_4;
+    }
+    /* V1 uses its frozen legacy size, independent of cluster-only fields. */
+    uint32 request_size = cluster_repl ? (uint32)sizeof(rep_query_status_req_t) :
+        REP_QUERY_STATUS_REQ_V1_SIZE;
     req->dbid = lsnd->session->kernel->db.ctrl.core.dbid;
     req->notify_repair = lsnd->notify_repair;
     req->reserved_field = 0;
@@ -1705,12 +2537,12 @@ static status_t lsnd_query_standby_status(lsnd_t *lsnd)
     if (cluster_repl) {
         req->reserved[0] = lsnd->session->kernel->db.ctrl.core.cluster_epoch;
     }
-    /*
-     * Online node bitmap of the source cluster: the standby uses it to learn
-     * which redo streams actually have a source after a cluster switchover
-     * (the source cluster may run fewer nodes than the logical node_count).
-     * Streams without a source must be excluded from the replay drain barrier.
-     */
+    if (db_dual_cluster_enabled(lsnd->session) && DB_IS_CLUSTER(lsnd->session)) {
+        redo_mb_identity_t identity;
+        redo_mailbox_stream_identity(lsnd->session, req->src_node_id, &identity);
+        req->reserved[2] = identity.configuration;
+        req->reserved[3] = identity.history;
+    }
     if (cluster_repl) {
         cluster_view_t view;
         uint32 view_retry = 0;
@@ -1731,11 +2563,10 @@ static status_t lsnd_query_standby_status(lsnd_t *lsnd)
     }
 
     req->log_num = log_ctx->logfile_hwm;
-    uint32 offset = sizeof(rep_msg_header_t) +
-        (cluster_repl ? (uint32)sizeof(rep_query_status_req_t) : REP_QUERY_STATUS_REQ_V1_SIZE);
+    uint32 offset = sizeof(rep_msg_header_t) + request_size;
     for (uint32 i = 0; i < log_ctx->logfile_hwm; i++) {
         logfile = &log_ctx->files[i];
-        err = memcpy_sp(buf + offset, (uint32)lsnd->send_buf.read_buf.buf_size - offset, (char *)logfile->ctrl,
+        err = memcpy_sp(buf + offset, (uint32)lsnd->send_bufs[0].read_buf.buf_size - offset, (char *)logfile->ctrl,
                         sizeof(log_file_ctrl_t));
         knl_securec_check(err);
         offset += sizeof(log_file_ctrl_t);
@@ -1803,12 +2634,20 @@ static status_t lsnd_send_heart_beat(lsnd_t *lsnd)
      * and the difference will be negative for 'time_t' is signed long type. In order to prevent the primary
      * disconnected with the standby, make sure current time is greater than or equal to last sending time.
      */
-    if (now >= lsnd->last_send_time && (now - lsnd->last_send_time) < REPL_HEART_BEAT_CHECK) {
+    bool32 routed_peer = lsnd_cluster_route_enabled(lsnd->session) && lsnd->peer_node_id < 64;
+    /* Redo traffic must not postpone membership updates for routed peers. */
+    if (routed_peer) {
+        date_t heartbeat_now = cm_monotonic_now();
+        if (lsnd->last_heartbeat_us != 0 &&
+            heartbeat_now - lsnd->last_heartbeat_us < (date_t)REPL_HEART_BEAT_CHECK * MICROSECS_PER_SECOND) {
+            return OG_SUCCESS;
+        }
+    } else if (now >= lsnd->last_send_time && (now - lsnd->last_send_time) < REPL_HEART_BEAT_CHECK) {
         return OG_SUCCESS;
     }
 
     knl_instance_t *knl = lsnd->session->kernel;
-    if (!db_dual_cluster_enabled(lsnd->session) || !DB_IS_CLUSTER(lsnd->session)) {
+    if (!(db_dual_cluster_enabled(lsnd->session) && DB_IS_CLUSTER(lsnd->session))) {
         /* Preserve the original heartbeat outside dual-cluster replication. */
         rep_msg_header.size = sizeof(rep_msg_header_t);
         rep_msg_header.type = REP_HEART_BEAT_REQ;
@@ -1913,6 +2752,8 @@ static status_t lsnd_send_heart_beat(lsnd_t *lsnd)
     }
     if (status != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Sender] failed to send heart beat message to standby");
+    } else if (routed_peer) {
+        lsnd->last_heartbeat_us = cm_monotonic_now();
     }
     return status;
 }
@@ -1928,10 +2769,35 @@ static void lsnd_reset_bak_task(lsnd_t *ogx)
     cm_spin_unlock(&bak_task->lock);
 }
 
-static void lsnd_set_conn_error(lsnd_t *ogx)
+static void lsnd_set_conn_error_impl(lsnd_t *ogx, const log_point_t *contflush_floor, bool32 mark_route_failed)
 {
     knl_session_t *session = ogx->session;
     lsnd_context_t *lsnd_ctx = &session->kernel->lsnd_ctx;
+    bool32 is_dual_cluster = db_dual_cluster_enabled(session);
+
+    bool32 cluster_route = lsnd_cluster_route_enabled(session);
+    if (cluster_route && mark_route_failed) {
+        lsnd_mark_route_failed(ogx);
+    }
+
+    /*
+     * Pause the global ACK receiver before tearing the pipe down so it never
+     * reads a socket that is being disconnected (it would otherwise keep
+     * hammering the closing fd until the sender reconnects).
+     */
+    if (is_dual_cluster) {
+        cm_spin_lock(&ogx->lock, NULL);
+        ogx->recv_paused = OG_TRUE;
+        ogx->recv_error = OG_FALSE;
+        ogx->pending_ready = OG_FALSE;
+        if (contflush_floor != NULL &&
+            (log_point_is_invalid(&ogx->peer_contflush_point) ||
+             contflush_floor->rst_id < ogx->peer_contflush_point.rst_id ||
+             contflush_floor->asn < ogx->peer_contflush_point.asn)) {
+            ogx->peer_contflush_point = *contflush_floor;
+        }
+        cm_spin_unlock(&ogx->lock);
+    }
 
     knl_disconnect(&(ogx)->pipe);
     lsnd_reset_bak_task(ogx);
@@ -1954,6 +2820,18 @@ static void lsnd_set_conn_error(lsnd_t *ogx)
     ogx->status = LSND_DISCONNECTED;
     ogx->tmp_async = OG_TRUE;
     ogx->peer_is_building = OG_FALSE;
+    if (cluster_route) {
+        ogx->route_retry_pending = OG_TRUE;
+    }
+
+    /* Resume the receiver only after status is DISCONNECTED so it skips the
+     * stream until the sender has reconnected and shifted again. */
+    if (is_dual_cluster) {
+        cm_spin_lock(&ogx->lock, NULL);
+        ogx->recv_paused = OG_FALSE;
+        ogx->recv_error = OG_FALSE;
+        cm_spin_unlock(&ogx->lock);
+    }
 
     ogx->last_read_file_id = -1;
     ogx->last_read_asn = OG_INVALID_ASN;
@@ -1967,6 +2845,11 @@ static void lsnd_set_conn_error(lsnd_t *ogx)
     cm_sleep(1000);
 }
 
+static void lsnd_set_conn_error(lsnd_t *ogx)
+{
+    lsnd_set_conn_error_impl(ogx, NULL, OG_TRUE);
+}
+
 static bool32 lsnd_need_terminate(lsnd_t *lsnd)
 {
     if (lsnd->is_deferred) {
@@ -1978,6 +2861,571 @@ static bool32 lsnd_need_terminate(lsnd_t *lsnd)
     }
 
     return OG_FALSE;
+}
+
+static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *active_stream_count,
+                                         uint32 *standby_node_id, uint32 *cluster_epoch,
+                                         uint64 *alive_bitmap, uint64 *view_version, bool32 rebalance_probe,
+                                         uint64 *source_stream_bitmap, log_point_t *contflush_point)
+{
+    knl_session_t *session = lsnd->session;
+    arch_attr_t *candidate = &session->kernel->attr.arch_attr[dest_idx];
+    cs_pipe_t pipe;
+    char url[OG_HOST_NAME_BUFFER_SIZE + OG_TCP_PORT_MAX_LENGTH];
+    char local_host[OG_HOST_NAME_BUFFER_SIZE];
+    struct st_rep_route_probe_msg {
+        rep_msg_header_t header;
+        rep_route_probe_req_t request;
+    } request_msg = { 0 };
+    rep_msg_header_t *request_hdr = &request_msg.header;
+    rep_route_probe_req_t *request = &request_msg.request;
+    rep_msg_header_t response_hdr;
+    rep_route_probe_resp_t response;
+    rep_route_rebalance_probe_resp_t rebalance_response;
+    rep_route_probe_resp_t *route_response = rebalance_probe ? &rebalance_response.route : &response;
+    uint32 timeout = 2000;
+    int32 login_err = 0;
+    int32 recv_size = 0;
+    errno_t err;
+
+    err = memset_sp(&response, sizeof(response), 0, sizeof(response));
+    knl_securec_check(err);
+    err = memset_sp(&rebalance_response, sizeof(rebalance_response), 0, sizeof(rebalance_response));
+    knl_securec_check(err);
+    rebalance_response.view_version = OG_INVALID_ID64;
+
+    *active_stream_count = OG_INVALID_ID32;
+    *standby_node_id = OG_INVALID_ID32;
+    *cluster_epoch = OG_INVALID_ID32;
+    *alive_bitmap = 0;
+    if (view_version != NULL) {
+        *view_version = OG_INVALID_ID64;
+    }
+    if (source_stream_bitmap != NULL) {
+        *source_stream_bitmap = 0;
+    }
+    if (contflush_point != NULL) {
+        err = memset_sp(contflush_point, sizeof(log_point_t), 0, sizeof(log_point_t));
+        knl_securec_check(err);
+    }
+    if (!candidate->used || candidate->dest_mode != LOG_ARCH_DEST_SERVICE ||
+        (dest_idx != lsnd->dest_info.attr_idx &&
+         session->kernel->arch_ctx.arch_proc[dest_idx].dest_status != STATE_ALTERNATE)) {
+        return OG_FALSE;
+    }
+
+    arch_attr_t *preferred = &session->kernel->attr.arch_attr[lsnd->dest_info.attr_idx];
+    if (candidate->net_mode != preferred->net_mode || candidate->affirm_mode != preferred->affirm_mode ||
+        candidate->compress_alg != preferred->compress_alg) {
+        OG_LOG_RUN_WAR("[Log Sender] skip alternate destination %u because transfer properties differ from the "
+                       "preferred destination", dest_idx + 1);
+        return OG_FALSE;
+    }
+
+    if (!rebalance_probe && strcmp(candidate->service.host, lsnd->dest_info.peer_host) == 0 &&
+        candidate->service.port == lsnd->dest_info.peer_port) {
+        return OG_FALSE;
+    }
+
+    int32 print_num = snprintf_s(url, sizeof(url), sizeof(url) - 1, "%s:%u",
+                                 candidate->service.host, candidate->service.port);
+    if (print_num == -1 || print_num >= (int32)sizeof(url)) {
+        return OG_FALSE;
+    }
+
+    err = memset_sp(&pipe, sizeof(pipe), 0, sizeof(pipe));
+    knl_securec_check(err);
+    pipe.options = 0;
+    pipe.connect_timeout = rebalance_probe ? REPL_CONNECT_TIMEOUT : MIN(REPL_CONNECT_TIMEOUT, timeout);
+    pipe.socket_timeout = timeout;
+    if (candidate->local_host[0] != '\0') {
+        err = strncpy_s(local_host, sizeof(local_host), candidate->local_host, strlen(candidate->local_host));
+    } else {
+        err = strncpy_s(local_host, sizeof(local_host), lsnd->dest_info.local_host,
+                        strlen(lsnd->dest_info.local_host));
+    }
+    knl_securec_check(err);
+
+    if (cs_connect(url, &pipe, local_host, NULL, NULL) != OG_SUCCESS) {
+        OG_LOG_DEBUG_INF("[Log Sender] alternate standby %s is unreachable", url);
+        return OG_FALSE;
+    }
+
+    if (knl_login(session, &pipe, REP_LOGIN_REPL, local_host, &login_err) != OG_SUCCESS) {
+        OG_LOG_DEBUG_INF("[Log Sender] alternate standby %s rejected route probe, errcode %d", url, login_err);
+        knl_disconnect(&pipe);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+
+    request_hdr->size = sizeof(request_msg);
+    request_hdr->type = rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_REQ : REP_ROUTE_PROBE_REQ;
+    request->src_dbid = session->kernel->db.ctrl.core.dbid;
+    request->src_node_id = session->kernel->id;
+    if (cs_write_stream(&pipe, (char *)&request_msg, sizeof(request_msg), timeout) != OG_SUCCESS ||
+        cs_read_stream(&pipe, (char *)&response_hdr, timeout, sizeof(response_hdr), &recv_size) !=
+            OG_SUCCESS || recv_size != (int32)sizeof(response_hdr) ||
+        response_hdr.type != (rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_RESP : REP_ROUTE_PROBE_RESP) ||
+        response_hdr.size < sizeof(rep_msg_header_t) ||
+        (rebalance_probe && response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_rebalance_probe_resp_t) &&
+         response_hdr.size != sizeof(rep_msg_header_t) + OFFSET_OF(rep_route_rebalance_probe_resp_t, view_version)) ||
+        (!rebalance_probe && response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_probe_resp_t))) {
+        OG_LOG_DEBUG_INF("[Log Sender] alternate standby %s returned an invalid route probe response", url);
+        knl_disconnect(&pipe);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+
+    uint32 response_size = response_hdr.size - sizeof(rep_msg_header_t);
+    if (response_size > (rebalance_probe ? sizeof(rebalance_response) : sizeof(response)) ||
+        cs_read_stream(&pipe, (char *)route_response, timeout, response_size, &recv_size) != OG_SUCCESS ||
+        recv_size != (int32)response_size) {
+        OG_LOG_DEBUG_INF("[Log Sender] alternate standby %s route probe response was incomplete", url);
+        knl_disconnect(&pipe);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+
+    knl_disconnect(&pipe);
+    cm_reset_error();
+    if (!route_response->is_ready || !route_response->view_stable || !route_response->is_physical_standby ||
+        route_response->standby_dbid != session->kernel->db.ctrl.core.dbid ||
+        route_response->standby_node_id >= 64 ||
+        (route_response->alive_bitmap & ((uint64)1 << route_response->standby_node_id)) == 0) {
+        return OG_FALSE;
+    }
+    *active_stream_count = route_response->active_stream_count;
+    *standby_node_id = route_response->standby_node_id;
+    *cluster_epoch = route_response->cluster_epoch;
+    *alive_bitmap = route_response->alive_bitmap;
+    if (view_version != NULL && rebalance_probe) {
+        if (response_hdr.size >= sizeof(rep_msg_header_t) +
+            OFFSET_OF(rep_route_rebalance_probe_resp_t, view_version) + sizeof(rebalance_response.view_version)) {
+            *view_version = rebalance_response.view_version;
+        }
+    }
+    if (source_stream_bitmap != NULL && rebalance_probe) {
+        *source_stream_bitmap = rebalance_response.source_stream_bitmap;
+    }
+    if (contflush_point != NULL && rebalance_probe) {
+        *contflush_point = rebalance_response.contflush_point;
+    }
+    return OG_TRUE;
+}
+
+static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
+{
+    knl_instance_t *kernel = lsnd->session->kernel;
+    lsnd_context_t *ogx = &kernel->lsnd_ctx;
+    knl_attr_t *attr = &kernel->attr;
+    uint32 selected_idx = OG_INVALID_ID32;
+    uint32 selected_load = OG_INVALID_ID32;
+    uint32 selected_node_id = OG_INVALID_ID32;
+    uint32 selected_tie_rank = OG_INVALID_ID32;
+    uint32 candidate_cluster_epoch = OG_INVALID_ID32;
+    uint64 candidate_view_bitmap = 0;
+    uint64 candidate_view_version = OG_INVALID_ID64;
+    /* Per-attempt routable subset; never modify the standby's stable view copy. */
+    uint64 route_candidate_bitmap = 0;
+    bool32 candidate_view_found = OG_FALSE;
+    bool32 candidate_views_consistent = OG_TRUE;
+    bool32 has_alternate = OG_FALSE;
+    time_t now = cm_current_time();
+
+    if (!DB_IS_PRIMARY(&kernel->db) || (now >= lsnd->last_route_probe_time &&
+        now - lsnd->last_route_probe_time < 2) || lsnd->peer_node_id >= 64) {
+        return OG_FALSE;
+    }
+    lsnd->last_route_probe_time = now;
+
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        arch_attr_t *candidate = &attr->arch_attr[i];
+        if (!candidate->used || candidate->dest_mode != LOG_ARCH_DEST_SERVICE ||
+            (i != lsnd->dest_info.attr_idx && kernel->arch_ctx.arch_proc[i].dest_status != STATE_ALTERNATE)) {
+            continue;
+        }
+        if (i != lsnd->dest_info.attr_idx) {
+            has_alternate = OG_TRUE;
+        }
+        if (i == lsnd->active_dest_idx || lsnd_is_running(ogx, candidate)) {
+            continue;
+        }
+
+        uint32 load = OG_INVALID_ID32;
+        uint32 standby_node_id = OG_INVALID_ID32;
+        uint32 cluster_epoch = OG_INVALID_ID32;
+        uint64 alive_bitmap = 0;
+        uint64 view_version = OG_INVALID_ID64;
+        if (!lsnd_probe_route_candidate(lsnd, i, &load, &standby_node_id, &cluster_epoch, &alive_bitmap,
+                                        &view_version, OG_FALSE, NULL, NULL)) {
+            continue;
+        }
+        uint64 node_bit = ((uint64)1 << standby_node_id);
+        if ((alive_bitmap & node_bit) == 0) {
+            continue;
+        }
+        if ((alive_bitmap & ((uint64)1 << lsnd->peer_node_id)) != 0) {
+            continue; /* Do not move a stream away from a live owner without fencing it. */
+        }
+        if (!candidate_view_found) {
+            candidate_view_bitmap = alive_bitmap;
+            candidate_cluster_epoch = cluster_epoch;
+            candidate_view_version = view_version;
+            candidate_view_found = OG_TRUE;
+        } else if (candidate_view_bitmap != alive_bitmap || candidate_cluster_epoch != cluster_epoch ||
+                   candidate_view_version != view_version) {
+            candidate_views_consistent = OG_FALSE;
+        }
+        uint64 failed_bitmap = lsnd_get_route_failed_bitmap(lsnd, cluster_epoch, alive_bitmap, view_version, now);
+        if ((failed_bitmap & node_bit) != 0) {
+            OG_LOG_DEBUG_INF("[Log Sender] skip standby node %u because its route failed in the current view",
+                             standby_node_id);
+            continue;
+        }
+        route_candidate_bitmap |= node_bit;
+        uint32 tie_rank = (standby_node_id + OG_MAX_INSTANCES -
+                           (kernel->id % OG_MAX_INSTANCES)) % OG_MAX_INSTANCES;
+        if (selected_idx == OG_INVALID_ID32 || load < selected_load ||
+            (load == selected_load && tie_rank < selected_tie_rank)) {
+            selected_idx = i;
+            selected_load = load;
+            selected_node_id = standby_node_id;
+            selected_tie_rank = tie_rank;
+        }
+    }
+
+    if (candidate_view_found && candidate_views_consistent) {
+        lsnd_refresh_route_failure_view(lsnd, candidate_cluster_epoch, candidate_view_bitmap,
+                                        candidate_view_version, now);
+    }
+    if (!has_alternate || selected_idx == OG_INVALID_ID32 || route_candidate_bitmap == 0 || !candidate_view_found ||
+        !candidate_views_consistent) {
+        return OG_FALSE;
+    }
+
+    arch_attr_t *selected = &attr->arch_attr[selected_idx];
+    cm_spin_lock(&lsnd->lock, NULL);
+    errno_t err = strncpy_s(lsnd->dest_info.peer_host, sizeof(lsnd->dest_info.peer_host),
+                            selected->service.host, strlen(selected->service.host));
+    knl_securec_check(err);
+    lsnd->dest_info.peer_port = selected->service.port;
+    if (selected->local_host[0] != '\0') {
+        err = strncpy_s(lsnd->dest_info.local_host, sizeof(lsnd->dest_info.local_host),
+                        selected->local_host, strlen(selected->local_host));
+        knl_securec_check(err);
+    }
+    lsnd->active_dest_idx = selected_idx;
+    lsnd->route_target_node_id = selected_node_id;
+    lsnd->route_target_cluster_epoch = candidate_cluster_epoch;
+    lsnd->route_target_alive_bitmap = candidate_view_bitmap;
+    lsnd->route_target_view_version = candidate_view_version;
+    cm_spin_unlock(&lsnd->lock);
+    lsnd->route_failover_count++;
+    OG_LOG_RUN_WAR("[Log Sender] route failover: source node %u switches to standby node slot %u (%s:%u), "
+                   "active streams %u, failover count %u",
+                   kernel->id, selected_node_id, selected->service.host, selected->service.port,
+                   selected_load, lsnd->route_failover_count);
+    return OG_TRUE;
+}
+
+static uint32 lsnd_rebalance_bitmap_count(uint64 bitmap)
+{
+    uint32 count = 0;
+    while (bitmap != 0) {
+        count += (uint32)(bitmap & 1);
+        bitmap >>= 1;
+    }
+    return count;
+}
+
+static void lsnd_set_rebalance_destination(lsnd_t *lsnd, uint32 dest_idx, uint32 node_id)
+{
+    arch_attr_t *target = &lsnd->session->kernel->attr.arch_attr[dest_idx];
+    errno_t err = strncpy_s(lsnd->dest_info.peer_host, sizeof(lsnd->dest_info.peer_host),
+                            target->service.host, strlen(target->service.host));
+    knl_securec_check(err);
+    lsnd->dest_info.peer_port = target->service.port;
+    err = strncpy_s(lsnd->dest_info.local_host, sizeof(lsnd->dest_info.local_host),
+                    target->local_host, strlen(target->local_host));
+    knl_securec_check(err);
+    lsnd->active_dest_idx = dest_idx;
+    lsnd->route_retry_pending = OG_FALSE;
+    lsnd->peer_node_id = node_id;
+    lsnd->route_target_node_id = node_id;
+}
+
+static void lsnd_rebalance_restore_previous_destination(lsnd_t *lsnd)
+{
+    if (lsnd->rebalance_previous_dest == OG_INVALID_ID32) {
+        return;
+    }
+    cm_spin_lock(&lsnd->lock, NULL);
+    lsnd_set_rebalance_destination(lsnd, lsnd->rebalance_previous_dest, lsnd->rebalance_previous_node);
+    lsnd->rebalance_previous_dest = OG_INVALID_ID32;
+    cm_spin_unlock(&lsnd->lock);
+    OG_LOG_RUN_WAR("[Log Sender] stream rebalancing could not connect or bind, reconnect to standby node %u",
+                   lsnd->peer_node_id);
+}
+
+static bool32 lsnd_rebalance_disconnect_to_target(lsnd_t *lsnd, lsnd_rebalance_candidate_t *target,
+                                                  uint32 epoch, uint64 bitmap, uint64 version)
+{
+    /* Close the old connection. The new receiver acquires the writer reservation before it replies. */
+    const log_point_t *retention_floor = log_point_is_invalid(&target->contflush_point) ?
+        NULL : &target->contflush_point;
+    lsnd_set_conn_error_impl(lsnd, retention_floor, OG_FALSE);
+    cm_spin_lock(&lsnd->lock, NULL);
+    lsnd->rebalance_previous_dest = lsnd->active_dest_idx;
+    lsnd->rebalance_previous_node = lsnd->peer_node_id;
+    lsnd_set_rebalance_destination(lsnd, target->dest_idx, target->standby_node_id);
+    lsnd->route_target_cluster_epoch = epoch;
+    lsnd->route_target_alive_bitmap = bitmap;
+    lsnd->route_target_view_version = version;
+    lsnd->rebalance_pending = OG_TRUE;
+    lsnd->last_rebalance_check_time = cm_current_time();
+    cm_spin_unlock(&lsnd->lock);
+    lsnd->route_rebalance_count++;
+    OG_LOG_RUN_INF("[Log Sender] rebalancing reconnect started for source %u to standby node %u "
+                   "at %s:%u (count %u)", lsnd->session->kernel->id, target->standby_node_id,
+                   lsnd->dest_info.peer_host, lsnd->dest_info.peer_port, lsnd->route_rebalance_count);
+    return OG_TRUE;
+}
+
+static bool32 lsnd_try_rebalance(lsnd_t *lsnd)
+{
+    knl_session_t *session = lsnd->session;
+    knl_instance_t *kernel = session->kernel;
+    lsnd_rebalance_candidate_t candidates[OG_MAX_ARCH_DEST];
+    uint32 owner_by_source[64];
+    uint32 candidate_count = 0;
+    uint32 view_epoch = OG_INVALID_ID32;
+    uint64 standby_view_version = OG_INVALID_ID64;
+    uint64 standby_alive_bitmap = 0;
+    uint64 probed_endpoint_bitmap = 0;
+    bool32 have_standby_view = OG_FALSE;
+    cluster_view_t source_view = { 0 };
+    time_t now = cm_current_time();
+    uint32 peer_view_generation;
+    uint32 peer_cluster_epoch;
+    uint64 peer_view_version;
+    uint64 peer_alive_bitmap;
+    bool32 peer_view_stable;
+    bool32 rebalance_pending;
+    bool32 should_probe = OG_FALSE;
+    time_t last_rebalance_check_time;
+
+    if (dtc_switch_in_progress() || lsnd->state != REP_STATE_NORMAL) {
+        return OG_FALSE;
+    }
+
+    if (!DB_IS_PRIMARY(&kernel->db) || lsnd->status != LSND_LOG_SHIFTING || lsnd->peer_node_id >= 64 ||
+        lsnd->peer_is_building) {
+        return OG_FALSE;
+    }
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    last_rebalance_check_time = lsnd->last_rebalance_check_time;
+    peer_view_generation = lsnd->peer_view_generation;
+    peer_cluster_epoch = lsnd->peer_cluster_epoch;
+    peer_view_version = lsnd->peer_view_version;
+    peer_alive_bitmap = lsnd->peer_stable_bitmap;
+    peer_view_stable = lsnd->peer_view_stable;
+    rebalance_pending = lsnd->rebalance_pending;
+    if (rebalance_pending && peer_view_stable && peer_cluster_epoch != OG_INVALID_ID32 &&
+        (last_rebalance_check_time == 0 || now < last_rebalance_check_time ||
+         now - last_rebalance_check_time >= LSND_REBALANCE_RETRY_SECS)) {
+        lsnd->last_rebalance_check_time = now;
+        should_probe = OG_TRUE;
+    }
+    cm_spin_unlock(&lsnd->lock);
+
+    if (!should_probe) {
+        return OG_FALSE;
+    }
+
+    rc_get_cluster_view(&source_view, OG_FALSE);
+    if (!source_view.is_stable || source_view.bitmap == 0 || kernel->id >= 64 ||
+        (source_view.bitmap & ((uint64)1 << kernel->id)) == 0) {
+        return OG_FALSE;
+    }
+
+    for (uint32 i = 0; i < 64; i++) {
+        owner_by_source[i] = OG_INVALID_ID32;
+    }
+
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        arch_attr_t *candidate = &kernel->attr.arch_attr[i];
+        uint32 active_stream_count = 0;
+        uint32 standby_node_id = OG_INVALID_ID32;
+        uint32 cluster_epoch = OG_INVALID_ID32;
+        uint64 alive_bitmap = 0;
+        uint64 view_version = OG_INVALID_ID64;
+        uint64 source_stream_bitmap = 0;
+        log_point_t contflush_point = { 0 };
+
+        if (!candidate->used || candidate->dest_mode != LOG_ARCH_DEST_SERVICE ||
+            (i != lsnd->dest_info.attr_idx && kernel->arch_ctx.arch_proc[i].dest_status != STATE_ALTERNATE)) {
+            continue;
+        }
+
+        if (!lsnd_probe_route_candidate(lsnd, i, &active_stream_count, &standby_node_id, &cluster_epoch,
+                                        &alive_bitmap, &view_version, OG_TRUE,
+                                        &source_stream_bitmap, &contflush_point)) {
+            if (i == lsnd->active_dest_idx) {
+                /* The live route must be part of a complete ownership snapshot. */
+                return OG_FALSE;
+            }
+            continue;
+        }
+
+        if (have_standby_view) {
+            if (view_epoch != cluster_epoch || standby_alive_bitmap != alive_bitmap ||
+                standby_view_version != view_version) {
+                OG_LOG_DEBUG_INF("[Log Sender] skip rebalancing because standby views differ across probe targets");
+                return OG_FALSE;
+            }
+        } else {
+            view_epoch = cluster_epoch;
+            standby_alive_bitmap = alive_bitmap;
+            standby_view_version = view_version;
+            have_standby_view = OG_TRUE;
+        }
+
+        if (cluster_epoch != peer_cluster_epoch || alive_bitmap != peer_alive_bitmap ||
+            view_version != peer_view_version) {
+            /* Wait for a heartbeat from the active peer to confirm this view. */
+            return OG_FALSE;
+        }
+
+        if ((probed_endpoint_bitmap & ((uint64)1 << standby_node_id)) != 0) {
+            OG_LOG_RUN_WAR("[Log Sender] skip rebalancing because standby node %u has multiple configured "
+                           "service endpoints", standby_node_id);
+            return OG_FALSE;
+        }
+        probed_endpoint_bitmap |= ((uint64)1 << standby_node_id);
+
+        if (lsnd_rebalance_bitmap_count(source_stream_bitmap) != active_stream_count) {
+            OG_LOG_RUN_WAR("[Log Sender] skip rebalancing for destination %u because stream count and ownership "
+                           "bitmap disagree (%u vs %u)", i + 1, active_stream_count,
+                           lsnd_rebalance_bitmap_count(source_stream_bitmap));
+            return OG_FALSE;
+        }
+
+        for (uint32 src = 0; src < 64; src++) {
+            if ((source_stream_bitmap & ((uint64)1 << src)) == 0) {
+                continue;
+            }
+            if (owner_by_source[src] != OG_INVALID_ID32) {
+                OG_LOG_RUN_WAR("[Log Sender] skip rebalancing because source stream %u appears on multiple "
+                               "standby nodes", src);
+                return OG_FALSE;
+            }
+            owner_by_source[src] = i;
+        }
+
+        candidates[candidate_count].dest_idx = i;
+        candidates[candidate_count].standby_node_id = standby_node_id;
+        candidates[candidate_count].active_stream_count = active_stream_count;
+        candidates[candidate_count].contflush_point = contflush_point;
+        candidate_count++;
+    }
+
+    if (!have_standby_view || probed_endpoint_bitmap != standby_alive_bitmap) {
+        /* The configured, ready endpoints do not cover the stable live view yet. */
+        return OG_FALSE;
+    }
+    if (candidate_count < 2) {
+        cm_spin_lock(&lsnd->lock, NULL);
+        if (lsnd->peer_view_generation == peer_view_generation) {
+            lsnd->rebalance_pending = OG_FALSE;
+        }
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+
+    /* Do not plan from a partial snapshot: every live primary stream must have one owner. */
+    for (uint32 src = 0; src < 64; src++) {
+        bool32 source_is_online = (source_view.bitmap & ((uint64)1 << src)) != 0;
+        bool32 source_has_owner = owner_by_source[src] != OG_INVALID_ID32;
+        if (source_is_online != source_has_owner) {
+            OG_LOG_DEBUG_INF("[Log Sender] defer rebalancing: source stream %u ownership is incomplete", src);
+            return OG_FALSE;
+        }
+    }
+
+    uint32 min_idx = 0;
+    uint32 max_idx = 0;
+    for (uint32 i = 1; i < candidate_count; i++) {
+        if (candidates[i].active_stream_count < candidates[min_idx].active_stream_count ||
+            (candidates[i].active_stream_count == candidates[min_idx].active_stream_count &&
+             candidates[i].standby_node_id < candidates[min_idx].standby_node_id)) {
+            min_idx = i;
+        }
+        if (candidates[i].active_stream_count > candidates[max_idx].active_stream_count ||
+            (candidates[i].active_stream_count == candidates[max_idx].active_stream_count &&
+             candidates[i].standby_node_id < candidates[max_idx].standby_node_id)) {
+            max_idx = i;
+        }
+    }
+
+    if (candidates[max_idx].active_stream_count <= candidates[min_idx].active_stream_count + 1) {
+        cm_spin_lock(&lsnd->lock, NULL);
+        if (lsnd->peer_view_generation == peer_view_generation) {
+            lsnd->rebalance_pending = OG_FALSE;
+        }
+        cm_spin_unlock(&lsnd->lock);
+        OG_LOG_RUN_INF("[Log Sender] standby redo streams are balanced; no rebalancing is needed");
+        return OG_FALSE;
+    }
+
+    uint32 selected_source = OG_INVALID_ID32;
+    for (uint32 src = 0; src < 64; src++) {
+        if (owner_by_source[src] == candidates[max_idx].dest_idx &&
+            (source_view.bitmap & ((uint64)1 << src)) != 0) {
+            if (selected_source == OG_INVALID_ID32) {
+                selected_source = src;
+            }
+            if (src == candidates[min_idx].standby_node_id) {
+                selected_source = src;
+                break;
+            }
+        }
+    }
+    if (selected_source == OG_INVALID_ID32) {
+        return OG_FALSE;
+    }
+
+    /* Other primary LSNDs see the same snapshot and keep the request pending. */
+    if (selected_source != kernel->id) {
+        return OG_FALSE;
+    }
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    bool32 view_unchanged = lsnd->peer_view_stable &&
+        lsnd->peer_view_generation == peer_view_generation &&
+        lsnd->peer_cluster_epoch == peer_cluster_epoch && lsnd->peer_stable_bitmap == peer_alive_bitmap &&
+        lsnd->peer_view_version == peer_view_version;
+    cm_spin_unlock(&lsnd->lock);
+    if (!view_unchanged || !lsnd_cluster_route_enabled(session) || dtc_switch_in_progress() ||
+        lsnd->state != REP_STATE_NORMAL) {
+        return OG_FALSE;
+    }
+
+    uint32 current_owner_idx = owner_by_source[kernel->id];
+    uint32 target_idx = candidates[min_idx].dest_idx;
+    if (current_owner_idx != lsnd->active_dest_idx || current_owner_idx == target_idx) {
+        OG_LOG_RUN_WAR("[Log Sender] skip rebalancing source %u because runtime route does not match the "
+                       "receiver ownership snapshot", kernel->id);
+        return OG_FALSE;
+    }
+    uint64 failed_bitmap = lsnd_get_route_failed_bitmap(lsnd, peer_cluster_epoch, peer_alive_bitmap,
+                                                       peer_view_version, now);
+    if ((failed_bitmap & ((uint64)1 << candidates[min_idx].standby_node_id)) != 0) {
+        return OG_FALSE;
+    }
+
+    return lsnd_rebalance_disconnect_to_target(lsnd, &candidates[min_idx], peer_cluster_epoch,
+                                               peer_alive_bitmap, peer_view_version);
 }
 
 static void lsnd_proc(thread_t *thread)
@@ -1997,7 +3445,7 @@ static void lsnd_proc(thread_t *thread)
         }
 
         if (lsnd->resetid_changed_reconnect && knl->redo_ctx.curr_point.lfn >= knl->db.ctrl.core.resetlogs.last_lfn) {
-            lsnd_set_conn_error(lsnd);
+            lsnd_set_conn_error_impl(lsnd, NULL, OG_FALSE);
             lsnd->resetid_changed_reconnect = OG_FALSE;
             OG_LOG_RUN_INF("[Log Sender] Reconnect to cascaded standby, for peer(primary) has failover");
         }
@@ -2005,7 +3453,26 @@ static void lsnd_proc(thread_t *thread)
         switch (lsnd->status) {
             // Try to connect standby
             case LSND_DISCONNECTED: {
-                if (lsnd_need_terminate(lsnd) || lsnd_connect(lsnd, &cs_fail_cnt) != OG_SUCCESS) {
+                if (lsnd_need_terminate(lsnd)) {
+                    cm_sleep(1000);
+                    continue;
+                }
+                bool32 cluster_route = lsnd_cluster_route_enabled(lsnd->session);
+                if (cluster_route && lsnd->route_retry_pending) {
+                    bool32 switched = lsnd_select_alternate_target(lsnd);
+                    lsnd->route_retry_pending = OG_FALSE;
+                    if (!switched && lsnd_current_route_is_temporarily_failed(lsnd, cm_current_time())) {
+                        cm_sleep(1000);
+                        lsnd->route_retry_pending = OG_TRUE;
+                        continue;
+                    }
+                }
+                if (lsnd_connect(lsnd, &cs_fail_cnt) != OG_SUCCESS) {
+                    if (cluster_route) {
+                        lsnd_mark_route_failed(lsnd);
+                        lsnd->route_retry_pending = OG_TRUE;
+                        lsnd_rebalance_restore_previous_destination(lsnd);
+                    }
                     cm_sleep(1000);
                     continue;
                 }
@@ -2016,6 +3483,9 @@ static void lsnd_proc(thread_t *thread)
                 cm_reset_error();
                 if (lsnd_query_standby_status(lsnd) != OG_SUCCESS) {
                     lsnd_set_conn_error(lsnd);
+                    if (lsnd_cluster_route_enabled(lsnd->session)) {
+                        lsnd_rebalance_restore_previous_destination(lsnd);
+                    }
                     continue;
                 }
 
@@ -2027,9 +3497,61 @@ static void lsnd_proc(thread_t *thread)
             }
             // Once connected with standby, loop reading and sending messages
             default: {
-                // Process message if got any.
-                if (lsnd_process_message_if_any(lsnd) != OG_SUCCESS) {
+                bool32 is_dual_cluster = db_dual_cluster_enabled(lsnd->session);
+                bool32 has_error = OG_FALSE;
+                bool32 has_pending = OG_FALSE;
+                uint32 pending_type = 0;
+
+                if (!is_dual_cluster && lsnd_process_message_if_any(lsnd) != OG_SUCCESS) {
                     lsnd_set_conn_error(lsnd);
+                    continue;
+                }
+
+                /*
+                 * The global ACK receiver owns all reads on this stream once
+                 * it is shifting.  Pure ACKs are applied there; non-ACK
+                 * messages are parked per stream (pending_*) and handled here
+                 * so the sender thread stays the only writer of the pipe.
+                 */
+                if (is_dual_cluster) {
+                    cm_spin_lock(&lsnd->lock, NULL);
+                    if (lsnd->recv_error) {
+                        has_error = OG_TRUE;
+                        lsnd->recv_error = OG_FALSE;
+                    } else if (lsnd->pending_ready) {
+                        pending_type = lsnd->pending_type;
+                        lsnd->pending_ready = OG_FALSE;
+                        has_pending = OG_TRUE;
+                    }
+                    cm_spin_unlock(&lsnd->lock);
+                }
+
+                if (has_error) {
+                    lsnd_set_conn_error(lsnd);
+                    continue;
+                }
+
+                if (has_pending) {
+                    if (lsnd_process_message(lsnd, pending_type) != OG_SUCCESS) {
+                        lsnd_set_conn_error(lsnd);
+                        continue;
+                    }
+                    cm_spin_lock(&lsnd->lock, NULL);
+                    lsnd->recv_paused = OG_FALSE;
+                    cm_spin_unlock(&lsnd->lock);
+                }
+
+                if (lsnd->cluster_switch && lsnd->state == REP_STATE_DEMOTE_REQUEST &&
+                    dtc_switch_forwarding_failed(lsnd->cluster_switch_id)) {
+                    lsnd->state = REP_STATE_REJECTED;
+                }
+                if (lsnd->cluster_switch && lsnd->state == REP_STATE_REJECTED) {
+                    if (lsnd_send_cluster_switch_response(lsnd, REP_STATE_REJECTED) != OG_SUCCESS) {
+                        lsnd_set_conn_error(lsnd);
+                        continue;
+                    }
+                }
+                if (lsnd_cluster_route_enabled(lsnd->session) && lsnd_try_rebalance(lsnd)) {
                     continue;
                 }
 
@@ -2048,7 +3570,8 @@ static void lsnd_proc(thread_t *thread)
 
                 // Read log from log file if async.
                 if (lsnd_read_log(lsnd) != OG_SUCCESS) {
-                    lsnd_set_conn_error(lsnd);
+                    /* A local archive/log read error says nothing about the standby route. */
+                    lsnd_set_conn_error_impl(lsnd, NULL, OG_FALSE);
                     continue;
                 }
 
@@ -2066,16 +3589,12 @@ static void lsnd_proc(thread_t *thread)
                     continue;
                 }
 
-                /*
-                 * Wait when nothing was sent and the send point has caught up
-                 * with the current write point.  The old check compared the
-                 * local LFN with the standby's reported flush point: when the
-                 * standby's flush point is stale (e.g. its receiver is briefly
-                 * stuck), the equality never holds even though this sender has
-                 * already delivered everything, and the loop spins in a
-                 * 0-timeout poll instead of sleeping.
-                 */
-                if (!sent && log_cmp_point(&lsnd->send_point, &knl->redo_ctx.curr_point) >= 0) {
+                /* Dual-cluster ACKs are drained by a separate thread. Ordinary
+                 * replication keeps polling until the peer flush point catches up. */
+                if (!sent && (is_dual_cluster ?
+                    log_cmp_point(&lsnd->send_point, &knl->redo_ctx.curr_point) >= 0 :
+                    ((uint64)knl->lfn == lsnd->peer_flush_point.lfn ||
+                     knl->redo_ctx.curr_point.lfn == lsnd->peer_flush_point.lfn))) {
                     (void)cm_wait_cond(&lsnd->cond, knl->attr.lsnd_wait_time);
                 }
             }
@@ -2086,6 +3605,155 @@ static void lsnd_proc(thread_t *thread)
     lsnd_reset_bak_task(lsnd);
 
     OG_LOG_RUN_INF("[Log Sender] Thread closed");
+}
+
+/*
+ * Global ACK receiver (one per instance).  It owns all reads on the standby
+ * connections once a stream reaches LSND_LOG_SHIFTING: pure ACK messages
+ * (batch/heart-beat responses) are applied here so the sender never has to
+ * block on recv while it is writing (which used to deadlock once the TCP send
+ * path filled).  Rare non-ACK messages are parked per stream (pending_*) and
+ * handed back to the sender thread, which stays the only writer.
+ */
+static bool32 lsnd_ack_type(uint32 type)
+{
+    return (type == REP_BATCH_RESP || type == REP_HEART_BEAT_RESP);
+}
+
+/*
+ * Park this stream: the receiver stops reading it and wakes the sender so the
+ * parked message / connection error is handled promptly.  All flag updates are
+ * guarded by lsnd->lock; the sender clears recv_paused only after it has
+ * finished using recv_buf (or after the pipe has been torn down).
+ */
+static void lsnd_ack_pause_stream(lsnd_t *lsnd, uint32 type)
+{
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (!lsnd->pending_ready) {
+        lsnd->pending_type = type;
+        lsnd->pending_ready = OG_TRUE;
+    }
+    lsnd->recv_paused = OG_TRUE;
+    cm_spin_unlock(&lsnd->lock);
+    cm_release_cond_signal(&lsnd->cond);
+}
+
+static void lsnd_ack_report_error(lsnd_t *lsnd)
+{
+    cm_spin_lock(&lsnd->lock, NULL);
+    lsnd->recv_error = OG_TRUE;
+    lsnd->recv_paused = OG_TRUE;
+    cm_spin_unlock(&lsnd->lock);
+    cm_release_cond_signal(&lsnd->cond);
+}
+
+static void lsnd_ack_recv_proc(thread_t *thread)
+{
+    lsnd_context_t *ogx = (lsnd_context_t *)thread->argument;
+    cm_set_thread_name("lsnd_ack_recv");
+    OG_LOG_RUN_INF("[Log Sender] ACK receiver thread started");
+
+    while (!thread->closed) {
+        bool32 worked = OG_FALSE;
+
+        cm_latch_s(&ogx->latch, SESSION_ID_LSND, OG_FALSE, NULL);
+        for (uint16 i = 0; i < ogx->standby_num; i++) {
+            lsnd_t *lsnd = ogx->lsnd[i];
+            uint32 type;
+            int32 recv_size;
+            bool32 paused;
+            bool32 pending;
+
+            if (lsnd == NULL || lsnd->is_disable || lsnd->status < LSND_LOG_SHIFTING) {
+                continue;
+            }
+
+            cm_spin_lock(&lsnd->lock, NULL);
+            paused = lsnd->recv_paused;
+            pending = lsnd->pending_ready;
+            cm_spin_unlock(&lsnd->lock);
+            if (paused || pending) {
+                continue;
+            }
+
+            /* No response for lsnd->timeout: same detection as the old
+             * sender-side poll, now enforced by the receiver thread. */
+            if (lsnd->state == REP_STATE_NORMAL &&
+                (cm_current_time() - lsnd->last_recv_time) >= lsnd->timeout) {
+                OG_LOG_RUN_ERR("[Log Sender] %lu has not received response more than %u s", LSND_TID(lsnd),
+                               lsnd->timeout);
+                lsnd_ack_report_error(lsnd);
+                continue;
+            }
+
+            for (;;) {
+                if (thread->closed) {
+                    break;
+                }
+
+                cm_spin_lock(&lsnd->lock, NULL);
+                paused = lsnd->recv_paused;
+                pending = lsnd->pending_ready;
+                cm_spin_unlock(&lsnd->lock);
+                if (paused || pending) {
+                    break;
+                }
+
+                if (lsnd_receive(lsnd, 0, &type, &recv_size) != OG_SUCCESS) {
+                    lsnd_ack_report_error(lsnd);
+                    break;
+                }
+                if (recv_size == 0) {
+                    break;
+                }
+
+                worked = OG_TRUE;
+                if (lsnd_ack_type(type)) {
+                    if (lsnd_process_message(lsnd, type) != OG_SUCCESS) {
+                        lsnd_ack_report_error(lsnd);
+                        break;
+                    }
+                } else {
+                    lsnd_ack_pause_stream(lsnd, type);
+                    break;
+                }
+            }
+        }
+        cm_unlatch(&ogx->latch, NULL);
+
+        if (!worked && !thread->closed) {
+            cm_sleep(1);
+        }
+    }
+
+    OG_LOG_RUN_INF("[Log Sender] ACK receiver thread stopped");
+}
+
+static void lsnd_start_recv_thread(knl_session_t *session)
+{
+    lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
+
+    if (!db_dual_cluster_enabled(session) || ogx->standby_num == 0 || ogx->recv_thread_started) {
+        return;
+    }
+
+    if (cm_create_thread(lsnd_ack_recv_proc, 0, ogx, &ogx->recv_thread) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[Log Sender] failed to start ACK receiver thread");
+        return;
+    }
+    ogx->recv_thread_started = OG_TRUE;
+}
+
+static void lsnd_stop_recv_thread(knl_session_t *session)
+{
+    lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
+
+    if (!ogx->recv_thread_started) {
+        return;
+    }
+
+    cm_close_thread(&ogx->recv_thread);
+    ogx->recv_thread_started = OG_FALSE;
 }
 
 static status_t lsnd_init_log_files(knl_session_t *session, lsnd_t *lsnd)
@@ -2133,15 +3801,38 @@ static status_t lsnd_init_proc_context(knl_session_t *session, uint32 idx, arch_
     errno_t err = memset_sp((*lsnd), sizeof(lsnd_t), 0, sizeof(lsnd_t));
     knl_securec_check(err);
     (*lsnd)->is_disable = OG_TRUE;
+    /* Ordinary replication reuses slot 0 for sync and async, as before the ring. */
+    if (db_dual_cluster_enabled(session)) {
+        (*lsnd)->send_slot_num = session->kernel->attr.lsnd_send_slot_num;
+        if ((*lsnd)->send_slot_num < 1 || (*lsnd)->send_slot_num > LSND_SEND_SLOT_MAX) {
+            (*lsnd)->send_slot_num = LSND_SEND_SLOT_DEFAULT;
+        }
+    }
 
-    uint32 buf_size = log_size + SIZE_K(4);
-    (*lsnd)->send_buf.illusion_count = 0;
-    (*lsnd)->send_buf.read_pos = 0;
-    (*lsnd)->send_buf.write_pos = 0;
+    uint32 big_buf_size = log_size + SIZE_K(4);
+    uint32 slot_size = (g_lsnd_send_slot_size != 0) ? g_lsnd_send_slot_size
+                                                    : (uint32)LSND_SEND_SLOT_SIZE_DEFAULT;
+    if (slot_size > log_size) {
+        slot_size = log_size;
+    }
+    lsnd_ring_reset_unlocked(*lsnd);
 
-    if (cm_aligned_malloc((int64)buf_size, "lsnd batch buffer", &(*lsnd)->send_buf.read_buf) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[Log Sender] failed to alloc send buffer with size %u", buf_size);
+    OG_LOG_RUN_INF("[Log Sender] alloc send ring slots %u, per-slot size %u, big/async buffer size %u",
+                   (*lsnd)->send_slot_num, slot_size, big_buf_size);
+
+    /* The single buffer is sufficient when send_slot_num is zero. */
+    if (cm_aligned_malloc((int64)big_buf_size, "lsnd big/async buffer",
+                          &(*lsnd)->send_bufs[0].read_buf) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[Log Sender] failed to alloc big/async send buffer with size %u", big_buf_size);
+        lsnd_free_send_bufs(*lsnd);
         return OG_ERROR;
+    }
+    for (uint32 i = 1; i <= (*lsnd)->send_slot_num; i++) {
+        if (cm_aligned_malloc((int64)slot_size, "lsnd batch buffer", &(*lsnd)->send_bufs[i].read_buf) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[Log Sender] failed to alloc send buffer slot %u with size %u", i, slot_size);
+            lsnd_free_send_bufs(*lsnd);
+            return OG_ERROR;
+        }
     }
 
     if (arch_attr->compress_alg != COMPRESS_NONE) {
@@ -2156,19 +3847,19 @@ static status_t lsnd_init_proc_context(knl_session_t *session, uint32 idx, arch_
         if (cm_aligned_malloc((int64)(*lsnd)->c_ctx.buf_size, "lsnd compress buffer",
             &(*lsnd)->c_ctx.compress_buf) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[Log Sender] failed to alloc compress buffer with size %u", (*lsnd)->c_ctx.buf_size);
-            cm_aligned_free(&(*lsnd)->send_buf.read_buf);
+            lsnd_free_send_bufs(*lsnd);
             return OG_ERROR;
         }
     }
 
-    buf_size = SIZE_K(64);
+    uint32 buf_size = SIZE_K(64);
     (*lsnd)->recv_buf.illusion_count = 0;
     (*lsnd)->recv_buf.read_pos = 0;
     (*lsnd)->recv_buf.write_pos = 0;
 
     if (cm_aligned_malloc((int64)buf_size, "lsnd batch buffer", &(*lsnd)->recv_buf.read_buf) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Sender] failed to alloc recv buffer with size %u", buf_size);
-        cm_aligned_free(&(*lsnd)->send_buf.read_buf);
+        lsnd_free_send_bufs(*lsnd);
         cm_aligned_free(&(*lsnd)->c_ctx.compress_buf);
         return OG_ERROR;
     }
@@ -2177,13 +3868,23 @@ static status_t lsnd_init_proc_context(knl_session_t *session, uint32 idx, arch_
     (*lsnd)->extra_head = (char *)malloc((*lsnd)->header_size);
     if ((*lsnd)->extra_head == NULL) {
         OG_LOG_RUN_ERR("[Log Sender] failed to malloc lsnd extra_head with size %u", (*lsnd)->header_size);
-        cm_aligned_free(&(*lsnd)->send_buf.read_buf);
+        lsnd_free_send_bufs(*lsnd);
         cm_aligned_free(&(*lsnd)->recv_buf.read_buf);
         cm_aligned_free(&(*lsnd)->c_ctx.compress_buf);
         return OG_ERROR;
     }
 
     (*lsnd)->dest_info.attr_idx = idx;
+    (*lsnd)->active_dest_idx = idx;
+    (*lsnd)->route_target_node_id = OG_INVALID_ID32;
+    (*lsnd)->route_target_cluster_epoch = OG_INVALID_ID32;
+    (*lsnd)->route_target_view_version = OG_INVALID_ID64;
+    (*lsnd)->route_failed_cluster_epoch = OG_INVALID_ID32;
+    (*lsnd)->route_failed_view_version = OG_INVALID_ID64;
+    (*lsnd)->peer_node_id = OG_INVALID_ID32;
+    (*lsnd)->peer_cluster_epoch = OG_INVALID_ID32;
+    (*lsnd)->peer_view_version = OG_INVALID_ID64;
+    (*lsnd)->rebalance_previous_dest = OG_INVALID_ID32;
     host_len = strlen(arch_attr->service.host);
     err = strncpy_s((*lsnd)->dest_info.peer_host, OG_HOST_NAME_BUFFER_SIZE, arch_attr->service.host, host_len);
     knl_securec_check(err);
@@ -2261,10 +3962,11 @@ static inline uint16 lsnd_get_sync_count(lsnd_context_t *ogx)
     return sync_cnt;
 }
 
-static bool32 lsnd_start_precheck(knl_session_t *session, arch_attr_t *arch_attr)
+static bool32 lsnd_start_precheck(knl_session_t *session, uint32 dest_idx)
 {
     lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
     database_t *db = &session->kernel->db;
+    arch_attr_t *arch_attr = &session->kernel->attr.arch_attr[dest_idx];
 
     if (arch_attr->dest_mode != LOG_ARCH_DEST_SERVICE || !arch_attr->enable) {
         return OG_FALSE;
@@ -2284,6 +3986,15 @@ static bool32 lsnd_start_precheck(knl_session_t *session, arch_attr_t *arch_attr
         return OG_FALSE;
     }
 
+    if (lsnd_cluster_route_enabled(session)) {
+        for (uint16 i = 0; i < ogx->standby_num; i++) {
+            lsnd_t *lsnd = ogx->lsnd[i];
+            if (lsnd != NULL && !lsnd->is_disable && lsnd->dest_info.attr_idx == dest_idx) {
+                return OG_FALSE;
+            }
+        }
+    }
+
     return OG_TRUE;
 }
 
@@ -2297,7 +4008,7 @@ static status_t lsnd_init_each_proc(knl_session_t *session, uint32 idx)
     uint32 free_slot;
 
     arch_attr = &attr->arch_attr[idx + 1];
-    if (!lsnd_start_precheck(session, arch_attr)) {
+    if (!lsnd_start_precheck(session, idx + 1)) {
         return OG_SUCCESS;
     }
 
@@ -2429,6 +4140,8 @@ status_t lsnd_init(knl_session_t *session)
 
     if (ogx->standby_num == 0) {
         OG_LOG_RUN_INF("no valid standby configuration");
+    } else {
+        lsnd_start_recv_thread(session);
     }
 
     return OG_SUCCESS;
@@ -2520,8 +4233,22 @@ static void lsnd_set_tmp_async(lsnd_t *lsnd, degrade_type_t type)
         ogx->est_affirm_standy_num--;
     }
 
-    lsnd->send_buf.write_pos = 0;
-    lsnd->send_buf.read_pos = 0;
+    uint32 discard_cnt = 0;
+    for (uint32 i = 1; i <= lsnd->send_slot_num; i++) {
+        if (lsnd->send_bufs[i].write_pos > lsnd->send_bufs[i].read_pos) {
+            discard_cnt++;
+        }
+    }
+    if (lsnd->big_len != 0) {
+        discard_cnt++;
+    }
+    if (discard_cnt != 0) {
+        OG_LOG_RUN_WAR("[Log Sender] degrade discards %u unsent ring slot(s), resume from send point "
+                       "[%u-%u/%u/%llu] through log files",
+                       discard_cnt, lsnd->send_point.rst_id, lsnd->send_point.asn,
+                       lsnd->send_point.block_id, (uint64)lsnd->send_point.lfn);
+    }
+    lsnd_ring_reset_unlocked(lsnd);
 
     cm_spin_unlock(&lsnd->lock);
 
@@ -2536,46 +4263,20 @@ static inline bool32 lsnd_need_flush(lsnd_t *lsnd)
                     lsnd->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC);
 }
 
-static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file, log_point_t *point)
+/* Assemble one REP_BATCH_REQ message ([header][req][batch]) at buf+offset.
+ * Returns the total package size. */
+static uint32 lsnd_fill_batch_msg(lsnd_t *lsnd, char *buf, uint32 buf_size, uint32 offset,
+                                  log_batch_t *batch, log_file_t *file, log_point_t *point)
 {
-    rep_msg_header_t *rep_msg_header = NULL;
-    rep_batch_req_t *rep_batch_req = NULL;
-    uint32 offset;
-    uint32 pkg_size = batch->size + lsnd->header_size;
+    rep_msg_header_t *rep_msg_header = (rep_msg_header_t *)(buf + offset);
+    rep_batch_req_t *rep_batch_req = (rep_batch_req_t *)(buf + offset + sizeof(rep_msg_header_t));
     log_context_t *redo_ctx = &lsnd->session->kernel->redo_ctx;
-    log_batch_tail_t *tail = (log_batch_tail_t *)((char *)batch + batch->size - sizeof(log_batch_tail_t));
+    uint32 pkg_size = batch->size + lsnd->header_size;
     errno_t err;
 
-    if (lsnd->catchup_mode) {
-        return OG_FALSE;
-    }
-
-    cm_spin_lock(&lsnd->lock, NULL);
-    if (lsnd->send_buf.write_pos == lsnd->send_buf.read_pos) {
-        lsnd->send_buf.write_pos = 0;
-        lsnd->send_buf.read_pos = 0;
-    }
-    cm_spin_unlock(&lsnd->lock);
-
-    if (pkg_size > REMAIN_BUFSZ(&lsnd->send_buf)) {
-        if (lsnd->send_buf.read_pos >= pkg_size) {
-            lsnd->send_buf.illusion_count++;
-        }
-        return OG_FALSE;
-    }
-
-    if (lsnd->session->kernel->attr.lsnd_wait_time != 0) {
-        cm_release_cond_signal(&lsnd->cond);
-    }
-
-    // Message format: [rep_msg_header_t][rep_batch_req_t][log batch data]
-    offset = lsnd->send_buf.write_pos;
-    rep_msg_header = (rep_msg_header_t *)(lsnd->send_buf.read_buf.aligned_buf + offset);
     rep_msg_header->size = pkg_size;
     rep_msg_header->type = REP_BATCH_REQ;
-    offset += sizeof(rep_msg_header_t);
 
-    rep_batch_req = (rep_batch_req_t *)(lsnd->send_buf.read_buf.aligned_buf + offset);
     rep_batch_req->log_file_id = (uint32)file->ctrl->file_id;
     rep_batch_req->log_point = *point;
     rep_batch_req->curr_point = redo_ctx->curr_point;
@@ -2583,16 +4284,169 @@ static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file
     rep_batch_req->compress_alg = lsnd->dest_info.compress_alg;
     rep_batch_req->src_dbid = lsnd->session->kernel->db.ctrl.core.dbid;
     rep_batch_req->src_node_id = lsnd->session->kernel->id;
-    offset += sizeof(rep_batch_req_t);
+    rep_batch_req->reserved_perf_seq = 0;
 
-    err = memcpy_sp(lsnd->send_buf.read_buf.aligned_buf + offset, (uint32)lsnd->send_buf.read_buf.buf_size - offset,
+    err = memcpy_sp(buf + offset + lsnd->header_size, buf_size - offset - lsnd->header_size,
                     (char *)batch, batch->size);
     knl_securec_check(err);
+    return pkg_size;
+}
 
-    OG_LOG_DEBUG_INF("[Log Sender] copy batch to write pos %u with size %u on log file[%u] at log point "
+static bool32 lsnd_copy_batch_single(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file, log_point_t *point)
+{
+    rep_buffer_t *buffer = &lsnd->send_bufs[0];
+    uint32 pkg_size = batch->size + lsnd->header_size;
+    uint32 offset;
+
+    /* log_flush serializes producers. Keep the legacy single-buffer copy
+     * outside lsnd->lock; the sender sees only the published write_pos. */
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->tmp_async || lsnd->catchup_mode) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+    if (buffer->write_pos == buffer->read_pos) {
+        buffer->write_pos = 0;
+        buffer->read_pos = 0;
+    }
+    offset = buffer->write_pos;
+    cm_spin_unlock(&lsnd->lock);
+
+    if (pkg_size > (uint32)buffer->read_buf.buf_size - offset) {
+        if (buffer->read_pos >= pkg_size) {
+            buffer->illusion_count++;
+        }
+        return OG_FALSE;
+    }
+
+    if (lsnd->session->kernel->attr.lsnd_wait_time != 0) {
+        cm_release_cond_signal(&lsnd->cond);
+    }
+    (void)lsnd_fill_batch_msg(lsnd, buffer->read_buf.aligned_buf, (uint32)buffer->read_buf.buf_size,
+                              offset, batch, file, point);
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    /* A switch-wait response can degrade the stream while the copy runs.
+     * Leave the discarded batch for file-based resend rather than publishing
+     * it into a buffer already reset for asynchronous sending. */
+    if (lsnd->tmp_async) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+    lsnd->last_read_asn = file->head.asn;
+    lsnd->last_read_file_id = file->ctrl->file_id;
+    buffer->write_pos = offset + pkg_size;
+    cm_spin_unlock(&lsnd->lock);
+    lsnd->flush_completed = OG_TRUE;
+    return OG_TRUE;
+}
+
+static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file, log_point_t *point)
+{
+    if (!db_dual_cluster_enabled(lsnd->session)) {
+        return lsnd_copy_batch_single(lsnd, batch, file, point);
+    }
+
+    uint32 offset;
+    uint32 pkg_size = batch->size + lsnd->header_size;
+    log_batch_tail_t *tail = (log_batch_tail_t *)((char *)batch + batch->size - sizeof(log_batch_tail_t));
+    rep_buffer_t *slot = NULL;
+
+    cm_spin_lock(&lsnd->lock, NULL);
+    if (lsnd->catchup_mode) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+
+    /*
+     * Oversized batch: stage it in send_bufs[0] (the dedicated big buffer)
+     * only while the ring is empty, and only when no big message is already
+     * pending, so the sender drains it in order before any later batch.
+     */
+    if (lsnd->send_slot_num != 0 && pkg_size > lsnd->send_bufs[1].read_buf.buf_size) {
+        if (lsnd->big_len != 0) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+        rep_buffer_t *check = lsnd_cons_slot(lsnd);
+        if (lsnd->send_prod != lsnd->send_cons || check->write_pos != check->read_pos) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+        if (pkg_size > lsnd->send_bufs[0].read_buf.buf_size) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+        (void)lsnd_fill_batch_msg(lsnd, lsnd->send_bufs[0].read_buf.aligned_buf,
+                                  (uint32)lsnd->send_bufs[0].read_buf.buf_size, 0, batch, file, point);
+        lsnd->big_len = pkg_size;
+        lsnd->last_read_asn = file->head.asn;
+        lsnd->last_read_file_id = file->ctrl->file_id;
+        if (lsnd->session->kernel->attr.lsnd_wait_time != 0) {
+            cm_release_cond_signal(&lsnd->cond);
+        }
+        cm_spin_unlock(&lsnd->lock);
+        lsnd->flush_completed = OG_TRUE;
+        return OG_TRUE;
+    }
+
+    /*
+     * A staged oversized batch must leave before any later batch enters the
+     * ring.  The sender drains the ring first and only then sends the staged
+     * big batch (see lsnd_send_log_sync), so enqueueing a later batch here
+     * delivers a higher lfn before the staged one: the receiver's continuity
+     * check (lfn == flush + 1) then sees a hole it cannot repair and parks the
+     * stream permanently (observed as `non-continuous batch ... must be
+     * re-synced` during TPCC load).  Same retry contract as the ring-full
+     * case: the caller retries, and the redo is re-read from the log file.
+     */
+    if (lsnd->big_len != 0) {
+        cm_spin_unlock(&lsnd->lock);
+        return OG_FALSE;
+    }
+
+    slot = lsnd_prod_slot(lsnd);
+    if (slot->write_pos == slot->read_pos) {
+        slot->write_pos = 0;
+        slot->read_pos = 0;
+    }
+
+    /*
+     * Current producer slot cannot hold this package: seal it and move to the
+     * next free ring slot so lgwr can keep enqueueing while log_sender drains
+     * earlier slots.  If the ring is full, return FALSE and let the caller wait
+     * / degrade (same as the old single-buffer full path).
+     */
+    if (pkg_size > REMAIN_BUFSZ(slot)) {
+        if (slot->write_pos == slot->read_pos) {
+            /* Empty but still too small for one package — should not happen. */
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+        if (!lsnd_ring_advance_prod(lsnd)) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+        slot = lsnd_prod_slot(lsnd);
+        if (pkg_size > REMAIN_BUFSZ(slot)) {
+            cm_spin_unlock(&lsnd->lock);
+            return OG_FALSE;
+        }
+    }
+
+    /* Wake log_sender when it may be cond-waiting (same condition as the legacy path). */
+    if (lsnd->session->kernel->attr.lsnd_wait_time != 0) {
+        cm_release_cond_signal(&lsnd->cond);
+    }
+
+    offset = slot->write_pos;
+    (void)lsnd_fill_batch_msg(lsnd, slot->read_buf.aligned_buf, (uint32)slot->read_buf.buf_size,
+                              offset, batch, file, point);
+
+    OG_LOG_DEBUG_INF("[Log Sender] copy batch to slot %u write pos %u with size %u on log file[%u] at log point "
                      "[%u-%u/%u/%llu] with peer flush point [%u-%u/%u/%llu] size %u "
                      "head [%llu/%llu/%llu] tail [%llu/%llu]",
-                     lsnd->send_buf.write_pos, pkg_size, file->ctrl->file_id, point->rst_id,
+                     lsnd->send_prod, slot->write_pos, pkg_size, file->ctrl->file_id, point->rst_id,
                      point->asn, point->block_id, (uint64)point->lfn, lsnd->peer_flush_point.rst_id,
                      lsnd->peer_flush_point.asn, lsnd->peer_flush_point.block_id,
                      (uint64)lsnd->peer_flush_point.lfn, batch->size, batch->head.magic_num,
@@ -2601,8 +4455,7 @@ static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file
 
     lsnd->last_read_asn = file->head.asn;
     lsnd->last_read_file_id = file->ctrl->file_id;
-    cm_spin_lock(&lsnd->lock, NULL);
-    lsnd->send_buf.write_pos += pkg_size;
+    slot->write_pos += pkg_size;
     cm_spin_unlock(&lsnd->lock);
     lsnd->flush_completed = OG_TRUE;
 
@@ -2651,7 +4504,7 @@ static void lsnd_try_set_tmp_async(knl_session_t *session, log_batch_t *batch, l
                 continue;
             }
 
-            if (lsnd_copy_batch(lsnd, batch, file, point)) {
+            if (lsnd->flush_completed || lsnd_copy_batch(lsnd, batch, file, point)) {
                 copy_cnt++;
                 continue;
             }
@@ -2859,7 +4712,6 @@ void lsnd_flush_log(knl_session_t *session, log_context_t *redo_ctx, log_file_t 
     lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
     log_point_t *point = &batch->head.point;
     uint16 need_flush_num = 0;
-    uint16 copy_cnt = 0;
 
     OG_LOG_DEBUG_INF("[Log Sender] Try to flush batch %llu(%llu) in log %u asn %u offset %u",
                      (uint64)point->lfn, (uint64)batch->head.point.lfn,
@@ -2868,11 +4720,11 @@ void lsnd_flush_log(knl_session_t *session, log_context_t *redo_ctx, log_file_t 
     cm_latch_s(&ogx->latch, SESSION_ID_LSND, OG_FALSE, NULL);
 
     uint16 lsnd_index[OG_MAX_PHYSICAL_STANDBY];
+
     for (uint16 i = 0; i < ogx->standby_num; i++) {
         if (ogx->lsnd[i] == NULL || ogx->lsnd[i]->is_disable || ogx->lsnd[i]->status < LSND_STATUS_QUERYING) {
             continue;
         }
-
         ogx->lsnd[i]->flush_completed = OG_FALSE;
     }
 
@@ -2883,18 +4735,21 @@ void lsnd_flush_log(knl_session_t *session, log_context_t *redo_ctx, log_file_t 
             continue;
         }
 
-        lsnd_index[need_flush_num++] = i;
         lsnd_try_clear_tmp_async(lsnd, point);
         if (lsnd->tmp_async) {
+            lsnd->flush_completed = OG_TRUE;
             continue;
         }
 
         if (lsnd_copy_batch(lsnd, batch, file, point)) {
-            copy_cnt++;
+            continue;
         }
+
+        /* Ring full: keep the legacy wait/degrade behavior. */
+        lsnd_index[need_flush_num++] = i;
     }
 
-    if (copy_cnt >= need_flush_num) {
+    if (need_flush_num == 0) {
         cm_unlatch(&ogx->latch, NULL);
         return;
     }
@@ -2966,10 +4821,19 @@ void lsnd_get_min_contflush_point(lsnd_context_t *ogx, log_point_t *cont_point)
             continue;
         }
 
-        if (lsnd->peer_contflush_point.rst_id < cont_point->rst_id ||
-            lsnd->peer_contflush_point.asn < cont_point->asn) {
-            cont_point->rst_id = lsnd->peer_contflush_point.rst_id;
-            cont_point->asn = lsnd->peer_contflush_point.asn;
+        log_point_t peer_contflush_point;
+        if (lsnd_cluster_route_enabled(lsnd->session)) {
+            cm_spin_lock(&lsnd->lock, NULL);
+            peer_contflush_point = lsnd->peer_contflush_point;
+            cm_spin_unlock(&lsnd->lock);
+        } else {
+            peer_contflush_point = lsnd->peer_contflush_point;
+        }
+
+        if (peer_contflush_point.rst_id < cont_point->rst_id ||
+            peer_contflush_point.asn < cont_point->asn) {
+            cont_point->rst_id = peer_contflush_point.rst_id;
+            cont_point->asn = peer_contflush_point.asn;
         }
     }
 
@@ -3192,7 +5056,9 @@ static lsnd_t *lsnd_get_match_thread(lsnd_context_t *ogx, arch_attr_t *arch_attr
         }
 
         if (strcmp(arch_attr->service.host, lsnd->dest_info.peer_host) == 0 &&
-            arch_attr->service.port == lsnd->dest_info.peer_port && arch_attr->enable) {
+            arch_attr->service.port == lsnd->dest_info.peer_port &&
+            (arch_attr->enable || (lsnd_cluster_route_enabled(lsnd->session) &&
+            lsnd->active_dest_idx != lsnd->dest_info.attr_idx))) {
             return lsnd;
         }
     }
@@ -3265,6 +5131,41 @@ void lsnd_reset_state(knl_session_t *session)
     }
 
     cm_unlatch(&ogx->latch, NULL);
+}
+
+status_t lsnd_reject_cluster_switch(knl_session_t *session, uint64 request_id)
+{
+    lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
+    lsnd_t *target = NULL;
+
+    cm_latch_x(&ogx->latch, session->id, NULL);
+    for (uint16 i = 0; i < ogx->standby_num; i++) {
+        lsnd_t *lsnd = ogx->lsnd[i];
+        if (lsnd == NULL || !lsnd->cluster_switch || lsnd->cluster_switch_id != request_id ||
+            lsnd->state == REP_STATE_NORMAL) {
+            continue;
+        }
+        lsnd->state = REP_STATE_REJECTED;
+        target = lsnd;
+        break;
+    }
+    cm_unlatch(&ogx->latch, NULL);
+    if (target == NULL) {
+        return OG_ERROR;
+    }
+
+    /* The sender thread is the only writer of the replication socket. Wait
+     * for it to deliver the rejection before the coordinator state is reset,
+     * because the response carries the current epoch and demoted bitmap. */
+    for (;;) {
+        if (!__atomic_load_n(&target->cluster_switch, __ATOMIC_ACQUIRE)) {
+            return OG_SUCCESS;
+        }
+        if (target->status < LSND_STATUS_QUERYING) {
+            return OG_ERROR;
+        }
+        cm_sleep(10);
+    }
 }
 
 void lsnd_trigger_task_response(knl_session_t *session, uint32 lsnd_id, bool32 failed)
