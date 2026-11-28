@@ -1844,6 +1844,12 @@ static status_t sql_bison_extra_als_plan_display_format(SQL_BISON_VERIFY_ARGS)
     return OG_SUCCESS;
 }
 
+static status_t sql_bison_verify_replay_process_range(SQL_BISON_VERIFY_ARGS)
+{
+    uint32 limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
+    return sql_bison_verify_uint32_range(se, source, def, min_value, (int64)limit);
+}
+
 #define SQL_BISON_PARAM(name, verifier) \
     { name, verifier, 0, 0 }
 #define SQL_BISON_PARAM_RANGE(name, verifier, min_value, max_value) \
@@ -2053,7 +2059,7 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
         OG_MIN_LOG_BUFFER_SIZE, OG_MAX_LOG_BUFFER_SIZE),
     SQL_BISON_PARAM("LOG_FILE_NAME_CONVERT", sql_bison_extra_als_convert),
     SQL_BISON_PARAM("LOG_HOME", sql_bison_extra_als_file_dir),
-    SQL_BISON_PARAM_RANGE("LOG_REPLAY_PROCESSES", sql_bison_verify_uint32_range,
+    SQL_BISON_PARAM_RANGE("LOG_REPLAY_PROCESSES", sql_bison_verify_replay_process_range,
         OG_DEFAULT_PARAL_RCY, OG_MAX_PARAL_RCY),
     SQL_BISON_PARAM("LSNR_ADDR", sql_bison_extra_als_ip),
     SQL_BISON_PARAM_RANGE("LSNR_PORT", sql_bison_verify_uint32_range,
@@ -2165,7 +2171,7 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
         0, OG_INVALID_ID32),
     SQL_BISON_PARAM("RECYCLEBIN", sql_bison_verify_bool),
     SQL_BISON_PARAM("REPLACE_PASSWORD_VERIFY", sql_bison_verify_bool),
-    SQL_BISON_PARAM_RANGE("REPLAY_PRELOAD_PROCESSES", sql_bison_verify_uint32_range,
+    SQL_BISON_PARAM_RANGE("REPLAY_PRELOAD_PROCESSES", sql_bison_verify_replay_process_range,
         0, OG_MAX_PARAL_RCY),
     SQL_BISON_PARAM("REPL_ADDR", sql_bison_extra_als_ip),
     SQL_BISON_PARAM("REPL_AUTH", sql_bison_verify_bool),

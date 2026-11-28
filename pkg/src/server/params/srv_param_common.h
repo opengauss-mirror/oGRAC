@@ -31,6 +31,12 @@
 #define RBP_ASSEMBLE_MAX_SCAN_RANGE "[" OG_STR(RBP_ASSEMBLE_MAX_SCAN_MIN) ", " \
     OG_STR(RBP_ASSEMBLE_MAX_SCAN_MAX) "]"
 
+/* Keep ordinary replication's parameter limit independent of array capacity. */
+static inline uint32 srv_replay_process_limit(bool32 dual_cluster_enabled)
+{
+    return dual_cluster_enabled ? OG_MAX_PARAL_RCY : OG_MAX_PARAL_RCY_NON_DUAL;
+}
+
 #define BISON_PARAM_TOKEN_BUFFER_SIZE OG_PARAM_BUFFER_SIZE
 
 typedef struct st_bison_sys_param_value {

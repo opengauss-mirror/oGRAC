@@ -182,6 +182,7 @@ status_t cm_get_size_device(device_type_t type, int32 handle, int64 *file_size);
 int64 cm_seek_device(device_type_t type, int32 handle, int64 offset, int32 origin);
 bool32 cm_exist_device(device_type_t type, const char *name);
 status_t cm_extend_device(device_type_t type, int32 handle, char *buf, uint32 buf_size, int64 size, bool32 prealloc);
+status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int64 size);
 status_t cm_try_prealloc_extend_device(device_type_t type, int32 handle, char *buf, uint32 buf_size, int64 size,
                                        bool32 prealloc);
 status_t cm_truncate_device(device_type_t type, int32 handle, int64 keep_size);

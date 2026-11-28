@@ -1140,6 +1140,7 @@ typedef enum en_errno {
 
     // REBUILD
     ERR_REBUILD_WITH_STORAGE = 3720,
+    ERR_BUILD_BREAKPOINT_EXPIRED = 3721,
 
     // The max error number defined in g_error_desc[]
     ERR_ERRNO_CEIL = 3999,

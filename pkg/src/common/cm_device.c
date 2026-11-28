@@ -837,17 +837,22 @@ int cm_close_device_dir(device_type_t type, DIR *dir_handle)
 
 status_t cm_read_device_dir(device_type_t type, DIR *dirp, struct dirent *result)
 {
-    if (dirp == NULL) {
-        OG_LOG_RUN_ERR("The handle of dir to read is NULL.");
+    if (dirp == NULL || result == NULL) {
+        OG_LOG_RUN_ERR("The directory handle or result to read is NULL.");
         return OG_ERROR;
     }
 
     if (type == DEV_TYPE_RAW) {
         raw_dir_handle *dss_dir_handle = (raw_dir_handle *)dirp;
-        raw_dirent_t raw_dirent;
-        raw_dir_item_t raw_item;
+        raw_dirent_t raw_dirent = {0};
+        raw_dir_item_t raw_item = NULL;
         if (g_raw_device_op.raw_read_dir(*dss_dir_handle, &raw_dirent, &raw_item) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("read dir by dss failed.");
+            return OG_ERROR;
+        }
+
+        /* DSS reports EOF with a successful status and a NULL result item. */
+        if (raw_item == NULL) {
             return OG_ERROR;
         }
 
@@ -865,9 +870,15 @@ status_t cm_read_device_dir(device_type_t type, DIR *dirp, struct dirent *result
         return OG_SUCCESS;
     }
     
-    result = readdir(dirp);
-    if (result == NULL) {
+    struct dirent *entry = readdir(dirp);
+    if (entry == NULL) {
         OG_LOG_RUN_ERR("exec readdir failed.");
+        return OG_ERROR;
+    }
+    result->d_type = entry->d_type;
+    errno_t ret = strcpy_sp(result->d_name, sizeof(result->d_name), entry->d_name);
+    if (ret != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("Failed to copy d_name");
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -899,7 +910,7 @@ bool32 cm_exist_device(device_type_t type, const char *name)
 }
 
 // prealloc file by fallocate
-static status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int64 size)
+status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int64 size)
 {
     if (type == DEV_TYPE_FILE) {
         return cm_fallocate_file(handle, 0, offset, size);

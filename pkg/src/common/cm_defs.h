@@ -458,7 +458,9 @@ typedef enum en_cs_distribute_type {
 #define OG_MAX_SAVEPOINTS (uint8)8
 #define OG_MIN_ROLLBACK_PROC (uint32)1
 #define OG_MAX_ROLLBACK_PROC (uint32)2
-#define OG_MAX_PARAL_RCY (uint32)128
+#define OG_MIN_PARAL_RCY (uint32)1
+#define OG_MAX_PARAL_RCY_NON_DUAL (uint32)128
+#define OG_MAX_PARAL_RCY (uint32)512
 #define OG_DEFAULT_PARAL_RCY (uint32)1
 #define OG_RCY_BUF_SIZE (uint32) SIZE_M(64)
 #define OG_MAX_RAFT_START_MODE (uint32)3
@@ -1606,7 +1608,7 @@ static inline bool32 cm_is_odd(int32 val)
 #define OG_MAX_RCY_NODE_BUF_SIZE (uint32)10
 #define OG_MIN_RCY_NODE_BUF_SIZE (uint32)2
 
-#define OG_MAX_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)256
+#define OG_MAX_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)8192
 #define OG_MIN_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)2
 
 #ifndef EXTER_ATTACK

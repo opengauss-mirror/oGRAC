@@ -40,6 +40,7 @@
 #include "knl_ashrink.h"
 #include "repl_log_recv.h"
 #include "knl_recovery.h"
+#include "knl_redo_source.h"
 #include "bak_build.h"
 #include "knl_extern_table_defs.h"
 #include "pcr_pool.h"
@@ -138,6 +139,62 @@ typedef struct st_knl_attr {
     bool32 enable_upper_case_names;
     bool32 enable_cbo;
     bool32 rcy_check_pcn;
+    /*
+     * Diagnostic for the redo reorder design, see rcy_group_guard_t.
+     * 0 = off, 1 = report page accesses outside the declared enter-page set,
+     * 2 = 1 + probe (also report in-set accesses, proving the hook is live).
+     * 3 = 2 + self test (a sampled group ignores its declared set, so the
+     * report path is proven to fire on real replay traffic).
+     */
+    uint32 rcy_check_group_pages;
+    /*
+     * Page level parallel replay (standby only, restart required; read service is disabled while it is on).
+     *
+     * 0 = off: the standby keeps traditional bucket-FIFO replay and keeps serving reads.
+     * 1 = on:  one parser thread splits every log group into per-page segments and hands
+     *          them to N replay workers through per-worker SPSC rings.  The only ordering
+     *          kept is "one page is replayed in LSN order"; transactions, commit edges and
+     *          group atomicity are all dropped, so the standby can no longer answer
+     *          consistent read queries.  Logic/DDL/space records still run in log order.
+     */
+    uint32 rcy_page_parallel;
+#define RCY_PAGE_PARALLEL_OFF 0
+#define RCY_PAGE_PARALLEL_ON 1
+    /*
+     * Page-parallel parser pool size (_RCY_PP_PARSERS).  Consumed at the next
+     * rcy_pp_prepare; changing it online does not resize an already-running pipeline.
+     */
+    uint32 rcy_pp_parsers;
+#define RCY_PP_PARSERS_MIN 1
+#define RCY_PP_PARSERS_MAX 16
+#define RCY_PP_PARSERS_DEFAULT 2
+    /*
+     * Page-parallel global batch-ring depth (_RCY_PP_BATCH_RING_DEPTH). Power of two.
+     * Consumed at the next rcy_pp_prepare as max in-flight batches (pub - commit).
+     * Must stay <= RCY_PP_BATCH_RING_DEPTH_MAX in knl_recovery.h.
+     * With buf-ring on this is a metadata ceiling; free redo bytes are the primary gate.
+     */
+    uint32 rcy_pp_batch_ring_depth;
+#define RCY_PP_BATCH_RING_DEPTH_MIN 8
+#define RCY_PP_BATCH_RING_DEPTH_DEFAULT 8192
+    /*
+     * Page-parallel redo byte ring size in MB (_RCY_PP_BUF_RING_MB).  Allocated as one
+     * contiguous arena; batches take contiguous byte spans (FIFO).
+     * Consumed at the next rcy_pp_prepare when page-parallel is on.
+     */
+    uint32 rcy_pp_buf_ring_mb;
+#define RCY_PP_BUF_RING_MB_MIN 64
+#define RCY_PP_BUF_RING_MB_MAX 4096
+#define RCY_PP_BUF_RING_MB_DEFAULT 512
+    /*
+     * Publish kernel LSN/SCN once every N completed batches (_RCY_PP_BATCH_END_N).
+     * Parsers stamp BATCH_END on the N-th batch (and on logic/DDL batches); other
+     * batches get BATCH_PASS (retire only).  Applies at next rcy_pp_prepare.
+     */
+    uint32 rcy_pp_batch_end_n;
+#define RCY_PP_BATCH_END_N_MIN 1
+#define RCY_PP_BATCH_END_N_MAX 4096
+#define RCY_PP_BATCH_END_N_DEFAULT 128
     uint32 repl_wait_timeout;
     uint32 build_keep_alive_timeout;
     bool32 enable_dual_cluster; // ENABLE_DUAL_CLUSTER, loaded at startup
@@ -244,6 +301,7 @@ typedef struct st_knl_attr {
     uint32 idx_recycle_reuse_time;
     uint32 idx_rebuild_keep_storage_time;
     uint32 lsnd_wait_time;
+    uint32 lsnd_send_slot_num;      /* _LSND_SEND_SLOT_NUM, 1..LSND_SEND_SLOT_MAX */
     uint32 initrans;
     uint32 init_sysindex_trans;
     uint8 cr_mode;
@@ -399,6 +457,7 @@ typedef struct st_knl_instance {
     rbp_aly_ctx_t rbp_aly_ctx;
     lftc_clt_ctx_t lftc_client_ctx;
     lrcv_mgr_t lrcv_mgr;
+    redo_source_context_t redo_source_ctx;
     rcy_context_t rcy_ctx;
     buf_context_t buf_ctx;
     pcrp_context_t pcrp_ctx;

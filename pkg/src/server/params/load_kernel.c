@@ -1528,16 +1528,19 @@ status_t srv_load_kernel_params(void)
         return OG_ERROR;
     }
 
+    bool32 dual_cluster_enabled;
+    OG_RETURN_IFERR(srv_get_param_bool32("ENABLE_DUAL_CLUSTER", &dual_cluster_enabled));
+    uint32 replay_process_limit = srv_replay_process_limit(dual_cluster_enabled);
     OG_RETURN_IFERR(srv_get_param_uint32("LOG_REPLAY_PROCESSES", &attr->log_replay_processes));
-    if (attr->log_replay_processes > OG_MAX_PARAL_RCY || attr->log_replay_processes < OG_DEFAULT_PARAL_RCY) {
+    if (attr->log_replay_processes > replay_process_limit || attr->log_replay_processes < OG_DEFAULT_PARAL_RCY) {
         OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_DEFAULT_PARAL_RCY,
-            (int64)OG_MAX_PARAL_RCY);
+            (int64)replay_process_limit);
         return OG_ERROR;
     }
 
     OG_RETURN_IFERR(srv_get_param_uint32("REPLAY_PRELOAD_PROCESSES", &attr->rcy_preload_processes));
-    if (attr->rcy_preload_processes > OG_MAX_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)OG_MAX_PARAL_RCY);
+    if (attr->rcy_preload_processes > replay_process_limit) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)replay_process_limit);
         return OG_ERROR;
     }
 

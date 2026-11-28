@@ -68,6 +68,8 @@ typedef struct st_cm_thread_id {
 void cm_init_eventfd(cm_thread_eventfd_t *etfd);
 void cm_timedwait_eventfd(cm_thread_eventfd_t *etfd, int32 timeout_ms);
 void cm_wakeup_eventfd(cm_thread_eventfd_t *etfd);
+/* Remember an early notification for scoped replication/replay callers. */
+void cm_notify_eventfd(cm_thread_eventfd_t *etfd);
 void cm_release_eventfd(cm_thread_eventfd_t *etfd);
 
 typedef struct st_cm_thread_cond {
