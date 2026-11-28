@@ -38,7 +38,8 @@ extern "C" {
 
 #define CTRL_OLD_MAX_PAGE 512
 #define CTRL_MAX_PAGES_NONCLUSTERED 640
-#define CTRL_MAX_PAGES_CLUSTERED 2190
+#define CTRL_REDO_MAILBOX_BEGIN 2190
+#define CTRL_MAX_PAGES_CLUSTERED (CTRL_REDO_MAILBOX_BEGIN + OG_MAX_INSTANCES)
 #define CTRL_MAX_PAGES(session) \
     (uint32)((session)->kernel->attr.clustered ? CTRL_MAX_PAGES_CLUSTERED : CTRL_MAX_PAGES_NONCLUSTERED)
 #define CTRL_MAX_BUF_SIZE (OG_DFLT_CTRL_BLOCK_SIZE - sizeof(page_head_t) - sizeof(page_tail_t))
@@ -52,6 +53,13 @@ typedef struct st_ctrl_version {
     uint16 revision;
     uint16 inner;
 } ctrl_version_t;
+
+/* Durable, one-way BUILD handoff; ordinary redo ACKs never update these. */
+#define REDO_BUILD_NONE 0U
+#define REDO_BUILD_RESTORING 1U
+#define REDO_BUILD_VERIFIED 2U
+#define REDO_BUILD_HANDOFF 3U
+#define REDO_BUILD_COMPLETE 4U
 
 typedef struct st_core_ctrl {
     ctrl_version_t version;
@@ -125,6 +133,8 @@ typedef struct st_core_ctrl {
     bool32 clustered;                             // is clustered database?
     uint32 node_count;                            // instance nodes
     uint32 max_nodes;                             // max instance nodes number
+    uint64 redo_build_id;
+    uint32 redo_build_phase;
 } core_ctrl_t;
 
 typedef struct st_ctrl_page {

@@ -122,6 +122,48 @@ typedef struct st_log_file_head {
     uint8 unused[OG_LOG_HEAD_RESERVED_BYTES];  // padded log_file_head_t to 512 bytes
 } log_file_head_t;
 
+/* Reserved-byte layout: RFS magic, format version, then a little-endian uint32 file id. */
+#define LOG_HEAD_FILE_ID_MAGIC "RFS"
+#define LOG_HEAD_FILE_ID_MAGIC_SIZE (sizeof(LOG_HEAD_FILE_ID_MAGIC) - 1)
+#define LOG_HEAD_FILE_ID_VERSION 1U
+#define LOG_HEAD_FILE_ID_VERSION_OFFSET LOG_HEAD_FILE_ID_MAGIC_SIZE
+#define LOG_HEAD_FILE_ID_OFFSET (LOG_HEAD_FILE_ID_VERSION_OFFSET + sizeof(uint8))
+
+static inline void log_head_set_file_id(log_file_head_t *head, uint32 file_id)
+{
+    for (uint32 byte = 0; byte < LOG_HEAD_FILE_ID_MAGIC_SIZE; byte++) {
+        head->unused[byte] = (uint8)LOG_HEAD_FILE_ID_MAGIC[byte];
+    }
+    head->unused[LOG_HEAD_FILE_ID_VERSION_OFFSET] = LOG_HEAD_FILE_ID_VERSION;
+    for (uint32 byte = 0; byte < sizeof(uint32); byte++) {
+        head->unused[LOG_HEAD_FILE_ID_OFFSET + byte] = (uint8)(file_id >> (UINT8_BITS * byte));
+    }
+}
+
+static inline uint32 log_head_file_id(const log_file_head_t *head)
+{
+    if (memcmp(head->unused, LOG_HEAD_FILE_ID_MAGIC, LOG_HEAD_FILE_ID_MAGIC_SIZE) != 0 ||
+        head->unused[LOG_HEAD_FILE_ID_VERSION_OFFSET] != LOG_HEAD_FILE_ID_VERSION) {
+        return OG_INVALID_ID32;
+    }
+    uint32 file_id = 0;
+    for (uint32 byte = 0; byte < sizeof(uint32); byte++) {
+        file_id |= (uint32)head->unused[LOG_HEAD_FILE_ID_OFFSET + byte] << (UINT8_BITS * byte);
+    }
+    return file_id;
+}
+
+static inline void log_head_clear_unused_preserve_file_id(log_file_head_t *head)
+{
+    /* Source file identity is immutable; only unknown reserved bytes are cleared. */
+    uint32 file_id = log_head_file_id(head);
+    errno_t err = memset_sp(head->unused, OG_LOG_HEAD_RESERVED_BYTES, 0, OG_LOG_HEAD_RESERVED_BYTES);
+    knl_securec_check(err);
+    if (file_id != OG_INVALID_ID32) {
+        log_head_set_file_id(head, file_id);
+    }
+}
+
 typedef struct st_logfile {
     int32 handle;
     latch_t latch;
@@ -556,6 +598,8 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
 void log_recycle_file(knl_session_t *session, log_point_t *point);
 
 void log_set_page_lsn(knl_session_t *session, uint64 lsn, uint64 lfn);
+/* write one page's lsn (the body of log_set_page_lsn, usable per page) */
+void log_set_page_lsn_one(knl_session_t *session, struct st_buf_ctrl *ctrl, uint64 lsn, uint64 lfn);
 void log_reset_point(knl_session_t *session, log_point_t *point);
 void log_reset_analysis_point(knl_session_t *session, log_point_t *point);
 void log_reset_file(knl_session_t *session, log_point_t *point);

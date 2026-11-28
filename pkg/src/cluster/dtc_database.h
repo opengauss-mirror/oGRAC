@@ -69,6 +69,10 @@ typedef struct st_dtc_node_ctrl {
     uint32 para_log_first[CPU_SEG_MAX_NUM];  // log point when logic replication is turned on.
     uint32 para_log_last[CPU_SEG_MAX_NUM];  // log point when logic replication is turned on.
     log_point_t para_rcy_point[CPU_SEG_MAX_NUM];
+    /* BUILD evidence is separate from the recovery/checkpoint cursors. */
+    uint64 redo_build_id;
+    log_point_t redo_build_end;
+    uint64 redo_build_last_lfn[OG_MAX_LOG_FILES];
 } dtc_node_ctrl_t;
 
 typedef struct st_dtc_node_def {
@@ -85,6 +89,15 @@ status_t dtc_init_undo_spaces(knl_session_t *session, knl_database_def_t *def);
 status_t dtc_save_all_ctrls(knl_session_t *session, uint32 count);
 
 status_t dtc_save_ctrl(knl_session_t *session, uint32 id);
+bool32 dtc_has_shared_standby_ctrl(knl_session_t *session);
+bool32 dtc_use_shared_standby_ctrl(knl_session_t *session);
+status_t dtc_save_standby_log_layout(knl_session_t *session, uint32 id, uint32 first, uint32 last);
+status_t dtc_save_standby_archive_range(knl_session_t *session, uint32 id, uint32 start, uint32 end);
+status_t dtc_finish_standby_doublewrite(knl_session_t *session, uint32 id, uint32 start, uint32 end);
+status_t dtc_admit_standby_replay(knl_session_t *session, uint32 id, const log_point_t *point,
+    const redo_replay_identity_t *identity);
+status_t dtc_ckpt_save_standby_recovery_lrp(knl_session_t *session);
+status_t dtc_ckpt_publish_standby_lrp(knl_session_t *session, bool32 open_doublewrite);
 status_t dtc_build_completed(knl_session_t *session);
 status_t dtc_read_node_ctrl(knl_session_t *session, uint8 node_id);
 status_t dtc_read_core_ctrl(knl_session_t *session, ctrl_page_t *page);

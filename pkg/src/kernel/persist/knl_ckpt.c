@@ -38,6 +38,11 @@
 #include "dtc_remote_lock.h"
 #include "knl_rbp.h"
 #include "knl_ckpt.h"
+#include "dtc_recovery.h"
+#include "dtc_switchover.h"
+#include "knl_redo_mailbox.h"
+#include "repl_log_replay.h"
+#include "knl_recovery.h"
 
 #define NEED_SYNC_LOG_INFO(ogx) ((ogx)->timed_task != CKPT_MODE_IDLE || (ogx)->trigger_task == CKPT_TRIGGER_FULL)
 
@@ -934,6 +939,13 @@ static void ckpt_update_log_point(knl_session_t *session)
     }
 }
 
+static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target)
+{
+    return rcy->lfn >= target->lfn && rcy->rst_id >= target->rst_id &&
+        (rcy->rst_id > target->rst_id || rcy->asn > target->asn ||
+        (rcy->asn == target->asn && rcy->block_id > target->block_id));
+}
+
 void ckpt_update_log_point_slave_role(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
@@ -1438,6 +1450,30 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
     cm_spin_unlock(&ogx->lock);
 }
 
+
+status_t ckpt_request_reuse(knl_session_t *session, uint32 node_id, const log_point_t *target)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    dtc_node_ctrl_t saved;
+    if (node_id >= OG_MAX_INSTANCES) {
+        return OG_ERROR;
+    }
+    if (target != NULL) {
+        OG_RETURN_IFERR(redo_mailbox_read_node(session, node_id, &saved));
+    }
+    bool32 pending = target != NULL && !ckpt_reuse_covered(&saved.rcy_point, target);
+    cm_spin_lock(&ckpt->lock, NULL);
+    ckpt->reuse_pending[node_id] = pending;
+    if (pending) {
+        ckpt->reuse_targets[node_id] = *target;
+        ckpt->reuse_generations[node_id] = ckpt->source_rcy_generation;
+    }
+    cm_spin_unlock(&ckpt->lock);
+    if (pending) {
+        cm_release_cond_signal(&ckpt->ckpt_cond);
+    }
+    return OG_SUCCESS;
+}
 
 static void ckpt_do_timed_task(knl_session_t *session, ckpt_context_t *ogx, date_t *clean_time, date_t *ckpt_time)
 {

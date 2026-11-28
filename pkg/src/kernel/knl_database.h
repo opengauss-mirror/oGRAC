@@ -228,6 +228,7 @@ typedef struct st_database {
     volatile bool32 has_load_role;
     db_open_status_t open_status;
     uint64 terminate_lfn;
+    bool32 opening_for_recovery;
 } database_t;
 
 #define DB_NOT_READY(session) ((session)->kernel->db.status <= DB_STATUS_RECOVERY)
@@ -405,6 +406,9 @@ void db_init_max_instance(knl_session_t *session, uint32 max_instance);
 status_t db_save_sys_password(knl_session_t *session, const char *password);
 status_t db_build_systables(knl_session_t *session);
 status_t db_save_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id);
+struct st_dtc_node_ctrl;
+status_t db_save_standby_node_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 node_id,
+    const struct st_dtc_node_ctrl *node);
 status_t db_read_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id);
 status_t db_read_log_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 start, uint32 end);
 void db_get_ogracd_version(ctrl_version_t *oGRACd_version);
