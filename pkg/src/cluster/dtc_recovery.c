@@ -10680,22 +10680,6 @@ static void dtc_rcy_rbp_reset_state(dtc_rcy_context_t *dtc_rcy)
     }
 }
 
-static uint64 dtc_rcy_get_global_local_lrp_lsn(knl_session_t *session)
-{
-    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    uint64 max_lrp_lsn = 0;
-
-    for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
-        uint32 node_id = (uint32)dtc_rcy->rcy_log_points[i].node_id;
-        dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, node_id);
-        if (ctrl->lrp_point.lsn > max_lrp_lsn) {
-            max_lrp_lsn = ctrl->lrp_point.lsn;
-        }
-    }
-
-    return max_lrp_lsn;
-}
-
 /*
  * Multi-node v6 uses each node's RBP window as the upper bound of what that node can skip.
  * The window is usable only when:
@@ -10891,8 +10875,6 @@ static void dtc_rcy_rbp_stage_jump_node(knl_session_t *session, uint32 node_idx)
     node->rcy_write_point = dtc_rcy->rbp_rcy_points[node_id];
     dtc_rcy->rcy_nodes[node_idx].recovery_read_end_point = dtc_rcy->rbp_rcy_head_points[node_id];
     dtc_rcy_rbp_update_global_lrp(session, node_id);
-    session->kernel->rcy_ctx.max_lrp_lsn = MAX(session->kernel->rcy_ctx.max_lrp_lsn,
-                                               dtc_rcy->rbp_global_lrp_lsn);
 
     dtc_rcy_rbp_check_point_root(session, node_id, "staged_jump", "JUMP_TARGET_BEYOND_WRITE_POS",
         &dtc_rcy->rbp_rcy_points[node_id], NULL, 0, dtc_rcy->rbp_rcy_points[node_id].block_id);
@@ -11451,23 +11433,10 @@ static status_t dtc_rcy_rbp_prepare_partial(knl_session_t *session)
 static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    uint64 global_local_lrp_lsn = 0;
 
     if (dtc_rcy->full_recovery || ENABLE_PARA_LOG_FLUSH(session)) {
         dtc_rcy_pcn_diag_finish_rbp_prepare(session, DTC_PCND_RBP_PREP_SKIP_NO_RBP);
         return OG_SUCCESS;
-    }
-
-    if (!dtc_rcy->rbp_saved_max_lrp_valid) {
-        dtc_rcy->rbp_saved_max_lrp_lsn = session->kernel->rcy_ctx.max_lrp_lsn;
-        dtc_rcy->rbp_saved_max_lrp_valid = OG_TRUE;
-    }
-    rbp_knl_clear_dtc_fallback(session);
-    dtc_rcy_rbp_reset_state(dtc_rcy);
-    global_local_lrp_lsn = dtc_rcy_get_global_local_lrp_lsn(session);
-    if (session->kernel->rcy_ctx.max_lrp_lsn == OG_INVALID_ID64 ||
-        global_local_lrp_lsn > session->kernel->rcy_ctx.max_lrp_lsn) {
-        session->kernel->rcy_ctx.max_lrp_lsn = global_local_lrp_lsn;
     }
 
     if (!KNL_RBP_ENABLE(session->kernel) || !KNL_RBP_FOR_RECOVERY(session->kernel) ||
@@ -11477,6 +11446,8 @@ static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
         return OG_SUCCESS;
     }
 
+    rbp_knl_clear_dtc_fallback(session);
+    dtc_rcy_rbp_reset_state(dtc_rcy);
     return dtc_rcy_rbp_prepare_partial(session);
 }
 
@@ -11586,19 +11557,13 @@ static void dtc_rcy_rbp_prepare_redo_fallback(knl_session_t *session, const char
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
     log_context_t *redo = &session->kernel->redo_ctx;
 
-    OG_LOG_RUN_WAR("[DTC RCY][RBP][partial] fallback to ordinary redo: reason=%s used=%u saved_max_lrp_valid=%u "
-                   "saved_max_lrp_lsn=%llu current_max_lrp_lsn=%llu",
-                   (reason == NULL) ? "unknown" : reason, (uint32)dtc_rcy->rbp_redo_fallback_used,
-                   (uint32)dtc_rcy->rbp_saved_max_lrp_valid, (uint64)dtc_rcy->rbp_saved_max_lrp_lsn,
-                   (uint64)session->kernel->rcy_ctx.max_lrp_lsn);
+    OG_LOG_RUN_WAR("[DTC RCY][RBP][partial] fallback to ordinary redo: reason=%s used=%u",
+                   (reason == NULL) ? "unknown" : reason, (uint32)dtc_rcy->rbp_redo_fallback_used);
     dtc_rcy->rbp_redo_fallback_used = OG_TRUE;
 
     rbp_knl_abort_dtc_read(session);
     redo->rcy_with_rbp = OG_FALSE;
     redo->last_rcy_with_rbp = OG_FALSE;
-    if (dtc_rcy->rbp_saved_max_lrp_valid) {
-        session->kernel->rcy_ctx.max_lrp_lsn = dtc_rcy->rbp_saved_max_lrp_lsn;
-    }
     dtc_rcy_rbp_reset_state(dtc_rcy);
     dtc_rcy_rbp_partial_reset_required_cache(&dtc_rcy->rbp_partial_ctx);
     dtc_rcy_next_phase(session);
@@ -11858,9 +11823,6 @@ static status_t dtc_rcy_init_context(knl_session_t *session, dtc_rcy_context_t *
     dtc_rcy->pcn_diag_rbp_rcy_lfn_snapshot = 0;
     dtc_rcy->pcn_diag_rcy_with_rbp_after_prepare = 0;
     dtc_rcy->rbp_redo_fallback_used = OG_FALSE;
-    dtc_rcy->rbp_saved_max_lrp_valid = OG_FALSE;
-    dtc_rcy->rbp_fallback_reserved = 0;
-    dtc_rcy->rbp_saved_max_lrp_lsn = 0;
     session->kernel->redo_ctx.rcy_with_rbp = OG_FALSE;
     session->kernel->redo_ctx.last_rcy_with_rbp = OG_FALSE;
     rbp_knl_clear_dtc_fallback(session);
