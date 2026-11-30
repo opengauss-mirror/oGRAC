@@ -225,6 +225,7 @@ typedef enum en_mes_command {
     MES_CMD_DTC_SWITCH_REQUEST_REPLY,  // primary reformer -> request owner: approve or reject
     MES_CMD_DTC_SWITCH_STANDBY_CHECK, // standby master -> peers: check readiness before demote
     MES_CMD_DTC_SWITCH_CANCEL, // request owner -> reformer: cancel before demote commit
+    MES_CMD_GBP_DROP_PAGE,     // DROP TABLE: retire leftover / GBP identity
 
     MES_CMD_CEIL
 } mes_command_t;

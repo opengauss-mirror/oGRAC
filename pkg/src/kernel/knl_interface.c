@@ -96,6 +96,8 @@ const undo_rowid_t g_invalid_undo_rowid = { .page_id.file = INVALID_FILE_ID, .pa
                                             .slot = OG_INVALID_ID16, .aligned = 0 };
 
 knl_callback_t g_knl_callback = { NULL, NULL, NULL, NULL, NULL };
+static status_t knl_forbid_when_gbp(knl_session_t *session, const char *op);
+
 #define HIGH_PRIO_ACT(act) ((act) == MAXIMIZE_STANDBY_DB || (act) == SWITCHOVER_STANDBY || (act) == FAILOVER_STANDBY)
 #define COLUMN_DATATYPE_LEN_0 0
 #define COLUMN_DATATYPE_LEN_4 4
@@ -5279,6 +5281,11 @@ status_t knl_alter_space(knl_handle_t session, knl_handle_t stmt, knl_altspace_d
     status_t status = OG_ERROR;
     uint32 space_id;
 
+    if (knl_forbid_when_gbp(se, "alter tablespace when GBP is enabled") != OG_SUCCESS) {
+        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_SPACE, &tv_begin);
+        return OG_ERROR;
+    }
+
     if (DB_IS_READONLY(se)) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "operation on read only mode");
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_SPACE, &tv_begin);
@@ -6440,6 +6447,15 @@ static status_t knl_check_shrinkable(knl_handle_t session, knl_dictionary_t *dc,
     return OG_SUCCESS;
 }
 
+static status_t knl_forbid_when_gbp(knl_session_t *session, const char *op)
+{
+    if (session->kernel->attr.enable_gbp) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, op);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 /*
  * shrink table space online
  * @param kernel session, alter table definition
@@ -6450,6 +6466,10 @@ status_t knl_alter_table_shrink(knl_handle_t session, knl_handle_t stmt, knl_alt
     status_t status = OG_SUCCESS;
     knl_session_t *se = (knl_session_t *)session;
     bool32 is_canceled = OG_FALSE;
+
+    if (knl_forbid_when_gbp(se, "alter table when GBP is enabled") != OG_SUCCESS) {
+        return OG_ERROR;
+    }
 
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
@@ -6868,6 +6888,11 @@ status_t knl_alter_table(knl_handle_t session, knl_handle_t stmt, knl_altable_de
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
     bool32 need_ddl_latch_x = OG_FALSE;
 
+    if (knl_forbid_when_gbp(se, "alter table when GBP is enabled") != OG_SUCCESS) {
+        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_TABLE, &tv_begin);
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_TABLE, &tv_begin);
         return OG_ERROR;
@@ -6977,6 +7002,10 @@ status_t knl_alter_index_coalesce(knl_handle_t session, knl_alindex_def_t *def)
     index_t *index = NULL;
     knl_session_t *se = (knl_session_t *)session;
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
+
+    if (knl_forbid_when_gbp(se, "alter index when GBP is enabled") != OG_SUCCESS) {
+        return OG_ERROR;
+    }
 
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
@@ -7141,6 +7170,10 @@ status_t knl_alter_index(knl_handle_t session, knl_handle_t stmt, knl_alindex_de
     index_t *index = NULL;
     knl_session_t *se = (knl_session_t *)session;
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
+    if (knl_forbid_when_gbp(se, "alter index when GBP is enabled") != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -7820,6 +7853,11 @@ status_t knl_truncate_table(knl_handle_t session, knl_handle_t stmt, knl_trunc_d
     knl_session_t *se = (knl_session_t *)session;
     bool32 no_segment = OG_FALSE;
 
+    if (knl_forbid_when_gbp(se, "truncate table when GBP is enabled") != OG_SUCCESS) {
+        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_TRUNCATE_TABLE, &tv_begin);
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_TRUNCATE_TABLE, &tv_begin);
         return OG_ERROR;
@@ -8222,6 +8260,11 @@ status_t knl_alter_database(knl_handle_t session, knl_alterdb_def_t *def)
 
     if (!BAK_NOT_WORK(ogx) && !HIGH_PRIO_ACT(def->action)) {
         OG_THROW_ERROR(ERR_FORBID_ALTER_DATABASE);
+        return OG_ERROR;
+    }
+
+    if (def->action != STARTUP_DATABASE_MOUNT && def->action != STARTUP_DATABASE_OPEN &&
+        knl_forbid_when_gbp(se, "alter database when GBP is enabled") != OG_SUCCESS) {
         return OG_ERROR;
     }
 

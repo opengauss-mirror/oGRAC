@@ -1609,7 +1609,10 @@ status_t db_garbage_segment_clean(knl_session_t *session)
         * and because of nologging space has no log, space->head->segment_count maybe not correct.
         */
         if (SPACE_IS_LOGGING(SPACE_GET(session, desc.space_id))) {
-            g_segment_proc[desc.op_type](session, &desc);
+            if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+                CM_RESTORE_STACK(session->stack);
+                return OG_ERROR;
+            }
         }
 
         if (knl_fetch(session, cursor) != OG_SUCCESS) {
@@ -1654,7 +1657,9 @@ static status_t db_truncate_garbage_heap(knl_session_t *session, knl_cursor_t *c
         db_convert_segment_desc(cursor, &desc);
 
         if (desc.op_type == HEAP_TRUNCATE_PART_SEGMENT || desc.op_type == HEAP_TRUNCATE_SEGMENT) {
-            g_segment_proc[desc.op_type](session, &desc);
+            if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
 
             if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
                 return OG_ERROR;
@@ -1751,7 +1756,11 @@ status_t db_garbage_segment_handle(knl_session_t *session, uint32 uid, uint32 oi
             continue;
         }
 
-        g_segment_proc[desc.op_type](session, &desc);
+        if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+            knl_rollback(session, NULL);
+            CM_RESTORE_STACK(session->stack);
+            return OG_ERROR;
+        }
 
         if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
             CM_RESTORE_STACK(session->stack);
@@ -1776,8 +1785,7 @@ status_t db_write_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     }
 
     if (DB_IS_MAINTENANCE(session)) {
-        g_segment_proc[seg->op_type](session, seg);
-        return OG_SUCCESS;
+        return g_segment_proc[seg->op_type](session, seg);
     }
 
     CM_SAVE_STACK(session->stack);
@@ -2115,7 +2123,12 @@ void db_delay_clean_segments(knl_session_t *session)
         }
 
         db_convert_segment_desc(cursor, &desc);
-        g_segment_proc[desc.op_type](session, &desc);
+        if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+            knl_rollback(session, NULL);
+            CM_RESTORE_STACK(session->stack);
+            OG_LOG_RUN_ERR("[DB] failed to delay clean GARBAGE_SEGMENT gbp drop");
+            return;
+        }
 
         if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
             knl_rollback(session, NULL);

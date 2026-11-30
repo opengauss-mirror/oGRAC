@@ -838,6 +838,8 @@ void drc_invalidate_datafile_buf_res(knl_session_t *session, uint32 file_id);
 /** invalidates a shmem page. */
 status_t drc_gbp_invalidate_shmem_page(knl_session_t *session, page_id_t pagid);
 status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, bool32 list_locked);
+/* DROP TABLE: tombstone GBP slot and clear DRC without eviction reload barrier. */
+status_t drc_gbp_drop_identity(knl_session_t *session, page_id_t page_id);
 #ifdef __cplusplus
 }
 #endif

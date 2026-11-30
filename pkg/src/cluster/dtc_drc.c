@@ -8316,3 +8316,85 @@ status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_
     DTC_DRC_DEBUG_INF("[DRC][%u-%u] buf_res invalidated shmem page", page_id.file, page_id.page);
     return OG_SUCCESS;
 }
+
+status_t drc_gbp_drop_identity(knl_session_t *session, page_id_t page_id)
+{
+    drc_res_ctx_t *ogx = DRC_RES_CTX;
+    drc_global_res_t *g_buf_res;
+    drc_res_bucket_t *bucket;
+    drc_buf_res_t *buf_res;
+    buf_ctrl_t *shmem_ctrl;
+    uint32 part_id;
+    remote_page_info_t out_meta;
+
+    if (session == NULL || !session->kernel->attr.enable_gbp) {
+        return OG_SUCCESS;
+    }
+    if (SECUREC_UNLIKELY(IS_INVALID_PAGID(page_id))) {
+        return OG_ERROR;
+    }
+    if (ogx == NULL) {
+        return OG_ERROR;
+    }
+    if (drc_remaster_in_progress()) {
+        return OG_ERROR;
+    }
+
+    g_buf_res = &(ogx->global_buf_res);
+    bucket = drc_get_buf_map_bucket(&g_buf_res->res_map, page_id.file, page_id.page);
+    part_id = drc_page_partid(page_id);
+    cm_spin_lock(&g_buf_res->res_part_stat_lock[part_id], NULL);
+    cm_spin_lock(&bucket->lock, NULL);
+
+    buf_res = (drc_buf_res_t *)drc_res_map_lookup(&ogx->global_buf_res.res_map, bucket, (char *)&page_id);
+    if (buf_res == NULL) {
+        cm_spin_unlock(&bucket->lock);
+        cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+        shmem_ctrl = buf_find_shmem_by_pageid(session, page_id);
+        if (shmem_ctrl != NULL && shmem_ctrl->shmem_page_meta != NULL) {
+            return buf_gbp_shmem_evict(session, shmem_ctrl, &out_meta, OG_FALSE);
+        }
+        return OG_SUCCESS;
+    }
+    if ((buf_res->pending != DRC_RES_INVALID_ACTION) || !buf_res->is_used) {
+        cm_spin_unlock(&bucket->lock);
+        cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+        return OG_ERROR;
+    }
+
+    buf_res->pending = DRC_RES_PENDING_ACTION;
+    cm_spin_unlock(&bucket->lock);
+    cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+
+    shmem_ctrl = buf_find_shmem_by_pageid(session, page_id);
+    if (shmem_ctrl != NULL && shmem_ctrl->shmem_page_meta != NULL) {
+        if (buf_gbp_shmem_evict(session, shmem_ctrl, &out_meta, OG_FALSE) != OG_SUCCESS) {
+            cm_spin_lock(&g_buf_res->res_part_stat_lock[part_id], NULL);
+            cm_spin_lock(&bucket->lock, NULL);
+            buf_res->pending = DRC_RES_INVALID_ACTION;
+            cm_spin_unlock(&bucket->lock);
+            cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+            return OG_ERROR;
+        }
+    }
+
+    cm_spin_lock(&g_buf_res->res_part_stat_lock[part_id], NULL);
+    cm_spin_lock(&bucket->lock, NULL);
+    buf_res = (drc_buf_res_t *)drc_res_map_lookup(&ogx->global_buf_res.res_map, bucket, (char *)&page_id);
+    if (buf_res != NULL) {
+        reset_page_hot_stat(session, buf_res);
+        buf_res->claimed_owner = OG_INVALID_ID8;
+        buf_res->mode = DRC_LOCK_NULL;
+        buf_res->lsn = 0;
+        buf_res->page_hot_stat.owner_changed_number = 0;
+        buf_res->readonly_copies = 0;
+        buf_res->edp_map = 0;
+        buf_res->latest_edp = OG_INVALID_ID8;
+        buf_res->latest_edp_lsn = 0;
+        buf_res->pending = DRC_RES_INVALID_ACTION;
+    }
+    cm_spin_unlock(&bucket->lock);
+    cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+    DTC_DRC_DEBUG_INF("[DRC][%u-%u] gbp drop identity, no reload barrier", page_id.file, page_id.page);
+    return OG_SUCCESS;
+}

@@ -5638,6 +5638,11 @@ void db_force_truncate_table(knl_session_t *session, knl_dictionary_t *dc,
 status_t db_truncate_table_prepare(knl_session_t *session, knl_dictionary_t *dc, bool32 reuse_storage,
                                    bool32 *is_changed)
 {
+    if (session->kernel->attr.enable_gbp) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, "truncate table when GBP is enabled");
+        return OG_ERROR;
+    }
+
     index_t *index = NULL;
     knl_temp_cache_t *temp_table = NULL;
     table_t *table = DC_TABLE(dc);
@@ -18701,6 +18706,11 @@ status_t db_get_compress_algo(knl_session_t *session, uint8 *compress_mode, uint
 
 status_t db_truncate_sys_table(knl_session_t *session, uint32 table_id)
 {
+    if (session->kernel->attr.enable_gbp) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, "truncate table when GBP is enabled");
+        return OG_ERROR;
+    }
+
     knl_dictionary_t dc;
     table_t *table = NULL;
     status_t status;
