@@ -13,6 +13,7 @@
 #include "knl_database.h"
 #include "cm_defs.h"
 #include "knl_log.h"
+#include "knl_parallel_log.h"
 #include "knl_backup.h"
 #include "knl_archive.h"
 #include "bak_restore.h"
@@ -642,6 +643,8 @@ status_t dtc_bak_read_all_logfiles(knl_session_t *session)
         } else {
             if (BAK_IS_DBSOTR(&session->kernel->backup_ctx.bak)) {
                 status = dtc_bak_read_logfiles_dbstor(session, i);
+            } else if (bak_para_log_backup(session) == OG_TRUE) {
+                status = bak_para_copy_peer_logs(session, i);
             } else {
                 status = dtc_bak_read_logfiles(session, i);
             }
@@ -1312,6 +1315,30 @@ uint64 dtc_bak_get_max_lrp_lsn(bak_ctrlinfo_t *ctrlinfo)
 status_t dtc_bak_force_arch_local_file(knl_session_t *session)
 {
     arch_context_t *arch_ctx = &session->kernel->arch_ctx;
+    /*
+     * Parallel redo is one current file per NUMA group. The archive thread switches
+     * each group once and copies the closed file. Noarchivelog has no archive thread,
+     * so the groups are switched directly.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        if (arch_ctx->is_archive && DB_IS_PRIMARY(&session->kernel->db)) {
+            if (arch_switch_archfile_trigger(session, OG_TRUE) != OG_SUCCESS) {
+                OG_THROW_ERROR(ERR_SWITCH_LOGFILE, "parallel log groups failed to switch and archive");
+                return OG_ERROR;
+            }
+        } else if (para_log_switch_logfile(session) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        /*
+         * Redo copied before the switch can land on the new current file after
+         * the closed head was read. Publish the heads before last_lsn is sampled.
+         */
+        if (para_log_backup_sync(session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BACKUP] failed to publish parallel redo heads after switch");
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
+    }
     if (log_switch_logfile(session, OG_INVALID_FILEID, OG_INVALID_ASN, NULL) != OG_SUCCESS) {
         return OG_ERROR;
     }

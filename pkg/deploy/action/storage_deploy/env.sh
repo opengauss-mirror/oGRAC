@@ -22,7 +22,8 @@ ograc_common_group="ogracgroup"
 PRE_INSTALL_ORDER=("ograc" "cms" "dbstor")
 INSTALL_ORDER=("dbstor" "cms" "ograc" "og_om" "ograc_exporter")
 START_ORDER=("cms" "ograc" "og_om" "ograc_exporter")
-STOP_ORDER=("cms" "ograc" "og_om" "ograc_exporter")
+# Reverse of START_ORDER: ograc must shut down while cms is still up.
+STOP_ORDER=("ograc_exporter" "og_om" "ograc" "cms")
 UNINSTALL_ORDER=("og_om" "ograc" "cms" "dbstor")
 BACKUP_ORDER=("ograc" "cms" "og_om" "dbstor" )
 CHECK_STATUS=("ograc" "cms" "og_om" "ograc_exporter")

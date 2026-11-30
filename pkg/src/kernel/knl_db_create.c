@@ -12,12 +12,14 @@
 #include "cm_common_module.h"
 #include "knl_db_create.h"
 #include "knl_database.h"
+#include "knl_para_archive.h"
 #include "knl_context.h"
 #include "knl_user.h"
 #include "knl_ctlg.h"
 #include "knl_create_space.h"
 #include "dtc_database.h"
 #include "cm_dbs_intf.h"
+#include "cm_utils.h"
 #include "og_tbox.h"
 #include "cm_file_iofence.h"
 #include "cm_dss_iofence.h"
@@ -231,7 +233,14 @@ static status_t dbc_build_ctrlfiles(knl_session_t *session, knl_database_def_t *
     return OG_SUCCESS;
 }
 
-status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 node_id)
+#define DBC_BUILD_LEAVE(buf, ret)             \
+    do {                                      \
+        log_set_flush_head_return_error(OG_FALSE); \
+        cm_aligned_free(buf);                 \
+        return (ret);                         \
+    } while (0)
+
+status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 node_id, spinlock_t *head_lock)
 {
     uint32 i;
     int64 min_size;
@@ -242,6 +251,21 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
     int64 temp_size = 0;
     dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, node_id);
     uint32 para_groups = 0;
+    aligned_buf_t zero_buf;
+    char *build_buf = NULL;
+    uint32 build_buf_size = OG_XPURPOSE_BUFFER_SIZE;
+
+    zero_buf.alloc_buf = NULL;
+    zero_buf.aligned_buf = NULL;
+    if (head_lock != NULL) {
+        if (cm_aligned_malloc((int64)OG_XPURPOSE_BUFFER_SIZE, "redo build", &zero_buf) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        build_buf = zero_buf.aligned_buf;
+    } else {
+        build_buf = kernel->attr.xpurpose_buf;
+    }
+    log_set_flush_head_return_error(OG_TRUE);
 
     ctrl->log_count = logfiles->count;
     ctrl->log_hwm = logfiles->count;
@@ -270,7 +294,7 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
             temp_size = (temp_size == 0) ? dev_def->size : temp_size;
             if (dev_def->size != temp_size) {
                 OG_THROW_ERROR(ERR_LOG_SIZE_NOT_MATCH);
-                return OG_ERROR;
+                DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
             }
         }
     }
@@ -279,7 +303,7 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
         dev_def = (knl_device_def_t *)cm_galist_get(logfiles, i);
         if (dev_def->size <= min_size) {
             OG_THROW_ERROR(ERR_LOG_FILE_SIZE_TOO_SMALL, min_size);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
 
         log_file_t logfile;
@@ -301,21 +325,24 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
         if (logfile.ctrl->type == DEV_TYPE_ULOG &&
             cm_device_capacity(logfile.ctrl->type, &logfile.ctrl->size) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to get device(%u, %s) capacity.", logfile.ctrl->type, logfile.ctrl->name);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
         block_num = logfile.ctrl->size / logfile.ctrl->block_size;
-        INT32_OVERFLOW_CHECK(block_num);
+        if (block_num > OG_MAX_INT32 || block_num < OG_MIN_INT32) {
+            OG_THROW_ERROR(ERR_TYPE_OVERFLOW, "INTEGER");
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
+        }
         logfile.ctrl->flg = 0;
         logfile.ctrl->archived = OG_FALSE;
         if (cm_exist_device(logfile.ctrl->type, logfile.ctrl->name)) {
             OG_THROW_ERROR(ERR_OBJECT_EXISTS, "redo log file", logfile.ctrl->name);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
 
-        if (cm_build_device(logfile.ctrl->name, logfile.ctrl->type, kernel->attr.xpurpose_buf, OG_XPURPOSE_BUFFER_SIZE,
-                            logfile.ctrl->size, knl_io_flag(session), OG_FALSE, &logfile.handle) != OG_SUCCESS) {
+        if (cm_build_device(logfile.ctrl->name, logfile.ctrl->type, build_buf, build_buf_size, logfile.ctrl->size,
+                            knl_io_flag(session), OG_FALSE, &logfile.handle) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to build %s ", logfile.ctrl->name);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
 
         logfile.head.first = OG_INVALID_ID64;
@@ -345,28 +372,37 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
         if (cm_open_device(logfile.ctrl->name, logfile.ctrl->type, knl_io_flag(session), &logfile.handle) !=
             OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to open %s ", logfile.ctrl->name);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
 
-        log_flush_head(session, &logfile);
+        cm_spin_lock_if_exists(head_lock, NULL);
+        status_t head_status = log_flush_head(session, &logfile);
+        cm_spin_unlock_if_exists(head_lock);
+        if (head_status != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to flush redo head %s ", logfile.ctrl->name);
+            cm_close_device(logfile.ctrl->type, &logfile.handle);
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
+        }
         cm_close_device(logfile.ctrl->type, &logfile.handle);
         if (db_save_log_ctrl(session, logfile.ctrl->file_id, node_id) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to save ctrl when create logfile : %s ", logfile.ctrl->name);
-            return OG_ERROR;
+            DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
         /* Only one log file is required for DBStor. */
         if (cm_dbs_is_enable_dbs() == OG_TRUE) {
-            return OG_SUCCESS;
+            DBC_BUILD_LEAVE(&zero_buf, OG_SUCCESS);
         }
     }
 
     if (ENABLE_PARA_LOG_FLUSH(session) && dtc_save_ctrl(session, node_id) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DB] failed to save node ctrl after create logfiles for node %u", node_id);
-        return OG_ERROR;
+        DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
     }
 
-    return OG_SUCCESS;
+    DBC_BUILD_LEAVE(&zero_buf, OG_SUCCESS);
 }
+
+#undef DBC_BUILD_LEAVE
 
 static status_t dbc_init_space(knl_session_t *session, knl_database_def_t *def)
 {
@@ -558,6 +594,11 @@ static status_t dbc_save_data_file(knl_session_t *session)
         ctrl->ckpt_next = NULL;
         ctrl->in_ckpt = OG_FALSE;
         ctrl->is_dirty = 0;
+        ctrl->dirty_redo_lsn = 0;
+        ctrl->para_trunc_heap_idx = 0;
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            ctrl->para_redo_pub = 0;
+        }
         ctrl = next;
     }
 
@@ -572,6 +613,8 @@ static status_t dbc_save_data_file(knl_session_t *session)
     ogx->queue.count = 0;
     ogx->queue.first = NULL;
     ogx->queue.last = NULL;
+    ogx->queue.para_trunc_heap_n = 0;
+    ogx->queue.para_trunc_heap_broken = OG_FALSE;
 
     dbwr_end(session, dbwr);
     cm_pop(session->stack);
@@ -723,8 +766,7 @@ status_t dbc_create_database(knl_handle_t session, knl_database_def_t *def, bool
     DB_CORE_CTRL(knl_session)->resetlogs.rst_id = 0;
     dbc_init_scn(knl_session);
 
-    if (ENABLE_PARA_LOG_FLUSH(knl_session) && def->arch_mode == ARCHIVE_LOG_ON) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "archivelog with parallel log flush");
+    if (para_log_check_archive_allowed(knl_session, def->arch_mode == ARCHIVE_LOG_ON) != OG_SUCCESS) {
         return OG_ERROR;
     }
 

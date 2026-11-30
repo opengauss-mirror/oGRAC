@@ -117,6 +117,11 @@ typedef struct st_ckpt_queue {
     uint64 enqueue_seq;
     buf_ctrl_t *first;
     buf_ctrl_t *last;
+    /* Parallel only: 1-based min-heap of queued pages by trunc_point.lsn. */
+    buf_ctrl_t **para_trunc_heap;
+    uint32 para_trunc_heap_n;
+    uint32 para_trunc_heap_cap;
+    bool32 para_trunc_heap_broken;
 } ckpt_queue_t;
 
 typedef struct st_ckpt_sort_item {
@@ -311,7 +316,8 @@ typedef struct st_ckpt_ctx {
     ckpt_clean_edp_group_t local_edp_clean_group;  // request from other nodes to clean edp pages
     volatile bool8 ckpt_blocked;    // to block the checkpoint temporarily.
     bool8 page_cleanning;
-    uint8 reserved[2];
+    volatile bool8 para_hold_rcy;   // rcy stays until replayed pages are durable
+    uint8 reserved[1];
     volatile uint32 disable_cnt;
     spinlock_t disable_lock;
     volatile bool32 ckpt_enable_update_point;
@@ -338,6 +344,7 @@ void ckpt_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl);
 void ckpt_get_trunc_point(knl_session_t *session, log_point_t *point);
 void ckpt_get_trunc_point_slave_role(knl_session_t *session, log_point_t *point, uint32 *curr_node_idx);
 void ckpt_set_trunc_point(knl_session_t *session, log_point_t *point);
+bool32 ckpt_para_prcy_flushed(knl_session_t *session, uint64 snapshot_lsn);
 void ckpt_set_trunc_point_with_rbp_lsn(knl_session_t *session, log_point_t *point, uint64 rbp_lsn);
 bool32 ckpt_get_rbp_reset_lsn(knl_session_t *session, log_point_t *point, uint64 *rbp_lsn);
 void ckpt_set_trunc_point_slave_role(knl_session_t *session, log_point_t *point, uint32 curr_node_idx);
@@ -345,6 +352,7 @@ status_t ckpt_recover_partial_write(knl_session_t *session);
 bool32 ckpt_check(knl_session_t *session);
 void ckpt_reset_point(knl_session_t *session, log_point_t *point);
 void ckpt_publish_rcy_to_lrp(knl_session_t *session);
+bool32 ckpt_para_replay_durable(knl_session_t *session);
 page_id_t page_first_group_id(knl_session_t *session, page_id_t page_id);
 void ckpt_disable(knl_session_t *session);
 void ckpt_disable_with_hold(knl_session_t *session, bool32 *held);
@@ -369,6 +377,12 @@ status_t dbwr_aio_init(knl_session_t *session, dbwr_context_t *dbwr);
 bool32 ckpt_try_latch_group(knl_session_t *session, buf_ctrl_t *ctrl);
 void ckpt_disable_update_point(knl_session_t *session);
 void ckpt_enable_update_point(knl_session_t *session);
+
+/* Serial RBP stores a private page LSN in log_point.lsn. Parallel recovery uses that field as curr_lsn. */
+static inline bool32 ckpt_rbp_strips_private_lsn(bool32 use_rbp, bool32 dbstor, bool32 para_log)
+{
+    return (bool32)(use_rbp && !dbstor && !para_log);
+}
 
 #ifdef __cplusplus
 }

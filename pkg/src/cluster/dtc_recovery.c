@@ -28,6 +28,7 @@
 #include "knl_create_space.h"
 #include "knl_buffer.h"
 #include "knl_buffer_access.h"
+#include "knl_ckpt.h"
 #include "knl_page.h"
 #include "knl_undo.h"
 #include "knl_punch_space.h"
@@ -80,15 +81,15 @@ static volatile uint64 g_dtc_rcy_analyze_main_lfn = 0;
 static volatile uint64 g_dtc_rcy_analyze_main_lsn = 0;
 static volatile date_t g_dtc_rcy_analyze_main_start = 0;
 
-static volatile uint32 g_dtc_rcy_analyze_worker_stage[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint32 g_dtc_rcy_analyze_worker_idx[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint32 g_dtc_rcy_analyze_worker_node[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint32 g_dtc_rcy_analyze_worker_space[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint32 g_dtc_rcy_analyze_worker_rmid[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint64 g_dtc_rcy_analyze_worker_lfn[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint64 g_dtc_rcy_analyze_worker_lsn[PARAL_ANALYZE_THREAD_NUM];
-static volatile uint64 g_dtc_rcy_analyze_worker_group_lsn[PARAL_ANALYZE_THREAD_NUM];
-static volatile date_t g_dtc_rcy_analyze_worker_start[PARAL_ANALYZE_THREAD_NUM];
+static volatile uint32 g_dtc_rcy_analyze_worker_stage[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint32 g_dtc_rcy_analyze_worker_idx[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint32 g_dtc_rcy_analyze_worker_node[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint32 g_dtc_rcy_analyze_worker_space[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint32 g_dtc_rcy_analyze_worker_rmid[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint64 g_dtc_rcy_analyze_worker_lfn[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint64 g_dtc_rcy_analyze_worker_lsn[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile uint64 g_dtc_rcy_analyze_worker_group_lsn[DTC_RCY_ANALYZE_THREAD_CAP];
+static volatile date_t g_dtc_rcy_analyze_worker_start[DTC_RCY_ANALYZE_THREAD_CAP];
 
 static void dtc_rcy_local_reset_active_chains(dtc_rcy_local_set_t *local);
 static void dtc_rcy_local_append_active_shard_chain(dtc_rcy_local_set_t *local, rcy_set_item_t *item);
@@ -254,8 +255,38 @@ static void dtc_rcy_fetch_diag_inc_slot_release(void)
     }
 }
 
+static void dtc_rcy_log_fetch_diag_summary(const dtc_rcy_fetch_diag_stat_t *diag, uint64 fetch_us_total)
+{
+    uint64 batches_per_slot_x1000 = 0;
+    uint64 accounted_us;
+    uint64 other_us;
+
+    if (diag == NULL) {
+        return;
+    }
+    if (diag->release_slot_count > 0) {
+        batches_per_slot_x1000 = diag->fetch_ok * 1000ULL / diag->release_slot_count;
+    } else if (diag->fetch_ok > 0) {
+        batches_per_slot_x1000 = diag->fetch_ok * 1000ULL;
+    }
+    /* validate/checksum/ring_wait/update_batch are sub-spans of node_scan_us; lfn_map_us is a sub-span of commit_us. */
+    accounted_us = diag->rbp_jump_us + diag->node_scan_us + diag->commit_us;
+    other_us = (fetch_us_total > accounted_us) ? (fetch_us_total - accounted_us) : 0;
+    OG_LOG_RUN_INF("[DTC RCY][analysis fetch breakdown] fetch_us_total=%llu accounted_us=%llu other_us=%llu "
+                   "fetch_calls=%llu fetch_ok=%llu ring_wait_us=%llu update_batch_us=%llu validate_us=%llu "
+                   "checksum_us=%llu lfn_map_us=%llu commit_us=%llu rbp_jump_us=%llu node_scan_us=%llu "
+                   "node_scan_iters=%llu validate_calls=%llu checksum_calls=%llu release_slot_count=%llu "
+                   "batches_per_slot_x1000=%llu",
+                   fetch_us_total, accounted_us, other_us, diag->fetch_calls, diag->fetch_ok, diag->ring_wait_us,
+                   diag->update_batch_us, diag->validate_us, diag->checksum_us, diag->lfn_map_us, diag->commit_us,
+                   diag->rbp_jump_us, diag->node_scan_us, diag->node_scan_iters, diag->validate_calls,
+                   diag->checksum_calls, diag->release_slot_count, batches_per_slot_x1000);
+}
+
 static bool32 dtc_rcy_rbp_window_usable(knl_session_t *session, rbp_read_ckpt_resp_t *resp);
 static status_t dtc_rcy_try_delayed_rbp_jump(knl_session_t *session);
+static bool32 dtc_rcy_rbp_point_reach_window_end(log_point_t *point, log_point_t *rcy_point);
+static void dtc_rcy_rbp_disable_planned_nodes(dtc_rcy_context_t *dtc_rcy);
 static status_t dtc_rcy_rbp_prepare_partial(knl_session_t *session);
 static bool32 dtc_rcy_rbp_tail_replay_active(knl_session_t *session, dtc_rcy_context_t *dtc_rcy);
 static void dtc_rcy_rbp_clear_lfn_point_maps(dtc_rcy_context_t *dtc_rcy);
@@ -736,7 +767,8 @@ static inline bool32 dtc_rcy_rbp_partial_collecting(knl_session_t *session)
 
 static inline bool32 dtc_rcy_use_analyze_local_path(knl_session_t *session, uint32 worker_slot)
 {
-    return (bool32)(dtc_rcy_rbp_partial_collecting(session) && worker_slot < PARAL_ANALYZE_THREAD_NUM &&
+    return (bool32)(dtc_rcy_rbp_partial_collecting(session) &&
+                    worker_slot < DTC_RCY_CONTEXT->analyze_ctx.worker_num &&
                     DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited);
 }
 
@@ -858,12 +890,20 @@ static void dtc_rcy_local_set_clear_slot(uint32 slot)
     dtc_rcy_local_set_clear(&DTC_RCY_CONTEXT->analyze_ctx.local_rcy[slot]);
 }
 
-static status_t dtc_rcy_local_sets_init_all(void)
+static uint32 dtc_rcy_analyze_worker_limit(knl_session_t *session)
+{
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return (uint32)PARA_LOG_ANALYZE_THREAD_NUM;
+    }
+    return (uint32)PARAL_ANALYZE_THREAD_NUM;
+}
+
+static status_t dtc_rcy_local_sets_init_all(uint32 worker_num)
 {
     if (DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited) {
         dtc_rcy_local_sets_clear_all();
     }
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < worker_num; i++) {
         if (dtc_rcy_local_set_init_slot(i) != OG_SUCCESS) {
             for (uint32 j = 0; j < i; j++) {
                 dtc_rcy_local_set_clear_slot(j);
@@ -877,7 +917,7 @@ static status_t dtc_rcy_local_sets_init_all(void)
 
 static void dtc_rcy_local_sets_clear_all(void)
 {
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
         dtc_rcy_local_set_clear_slot(i);
     }
     DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited = OG_FALSE;
@@ -887,6 +927,39 @@ static void dtc_rcy_analyze_abort_local_sets(void)
 {
     if (DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited) {
         dtc_rcy_local_sets_clear_all();
+    }
+}
+
+/* Drop items parsed during a partial index visit so the fetch path can record them once. */
+static void dtc_rcy_local_sets_discard_items(void)
+{
+    uint32 i;
+
+    for (i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
+        dtc_rcy_local_set_t *local = &DTC_RCY_CONTEXT->analyze_ctx.local_rcy[i];
+        rcy_set_item_pool_t *pool = NULL;
+        errno_t ret;
+
+        if (!local->inited || local->buckets == NULL || local->bucket_num == 0) {
+            continue;
+        }
+        ret = memset_sp(local->buckets, (size_t)local->bucket_num * sizeof(rcy_local_bucket_t), 0,
+                        (size_t)local->bucket_num * sizeof(rcy_local_bucket_t));
+        knl_securec_check(ret);
+        for (pool = local->item_pools; pool != NULL; pool = pool->next) {
+            pool->hwm = 0;
+        }
+        if (local->item_pools != NULL) {
+            local->curr_item_pools = local->item_pools;
+        }
+        ret = memset_sp(local->merge_shard_heads, sizeof(local->merge_shard_heads), 0,
+                        sizeof(local->merge_shard_heads));
+        knl_securec_check(ret);
+        ret = memset_sp(local->merge_shard_tails, sizeof(local->merge_shard_tails), 0,
+                        sizeof(local->merge_shard_tails));
+        knl_securec_check(ret);
+        dtc_rcy_local_reset_active_chains(local);
+        local->space_set_size = 0;
     }
 }
 
@@ -2105,7 +2178,7 @@ static status_t dtc_rcy_merge_local_rcy_sets(knl_session_t *session, dtc_rcy_loc
     rcy_set_item_pool_t *pool;
     date_t begin = cm_now();
 
-    for (uint32 slot = 0; slot < PARAL_ANALYZE_THREAD_NUM; slot++) {
+    for (uint32 slot = 0; slot < DTC_RCY_CONTEXT->analyze_ctx.worker_num; slot++) {
         dtc_rcy_local_set_t *local = &DTC_RCY_CONTEXT->analyze_ctx.local_rcy[slot];
         if (!local->inited) {
             continue;
@@ -2133,7 +2206,7 @@ static void dtc_rcy_merge_local_space_ids(dtc_rcy_local_finalize_stat_t *stat)
 {
     date_t begin = cm_now();
 
-    for (uint32 slot = 0; slot < PARAL_ANALYZE_THREAD_NUM; slot++) {
+    for (uint32 slot = 0; slot < DTC_RCY_CONTEXT->analyze_ctx.worker_num; slot++) {
         dtc_rcy_local_set_t *local = &DTC_RCY_CONTEXT->analyze_ctx.local_rcy[slot];
         if (!local->inited) {
             continue;
@@ -2396,7 +2469,8 @@ static status_t dtc_rcy_analyze_finalize_local(knl_session_t *session, const dtc
         ctx->overflow_items = 0;
         stat.materialize_init_us = (uint64)(cm_now() - init_begin);
     }
-    ret = dtc_rcy_merge_local_rcy_sets_sharded(session, DTC_RCY_CONTEXT->analyze_ctx.local_rcy, PARAL_ANALYZE_THREAD_NUM,
+    ret = dtc_rcy_merge_local_rcy_sets_sharded(session, DTC_RCY_CONTEXT->analyze_ctx.local_rcy,
+        DTC_RCY_CONTEXT->analyze_ctx.worker_num,
         NULL, NULL, OG_FALSE, &stat);
     if (ret != OG_SUCCESS) {
         goto cleanup;
@@ -4903,9 +4977,20 @@ bool32 dtc_page_in_rcyset(knl_session_t *session, page_id_t page_id)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
     rcy_set_t *rcy_set = &dtc_rcy->rcy_set;
-    uint32 hash_id = dtc_rcy_bucket_hash(page_id, rcy_set->bucket_num);
-    rcy_set_bucket_t *bucket = &rcy_set->buckets[hash_id];
-    rcy_set_item_t *item = dtc_rcy_get_item(bucket, page_id);
+    /* Copy first. Close publishes bucket_num == 0 before freeing buckets. A reload of
+     * bucket_num between the check and the modulo would divide by zero. */
+    rcy_set_bucket_t *buckets = rcy_set->buckets;
+    uint32 bucket_num = rcy_set->bucket_num;
+    uint32 hash_id;
+    rcy_set_bucket_t *bucket = NULL;
+    rcy_set_item_t *item = NULL;
+
+    if (buckets == NULL || bucket_num == 0) {
+        return OG_FALSE;
+    }
+    hash_id = dtc_rcy_bucket_hash(page_id, bucket_num);
+    bucket = &buckets[hash_id];
+    item = dtc_rcy_get_item(bucket, page_id);
     uint64 curr_page_lsn = OG_INVALID_ID64;
     if (item != NULL && item->need_replay) {
         buf_bucket_t *buf_bucket = buf_find_bucket(session, page_id);
@@ -5059,6 +5144,12 @@ void dtc_recovery_close(knl_session_t *session)
         OG_LOG_RUN_INF("[DTC RCY] wait rcy_set ref num=%u", dtc_rcy->rcy_set_ref_num);
         cm_sleep(DTC_RCY_WAIT_REF_NUM_CLEAN_SLEEP_TIME);
     }
+    /* Drop FINISH before freeing the set. The next partial restart sets in_progress
+     * before the set is rebuilt; readers must not keep using this generation. */
+    dtc_rcy->recovery_status = RECOVERY_INIT;
+    dtc_rcy->rcy_set.bucket_num = 0;
+    dtc_rcy->rcy_set.space_set_size = 0;
+    CM_MFENCE;
     dtc_rcy_rbp_partial_clear(dtc_rcy);
     if (!dtc_rcy->full_recovery) {
         rbp_finish_partial_recovery_page_write(session);
@@ -6506,18 +6597,28 @@ static status_t dtc_read_all_logs(knl_session_t *session)
     }
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
-        if (session->kernel->rcy_ctx.max_scn != OG_INVALID_ID64) {
-            OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "PITR until time with parallel log flush");
-            OG_LOG_RUN_ERR("[DTC RCY] parallel log flush does not support time-based PITR");
+        if (para_log_reject_time_pitr(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
 
         for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
             dtc_rcy_node_t *rcy_node = &dtc_rcy->rcy_nodes[i];
+            para_log_rcy_stream_t *existing = (para_log_rcy_stream_t *)rcy_node->para_stream;
             para_log_rcy_stream_t *stream = NULL;
             uint64 rcy_lsn = dtc_rcy->rcy_log_points[i].rcy_point.lsn;
-            if (rcy_node->para_stream != NULL) {
-                para_log_rcy_stream_close((para_log_rcy_stream_t *)rcy_node->para_stream);
+
+            if (para_log_rcy_stream_reusable(existing, rcy_lsn)) {
+                if (para_log_rcy_stream_reset(existing) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
+                rcy_node->para_peek_ready = OG_FALSE;
+                rcy_node->recover_done = OG_FALSE;
+                OG_LOG_RUN_INF("[DTC RCY] para stream reuse node=%u rcy_lsn=%llu", rcy_node->node_id, rcy_lsn);
+                continue;
+            }
+
+            if (existing != NULL) {
+                para_log_rcy_stream_close(existing);
                 rcy_node->para_stream = NULL;
             }
 
@@ -7610,53 +7711,512 @@ static status_t dtc_rcy_para_wrap_group(dtc_rcy_node_t *rcy_node, log_group_t *g
     return OG_SUCCESS;
 }
 
+static status_t dtc_rcy_para_reopen_stream(knl_session_t *session, uint32 node_idx, uint64 lsn)
+{
+    dtc_rcy_context_t *rcy = DTC_RCY_CONTEXT;
+    dtc_rcy_node_t *node = &rcy->rcy_nodes[node_idx];
+    para_log_rcy_stream_t *existing = (para_log_rcy_stream_t *)node->para_stream;
+    para_log_rcy_stream_t *stream = NULL;
+
+    if (para_log_rcy_stream_reusable(existing, lsn)) {
+        if (para_log_rcy_stream_reset(existing) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        node->para_peek_ready = OG_FALSE;
+        node->recover_done = OG_FALSE;
+        OG_LOG_RUN_INF("[DTC RCY][RBP][para] reuse stream node=%u lsn=%llu", node->node_id, lsn);
+        return OG_SUCCESS;
+    }
+
+    if (existing != NULL) {
+        para_log_rcy_stream_close(existing);
+        node->para_stream = NULL;
+    }
+    if (para_log_rcy_stream_create(session, node->node_id, lsn, node->handle, &stream) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DTC RCY][RBP][para] failed to reopen stream node=%u lsn=%llu", node->node_id, lsn);
+        return OG_ERROR;
+    }
+    OG_LOG_RUN_INF("[DTC RCY][RBP][para] reopen stream node=%u lsn=%llu", node->node_id, lsn);
+    node->para_stream = stream;
+    node->para_peek_ready = OG_FALSE;
+    node->recover_done = OG_FALSE;
+    return OG_SUCCESS;
+}
+
+static status_t dtc_rcy_para_rewind_streams(knl_session_t *session)
+{
+    dtc_rcy_context_t *rcy = DTC_RCY_CONTEXT;
+    uint32 i;
+
+    rbp_knl_abort_dtc_read(session);
+    dtc_rcy_rbp_disable_planned_nodes(rcy);
+    for (i = 0; i < rcy->node_count; i++) {
+        reform_rcy_node_t *point = &rcy->rcy_log_points[i];
+
+        point->rcy_point = point->rcy_point_saved;
+        point->rcy_write_point = point->rcy_point_saved;
+        OG_LOG_RUN_WAR("[DTC RCY][RBP][para] rewind node=%u to rcy_lsn=%llu lfn=%llu", (uint32)point->node_id,
+                       point->rcy_point.lsn, (uint64)point->rcy_point.lfn);
+        if (point->node_id < OG_MAX_INSTANCES) {
+            rcy->rbp_jump_taken[point->node_id] = OG_FALSE;
+        }
+        if (!ENABLE_PARA_LOG_FLUSH(session) || rcy->phase != PHASE_RECOVERY) {
+            continue;
+        }
+        if (dtc_rcy_para_reopen_stream(session, i, point->rcy_point.lsn) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+    }
+    rcy->para_rbp_force_redo = OG_FALSE;
+    return OG_SUCCESS;
+}
+
+static status_t dtc_rcy_para_apply_window(knl_session_t *session)
+{
+    dtc_rcy_context_t *rcy = DTC_RCY_CONTEXT;
+
+    if (!ENABLE_PARA_LOG_FLUSH(session) || rcy->phase != PHASE_RECOVERY) {
+        return OG_SUCCESS;
+    }
+    /*
+     * A failed RBP read must not rewind the stream. Groups already replayed stay applied, and
+     * try_delayed aborts the read so the rest of the log continues. Rewind is only for an explicit
+     * force-redo, which reopens at the saved checkpoint before any further group is consumed.
+     */
+    if (rcy->para_rbp_force_redo) {
+        OG_LOG_RUN_WAR("[DTC RCY][RBP][para] drop window force_redo=%u", (uint32)rcy->para_rbp_force_redo);
+        return dtc_rcy_para_rewind_streams(session);
+    }
+    if (dtc_rcy_try_delayed_rbp_jump(session) != OG_SUCCESS || rcy->para_rbp_force_redo) {
+        OG_LOG_RUN_WAR("[DTC RCY][RBP][para] delayed jump failed force_redo=%u", (uint32)rcy->para_rbp_force_redo);
+        return dtc_rcy_para_rewind_streams(session);
+    }
+    return OG_SUCCESS;
+}
+
+static uint64 g_dtc_rcy_rbp_covered_skip_groups = 0;
+static uint64 g_dtc_rcy_rbp_covered_skip_noload = 0;
+
+static bool32 dtc_rcy_para_entry_blocks_rbp_skip(uint8 type)
+{
+    switch (type) {
+        case RD_TX_BEGIN:
+        case RD_TX_END:
+        case RD_XA_PHASE1:
+        case RD_XA_ROLLBACK_PHASE2:
+        case RD_LOGIC_OPERATION:
+        case RD_LOGIC_REP_ALL_DDL:
+        case RD_SPC_CREATE_SPACE:
+        case RD_SPC_REMOVE_SPACE:
+        case RD_SPC_CREATE_DATAFILE:
+        case RD_SPC_REMOVE_DATAFILE:
+        case RD_SPC_EXTEND_DATAFILE:
+        case RD_SPC_TRUNCATE_DATAFILE:
+        case RD_SPC_EXTEND_UNDO_SEGMENTS:
+            return OG_TRUE;
+        default:
+            return OG_FALSE;
+    }
+}
+
+/* True when the installed RBP image already contains this page's redo at group_lsn. */
+static bool32 dtc_rcy_para_page_image_covers(page_id_t page_id, uint64 group_lsn)
+{
+    rbp_partial_item_t *item = dtc_rcy_rbp_partial_get_item(page_id);
+    uint64 image_lsn;
+
+    if (item == NULL || !item->selected_pulled) {
+        return OG_FALSE;
+    }
+    CM_MFENCE;
+    image_lsn = item->pulled_lsn;
+    return (bool32)(image_lsn != 0 && image_lsn >= group_lsn);
+}
+
+/*
+ * A parallel group can skip replay when every redo it contains sits inside an entered page,
+ * no enter uses ENTER_PAGE_NO_READ, and every entered page already has an RBP image at or past
+ * this group's LSN. Transaction and logic records block the skip. The replay cursor advances to
+ * this group's LSN one group at a time. It does not move to the RBP window end.
+ */
+static bool32 dtc_rcy_para_group_covered_by_rbp(knl_session_t *session, log_group_t *group)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    uint32 offset = sizeof(log_group_t);
+    uint32 actual;
+    uint32 depth = 0;
+    bool32 saw_page = OG_FALSE;
+
+    if (dtc_rcy->full_recovery || dtc_rcy->phase != PHASE_RECOVERY || !KNL_RECOVERY_WITH_RBP(session->kernel)) {
+        return OG_FALSE;
+    }
+    if (group == NULL || group->lsn == 0) {
+        return OG_FALSE;
+    }
+    actual = LOG_GROUP_ACTUAL_SIZE(group);
+    if (actual < sizeof(log_group_t) || actual > OG_MAX_LOG_GROUP_SIZE) {
+        return OG_FALSE;
+    }
+    while (offset < actual) {
+        log_entry_t *log = NULL;
+        uint32 remain = actual - offset;
+        uint32 entry_head = (uint32)(sizeof(uint16) + sizeof(uint8) + sizeof(uint8));
+
+        if (remain < sizeof(log_entry_t)) {
+            return OG_FALSE;
+        }
+        log = (log_entry_t *)((char *)group + offset);
+        if (log->size < sizeof(log_entry_t) || (uint32)log->size > remain) {
+            return OG_FALSE;
+        }
+        if (dtc_rcy_para_entry_blocks_rbp_skip(log->type)) {
+            return OG_FALSE;
+        }
+        if (RD_TYPE_IS_ENTER_PAGE(log->type)) {
+            rd_enter_page_t *redo = NULL;
+            page_id_t page_id;
+
+            if ((uint32)log->size < entry_head + (uint32)sizeof(rd_enter_page_t)) {
+                return OG_FALSE;
+            }
+            redo = (rd_enter_page_t *)log->data;
+            /*
+             * rd_enter_page does not set is_skip for ENTER_PAGE_NO_READ, so the format body
+             * still runs. Keep the whole group on that path.
+             */
+            if ((redo->options & ENTER_PAGE_NO_READ) != 0) {
+                return OG_FALSE;
+            }
+            page_id = MAKE_PAGID((uint16)redo->file, (uint32)redo->page);
+            if (!dtc_rcy_para_page_image_covers(page_id, group->lsn)) {
+                return OG_FALSE;
+            }
+            saw_page = OG_TRUE;
+            depth++;
+        } else if (RD_TYPE_IS_LEAVE_PAGE(log->type)) {
+            if (depth == 0) {
+                return OG_FALSE;
+            }
+            depth--;
+        } else if (depth == 0) {
+            /* rcy_is_skip replays redo that is outside an entered page. */
+            return OG_FALSE;
+        }
+        offset += log->size;
+    }
+    return (bool32)(saw_page && depth == 0);
+}
+
+/*
+ * Structural half of dtc_rcy_para_group_covered_by_rbp. PAGE_ONE means one page, balanced
+ * enter/leave, and no blocking record. Image coverage is decided later, when the image exists.
+ * Any other shape stays REPLAY_LOAD and replay reads the body.
+ */
+static void dtc_rcy_para_classify_group(const log_group_t *group, para_log_rcy_idx_ent_t *ent)
+{
+    uint32 offset = sizeof(log_group_t);
+    uint32 actual;
+    uint32 depth = 0;
+    bool32 saw_page = OG_FALSE;
+    uint16 file = 0;
+    uint32 page = 0;
+
+    ent->replay_class = PARA_LOG_RCY_REPLAY_LOAD;
+    ent->file = 0;
+    ent->page = 0;
+    ent->reserved = 0;
+    if (group == NULL || group->lsn == 0) {
+        return;
+    }
+    actual = LOG_GROUP_ACTUAL_SIZE(group);
+    if (actual < sizeof(log_group_t) || actual > OG_MAX_LOG_GROUP_SIZE) {
+        return;
+    }
+    while (offset < actual) {
+        log_entry_t *log = NULL;
+        uint32 remain = actual - offset;
+        uint32 entry_head = (uint32)(sizeof(uint16) + sizeof(uint8) + sizeof(uint8));
+
+        if (remain < sizeof(log_entry_t)) {
+            return;
+        }
+        log = (log_entry_t *)((char *)group + offset);
+        if (log->size < sizeof(log_entry_t) || (uint32)log->size > remain) {
+            return;
+        }
+        if (dtc_rcy_para_entry_blocks_rbp_skip(log->type)) {
+            return;
+        }
+        if (RD_TYPE_IS_ENTER_PAGE(log->type)) {
+            rd_enter_page_t *redo = NULL;
+
+            if ((uint32)log->size < entry_head + (uint32)sizeof(rd_enter_page_t)) {
+                return;
+            }
+            redo = (rd_enter_page_t *)log->data;
+            if ((redo->options & ENTER_PAGE_NO_READ) != 0) {
+                return;
+            }
+            if (saw_page && (file != redo->file || page != redo->page)) {
+                return;
+            }
+            file = redo->file;
+            page = redo->page;
+            saw_page = OG_TRUE;
+            depth++;
+        } else if (RD_TYPE_IS_LEAVE_PAGE(log->type)) {
+            if (depth == 0) {
+                return;
+            }
+            depth--;
+        } else if (depth == 0) {
+            return;
+        }
+        offset += log->size;
+    }
+    if (saw_page && depth == 0) {
+        ent->replay_class = PARA_LOG_RCY_REPLAY_PAGE_ONE;
+        ent->file = file;
+        ent->page = page;
+    }
+}
+
+/* Stop a covered-group streak. Returning success with no batch would look like a finished scan. */
+static status_t dtc_rcy_para_replay_interrupted(knl_session_t *session)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+
+    if (session->canceled) {
+        OG_LOG_RUN_ERR("[DTC RCY] session is canceled, session->id=%u", session->id);
+        OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+        return OG_ERROR;
+    }
+    if (session->killed) {
+        OG_LOG_RUN_ERR("[DTC RCY] session is killed, session->id=%u", session->id);
+        OG_THROW_ERROR(ERR_OPERATION_KILLED);
+        return OG_ERROR;
+    }
+    if (KNL_RECOVERY_WITH_RBP(session->kernel) && rbp_knl_dtc_fallback_required(session)) {
+        return OG_ERROR;
+    }
+    if (DB_IS_PRIMARY(&session->kernel->db) && dtc_rcy->canceled) {
+        OG_LOG_RUN_ERR("[DTC RCY] required to cancel this dtc recovery task");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+/* True while a later rcy_point can still enter the window and record rbp_skip_points. */
+static bool32 dtc_rcy_para_jump_pending(knl_session_t *session)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    uint32 i;
+
+    if (dtc_rcy->full_recovery || !KNL_RECOVERY_WITH_RBP(session->kernel) ||
+        !KNL_RBP_ENABLE(session->kernel) || !KNL_RBP_FOR_RECOVERY(session->kernel) ||
+        session->kernel->db.recover_for_restore || !KNL_RBP_SAFE(session->kernel)) {
+        return OG_FALSE;
+    }
+    for (i = 0; i < dtc_rcy->node_count; i++) {
+        uint32 node_id = (uint32)dtc_rcy->rcy_log_points[i].node_id;
+        log_point_t *point = &dtc_rcy->rcy_log_points[i].rcy_point;
+
+        if (node_id >= OG_MAX_INSTANCES || !dtc_rcy->rbp_read_planned[node_id] ||
+            dtc_rcy->rbp_jump_taken[node_id] || dtc_rcy->rbp_partial_jump_disabled[node_id]) {
+            continue;
+        }
+        if (dtc_rcy_rbp_point_reach_window_end(point, &dtc_rcy->rbp_rcy_points[node_id])) {
+            continue;
+        }
+        return OG_TRUE;
+    }
+    return OG_FALSE;
+}
+
+static void dtc_rcy_para_note_covered_skip(knl_session_t *session, uint32 winner, uint64 skip_lsn)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    log_point_t skip_point;
+    knl_session_t *redo_session = session->kernel->sessions[SESSION_ID_KERNEL];
+
+    skip_point.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    skip_point.asn = 0;
+    skip_point.block_id = 0;
+    skip_point.lfn = skip_lsn;
+    skip_point.lsn = skip_lsn;
+    dtc_rcy->curr_node_idx = (uint8)winner;
+    dtc_rcy->curr_node = dtc_rcy->rcy_nodes[winner].node_id;
+    dtc_rcy->curr_batch_lsn = skip_lsn;
+    dtc_rcy->rcy_log_points[winner].lsn = skip_lsn;
+    dtc_rcy->rcy_log_points[winner].rcy_point.lfn = skip_lsn;
+    dtc_rcy->rcy_log_points[winner].rcy_point.lsn = skip_lsn;
+    dtc_rcy->rcy_nodes[winner].recovery_read_end_point = skip_point;
+    if (redo_session != NULL) {
+        redo_session->curr_lsn = skip_lsn;
+    }
+    dtc_update_lsn(session, (atomic_t)skip_lsn);
+    g_dtc_rcy_rbp_covered_skip_groups++;
+}
+
+/* PAGE_ONE still loads the body unless this page's image already contains the group. */
+static bool32 dtc_rcy_para_idx_can_skip(knl_session_t *session, const para_log_rcy_idx_ent_t *ent)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    page_id_t page_id;
+
+    if (dtc_rcy->full_recovery || dtc_rcy->phase != PHASE_RECOVERY || !KNL_RECOVERY_WITH_RBP(session->kernel)) {
+        return OG_FALSE;
+    }
+    if (ent == NULL || ent->replay_class != PARA_LOG_RCY_REPLAY_PAGE_ONE || ent->lsn == 0) {
+        return OG_FALSE;
+    }
+    page_id = MAKE_PAGID(ent->file, ent->page);
+    return dtc_rcy_para_page_image_covers(page_id, ent->lsn);
+}
+
 static status_t dtc_rcy_fetch_para_group(knl_session_t *session, log_batch_t **batch_out, uint32 *curr_node_idx)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
     uint64 curr_batch_lsn = OG_INVALID_ID64;
     int32 winner = -1;
     log_group_t *winner_group = NULL;
+    para_log_rcy_idx_ent_t idx_ent[OG_MAX_INSTANCES];
+    int32 idx_writer[OG_MAX_INSTANCES];
+    bool32 idx_has[OG_MAX_INSTANCES];
     uint32 i;
+    bool32 skipped_any = OG_FALSE;
+    bool32 read_fail_handled = OG_FALSE;
 
     *batch_out = NULL;
-    for (i = 0; i < dtc_rcy->node_count; i++) {
-        dtc_rcy_node_t *rcy_node = &dtc_rcy->rcy_nodes[i];
-        para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)rcy_node->para_stream;
-        log_group_t *group = NULL;
+    for (;;) {
+        /*
+         * Record rbp_skip_points from the rcy_point left by the previous group, before this
+         * group is consumed. After the jump is published, or the point is already past the
+         * window, covered groups no longer call try_delayed. A read failure aborts once.
+         */
+        if (dtc_rcy->phase == PHASE_RECOVERY) {
+            bool32 need_window = OG_FALSE;
 
-        if (rcy_node->recover_done) {
-            continue;
-        }
-
-        if (stream == NULL) {
-            rcy_node->recover_done = OG_TRUE;
-            continue;
-        }
-
-        if (para_log_rcy_stream_peek(stream, &group) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-
-        if (group == NULL) {
-            rcy_node->recover_done = OG_TRUE;
-            if (dtc_rcy->phase == PHASE_ANALYSIS) {
-                rcy_node->analysis_read_end_point = dtc_rcy->rcy_log_points[i].rcy_point;
+            if (skipped_any && dtc_rcy_para_replay_interrupted(session) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (!skipped_any) {
+                need_window = OG_TRUE;
+            } else if (rbp_knl_dtc_read_failed(session)) {
+                need_window = (bool32)!read_fail_handled;
             } else {
-                rcy_node->recovery_read_end_point = dtc_rcy->rcy_log_points[i].rcy_point;
+                need_window = dtc_rcy_para_jump_pending(session);
+            }
+            if (need_window && dtc_rcy_para_apply_window(session) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (rbp_knl_dtc_read_failed(session)) {
+                read_fail_handled = OG_TRUE;
+            }
+        }
+        winner = -1;
+        winner_group = NULL;
+        curr_batch_lsn = OG_INVALID_ID64;
+        for (i = 0; i < dtc_rcy->node_count; i++) {
+            dtc_rcy_node_t *rcy_node = &dtc_rcy->rcy_nodes[i];
+            para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)rcy_node->para_stream;
+            para_log_rcy_idx_ent_t ent;
+            log_group_t *group = NULL;
+            int32 writer = -1;
+
+            idx_has[i] = OG_FALSE;
+            if (rcy_node->recover_done) {
+                continue;
             }
 
+            if (stream == NULL) {
+                rcy_node->recover_done = OG_TRUE;
+                continue;
+            }
+
+            if (para_log_rcy_stream_peek_idx(stream, &ent, &writer) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (writer < 0) {
+                if (para_log_rcy_stream_peek(stream, &group) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
+            } else {
+                idx_has[i] = OG_TRUE;
+                idx_ent[i] = ent;
+                idx_writer[i] = writer;
+                if (winner < 0 || ent.lsn < curr_batch_lsn) {
+                    winner = (int32)i;
+                    curr_batch_lsn = ent.lsn;
+                }
+                continue;
+            }
+
+            if (group == NULL) {
+                uint32 node_id = (uint32)dtc_rcy->rcy_log_points[i].node_id;
+                bool32 jumped = (bool32)(node_id < OG_MAX_INSTANCES && dtc_rcy->rbp_jump_taken[node_id]);
+                uint64 analysis_end = rcy_node->analysis_read_end_point.lsn;
+                uint64 window_end = (node_id < OG_MAX_INSTANCES) ? dtc_rcy->rbp_rcy_points[node_id].lfn : 0;
+                uint64 replayed_end = dtc_rcy->rcy_log_points[i].rcy_point.lsn;
+                uint64 end_lsn = para_rbp_clamp_end_lsn(analysis_end, window_end, replayed_end, jumped);
+
+                rcy_node->recover_done = OG_TRUE;
+                if (dtc_rcy->phase == PHASE_ANALYSIS) {
+                    rcy_node->analysis_read_end_point = dtc_rcy->rcy_log_points[i].rcy_point;
+                } else if (jumped && end_lsn == analysis_end && analysis_end < window_end) {
+                    OG_LOG_RUN_WAR("[DTC RCY][RBP][para] clamp recovery end node=%u analysis=%llu window=%llu replayed=%llu",
+                                   node_id, analysis_end, window_end, replayed_end);
+                    rcy_node->recovery_read_end_point = rcy_node->analysis_read_end_point;
+                    dtc_rcy->rcy_log_points[i].rcy_point = rcy_node->analysis_read_end_point;
+                } else {
+                    if (jumped) {
+                        OG_LOG_RUN_INF("[DTC RCY][RBP][para] recovery eof node=%u end=%llu window=%llu analysis=%llu",
+                                       node_id, replayed_end, window_end, analysis_end);
+                    }
+                    rcy_node->recovery_read_end_point = dtc_rcy->rcy_log_points[i].rcy_point;
+                }
+
+                continue;
+            }
+
+            if (winner < 0 || group->lsn < curr_batch_lsn) {
+                winner = (int32)i;
+                curr_batch_lsn = group->lsn;
+                winner_group = group;
+            }
+        }
+
+        if (winner < 0) {
+            return OG_SUCCESS;
+        }
+        if (idx_has[winner] && dtc_rcy_para_idx_can_skip(session, &idx_ent[winner])) {
+            para_log_rcy_stream_skip_idx((para_log_rcy_stream_t *)dtc_rcy->rcy_nodes[winner].para_stream,
+                                         idx_writer[winner], idx_ent[winner].lsn);
+            dtc_rcy_para_note_covered_skip(session, (uint32)winner, idx_ent[winner].lsn);
+            g_dtc_rcy_rbp_covered_skip_noload++;
+            skipped_any = OG_TRUE;
             continue;
         }
+        if (winner_group == NULL) {
+            para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)dtc_rcy->rcy_nodes[winner].para_stream;
 
-        if (winner < 0 || group->lsn < curr_batch_lsn) {
-            winner = (int32)i;
-            curr_batch_lsn = group->lsn;
-            winner_group = group;
+            if (para_log_rcy_stream_peek(stream, &winner_group) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (winner_group == NULL || !idx_has[winner] || winner_group->lsn != idx_ent[winner].lsn) {
+                OG_LOG_RUN_ERR("[DTC RCY][RBP][para] indexed group mismatch node=%u idx_lsn=%llu",
+                               dtc_rcy->rcy_nodes[winner].node_id,
+                               idx_has[winner] ? idx_ent[winner].lsn : 0);
+                return OG_ERROR;
+            }
         }
-    }
-
-    if (winner < 0 || winner_group == NULL) {
-        return OG_SUCCESS;
+        if (dtc_rcy_para_group_covered_by_rbp(session, winner_group)) {
+            para_log_rcy_stream_consume((para_log_rcy_stream_t *)dtc_rcy->rcy_nodes[winner].para_stream);
+            dtc_rcy_para_note_covered_skip(session, (uint32)winner, winner_group->lsn);
+            skipped_any = OG_TRUE;
+            continue;
+        }
+        break;
     }
 
     uint64 win_curr_lsn = winner_group->lsn;
@@ -8560,7 +9120,7 @@ static status_t dtc_rcy_para_sync_and_reset(knl_session_t *session)
         OG_LOG_RUN_INF("[DTC RCY] para recovered_end node=%u curr_lsn=%llu last_curr=%llu",
                        dtc_rcy->rcy_nodes[i].node_id, end, last_curr_lsn);
         if (para_log_rcy_apply_reset(session, dtc_rcy->rcy_nodes[i].node_id, end, last_curr_lsn,
-                                    dtc_rcy->rcy_nodes[i].handle) != OG_SUCCESS) {
+                                    dtc_rcy->rcy_nodes[i].handle, stream) != OG_SUCCESS) {
             return OG_ERROR;
         }
     }
@@ -8667,6 +9227,16 @@ static status_t dtc_rcy_update_node_info(knl_session_t *session, reform_rcy_node
         }
         knl_panic(DB_IS_MAXFIX(session) || ctrl->rcy_point.lfn <= rcy_log_point->rcy_point.lfn);
     }
+    if (ENABLE_PARA_LOG_FLUSH(session) && rcy_log_point->node_id == session->kernel->id &&
+        !ckpt_para_replay_durable(session)) {
+        OG_LOG_RUN_WAR("[DTC RCY][PARA] keep rcy=%llu recovered_end=%llu, dirty pages are not durable",
+                       ctrl->rcy_point.lsn, rcy_log_point->rcy_point.lsn);
+        if (per_source) {
+            cm_spin_unlock(&db->ctrl_lock);
+            cm_unlatch(&ckpt->source_rcy_latch, NULL);
+        }
+        return OG_SUCCESS;
+    }
     ctrl->rcy_point = rcy_log_point->rcy_point;
     if (set_lrp) {
         ctrl->lrp_point = rcy_log_point->rcy_point;
@@ -8687,6 +9257,9 @@ static status_t dtc_rcy_update_node_info(knl_session_t *session, reform_rcy_node
     }
     ctrl->lsn = rcy_log_point->lsn;
     ctrl->lfn = rcy_log_point->rcy_point.lfn;
+    if (rcy_log_point->node_id == session->kernel->id) {
+        session->kernel->ckpt_ctx.lrp_point = ctrl->lrp_point;
+    }
     if (per_source) {
         cm_spin_unlock(&db->ctrl_lock);
     }
@@ -8731,6 +9304,18 @@ static void dtc_rcy_update_ckpt_prcy_info(knl_session_t *session)
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
     g_rc_ctx->prcy_trunc_point = ogx->queue.trunc_point;
     cm_spin_unlock(&ogx->queue.lock);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        uint64 lsn = (uint64)cm_atomic_get(&session->kernel->lsn);
+
+        /*
+         * Parallel lgwr does not advance queue.trunc_point, and a page pin is
+         * its dirty_redo_lsn. kernel lsn here is the redo already generated,
+         * including replay. Later dirty pages may stay in the queue.
+         */
+        para_log_fill_curr_lsn_point((uint32)session->kernel->db.ctrl.core.resetlogs.rst_id, lsn,
+                                     &g_rc_ctx->prcy_trunc_point);
+        OG_LOG_RUN_INF("[DTC RCY] para prcy snapshot lsn=%llu", lsn);
+    }
 }
 
 static bool32 ckpt_prcy_flush_check(knl_session_t *session)
@@ -8744,7 +9329,12 @@ static bool32 ckpt_prcy_flush_check(knl_session_t *session)
     }
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
 
-    if (ogx->queue.first != NULL && log_cmp_point(&ogx->queue.first->trunc_point, &g_rc_ctx->prcy_trunc_point) <= 0) {
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        if (!ckpt_para_prcy_flushed(session, g_rc_ctx->prcy_trunc_point.lsn)) {
+            return OG_FALSE;
+        }
+    } else if (ogx->queue.first != NULL &&
+               log_cmp_point(&ogx->queue.first->trunc_point, &g_rc_ctx->prcy_trunc_point) <= 0) {
         return OG_FALSE;
     }
 
@@ -8822,6 +9412,17 @@ static bool32 dtc_rcy_full_recovery_replay_end(knl_session_t *session, rcy_conte
 {
     /* parallel wrap: batch->lsn and head.point.lsn both use curr_lsn */
     uint64 batch_lsn = ENABLE_PARA_LOG_FLUSH(session) ? batch->head.point.lsn : batch->lsn;
+
+    /*
+     * ctrl->lrp_point is the checkpoint marker. Parallel redo is not an LSN
+     * prefix: a group with a higher LSN can already be durable on disk.
+     * Stopping at that marker drops the tail analysis has already scanned.
+     * Crash and failover replay ends at the redo stream. Restore still
+     * honors an explicit LRP limit.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !session->kernel->db.recover_for_restore) {
+        return OG_FALSE;
+    }
 
     if (batch_lsn <= rcy->max_lrp_lsn) {
         return OG_FALSE;
@@ -9065,7 +9666,7 @@ static void dtc_rcy_analyze_diag_reset(void)
     g_dtc_rcy_analyze_main_lsn = 0;
     g_dtc_rcy_analyze_main_start = 0;
 
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
         g_dtc_rcy_analyze_worker_stage[i] = DTC_RCY_ANALYZE_STAGE_IDLE;
         g_dtc_rcy_analyze_worker_idx[i] = OG_INVALID_ID32;
         g_dtc_rcy_analyze_worker_node[i] = OG_INVALID_ID32;
@@ -9105,7 +9706,7 @@ static void dtc_rcy_analyze_diag_set_main(uint32 stage, uint32 idx, uint32 node_
 
 static uint32 dtc_rcy_analyze_worker_slot(thread_t *thread)
 {
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
         if (&DTC_RCY_CONTEXT->analyze_ctx.thread[i] == thread) {
             return i;
         }
@@ -9125,7 +9726,7 @@ static void dtc_rcy_analyze_diag_set_worker(uint32 slot, uint32 stage, uint32 id
     (void)group;
     return;
 #else
-    if (slot >= PARAL_ANALYZE_THREAD_NUM) {
+    if (slot >= DTC_RCY_ANALYZE_THREAD_CAP) {
         return;
     }
 
@@ -9155,7 +9756,7 @@ static void dtc_rcy_analyze_diag_set_worker(uint32 slot, uint32 stage, uint32 id
 #if DTC_RCY_ANALYZE_HOT_DIAG
 static void dtc_rcy_analyze_diag_set_worker_group(uint32 slot, log_group_t *group)
 {
-    if (slot >= PARAL_ANALYZE_THREAD_NUM || group == NULL) {
+    if (slot >= DTC_RCY_ANALYZE_THREAD_CAP || group == NULL) {
         return;
     }
     g_dtc_rcy_analyze_worker_stage[slot] = DTC_RCY_ANALYZE_STAGE_WORKER_GROUP;
@@ -9170,7 +9771,7 @@ static void dtc_rcy_analyze_diag_clear_worker(uint32 slot)
     (void)slot;
     return;
 #else
-    if (slot >= PARAL_ANALYZE_THREAD_NUM) {
+    if (slot >= DTC_RCY_ANALYZE_THREAD_CAP) {
         return;
     }
     g_dtc_rcy_analyze_worker_stage[slot] = DTC_RCY_ANALYZE_STAGE_IDLE;
@@ -9202,7 +9803,7 @@ static void dtc_rcy_log_analyze_inflight(void)
                        g_dtc_rcy_analyze_main_lsn, g_dtc_rcy_analyze_main_space, elapsed);
     }
 
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
         stage = g_dtc_rcy_analyze_worker_stage[i];
         if (stage == DTC_RCY_ANALYZE_STAGE_IDLE) {
             continue;
@@ -9297,21 +9898,209 @@ static void dtc_rcy_free_list_in_analyze_paral(aligned_buf_t *list, uint32 num)
     }
 }
 
+typedef struct st_dtc_rcy_analyze_pack_head {
+    uint32 magic;
+    uint32 count;
+    uint32 bytes;
+    uint32 reserved;
+} dtc_rcy_analyze_pack_head_t;
+
+typedef struct st_dtc_rcy_analyze_pack_item {
+    uint32 node_id;
+    uint32 space_size;
+} dtc_rcy_analyze_pack_item_t;
+
+static bool32 dtc_rcy_analyze_pack_span(uint32 space_size, uint32 *span)
+{
+    uint64 raw = (uint64)sizeof(dtc_rcy_analyze_pack_item_t) + (uint64)space_size;
+    uint64 aligned = (raw + 7ULL) & ~7ULL;
+
+    if (aligned > 0xFFFFFFFFULL) {
+        return OG_FALSE;
+    }
+    *span = (uint32)aligned;
+    return OG_TRUE;
+}
+
+static status_t dtc_rcy_analyze_paral_batch(knl_session_t *session, log_batch_t *batch, uint32 batch_node_id,
+    uint32 idx, uint32 worker_slot, dtc_rcy_analysis_worker_stat_t *worker_stat, date_t *last_group_diag_time)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    log_context_t *ogx = &session->kernel->redo_ctx;
+    log_cursor_t cursor;
+    log_group_t *group = NULL;
+    uint64 batch_lfn = (uint64)batch->head.point.lfn;
+    date_t stage_begin;
+    uint64 stage_elapsed;
+    status_t status = OG_SUCCESS;
+
+#if !DTC_RCY_ANALYZE_HOT_DIAG
+    (void)worker_stat;
+    (void)last_group_diag_time;
+#endif
+    dtc_rcy_analyze_diag_set_worker(worker_slot, DTC_RCY_ANALYZE_STAGE_WORKER_BATCH, idx, batch_node_id, batch, NULL);
+    stage_begin = cm_now();
+    OG_LOG_DEBUG_INF("[DTC RCY] log batch with lsn=%llu, lfn=%llu, rst_id=%u, asn=%u, block_id=%u, idx=%u, start "
+                     "process for instance=%u",
+                     batch->lsn, (uint64)batch->head.point.lfn, batch->head.point.rst_id, batch->head.point.asn,
+                     batch->head.point.block_id, idx, batch_node_id);
+    rcy_init_log_cursor(&cursor, batch);
+    group = log_fetch_group(ogx, &cursor);
+    while (group != NULL) {
+#if DTC_RCY_ANALYZE_HOT_DIAG
+        dtc_rcy_analysis_group_diag_t group_diag = { 0 };
+        date_t group_begin = cm_now();
+        uint64 group_elapsed;
+        date_t diag_now;
+        bool32 group_slow;
+
+        dtc_rcy_analyze_diag_set_worker_group(worker_slot, group);
+        if (dtc_rcy_analyze_group_ex_diag(session, group, batch_node_id, batch_lfn, worker_slot, &group_diag,
+            NULL, OG_FALSE) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DTC RCY] failed to analyze redo log group, lsn=%llu, rmid=%u", group->lsn, group->rmid);
+            dtc_rcy->failed = OG_TRUE;
+            status = OG_ERROR;
+            break;
+        }
+        group_elapsed = (uint64)(cm_now() - group_begin);
+        worker_stat->groups++;
+        worker_stat->entries += group_diag.entries;
+        worker_stat->record_calls += group_diag.record_calls;
+        worker_stat->record_new += group_diag.record_new;
+        worker_stat->record_hit += group_diag.record_hit;
+        worker_stat->partial_calls += group_diag.partial_calls;
+        worker_stat->record_us += group_diag.record_us;
+        worker_stat->partial_us += group_diag.partial_us;
+        worker_stat->lock_us += group_diag.rcy_bucket_lock_us + group_diag.partial_bucket_lock_us +
+            group_diag.partial_global_lock_us;
+        worker_stat->alloc_us += group_diag.alloc_itempool_us + group_diag.partial_alloc_pool_us;
+        worker_stat->drc_us += group_diag.drc_master_us;
+        worker_stat->group_us += group_elapsed;
+        worker_stat->max_group_us = MAX(worker_stat->max_group_us, group_elapsed);
+        group_slow = (bool32)(group_elapsed >= DTC_RCY_ANALYZE_GROUP_SLOW_US ||
+            group_diag.record_us >= DTC_RCY_ANALYZE_RECORD_SLOW_US ||
+            group_diag.partial_us >= DTC_RCY_ANALYZE_PARTIAL_SLOW_US);
+        if (group_slow) {
+            worker_stat->slow_groups++;
+            diag_now = cm_now();
+            if (*last_group_diag_time == 0 ||
+                (uint64)(diag_now - *last_group_diag_time) >= DTC_RCY_ANALYZE_GROUP_DIAG_INTERVAL_US) {
+                OG_LOG_RUN_WAR("[DTC RCY][analysis group diag] slot=%u idx=%u node_id=%u lfn=%llu "
+                               "group_lsn=%llu rmid=%u elapsed_us=%llu entries=%llu enter=%llu leave=%llu "
+                               "changed_leave=%llu record_calls=%llu record_new=%llu record_hit=%llu "
+                               "record_us=%llu partial_calls=%llu partial_us=%llu lock_us=%llu alloc_us=%llu "
+                               "drc_us=%llu",
+                               worker_slot, idx, batch_node_id, (uint64)batch->head.point.lfn,
+                               group->lsn, group->rmid, group_elapsed, group_diag.entries,
+                               group_diag.enter_entries, group_diag.leave_entries,
+                               group_diag.changed_leave_entries, group_diag.record_calls,
+                               group_diag.record_new, group_diag.record_hit, group_diag.record_us,
+                               group_diag.partial_calls, group_diag.partial_us,
+                               group_diag.rcy_bucket_lock_us + group_diag.partial_bucket_lock_us +
+                                   group_diag.partial_global_lock_us,
+                               group_diag.alloc_itempool_us + group_diag.partial_alloc_pool_us,
+                               group_diag.drc_master_us);
+                *last_group_diag_time = diag_now;
+            }
+        }
+#else
+        if (dtc_rcy_analyze_group_ex_diag(session, group, batch_node_id, batch_lfn, worker_slot, NULL,
+            NULL, OG_FALSE) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DTC RCY] failed to analyze redo log group, lsn=%llu, rmid=%u", group->lsn, group->rmid);
+            dtc_rcy->failed = OG_TRUE;
+            status = OG_ERROR;
+            break;
+        }
+#endif
+        group = log_fetch_group(ogx, &cursor);
+    }
+    stage_elapsed = (uint64)(cm_now() - stage_begin);
+    if (stage_elapsed > DTC_RCY_ANALYZE_SLOW_US) {
+        OG_LOG_RUN_WAR("[DTC RCY][analysis diag] worker batch slow: slot=%u elapsed_us=%llu idx=%u "
+                       "node_id=%u lfn=%llu lsn=%llu space=%u",
+                       worker_slot, stage_elapsed, idx, batch_node_id, (uint64)batch->head.point.lfn, batch->lsn,
+                       batch->space_size);
+    }
+    return status;
+}
+
+static status_t dtc_rcy_analyze_paral_pack(knl_session_t *session, uint32 idx, uint32 worker_slot,
+    dtc_rcy_analysis_worker_stat_t *worker_stat, date_t *last_group_diag_time, log_batch_t **last_batch,
+    uint32 *batch_count)
+{
+    char *buf = DTC_RCY_CONTEXT->analyze_ctx.buf_list[idx].aligned_buf;
+    int64 buf_size = DTC_RCY_CONTEXT->analyze_ctx.buf_list[idx].buf_size;
+    dtc_rcy_analyze_pack_head_t *head = (dtc_rcy_analyze_pack_head_t *)buf;
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    char *cursor = NULL;
+    char *end = NULL;
+    status_t status = OG_SUCCESS;
+
+    *last_batch = NULL;
+    *batch_count = 0;
+    if (head->magic != DTC_RCY_ANALYZE_PACK_MAGIC || head->count == 0 ||
+        (uint64)head->bytes < sizeof(dtc_rcy_analyze_pack_head_t) || (int64)head->bytes > buf_size) {
+        OG_LOG_RUN_ERR("[DTC RCY] invalid analyze pack idx=%u magic=%u count=%u bytes=%u buf=%lld",
+                       idx, head->magic, head->count, head->bytes, buf_size);
+        dtc_rcy->failed = OG_TRUE;
+        return OG_ERROR;
+    }
+    cursor = buf + sizeof(dtc_rcy_analyze_pack_head_t);
+    end = buf + head->bytes;
+    for (uint32 n = 0; n < head->count; n++) {
+        dtc_rcy_analyze_pack_item_t *item = NULL;
+        log_batch_t *batch = NULL;
+        uint32 span = 0;
+        size_t left;
+
+        if (DTC_RCY_CONTEXT->analyze_ctx.killed_flag) {
+            break;
+        }
+        if (cursor > end) {
+            status = OG_ERROR;
+            break;
+        }
+        left = (size_t)(end - cursor);
+        if (left < sizeof(dtc_rcy_analyze_pack_item_t)) {
+            status = OG_ERROR;
+            break;
+        }
+        item = (dtc_rcy_analyze_pack_item_t *)cursor;
+        if (item->space_size < sizeof(log_batch_t) || !dtc_rcy_analyze_pack_span(item->space_size, &span) ||
+            (size_t)span > left || span < sizeof(dtc_rcy_analyze_pack_item_t) + item->space_size) {
+            status = OG_ERROR;
+            break;
+        }
+        batch = (log_batch_t *)(cursor + sizeof(dtc_rcy_analyze_pack_item_t));
+        if (batch->space_size != item->space_size) {
+            status = OG_ERROR;
+            break;
+        }
+        *last_batch = batch;
+        (*batch_count)++;
+        if (dtc_rcy_analyze_paral_batch(session, batch, item->node_id, idx, worker_slot, worker_stat,
+            last_group_diag_time) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        cursor += span;
+    }
+    if (status != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DTC RCY] analyze pack walk failed idx=%u count=%u bytes=%u", idx, head->count, head->bytes);
+        dtc_rcy->failed = OG_TRUE;
+    }
+    return status;
+}
+
 static void dtc_rcy_analyze_paral_proc(thread_t *thread)
 {
     knl_session_t *session = (knl_session_t *)thread->argument;
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    log_cursor_t cursor;
-    log_group_t *group = NULL;
     log_batch_t *batch = NULL;
     status_t ret;
     uint32 idx;
-    log_context_t *ogx = &session->kernel->redo_ctx;
     uint64 processed_batches = 0;
     uint64 idle_loops = 0;
     uint32 worker_slot = dtc_rcy_analyze_worker_slot(thread);
-    date_t stage_begin;
-    uint64 stage_elapsed;
 #if DTC_RCY_ANALYZE_HOT_DIAG
     dtc_rcy_analysis_worker_stat_t worker_stat = { 0 };
     date_t last_group_diag_time = 0;
@@ -9337,109 +10126,50 @@ static void dtc_rcy_analyze_paral_proc(thread_t *thread)
                                (uint32)DTC_RCY_CONTEXT->analyze_ctx.killed_flag);
             }
 #endif
-            cm_sleep(1);
+            if (ENABLE_PARA_LOG_FLUSH(session)) {
+                cm_spin_sleep();
+            } else {
+                cm_sleep(1);
+            }
             continue;
         }
         idle_loops = 0;
-        batch = (log_batch_t *)DTC_RCY_CONTEXT->analyze_ctx.buf_list[idx].aligned_buf;
-        uint32 batch_node_id = DTC_RCY_CONTEXT->analyze_ctx.node_ids[idx];
-        uint64 batch_lfn = (uint64)DTC_RCY_CONTEXT->analyze_ctx.batch_points[idx].lfn;
-        dtc_rcy_analyze_diag_set_worker(worker_slot, DTC_RCY_ANALYZE_STAGE_WORKER_BATCH, idx, batch_node_id,
-                                        batch, NULL);
-        stage_begin = cm_now();
-        OG_LOG_DEBUG_INF("[DTC RCY] log batch with lsn=%llu, lfn=%llu, rst_id=%u, asn=%u, block_id=%u, idx=%u, start "
-                         "process for instance=%u",
-                         batch->lsn, (uint64)batch->head.point.lfn, batch->head.point.rst_id, batch->head.point.asn,
-                         batch->head.point.block_id, idx, batch_node_id);
-        rcy_init_log_cursor(&cursor, batch);
-        group = log_fetch_group(ogx, &cursor);
-        while (group != NULL) {
+        batch = NULL;
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            uint32 pack_batches = 0;
 #if DTC_RCY_ANALYZE_HOT_DIAG
-            dtc_rcy_analysis_group_diag_t group_diag = { 0 };
-            date_t group_begin = cm_now();
-            uint64 group_elapsed;
-            date_t diag_now;
-            bool32 group_slow;
-
-            dtc_rcy_analyze_diag_set_worker_group(worker_slot, group);
-            if (dtc_rcy_analyze_group_ex_diag(session, group, batch_node_id, batch_lfn, worker_slot, &group_diag,
-                NULL, OG_FALSE) != OG_SUCCESS) {
-                OG_LOG_RUN_ERR("[DTC RCY] failed to analyze redo log group, lsn=%llu, rmid=%u", group->lsn,
-                               group->rmid);
-                dtc_rcy->failed = OG_TRUE;
-                break;
-            }
-            group_elapsed = (uint64)(cm_now() - group_begin);
-            worker_stat.groups++;
-            worker_stat.entries += group_diag.entries;
-            worker_stat.record_calls += group_diag.record_calls;
-            worker_stat.record_new += group_diag.record_new;
-            worker_stat.record_hit += group_diag.record_hit;
-            worker_stat.partial_calls += group_diag.partial_calls;
-            worker_stat.record_us += group_diag.record_us;
-            worker_stat.partial_us += group_diag.partial_us;
-            worker_stat.lock_us += group_diag.rcy_bucket_lock_us + group_diag.partial_bucket_lock_us +
-                group_diag.partial_global_lock_us;
-            worker_stat.alloc_us += group_diag.alloc_itempool_us + group_diag.partial_alloc_pool_us;
-            worker_stat.drc_us += group_diag.drc_master_us;
-            worker_stat.group_us += group_elapsed;
-            worker_stat.max_group_us = MAX(worker_stat.max_group_us, group_elapsed);
-            group_slow = (bool32)(group_elapsed >= DTC_RCY_ANALYZE_GROUP_SLOW_US ||
-                group_diag.record_us >= DTC_RCY_ANALYZE_RECORD_SLOW_US ||
-                group_diag.partial_us >= DTC_RCY_ANALYZE_PARTIAL_SLOW_US);
-            if (group_slow) {
-                worker_stat.slow_groups++;
-                diag_now = cm_now();
-                if (last_group_diag_time == 0 ||
-                    (uint64)(diag_now - last_group_diag_time) >= DTC_RCY_ANALYZE_GROUP_DIAG_INTERVAL_US) {
-                    OG_LOG_RUN_WAR("[DTC RCY][analysis group diag] slot=%u idx=%u node_id=%u lfn=%llu "
-                                   "group_lsn=%llu rmid=%u elapsed_us=%llu entries=%llu enter=%llu leave=%llu "
-                                   "changed_leave=%llu record_calls=%llu record_new=%llu record_hit=%llu "
-                                   "record_us=%llu partial_calls=%llu partial_us=%llu lock_us=%llu alloc_us=%llu "
-                                   "drc_us=%llu",
-                                   worker_slot, idx, batch_node_id, (uint64)batch->head.point.lfn,
-                                   group->lsn, group->rmid, group_elapsed, group_diag.entries,
-                                   group_diag.enter_entries, group_diag.leave_entries,
-                                   group_diag.changed_leave_entries, group_diag.record_calls,
-                                   group_diag.record_new, group_diag.record_hit, group_diag.record_us,
-                                   group_diag.partial_calls, group_diag.partial_us,
-                                   group_diag.rcy_bucket_lock_us + group_diag.partial_bucket_lock_us +
-                                       group_diag.partial_global_lock_us,
-                                   group_diag.alloc_itempool_us + group_diag.partial_alloc_pool_us,
-                                   group_diag.drc_master_us);
-                    last_group_diag_time = diag_now;
-                }
-            }
+            (void)dtc_rcy_analyze_paral_pack(session, idx, worker_slot, &worker_stat, &last_group_diag_time, &batch,
+                &pack_batches);
 #else
-            if (dtc_rcy_analyze_group_ex_diag(session, group, batch_node_id, batch_lfn, worker_slot, NULL,
-                NULL, OG_FALSE) != OG_SUCCESS) {
-                OG_LOG_RUN_ERR("[DTC RCY] failed to analyze redo log group, lsn=%llu, rmid=%u", group->lsn,
-                               group->rmid);
-                dtc_rcy->failed = OG_TRUE;
-                break;
-            }
+            (void)dtc_rcy_analyze_paral_pack(session, idx, worker_slot, NULL, NULL, &batch, &pack_batches);
 #endif
-            group = log_fetch_group(ogx, &cursor);
-        }
-        stage_elapsed = (uint64)(cm_now() - stage_begin);
-        if (stage_elapsed > DTC_RCY_ANALYZE_SLOW_US) {
-            OG_LOG_RUN_WAR("[DTC RCY][analysis diag] worker batch slow: slot=%u elapsed_us=%llu idx=%u "
-                           "node_id=%u lfn=%llu lsn=%llu space=%u",
-                           worker_slot, stage_elapsed, idx, batch_node_id,
-                           (uint64)batch->head.point.lfn, batch->lsn, batch->space_size);
+            processed_batches += pack_batches;
+        } else {
+            batch = (log_batch_t *)DTC_RCY_CONTEXT->analyze_ctx.buf_list[idx].aligned_buf;
+#if DTC_RCY_ANALYZE_HOT_DIAG
+            (void)dtc_rcy_analyze_paral_batch(session, batch, DTC_RCY_CONTEXT->analyze_ctx.node_ids[idx], idx, worker_slot,
+                &worker_stat, &last_group_diag_time);
+#else
+            (void)dtc_rcy_analyze_paral_batch(session, batch, DTC_RCY_CONTEXT->analyze_ctx.node_ids[idx], idx, worker_slot,
+                NULL, NULL);
+#endif
+            processed_batches++;
         }
 
         ret = dtc_rcy_atomic_list_push(&DTC_RCY_CONTEXT->analyze_ctx.free_list, idx);
         dtc_rcy_analyze_diag_clear_worker(worker_slot);
-        OG_LOG_DEBUG_INF("[DTC RCY] log batch with lsn=%llu, lfn=%llu, rst_id=%u, asn=%u, block_id=%u, idx=%u has been"
-                         " processed for instance=%u",
-                         batch->lsn, (uint64)batch->head.point.lfn, batch->head.point.rst_id, batch->head.point.asn,
-                         batch->head.point.block_id, idx, batch_node_id);
+        if (batch != NULL) {
+            OG_LOG_DEBUG_INF("[DTC RCY] log batch with lsn=%llu, lfn=%llu, rst_id=%u, asn=%u, block_id=%u, idx=%u "
+                             "has been processed for instance=%u",
+                             batch->lsn, (uint64)batch->head.point.lfn, batch->head.point.rst_id,
+                             batch->head.point.asn, batch->head.point.block_id, idx,
+                             DTC_RCY_CONTEXT->analyze_ctx.node_ids[idx]);
+        }
         knl_panic_log(ret == OG_TRUE, "[DTC RCY] paral redo log analyze, push used buffer=%u into free list error",
                       idx);
-        processed_batches++;
 #if DTC_RCY_ANALYZE_INFLIGHT_DIAG
-        if (processed_batches == 1 || (processed_batches % DTC_RCY_ANALYZE_PROGRESS_INTERVAL) == 0) {
+        if (batch != NULL &&
+            (processed_batches == 1 || (processed_batches % DTC_RCY_ANALYZE_PROGRESS_INTERVAL) == 0)) {
             OG_LOG_RUN_INF("[DTC RCY][analysis diag] analyze worker progress: session_id=%u processed=%llu "
                            "last_lfn=%llu last_lsn=%llu used_count=%lld free_count=%lld running=%d",
                            session->id, processed_batches, (uint64)batch->head.point.lfn, batch->lsn,
@@ -9989,7 +10719,7 @@ static status_t dtc_rcy_paral_replay_batch(knl_session_t *session, log_cursor_t 
 
 static void dtc_close_analyze_proc()
 {
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_CONTEXT->analyze_ctx.worker_num; i++) {
         cm_close_thread(&DTC_RCY_CONTEXT->analyze_ctx.thread[i]);
     }
 }
@@ -10122,6 +10852,321 @@ cleanup:
     return OG_SUCCESS;
 }
 
+/*
+ * Parallel redo fetch returns one wrapped group. Several groups share one analyze slot so the
+ * used-list lock is not taken once per group. The copy stays in the slot until the worker returns
+ * it; the scan buffer is reused by the next fetch and is not parsed in place. A serial batch can
+ * already fill the lgwr buffer, so that path still queues one batch per slot.
+ */
+static status_t dtc_rcy_analyze_queue_para_pack(knl_session_t *session, uint32 idx, int64 lgwr_buf_size,
+    log_batch_t **batch, uint32 *curr_node_idx, uint64 *fetch_count, uint64 *fetch_null_count, uint64 *packed_groups,
+    dtc_rcy_analysis_main_stat_t *main_stat, bool32 *pushed, bool32 *aborted)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    char *slot = DTC_RCY_CONTEXT->analyze_ctx.buf_list[idx].aligned_buf;
+    dtc_rcy_analyze_pack_head_t *head = (dtc_rcy_analyze_pack_head_t *)slot;
+    uint32 used = (uint32)sizeof(dtc_rcy_analyze_pack_head_t);
+    uint32 count = 0;
+    uint32 first_node = 0;
+    log_point_t first_point = { 0 };
+    bool32 have_first = OG_FALSE;
+    status_t status = OG_SUCCESS;
+    date_t step_begin;
+
+    *pushed = OG_FALSE;
+    *aborted = OG_FALSE;
+    *packed_groups = 0;
+    while (*batch != NULL) {
+        uint32 space = (*batch)->space_size;
+        uint32 span = 0;
+        uint32 node_id = dtc_rcy->rcy_nodes[*curr_node_idx].node_id;
+        dtc_rcy_analyze_pack_item_t *item = NULL;
+        errno_t copy_ret;
+
+        if (space < sizeof(log_batch_t) || !dtc_rcy_analyze_pack_span(space, &span)) {
+            OG_LOG_RUN_ERR("[DTC RCY] analyze pack group invalid, space=%u", space);
+            status = OG_ERROR;
+            break;
+        }
+        if (count > 0 && (count >= DTC_RCY_ANALYZE_PACK_MAX_GROUPS ||
+            used >= (uint32)DTC_RCY_ANALYZE_PACK_TARGET_BYTES ||
+            lgwr_buf_size <= 0 || (uint64)used + (uint64)span > (uint64)lgwr_buf_size)) {
+            break;
+        }
+        if (lgwr_buf_size <= 0 || (uint64)used + (uint64)span > (uint64)lgwr_buf_size) {
+            OG_LOG_RUN_ERR("[DTC RCY] analyze pack group does not fit, space=%u used=%u buf=%lld", space, used,
+                           lgwr_buf_size);
+            status = OG_ERROR;
+            break;
+        }
+        if (!have_first) {
+            first_node = node_id;
+            first_point = (*batch)->head.point;
+            have_first = OG_TRUE;
+        }
+        item = (dtc_rcy_analyze_pack_item_t *)(slot + used);
+        item->node_id = node_id;
+        item->space_size = space;
+        dtc_rcy_analyze_diag_set_main(DTC_RCY_ANALYZE_STAGE_MAIN_COPY, idx, node_id, *batch);
+        DTC_RCY_ANALYZE_MAIN_STEP_BEGIN(step_begin);
+        copy_ret = memcpy_sp(slot + used + sizeof(dtc_rcy_analyze_pack_item_t),
+            (size_t)((uint64)lgwr_buf_size - used - sizeof(dtc_rcy_analyze_pack_item_t)), (char *)(*batch), space);
+        knl_securec_check(copy_ret);
+        DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(step_begin, main_stat->copy_us);
+        used += span;
+        count++;
+        if (dtc_rcy_rbp_partial_collecting(session)) {
+            session->kernel->redo_ctx.rbp_aly_lsn = MAX(session->kernel->redo_ctx.rbp_aly_lsn, (*batch)->lsn);
+            session->kernel->redo_ctx.redo_end_point =
+                dtc_rcy_make_batch_end_point(*batch, dtc_rcy->rcy_nodes[*curr_node_idx].blk_size);
+        }
+        dtc_rcy_analyze_diag_set_main(DTC_RCY_ANALYZE_STAGE_MAIN_FETCH_NEXT, idx, node_id, *batch);
+        DTC_RCY_ANALYZE_MAIN_STEP_BEGIN(step_begin);
+        if (dtc_rcy_fetch_log_batch(session, batch, curr_node_idx) != OG_SUCCESS) {
+            DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(step_begin, main_stat->fetch_us);
+            OG_LOG_RUN_ERR("[DTC RCY] failed to extract log batch in paral analyze");
+            status = OG_ERROR;
+            break;
+        }
+        DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(step_begin, main_stat->fetch_us);
+        if (*batch == NULL) {
+            (*fetch_null_count)++;
+            OG_LOG_RUN_WAR("[DTC RCY][analysis diag] fetch returned NULL after pack: fetched=%llu packed=%u",
+                           *fetch_count, count);
+            break;
+        }
+        (*fetch_count)++;
+        if (session->canceled || session->killed || dtc_rcy->canceled) {
+            *aborted = OG_TRUE;
+            break;
+        }
+    }
+    if (count == 0) {
+        return status;
+    }
+    head->magic = DTC_RCY_ANALYZE_PACK_MAGIC;
+    head->count = count;
+    head->bytes = used;
+    head->reserved = 0;
+    DTC_RCY_CONTEXT->analyze_ctx.node_ids[idx] = first_node;
+    DTC_RCY_CONTEXT->analyze_ctx.batch_points[idx] = first_point;
+    dtc_rcy_analyze_diag_set_main(DTC_RCY_ANALYZE_STAGE_MAIN_PUSH_USED, idx, first_node, NULL);
+    DTC_RCY_ANALYZE_MAIN_STEP_BEGIN(step_begin);
+    knl_panic_log(dtc_rcy_atomic_list_push(&DTC_RCY_CONTEXT->analyze_ctx.used_list, idx),
+                  "[DTC RCY] push buffer of idx %u from free list into used list error", idx);
+    DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(step_begin, main_stat->push_used_us);
+    *packed_groups = count;
+    *pushed = OG_TRUE;
+    return status;
+}
+
+typedef struct st_dtc_rcy_idx_slot_stat {
+    uint64 groups;
+    uint64 page_one;
+} dtc_rcy_idx_slot_stat_t;
+
+static dtc_rcy_idx_slot_stat_t g_dtc_rcy_idx_slot_stat[DTC_RCY_ANALYZE_THREAD_CAP];
+static atomic32_t g_dtc_rcy_idx_slot_next = 0;
+static __thread uint32 g_dtc_rcy_idx_slot = 0;
+static __thread bool32 g_dtc_rcy_idx_slot_ready = OG_FALSE;
+
+static void dtc_rcy_idx_analyze_reset(void)
+{
+    errno_t ret;
+
+    ret = memset_sp(g_dtc_rcy_idx_slot_stat, sizeof(g_dtc_rcy_idx_slot_stat), 0, sizeof(g_dtc_rcy_idx_slot_stat));
+    knl_securec_check(ret);
+    (void)cm_atomic32_set(&g_dtc_rcy_idx_slot_next, 0);
+}
+
+static status_t dtc_rcy_idx_claim_slot(uint32 *slot_out)
+{
+    uint32 slot;
+
+    if (!g_dtc_rcy_idx_slot_ready) {
+        int32 claimed = cm_atomic32_fetch_inc(&g_dtc_rcy_idx_slot_next);
+
+        if (claimed < 0 || (uint32)claimed >= DTC_RCY_ANALYZE_THREAD_CAP ||
+            (uint32)claimed >= DTC_RCY_CONTEXT->analyze_ctx.worker_num) {
+            OG_LOG_RUN_ERR("[DTC RCY] para idx analyze slot overflow claimed=%d worker_num=%u", claimed,
+                           DTC_RCY_CONTEXT->analyze_ctx.worker_num);
+            return OG_ERROR;
+        }
+        g_dtc_rcy_idx_slot = (uint32)claimed;
+        g_dtc_rcy_idx_slot_ready = OG_TRUE;
+    }
+    slot = g_dtc_rcy_idx_slot;
+    if (slot >= DTC_RCY_CONTEXT->analyze_ctx.worker_num || slot >= DTC_RCY_ANALYZE_THREAD_CAP) {
+        OG_LOG_RUN_ERR("[DTC RCY] para idx analyze slot %u is outside worker_num=%u", slot,
+                       DTC_RCY_CONTEXT->analyze_ctx.worker_num);
+        return OG_ERROR;
+    }
+    *slot_out = slot;
+    return OG_SUCCESS;
+}
+
+static status_t dtc_rcy_para_idx_visit(knl_session_t *session, uint8 node_id, uint32 lane, log_group_t *group,
+                                      para_log_rcy_idx_ent_t *ent)
+{
+    uint32 slot;
+
+    (void)lane;
+    if (session == NULL || group == NULL || ent == NULL) {
+        return OG_ERROR;
+    }
+    if (session->canceled) {
+        OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+        return OG_ERROR;
+    }
+    if (session->killed) {
+        OG_THROW_ERROR(ERR_OPERATION_KILLED);
+        return OG_ERROR;
+    }
+    if (DTC_RCY_CONTEXT->canceled) {
+        OG_LOG_RUN_ERR("[DTC RCY] required to cancel this dtc recovery task");
+        return OG_ERROR;
+    }
+    if (!dtc_rcy_rbp_partial_collecting(session) || !DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited) {
+        OG_LOG_RUN_ERR("[DTC RCY] para idx visit without a local recovery set");
+        return OG_ERROR;
+    }
+    if (dtc_rcy_idx_claim_slot(&slot) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (dtc_rcy_analyze_group_ex_diag(session, group, node_id, group->lsn, slot, NULL, NULL, OG_FALSE) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DTC RCY] para idx analyze failed node=%u lsn=%llu", (uint32)node_id, group->lsn);
+        return OG_ERROR;
+    }
+    dtc_rcy_para_classify_group(group, ent);
+    g_dtc_rcy_idx_slot_stat[slot].groups++;
+    if (ent->replay_class == PARA_LOG_RCY_REPLAY_PAGE_ONE) {
+        g_dtc_rcy_idx_slot_stat[slot].page_one++;
+    }
+    return OG_SUCCESS;
+}
+
+static bool32 dtc_rcy_para_idx_analyzed(uint32 gen)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    uint32 i;
+    bool32 any = OG_FALSE;
+
+    for (i = 0; i < dtc_rcy->node_count; i++) {
+        para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)dtc_rcy->rcy_nodes[i].para_stream;
+
+        if (stream == NULL) {
+            continue;
+        }
+        any = OG_TRUE;
+        if (!para_log_rcy_stream_visit_matches(stream, gen)) {
+            return OG_FALSE;
+        }
+    }
+    return any;
+}
+
+static const para_log_rcy_idx_ent_t *dtc_rcy_para_stream_tail(const para_log_rcy_stream_t *stream)
+{
+    uint32 lane;
+    const para_log_rcy_idx_ent_t *best = NULL;
+
+    if (stream == NULL) {
+        return NULL;
+    }
+    for (lane = 0; lane < stream->writer_count; lane++) {
+        const para_log_rcy_cursor_t *cur = &stream->cursors[lane];
+        const para_log_rcy_idx_ent_t *ent = NULL;
+
+        if (cur->idx == NULL || cur->idx_count == 0) {
+            continue;
+        }
+        ent = &cur->idx[cur->idx_count - 1];
+        if (best == NULL || ent->lsn >= best->lsn) {
+            best = ent;
+        }
+    }
+    return best;
+}
+
+/* Same point dtc_rcy_make_batch_end_point stores for the last merged group. */
+static log_point_t dtc_rcy_para_redo_end_point(knl_session_t *session, uint64 lsn, uint32 disk_size, uint16 blk_size)
+{
+    log_point_t point;
+    uint32 actual = 0;
+    uint32 space;
+    errno_t ret;
+
+    ret = memset_sp(&point, sizeof(point), 0, sizeof(point));
+    knl_securec_check(ret);
+    point.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    point.asn = 0;
+    point.block_id = 0;
+    point.lfn = lsn;
+    point.lsn = lsn;
+    if (disk_size > PARA_LOG_GROUP_CKS_SIZE) {
+        actual = disk_size - PARA_LOG_GROUP_CKS_SIZE;
+    }
+    space = (uint32)sizeof(log_batch_t) + (uint32)sizeof(log_part_t) + actual;
+    if (blk_size != 0) {
+        point.block_id += space / blk_size;
+    }
+    return point;
+}
+
+static void dtc_rcy_para_idx_publish_ends(knl_session_t *session)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    uint32 i;
+    bool32 have_global = OG_FALSE;
+    uint64 global_lsn = 0;
+    log_point_t global_redo;
+    uint32 global_node = 0;
+    uint64 groups = 0;
+    uint64 page_one = 0;
+    errno_t ret;
+
+    ret = memset_sp(&global_redo, sizeof(global_redo), 0, sizeof(global_redo));
+    knl_securec_check(ret);
+    for (i = 0; i < DTC_RCY_ANALYZE_THREAD_CAP; i++) {
+        groups += g_dtc_rcy_idx_slot_stat[i].groups;
+        page_one += g_dtc_rcy_idx_slot_stat[i].page_one;
+    }
+    for (i = 0; i < dtc_rcy->node_count; i++) {
+        dtc_rcy_node_t *node = &dtc_rcy->rcy_nodes[i];
+        para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)node->para_stream;
+        const para_log_rcy_idx_ent_t *tail = dtc_rcy_para_stream_tail(stream);
+
+        node->recover_done = OG_TRUE;
+        node->para_peek_ready = OG_FALSE;
+        if (tail == NULL) {
+            continue;
+        }
+        /*
+         * The scan's last step is the empty peek. It replaces the batch head point with rcy_point
+         * after that point's lfn and lsn have moved to the last group.
+         */
+        dtc_rcy->rcy_log_points[i].lsn = tail->lsn;
+        dtc_rcy->rcy_log_points[i].rcy_point.lfn = tail->lsn;
+        dtc_rcy->rcy_log_points[i].rcy_point.lsn = tail->lsn;
+        node->analysis_read_end_point = dtc_rcy->rcy_log_points[i].rcy_point;
+        if (!have_global || tail->lsn >= global_lsn) {
+            have_global = OG_TRUE;
+            global_lsn = tail->lsn;
+            global_redo = dtc_rcy_para_redo_end_point(session, tail->lsn, tail->disk_size, node->blk_size);
+            global_node = node->node_id;
+            dtc_rcy->curr_node_idx = (uint8)i;
+        }
+    }
+    if (have_global) {
+        session->kernel->redo_ctx.rbp_aly_lsn = MAX(session->kernel->redo_ctx.rbp_aly_lsn, global_lsn);
+        session->kernel->redo_ctx.redo_end_point = global_redo;
+        dtc_rcy->curr_node = (uint8)global_node;
+        dtc_rcy->curr_batch_lsn = global_lsn;
+    }
+    OG_LOG_RUN_INF("[DTC RCY] para idx analyze fused groups=%llu page_one=%llu max_lsn=%llu", groups, page_one,
+                   have_global ? global_lsn : 0);
+}
+
 static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -10135,6 +11180,7 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
     uint32 curr_node_idx = 0;
     uint64 fetch_count = 0;
     uint64 queued_count = 0;
+    uint64 slot_push_count = 0;
     uint64 free_empty_count = 0;
     uint64 fetch_null_count = 0;
     date_t stage_begin;
@@ -10145,19 +11191,24 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
     DTC_RCY_CONTEXT->analyze_ctx.killed_flag = OG_FALSE;
     DTC_RCY_CONTEXT->analyze_ctx.read_log_end_flag = OG_FALSE;
     DTC_RCY_CONTEXT->analyze_ctx.running_thread_num = 0;
+    DTC_RCY_CONTEXT->analyze_ctx.worker_num = dtc_rcy_analyze_worker_limit(session);
     dtc_rcy_analyze_diag_reset();
     uint32 prarl_buf_list_size = g_instance->kernel.attr.dtc_rcy_paral_buf_list_size;
 
     OG_LOG_RUN_INF("[DTC RCY] paral redo log analyze start, dtc_rcy->phase=%u, session->id=%u node_count=%u "
                    "buf_slots=%u worker_num=%u partial_rbp_collecting=%u full_recovery=%u hot_diag=%u",
                    dtc_rcy->phase, session->id, dtc_rcy->node_count, prarl_buf_list_size,
-                   (uint32)PARAL_ANALYZE_THREAD_NUM, (uint32)dtc_rcy_rbp_partial_collecting(session),
+                   DTC_RCY_CONTEXT->analyze_ctx.worker_num, (uint32)dtc_rcy_rbp_partial_collecting(session),
                    (uint32)dtc_rcy->full_recovery, (uint32)DTC_RCY_ANALYZE_HOT_DIAG);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        OG_LOG_RUN_INF("[DTC RCY] paral analyze pack enabled, max_groups=%u target_bytes=%u",
+                       (uint32)DTC_RCY_ANALYZE_PACK_MAX_GROUPS, (uint32)DTC_RCY_ANALYZE_PACK_TARGET_BYTES);
+    }
     dtc_rcy_log_read_buffer_diag(dtc_rcy, "analyze-start");
     dtc_rcy->pcn_diag_analyze_path = DTC_PCND_ANALYZE_PARAL;
     if (dtc_rcy_rbp_partial_collecting(session)) {
         dtc_rcy_rbp_partial_reset_analyze_state(session);
-        if (dtc_rcy_local_sets_init_all() != OG_SUCCESS) {
+        if (dtc_rcy_local_sets_init_all(DTC_RCY_CONTEXT->analyze_ctx.worker_num) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DTC RCY][RBP][partial] failed to initialize local recovery sets before analyze");
             return OG_ERROR;
         }
@@ -10180,9 +11231,23 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
     DTC_RCY_CONTEXT->analyze_ctx.free_list.end = prarl_buf_list_size;
     DTC_RCY_CONTEXT->analyze_ctx.free_list.writed_end = prarl_buf_list_size;
 
+    uint32 visit_gen = 0;
+    bool32 visit_armed = OG_FALSE;
+    bool32 idx_analyzed = OG_FALSE;
+
+    if (ENABLE_PARA_LOG_FLUSH(session) && dtc_rcy_rbp_partial_collecting(session) &&
+        DTC_RCY_CONTEXT->analyze_ctx.local_rcy_inited) {
+        dtc_rcy_idx_analyze_reset();
+        para_log_rcy_set_group_visit(dtc_rcy_para_idx_visit);
+        visit_gen = para_log_rcy_group_visit_gen();
+        visit_armed = OG_TRUE;
+    }
     SYNC_POINT_GLOBAL_START(OGRAC_RECOVERY_ANAL_READ_LOG_FAIL, &status, OG_ERROR);
     status = dtc_read_all_logs(session);
     SYNC_POINT_GLOBAL_END;
+    if (visit_armed) {
+        para_log_rcy_set_group_visit(NULL);
+    }
     if (status != OG_SUCCESS) {
         dtc_rcy_free_list_in_analyze_paral(DTC_RCY_CONTEXT->analyze_ctx.buf_list, prarl_buf_list_size);
         dtc_rcy_analyze_abort_local_sets();
@@ -10192,8 +11257,15 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
                        dtc_rcy->failed, session->canceled);
         return OG_ERROR;
     }
+    if (visit_armed && dtc_rcy_para_idx_analyzed(visit_gen)) {
+        dtc_rcy_para_idx_publish_ends(session);
+        idx_analyzed = OG_TRUE;
+    } else if (visit_armed) {
+        dtc_rcy_local_sets_discard_items();
+        OG_LOG_RUN_INF("[DTC RCY] para idx analyze incomplete, keep redo fetch");
+    }
 
-    if (!ENABLE_PARA_LOG_FLUSH(session) &&
+    if (!idx_analyzed && !ENABLE_PARA_LOG_FLUSH(session) &&
         (db_dual_cluster_enabled(session) ? dtc_rcy_start_node_readers() : dtc_rcy_start_legacy_reader()) != OG_SUCCESS) {
         dtc_rcy_free_list_in_analyze_paral(DTC_RCY_CONTEXT->analyze_ctx.buf_list, prarl_buf_list_size);
         dtc_rcy_analyze_abort_local_sets();
@@ -10201,7 +11273,9 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
         return OG_ERROR;
     }
 
-    date_t fetch_begin;
+    date_t fetch_begin = 0;
+    if (!idx_analyzed) {
+        g_dtc_rcy_fetch_diag_active = &main_stat.fetch_diag;
     DTC_RCY_ANALYZE_MAIN_STEP_BEGIN(fetch_begin);
     if (dtc_rcy_fetch_log_batch(session, &batch, &curr_node_idx) != OG_SUCCESS) {
         DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(fetch_begin, main_stat.fetch_us);
@@ -10232,7 +11306,7 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
                          dtc_rcy_atomic_list_count(&DTC_RCY_CONTEXT->analyze_ctx.used_list));
 #endif
     }
-    for (uint32 i = 0; i < PARAL_ANALYZE_THREAD_NUM; i++) {
+    for (uint32 i = 0; i < DTC_RCY_CONTEXT->analyze_ctx.worker_num; i++) {
         // cpu_set_t cpuset;
         // CPU_ZERO(&cpuset);
         // CPU_SET(i + 20, &cpuset); // start from 20
@@ -10256,7 +11330,8 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
                      dtc_rcy_atomic_list_count(&DTC_RCY_CONTEXT->analyze_ctx.used_list),
                      (uint32)DTC_RCY_CONTEXT->analyze_ctx.killed_flag);
 #endif
-    while (batch != NULL) {
+    }
+    while (!idx_analyzed && batch != NULL) {
         if (session->canceled) {
             OG_LOG_RUN_ERR("[DTC RCY] rcy session is canceled, session->id=%u", session->id);
             OG_THROW_ERROR(ERR_OPERATION_CANCELED);
@@ -10313,6 +11388,39 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
             waiting_free = OG_FALSE;
         }
 
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            uint64 packed = 0;
+            bool32 pushed = OG_FALSE;
+            bool32 aborted = OG_FALSE;
+
+            status = dtc_rcy_analyze_queue_para_pack(session, idx, lgwr_buf_size, &batch, &curr_node_idx, &fetch_count,
+                &fetch_null_count, &packed, &main_stat, &pushed, &aborted);
+            queued_count += packed;
+            if (pushed) {
+                slot_push_count++;
+            } else {
+                knl_panic_log(dtc_rcy_atomic_list_push(&DTC_RCY_CONTEXT->analyze_ctx.free_list, idx),
+                              "[DTC RCY] push buffer of idx %u back to free list error", idx);
+            }
+            if (status != OG_SUCCESS || aborted) {
+                if (aborted && status == OG_SUCCESS) {
+                    if (session->canceled) {
+                        OG_LOG_RUN_ERR("[DTC RCY] rcy session is canceled, session->id=%u", session->id);
+                        OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+                    } else if (session->killed) {
+                        OG_LOG_RUN_ERR("[DTC RCY] rcy session is canceled, session->id=%u", session->id);
+                        OG_THROW_ERROR(ERR_OPERATION_KILLED);
+                    } else {
+                        OG_LOG_RUN_ERR("[DTC RCY] required to cancel this dtc recovery task");
+                    }
+                }
+                status = OG_ERROR;
+                DTC_RCY_CONTEXT->analyze_ctx.killed_flag = OG_TRUE;
+                break;
+            }
+            continue;
+        }
+
         dtc_rcy_analyze_diag_set_main(DTC_RCY_ANALYZE_STAGE_MAIN_COPY, idx, dtc_rcy->rcy_nodes[curr_node_idx].node_id,
                                       batch);
         stage_begin = cm_now();
@@ -10347,6 +11455,7 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
                       "[DTC RCY] push buffer of idx %u from free list into used list error", idx);
         DTC_RCY_ANALYZE_MAIN_STEP_ACCUM(push_begin, main_stat.push_used_us);
         queued_count++;
+        slot_push_count++;
 #if DTC_RCY_ANALYZE_INFLIGHT_DIAG
         if (queued_count == 1 || (queued_count % DTC_RCY_ANALYZE_PROGRESS_INTERVAL) == 0) {
             OG_LOG_DEBUG_INF("[DTC RCY][analysis diag] main queued batch: queued=%llu fetched=%llu node_idx=%u "
@@ -10397,9 +11506,11 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
                      dtc_rcy_atomic_list_count(&DTC_RCY_CONTEXT->analyze_ctx.used_list));
 #endif
     OG_LOG_RUN_INF("[DTC RCY][analysis main summary] fetch_us=%llu copy_us=%llu push_used_us=%llu "
-                   "wait_free_us=%llu free_empty=%llu queued=%llu fetched=%llu fetch_null=%llu",
+                   "wait_free_us=%llu free_empty=%llu queued=%llu slot_push=%llu fetched=%llu fetch_null=%llu",
                    main_stat.fetch_us, main_stat.copy_us, main_stat.push_used_us, main_stat.wait_free_us,
-                   free_empty_count, queued_count, fetch_count, fetch_null_count);
+                   free_empty_count, queued_count, slot_push_count, fetch_count, fetch_null_count);
+    dtc_rcy_log_fetch_diag_summary(&main_stat.fetch_diag, main_stat.fetch_us);
+    g_dtc_rcy_fetch_diag_active = NULL;
     dtc_rcy_log_read_buffer_diag(dtc_rcy, "analyze-main-leave");
     if (dtc_rcy_close_node_readers() != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY] close read log proc time out");
@@ -10432,10 +11543,10 @@ static status_t dtc_rcy_analyze_batches_paral(knl_session_t *session)
     session->canceled = dtc_rcy->canceled ? OG_TRUE : OG_FALSE;
 
     OG_LOG_RUN_INF("[DTC RCY] paral redo log analyze finish, dtc_rcy->phase=%u, session->id=%u, "
-                   "need replay redo size total(M)=%llu fetched=%llu queued=%llu free_empty=%llu "
+                   "need replay redo size total(M)=%llu fetched=%llu queued=%llu slot_push=%llu free_empty=%llu "
                    "partial_rbp_collecting=%u partial_items=%llu",
                    dtc_rcy->phase, session->id, stat->last_rcy_log_size / SIZE_M(1), fetch_count, queued_count,
-                   free_empty_count, (uint32)dtc_rcy_rbp_partial_collecting(session),
+                   slot_push_count, free_empty_count, (uint32)dtc_rcy_rbp_partial_collecting(session),
                    dtc_rcy->rbp_partial_ctx.item_count);
     OG_LOG_RUN_INF("[DTC RCY] dtc_rcy canceled=%u, session canceled=%u", dtc_rcy->canceled, session->canceled);
     return status;
@@ -10631,6 +11742,8 @@ static status_t dtc_rcy_replay_batches_paral(knl_session_t *session)
     uint32 curr_node_idx = 0;
     uint32 prarl_buf_list_size = g_instance->kernel.attr.dtc_rcy_paral_buf_list_size;
 
+    g_dtc_rcy_rbp_covered_skip_groups = 0;
+    g_dtc_rcy_rbp_covered_skip_noload = 0;
     OG_LOG_RUN_INF("[DTC RCY] start paral redo replay, dtc_rcy->phase=%u, session->kernel->lsn=%llu", dtc_rcy->phase,
                    session->kernel->lsn);
 
@@ -10897,7 +12010,10 @@ static status_t dtc_rcy_replay_batches_paral(knl_session_t *session)
     }
 
     session->canceled = dtc_rcy->canceled ? OG_TRUE : OG_FALSE;
-    OG_LOG_RUN_INF("[DTC RCY] dtc_rcy canceled=%u, session canceled=%u", dtc_rcy->canceled, session->canceled);
+    OG_LOG_RUN_INF("[DTC RCY] dtc_rcy canceled=%u, session canceled=%u, covered_skip_groups=%llu, "
+                   "covered_skip_noload=%llu",
+                   dtc_rcy->canceled, session->canceled, g_dtc_rcy_rbp_covered_skip_groups,
+                   g_dtc_rcy_rbp_covered_skip_noload);
 
     return status;
 }
@@ -11574,6 +12690,15 @@ static status_t dtc_rcy_rbp_resolve_ckpt_resp(knl_session_t *session, uint32 nod
         return OG_ERROR;
     }
 
+    /*
+     * Parallel redo is addressed by curr_lsn, and that value is already in lfn and lsn.
+     * The analysis map is an exact serial file-LFN index, so a prefix that is not some
+     * batch's lfn would be rejected and the RBP window would never be used.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return OG_SUCCESS;
+    }
+
     if (resp->begin_point.lfn != 0 &&
         dtc_rcy_rbp_resolve_lfn_point(dtc_rcy, node_id, resp->begin_point.lfn, &point, NULL)) {
         resp->begin_point = point;
@@ -11840,10 +12965,18 @@ static void dtc_rcy_rbp_stage_jump_node(knl_session_t *session, uint32 node_idx)
     dtc_rcy->rbp_skip_points[node_id] = skip_point;
     dtc_rcy->rbp_jump_taken[node_id] = OG_TRUE;
     dtc_rcy_rbp_save_verify_node(session, node_id);
-    node->rcy_point = dtc_rcy->rbp_rcy_points[node_id];
-    node->rcy_write_point = dtc_rcy->rbp_rcy_points[node_id];
-    dtc_rcy->rcy_nodes[node_idx].recovery_read_end_point = dtc_rcy->rbp_rcy_head_points[node_id];
+    /*
+     * Parallel groups are not an LFN prefix. Moving the replay cursor to the window end drops
+     * redo that is still the only copy of some pages. Leave the cursor. jump_taken still admits
+     * RBP images. A group is skipped only when every entered page is covered, the group has no
+     * redo outside those pages, and no enter is ENTER_PAGE_NO_READ.
+     */
     dtc_rcy_rbp_update_global_lrp(session, node_id);
+    if (!ENABLE_PARA_LOG_FLUSH(session)) {
+        node->rcy_point = dtc_rcy->rbp_rcy_points[node_id];
+        node->rcy_write_point = dtc_rcy->rbp_rcy_points[node_id];
+        dtc_rcy->rcy_nodes[node_idx].recovery_read_end_point = dtc_rcy->rbp_rcy_head_points[node_id];
+    }
 
     dtc_rcy_rbp_check_point_root(session, node_id, "staged_jump", "JUMP_TARGET_BEYOND_WRITE_POS",
         &dtc_rcy->rbp_rcy_points[node_id], NULL, 0, dtc_rcy->rbp_rcy_points[node_id].block_id);
@@ -11881,6 +13014,13 @@ static status_t dtc_rcy_try_delayed_rbp_jump(knl_session_t *session)
             continue;
         }
         if (dtc_rcy_rbp_point_reach_window_end(point, &dtc_rcy->rbp_rcy_points[node_id])) {
+            if (ENABLE_PARA_LOG_FLUSH(session)) {
+                OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                                     "[DTC RCY][RBP][para] node %u rcy lfn %llu already at window end %llu, keep redo",
+                                     node_id, (uint64)point->lfn,
+                                     (uint64)dtc_rcy->rbp_rcy_points[node_id].lfn);
+                continue;
+            }
             OG_LOG_RUN_ERR("[DTC RCY][RBP][partial] staged jump invariant broken: node %u point lfn %llu reached rcy lfn %llu "
                            "before jump",
                            node_id, (uint64)point->lfn, (uint64)dtc_rcy->rbp_rcy_points[node_id].lfn);
@@ -12037,6 +13177,14 @@ void dtc_rcy_rbp_partial_mark_selected_pulled(rbp_partial_item_t *item, uint64 l
     if (item == NULL) {
         return;
     }
+    /*
+     * Publish the installed page LSN before selected_pulled. Replay reads the flag first,
+     * then the LSN, and skips a group only when this image already contains that group.
+     */
+    if (!item->selected_pulled || lsn > item->pulled_lsn) {
+        item->pulled_lsn = lsn;
+    }
+    CM_MFENCE;
     item->selected_pulled = OG_TRUE;
     if (lsn > item->best_lsn) {
         item->best_lsn = lsn;
@@ -12128,6 +13276,7 @@ static void dtc_rcy_rbp_partial_reset_required_cache(rbp_partial_context_t *ctx)
         item->best_lsn = 0;
         item->best_source_node = OG_INVALID_ID32;
         item->selected_lsn = 0;
+        item->pulled_lsn = 0;
         item->selected_node = OG_INVALID_ID32;
         item->selected_valid = OG_FALSE;
         item->selected_pulled = OG_FALSE;
@@ -12228,6 +13377,7 @@ status_t dtc_rcy_rbp_partial_build_required(knl_session_t *session)
                 item->best_lsn = 0;
                 item->best_source_node = OG_INVALID_ID32;
                 item->selected_lsn = 0;
+                item->pulled_lsn = 0;
                 item->selected_node = OG_INVALID_ID32;
                 item->selected_valid = OG_FALSE;
                 item->selected_pulled = OG_FALSE;
@@ -12403,7 +13553,7 @@ static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
 
-    if (dtc_rcy->full_recovery || dtc_rcy->standby_recovery_lrp_targets || ENABLE_PARA_LOG_FLUSH(session)) {
+    if (dtc_rcy->full_recovery || dtc_rcy->standby_recovery_lrp_targets) {
         dtc_rcy_pcn_diag_finish_rbp_prepare(session, DTC_PCND_RBP_PREP_SKIP_NO_RBP);
         return OG_SUCCESS;
     }
@@ -12417,6 +13567,10 @@ static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
 
     rbp_knl_clear_dtc_fallback(session);
     dtc_rcy_rbp_reset_state(dtc_rcy);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        OG_LOG_RUN_INF("[DTC RCY][RBP][para] partial prepare with parallel log flush, node_count=%u",
+                       dtc_rcy->node_count);
+    }
     return dtc_rcy_rbp_prepare_partial(session);
 }
 
@@ -13084,6 +14238,7 @@ static status_t dtc_rcy_init_rcyset(rcy_set_t *rcy_set)
     // free in dtc_rcy_close
     rcy_set->buckets = (rcy_set_bucket_t *)malloc(bucket_size);
     if (rcy_set->buckets == NULL) {
+        rcy_set->bucket_num = 0;
         OG_LOG_RUN_ERR("[DTC RCY] failed to alloc dtc recovery rcyset bucket");
         OG_THROW_ERROR(ERR_ALLOC_MEMORY, bucket_size, "dtc recovery set bucket");
         return OG_ERROR;
@@ -13095,6 +14250,7 @@ static status_t dtc_rcy_init_rcyset(rcy_set_t *rcy_set)
     rcy_set->item_pools = dtc_rcy_alloc_itempool(rcy_set);
     if (rcy_set->item_pools == NULL) {
         CM_FREE_PTR(rcy_set->buckets);
+        rcy_set->bucket_num = 0;
         OG_LOG_RUN_ERR("[DTC RCY] failed to alloc dtc recovery rcyset itmepool");
         return OG_ERROR;
     }
@@ -13491,6 +14647,10 @@ static status_t dtc_start_recovery_internal(knl_session_t *session, instance_lis
         return OG_ERROR;
     }
     dtc_rcy->standby_async_round = standby_async_round;
+    /* Publish INIT before in_progress. Otherwise OGRAC_PART_RECOVERY becomes true while
+     * recovery_status is still FINISH and the previous rcy set has already been freed. */
+    dtc_rcy->recovery_status = RECOVERY_INIT;
+    CM_MFENCE;
     dtc_rcy->in_progress = OG_TRUE;
     cm_spin_unlock(&dtc_rcy->lock);
 

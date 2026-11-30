@@ -1985,6 +1985,9 @@ static int32 bak_generate_bak_arch_file(bak_t *bak, const char *path, uint32 ind
     if (BAK_IS_DBSOTR(bak)) {
         ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_%u_%llx_%llx.bak", path,
                          bak->files[index].inst_id, file_id, bak->files[index].start_lsn, bak->files[index].end_lsn);
+    } else if (bak_file_is_para_group(&bak->files[index]) == OG_TRUE) {
+        ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_g%u_%u_0.bak", path,
+                         bak->files[index].inst_id, bak_file_para_group(&bak->files[index]), file_id);
     } else {
         ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_%u_0.bak", path,
                          bak->files[index].inst_id, file_id);
@@ -2143,6 +2146,8 @@ void bak_end(knl_session_t *session, bool32 restore)
     ctrlfile_set_t *ctrlfiles = &session->kernel->db.ctrlfiles;
     bak_t *bak = &ogx->bak;
     bak_error_t *error_info = &bak->error_info;
+
+    bak_para_backup_rcy_clear();
 
     if (bak->encrypt_info.encrypt_alg != ENCRYPT_NONE) {
         bak_replace_password(bak->password);

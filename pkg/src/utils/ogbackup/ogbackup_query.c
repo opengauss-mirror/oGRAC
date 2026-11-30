@@ -13,6 +13,7 @@
 #include "ogbackup_query.h"
 #include "ogbackup_info.h"
 #include "ogbackup_common.h"
+#include "ogbackup_log.h"
 
 const struct option ogbak_query_options[] = {
     {OGBAK_LONG_OPTION_QUERY, no_argument, NULL, OGBAK_PARSE_OPTION_COMMON},

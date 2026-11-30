@@ -58,6 +58,8 @@ typedef struct st_bak_offline_ctrl_path_map_item {
     uint64 arch_last;
     uint64 arch_start_lsn;
     uint64 arch_end_lsn;
+    uint32 arch_group_id;
+    bool32 arch_para_group;
     int64 arch_real_size;
     int64 arch_stamp;
     uint32 arch_dest_id;

@@ -29,6 +29,7 @@
 #include "cm_malloc.h"
 #include "cm_io_record.h"
 #include "knl_badblock.h"
+#include "knl_db_ctrl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -270,6 +271,19 @@ static status_t bak_set_lsn(knl_session_t *session, bak_t *bak)
         ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
         OG_LOG_RUN_INF("[BACKUP] current database base lsn: %llu, rcy lfn %llu, lrp lfn %llu", ctrlinfo->lsn,
                        (uint64)dtc_my_ctrl(session)->rcy_point.lfn, (uint64)dtc_my_ctrl(session)->lrp_point.lfn);
+        return OG_SUCCESS;
+    }
+    /*
+     * Parallel redo has no log_batch_t. rcy and lrp both keep asn and block_id at 0,
+     * so log_cmp_point cannot tell them apart and the serial scan looks up archive
+     * ASN 0. The recovery-point LSN is the incremental base. Keeping the current LSN
+     * would let the next incremental skip pages this backup has not flushed.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) &&
+        session->kernel->db.ctrl.core.para_log_mode == PARA_LOG_DB_MODE_PARA) {
+        ctrlinfo->lsn = ctrlinfo->rcy_point.lsn;
+        OG_LOG_RUN_INF("[BACKUP][PARA] incremental base lsn %llu, rcy lsn %llu, lrp lsn %llu",
+                       ctrlinfo->lsn, ctrlinfo->rcy_point.lsn, ctrlinfo->lrp_point.lsn);
         return OG_SUCCESS;
     }
     knl_panic(log_cmp_point(&ctrlinfo->rcy_point, &ctrlinfo->lrp_point) < 0);
@@ -2461,8 +2475,23 @@ status_t bak_verify_log_head_checksum(knl_session_t *session, bak_process_t *bak
 
 void bak_calc_log_head_checksum(knl_session_t *session, bak_assignment_t *assign_ctrl, log_file_head_t *head)
 {
+    bool32 rewrite = OG_FALSE;
+
     if (assign_ctrl->file_size > 0) {
         head->write_pos = assign_ctrl->file_size;
+        rewrite = OG_TRUE;
+    }
+    /*
+     * Parallel recovery starts at rcy_off. A checkpoint during the datafile copy
+     * moves that offset forward, while the control image keeps the earlier recovery
+     * point. The backup copy must scan from the file head.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) &&
+        session->kernel->db.ctrl.core.para_log_mode == PARA_LOG_DB_MODE_PARA && head->rcy_off != 0) {
+        head->rcy_off = 0;
+        rewrite = OG_TRUE;
+    }
+    if (rewrite) {
         log_calc_head_checksum(session, head);
     }
     return;
@@ -2875,6 +2904,825 @@ static status_t bak_read_logfile_data(knl_session_t *session, bak_process_t *pro
     return OG_SUCCESS;
 }
 
+/*
+ * Recovery point of the control image. Checkpoints while datafiles are copied
+ * move the live point forward; the backup image keeps this earlier point.
+ */
+static log_point_t g_bak_para_rcy_point;
+static bool32 g_bak_para_rcy_saved = OG_FALSE;
+static uint32 g_bak_para_ctrl_pages = 0;
+static uint64 g_bak_para_copied_end = 0;
+static bool32 g_bak_para_copied_file[OG_MAX_LOG_FILES];
+static uint32 g_bak_para_copied_asn_of[OG_MAX_LOG_FILES];
+
+bool32 bak_para_log_backup(knl_session_t *session)
+{
+    bak_t *bak;
+
+    if (session == NULL || session->kernel == NULL) {
+        return OG_FALSE;
+    }
+    bak = &session->kernel->backup_ctx.bak;
+    if (bak->is_building || BAK_IS_UDS_DEVICE(bak) || BAK_IS_DBSOTR(bak) || !ENABLE_PARA_LOG_FLUSH(session)) {
+        return OG_FALSE;
+    }
+    return (session->kernel->db.ctrl.core.para_log_mode == PARA_LOG_DB_MODE_PARA) ? OG_TRUE : OG_FALSE;
+}
+
+uint64 bak_para_backup_rcy_lsn(knl_session_t *session, uint64 live_lsn)
+{
+    if (session == NULL || g_bak_para_rcy_saved != OG_TRUE) {
+        return live_lsn;
+    }
+    if (BAK_NOT_WORK(&session->kernel->backup_ctx)) {
+        return live_lsn;
+    }
+    if (g_bak_para_rcy_point.lsn == 0 || g_bak_para_rcy_point.lsn >= live_lsn) {
+        return live_lsn;
+    }
+    return g_bak_para_rcy_point.lsn;
+}
+
+void bak_para_backup_rcy_clear(void)
+{
+    g_bak_para_rcy_saved = OG_FALSE;
+}
+
+static uint32 bak_para_group_count(void)
+{
+    uint32 groups = SYS_NUMA_GROUP_COUNT;
+
+    if (groups > CPU_SEG_MAX_NUM) {
+        groups = CPU_SEG_MAX_NUM;
+    }
+    return groups;
+}
+
+static uint64 bak_para_online_snap(const log_file_t *file)
+{
+    uint32 block_size = (file->ctrl->block_size == 0) ? OG_DFLT_LOG_BLOCK_SIZE : file->ctrl->block_size;
+    uint64 head_size = (uint64)CM_CALC_ALIGN(sizeof(log_file_head_t), block_size);
+    uint64 snap = file->head.write_pos;
+
+    if (snap < head_size) {
+        snap = head_size;
+    }
+    return snap;
+}
+
+static bool32 bak_para_online_needed(const log_file_t *file, uint64 rcy_lsn)
+{
+    if (file == NULL || file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg) || file->ctrl->name[0] == '\0') {
+        return OG_FALSE;
+    }
+    if (file->ctrl->status == LOG_FILE_CURRENT || file->ctrl->status == LOG_FILE_ACTIVE) {
+        return OG_TRUE;
+    }
+    if (file->head.asn == OG_INVALID_ASN || file->head.last_lsn == 0 || file->head.last_lsn == OG_INVALID_ID64) {
+        return OG_FALSE;
+    }
+    return (file->head.last_lsn > rcy_lsn) ? OG_TRUE : OG_FALSE;
+}
+
+typedef struct st_bak_para_asn {
+    uint32 group_id;
+    uint32 asn;
+} bak_para_asn_t;
+
+static void bak_para_remember_asn(bak_para_asn_t *copied, uint32 *count, uint32 group_id, uint32 asn)
+{
+    if (asn == OG_INVALID_ASN || *count >= OG_MAX_LOG_FILES) {
+        return;
+    }
+    copied[*count].group_id = group_id;
+    copied[*count].asn = asn;
+    (*count)++;
+}
+
+static bool32 bak_para_asn_copied(const bak_para_asn_t *copied, uint32 count, uint32 group_id, uint32 asn)
+{
+    for (uint32 i = 0; i < count; i++) {
+        if (copied[i].group_id == group_id && copied[i].asn == asn) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+static void bak_record_para_file(bak_t *bak, bak_file_type_t file_type, uint32 file_id, uint32 rst_id,
+    uint64 start_lsn, uint64 end_lsn, uint32 group_id, uint32 asn)
+{
+    uint32 slot = bak->file_count;
+    bak_file_t *new_file = &bak->files[slot];
+    errno_t ret;
+
+    knl_panic_log(bak->file_count < BAK_MAX_FILE_NUM, "file count [%u] should less than the max file number [%u]",
+        bak->file_count, BAK_MAX_FILE_NUM);
+    ret = memset_sp(new_file, sizeof(bak_file_t), 0, sizeof(bak_file_t));
+    knl_securec_check(ret);
+    new_file->inst_id = bak->inst_id;
+    new_file->type = file_type;
+    new_file->id = file_id;
+    new_file->start_lsn = start_lsn;
+    new_file->end_lsn = end_lsn;
+    new_file->rst_id = rst_id;
+    /*
+     * Online redo is identified by file slot. Its ASN goes in sec_id so restore
+     * can see a missing ASN inside one group. Archive pieces already keep the ASN in id.
+     */
+    if (file_type == BACKUP_LOG_FILE) {
+        new_file->sec_id = asn;
+    }
+    bak_file_set_para_group(new_file, group_id);
+    bak->file_count++;
+    OG_LOG_RUN_INF("[BACKUP][PARA] record %s id=%u group=%u rst=%u lsn=[%llu,%llu]",
+        file_type == BACKUP_ARCH_FILE ? "archive" : "redo", file_id, group_id, rst_id, start_lsn, end_lsn);
+}
+
+static status_t bak_copy_para_device(knl_session_t *session, const char *name, device_type_t type, uint32 file_id,
+    uint32 asn, uint32 rst_id, uint32 group_id, uint64 start_lsn, uint64 end_lsn, uint64 snap, uint32 block_size,
+    bak_file_type_t file_type)
+{
+    bak_context_t *ogx = &session->kernel->backup_ctx;
+    bak_t *bak = &ogx->bak;
+    bak_process_t *proc = &ogx->process[BAK_COMMON_PROC];
+    bak_assignment_t *assign = NULL;
+    bak_ctrl_t *ctrl = NULL;
+    bool32 arch_compressed = OG_FALSE;
+    bool32 paral = bak_paral_task_enable(session);
+    errno_t ret;
+
+    /*
+     * A normal backup leaves LOG and ARCH pieces to worker threads. The common
+     * writer never reads send_buf for those types, so waiting on it hangs.
+     */
+    if (paral) {
+        if (bak_get_free_proc(session, &proc, OG_FALSE) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+    }
+    assign = &proc->assign_ctrl;
+    ctrl = &proc->ctrl;
+    bak_reset_fileinfo(assign);
+    ret = strcpy_sp(ctrl->name, OG_FILE_NAME_BUFFER_SIZE, name);
+    knl_securec_check(ret);
+    ctrl->type = type;
+    ctrl->offset = 0;
+    ctrl->handle = OG_INVALID_HANDLE;
+    ctrl->arch_compressed = OG_FALSE;
+    assign->log_asn = asn;
+    assign->file_size = (file_type == BACKUP_LOG_FILE) ? snap : 0;
+    assign->log_block_size = block_size;
+    assign->bak_index = bak->file_count;
+    if (cm_open_device(ctrl->name, ctrl->type, knl_arch_io_flag(session, OG_FALSE), &ctrl->handle) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] failed to open %s", ctrl->name);
+        return OG_ERROR;
+    }
+    bak_record_para_file(bak, file_type, file_id, rst_id, start_lsn, end_lsn, group_id, asn);
+    /* Worker unlatches assign->file_id. This copy did not take that latch. */
+    assign->file_id = OG_INVALID_ID32;
+    if (paral) {
+        if (bak_assign_backup_task(session, proc, 0, OG_FALSE) != OG_SUCCESS) {
+            cm_close_device(ctrl->type, &ctrl->handle);
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
+    }
+    if (bak_read_logfile(session, ogx, proc, block_size, OG_FALSE, &arch_compressed) != OG_SUCCESS) {
+        cm_close_device(ctrl->type, &ctrl->handle);
+        return OG_ERROR;
+    }
+    cm_close_device(ctrl->type, &ctrl->handle);
+    return bak_wait_write(bak);
+}
+
+static status_t bak_copy_para_online(knl_session_t *session, log_file_t *file, uint32 group_id, uint64 *max_end,
+    bak_para_asn_t *copied, uint32 *copied_count)
+{
+    uint64 snap = bak_para_online_snap(file);
+    uint32 block_size = (file->ctrl->block_size == 0) ? OG_DFLT_LOG_BLOCK_SIZE : file->ctrl->block_size;
+    uint64 end_lsn = file->head.last_lsn;
+    uint32 slot = (uint32)file->ctrl->file_id;
+
+    if (slot >= OG_MAX_LOG_FILES) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] redo file id %u is out of range", slot);
+        return OG_ERROR;
+    }
+    if (bak_copy_para_device(session, file->ctrl->name, file->ctrl->type, slot,
+        file->head.asn, file->head.rst_id, group_id, file->head.first_lsn, end_lsn, snap, block_size,
+        BACKUP_LOG_FILE) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    g_bak_para_copied_file[slot] = OG_TRUE;
+    g_bak_para_copied_asn_of[slot] = file->head.asn;
+    if (end_lsn != 0 && end_lsn != OG_INVALID_ID64 && end_lsn > *max_end) {
+        *max_end = end_lsn;
+    }
+    bak_para_remember_asn(copied, copied_count, group_id, file->head.asn);
+    return OG_SUCCESS;
+}
+
+static uint32 bak_para_arch_group(const arch_ctrl_t *arch)
+{
+    uint32 group_id = 0;
+
+    if (arch == NULL) {
+        return 0;
+    }
+    (void)memcpy_s(&group_id, sizeof(group_id), arch->reserve, sizeof(uint32));
+    return group_id;
+}
+
+static status_t bak_copy_para_archives(knl_session_t *session, uint32 node_id, uint64 rcy_lsn, uint64 *max_end,
+    const bak_para_asn_t *copied, uint32 copied_count, uint64 *data_size)
+{
+    dtc_node_ctrl_t *node = dtc_get_ctrl(session, node_id);
+    uint32 pos;
+    uint32 end;
+
+    if (node == NULL || node->archived_start == node->archived_end) {
+        return OG_SUCCESS;
+    }
+    pos = node->archived_start;
+    end = node->archived_end;
+    do {
+        arch_ctrl_t *arch = db_get_arch_ctrl(session, pos, node_id);
+        uint32 group_id;
+        uint32 block_size;
+
+        pos = (pos + 1) % OG_MAX_ARCH_NUM;
+        if (arch == NULL || arch->name[0] == '\0' || arch->end_lsn == 0 || arch->end_lsn == OG_INVALID_ID64 ||
+            arch->end_lsn <= rcy_lsn) {
+            continue;
+        }
+        group_id = bak_para_arch_group(arch);
+        if (bak_para_asn_copied(copied, copied_count, group_id, arch->asn) == OG_TRUE) {
+            continue;
+        }
+        block_size = (arch->block_size == 0) ? OG_DFLT_LOG_BLOCK_SIZE : (uint32)arch->block_size;
+        if (data_size != NULL && arch->real_size > 0) {
+            *data_size += (uint64)arch->real_size;
+        }
+        if (data_size != NULL) {
+            continue;
+        }
+        OG_LOG_RUN_INF("[BACKUP][PARA] copy archive group=%u asn=%u end_lsn=%llu file=%s",
+            group_id, arch->asn, arch->end_lsn, arch->name);
+        if (bak_copy_para_device(session, arch->name, arch_get_device_type(arch->name), arch->asn, arch->asn,
+            arch->rst_id, group_id, arch->start_lsn, arch->end_lsn, 0, block_size, BACKUP_ARCH_FILE) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (arch->end_lsn > *max_end) {
+            *max_end = arch->end_lsn;
+        }
+    } while (pos != end);
+    return OG_SUCCESS;
+}
+
+static status_t bak_para_online_gap(knl_session_t *session, uint64 rcy_lsn, bool32 *missing)
+{
+    uint32 groups = bak_para_group_count();
+    uint32 g;
+
+    *missing = OG_FALSE;
+    for (g = 0; g < groups; g++) {
+        para_log_context_t *ogx = session->kernel->para_log_ctx[g];
+        uint32 n;
+        uint32 i;
+
+        if (ogx == NULL) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] missing redo group %u", g);
+            return OG_ERROR;
+        }
+        n = para_log_file_slot_count(ogx);
+        for (i = 0; i < n; i++) {
+            log_file_t *file = ogx->files[i];
+            uint32 slot;
+
+            if (bak_para_online_needed(file, rcy_lsn) != OG_TRUE) {
+                continue;
+            }
+            slot = (uint32)file->ctrl->file_id;
+            if (slot >= OG_MAX_LOG_FILES) {
+                OG_LOG_RUN_ERR("[BACKUP][PARA] redo file id %u is out of range", slot);
+                return OG_ERROR;
+            }
+            if (g_bak_para_copied_file[slot] == OG_TRUE && g_bak_para_copied_asn_of[slot] != file->head.asn) {
+                OG_LOG_RUN_ERR("[BACKUP][PARA] redo file %u was reused, asn %u to %u",
+                    slot, g_bak_para_copied_asn_of[slot], file->head.asn);
+                return OG_ERROR;
+            }
+            if (g_bak_para_copied_file[slot] != OG_TRUE) {
+                *missing = OG_TRUE;
+            }
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t bak_read_para_logfiles(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    uint64 rcy_lsn = g_bak_para_rcy_saved == OG_TRUE ? g_bak_para_rcy_point.lsn : bak->record.ctrlinfo.rcy_point.lsn;
+    uint64 data_size = 0;
+    uint64 max_end = 0;
+    uint32 groups;
+    uint32 g;
+    uint32 copied_count = 0;
+    bak_para_asn_t copied[OG_MAX_LOG_FILES] = { 0 };
+    errno_t ret;
+
+    ret = memset_sp(g_bak_para_copied_file, sizeof(g_bak_para_copied_file), 0, sizeof(g_bak_para_copied_file));
+    knl_securec_check(ret);
+    ret = memset_sp(g_bak_para_copied_asn_of, sizeof(g_bak_para_copied_asn_of), 0, sizeof(g_bak_para_copied_asn_of));
+    knl_securec_check(ret);
+    g_bak_para_copied_end = 0;
+    bak->inst_id = g_dtc->profile.inst_id;
+    knl_panic(bak->inst_id < OG_MAX_INSTANCES);
+    /*
+     * Datafiles are already in the backup. This switch freezes the redo that
+     * covers them. The control image is written after the copy, from this state.
+     */
+    OG_LOG_RUN_INF("[BACKUP][PARA] switch every redo group before copying redo, rcy_lsn=%llu", rcy_lsn);
+    if (para_log_switch_logfile(session) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] switch redo groups failed");
+        return OG_ERROR;
+    }
+    if (para_log_backup_sync(session) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] failed to publish redo heads");
+        return OG_ERROR;
+    }
+    groups = bak_para_group_count();
+    for (g = 0; g < groups; g++) {
+        para_log_context_t *ogx = session->kernel->para_log_ctx[g];
+        uint32 n;
+        uint32 i;
+
+        if (ogx == NULL) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] missing redo group %u", g);
+            return OG_ERROR;
+        }
+        n = para_log_file_slot_count(ogx);
+        for (i = 0; i < n; i++) {
+            log_file_t *file = ogx->files[i];
+
+            if (bak_para_online_needed(file, rcy_lsn) != OG_TRUE) {
+                continue;
+            }
+            data_size += bak_para_online_snap(file);
+        }
+    }
+    if (bak_copy_para_archives(session, bak->inst_id, rcy_lsn, &max_end, copied, 0, &data_size) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    bak_set_progress(session, BACKUP_LOG_STAGE, data_size);
+    for (g = 0; g < groups; g++) {
+        para_log_context_t *ogx = session->kernel->para_log_ctx[g];
+        uint32 n = para_log_file_slot_count(ogx);
+        uint32 i;
+
+        for (i = 0; i < n; i++) {
+            log_file_t *file = ogx->files[i];
+
+            if (bak_para_online_needed(file, rcy_lsn) != OG_TRUE) {
+                continue;
+            }
+            OG_LOG_RUN_INF("[BACKUP][PARA] copy redo group=%u slot=%u file=%u asn=%u write_pos=%llu status=%d",
+                g, i, (uint32)file->ctrl->file_id, file->head.asn, file->head.write_pos, (int32)file->ctrl->status);
+            if (bak_copy_para_online(session, file, g, &max_end, copied, &copied_count) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+        }
+    }
+    if (bak_copy_para_archives(session, bak->inst_id, rcy_lsn, &max_end, copied, copied_count, NULL) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    bak_wait_paral_proc(session, OG_FALSE);
+    if (bak->failed) {
+        return OG_ERROR;
+    }
+    g_bak_para_copied_end = max_end;
+    if (max_end == 0) {
+        max_end = bak->record.ctrlinfo.dtc_lrp_point[bak->inst_id].lsn;
+    }
+    bak->arch_end_lsn[bak->inst_id] = max_end;
+    OG_LOG_RUN_INF("[BACKUP][PARA] node %u redo end lsn is %llu", bak->inst_id, max_end);
+    return OG_SUCCESS;
+}
+
+static status_t bak_para_copy_missing(knl_session_t *session, uint64 rcy_lsn)
+{
+    uint32 groups = bak_para_group_count();
+    bak_para_asn_t copied[OG_MAX_LOG_FILES] = { 0 };
+    uint32 copied_count = 0;
+    uint32 g;
+
+    for (g = 0; g < groups; g++) {
+        para_log_context_t *ogx = session->kernel->para_log_ctx[g];
+        uint32 n = para_log_file_slot_count(ogx);
+        uint32 i;
+
+        for (i = 0; i < n; i++) {
+            log_file_t *file = ogx->files[i];
+            uint32 slot;
+
+            if (bak_para_online_needed(file, rcy_lsn) != OG_TRUE) {
+                continue;
+            }
+            slot = (uint32)file->ctrl->file_id;
+            if (slot < OG_MAX_LOG_FILES && g_bak_para_copied_file[slot] == OG_TRUE &&
+                g_bak_para_copied_asn_of[slot] == file->head.asn) {
+                continue;
+            }
+            OG_LOG_RUN_INF("[BACKUP][PARA] copy redo switched during backup group=%u file=%u asn=%u",
+                g, slot, file->head.asn);
+            if (bak_copy_para_online(session, file, g, &g_bak_para_copied_end, copied, &copied_count) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t bak_para_load_ctrl_image(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    database_t *db = &session->kernel->db;
+    uint32 page_count = db->ctrl.arch_segment;
+    uint32 size = page_count * OG_DFLT_CTRL_BLOCK_SIZE;
+    const int32 cap = (CTRL_MAX_PAGES(session) + 1) * OG_DFLT_CTRL_BLOCK_SIZE;
+    char *saved = bak->backup_buf;
+    uint32 inst = g_dtc->profile.inst_id;
+    dtc_node_ctrl_t *node = NULL;
+    errno_t ret;
+
+    if (bak->ctrl_backup_buf == NULL || size > (uint32)cap || CTRL_LOG_SEGMENT + inst >= page_count) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] control backup buffer is not ready");
+        return OG_ERROR;
+    }
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    db_store_core(db);
+    ret = memcpy_sp(bak->ctrl_backup_buf, (uint32)cap, db->ctrl.pages, size);
+    cm_spin_unlock(&db->ctrl_lock);
+    knl_securec_check(ret);
+
+    bak->backup_buf = bak->ctrl_backup_buf;
+    if (bak_update_datafile_size(session, bak) != OG_SUCCESS) {
+        bak->backup_buf = saved;
+        OG_LOG_RUN_ERR("[BACKUP][PARA] update datafile size failed");
+        return OG_ERROR;
+    }
+    if (session->kernel->attr.clustered) {
+        if (dtc_bak_get_ctrl_all(session) != OG_SUCCESS) {
+            bak->backup_buf = saved;
+            return OG_ERROR;
+        }
+        dtc_bak_copy_ctrl_buf_2_send(session);
+    }
+    bak_update_rcy_point(session);
+    node = (dtc_node_ctrl_t *)(((ctrl_page_t *)bak->ctrl_backup_buf)[CTRL_LOG_SEGMENT + inst].buf);
+    g_bak_para_rcy_point = node->rcy_point;
+    g_bak_para_rcy_saved = OG_TRUE;
+    g_bak_para_ctrl_pages = page_count;
+    bak->record.ctrlinfo.rcy_point = g_bak_para_rcy_point;
+    if (session->kernel->attr.clustered) {
+        bak->record.ctrlinfo.dtc_rcy_point[inst] = g_bak_para_rcy_point;
+    }
+    bak_calc_ctrlfile_checksum(session, bak->ctrl_backup_buf, page_count);
+    bak->backup_buf = saved;
+    OG_LOG_RUN_INF("[BACKUP][PARA] captured control image before data files, rcy_lsn=%llu", g_bak_para_rcy_point.lsn);
+    return OG_SUCCESS;
+}
+
+/*
+ * ctrl lrp follows kernel->lsn. On a cluster that counter is a Lamport clock, so
+ * it can pass the last redo record this node wrote. The backup image records the
+ * copied redo end, and not a point below the captured rcy.
+ */
+static void bak_para_note_redo_end(knl_session_t *session, uint32 inst_id, uint64 copied_end, uint64 rcy_lsn)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    bak_ctrlinfo_t *ctrlinfo = &bak->record.ctrlinfo;
+    log_point_t *lrp = NULL;
+    uint64 record_lsn;
+    dtc_node_ctrl_t *node = NULL;
+
+    if (copied_end == 0 || inst_id >= OG_MAX_INSTANCES) {
+        return;
+    }
+    if (session->kernel->attr.clustered) {
+        lrp = &ctrlinfo->dtc_lrp_point[inst_id];
+    } else {
+        lrp = &ctrlinfo->lrp_point;
+    }
+    if (lrp->lsn == 0 || lrp->lsn <= copied_end) {
+        return;
+    }
+    record_lsn = copied_end;
+    if (rcy_lsn > record_lsn) {
+        record_lsn = rcy_lsn;
+    }
+    OG_LOG_RUN_INF("[BACKUP][PARA] node %u lrp %llu is ahead of copied redo %llu, record %llu",
+        inst_id, lrp->lsn, copied_end, record_lsn);
+    lrp->lsn = record_lsn;
+    lrp->lfn = record_lsn;
+    if (session->kernel->attr.clustered && inst_id == g_dtc->profile.inst_id) {
+        ctrlinfo->lrp_point = *lrp;
+    }
+    if (g_bak_para_rcy_saved != OG_TRUE || bak->ctrl_backup_buf == NULL ||
+        CTRL_LOG_SEGMENT + inst_id >= g_bak_para_ctrl_pages) {
+        return;
+    }
+    node = (dtc_node_ctrl_t *)(((ctrl_page_t *)bak->ctrl_backup_buf)[CTRL_LOG_SEGMENT + inst_id].buf);
+    node->lrp_point = *lrp;
+}
+
+static status_t bak_para_refresh_ctrl_log(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    database_t *db = &session->kernel->db;
+    bak_ctrlinfo_t *ctrlinfo = &bak->record.ctrlinfo;
+    uint32 inst = g_dtc->profile.inst_id;
+    uint32 blk = OG_DFLT_CTRL_BLOCK_SIZE;
+    uint32 count = CTRL_MAX_BUF_SIZE / sizeof(log_file_ctrl_t);
+    uint32 pages_per_inst = (OG_MAX_LOG_FILES - 1) / count + 1;
+    uint32 log_page = db->ctrl.log_segment + pages_per_inst * inst;
+    uint32 node_page = CTRL_LOG_SEGMENT + inst;
+    const int32 cap = (CTRL_MAX_PAGES(session) + 1) * (int32)blk;
+    ctrl_page_t *image = (ctrl_page_t *)bak->ctrl_backup_buf;
+    dtc_node_ctrl_t *node = NULL;
+    log_point_t lrp;
+    errno_t ret;
+
+    if (g_bak_para_rcy_saved != OG_TRUE || bak->ctrl_backup_buf == NULL) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] recovery point was not captured");
+        return OG_ERROR;
+    }
+    if (node_page >= g_bak_para_ctrl_pages || log_page + pages_per_inst > g_bak_para_ctrl_pages) {
+        OG_LOG_RUN_ERR("[BACKUP][PARA] control log pages are outside the captured image");
+        return OG_ERROR;
+    }
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    ret = memcpy_sp((char *)image + (size_t)node_page * blk, (size_t)cap - (size_t)node_page * blk,
+        (char *)db->ctrl.pages + (size_t)node_page * blk, blk);
+    if (ret == EOK) {
+        ret = memcpy_sp((char *)image + (size_t)log_page * blk, (size_t)cap - (size_t)log_page * blk,
+            (char *)db->ctrl.pages + (size_t)log_page * blk, (size_t)pages_per_inst * blk);
+    }
+    cm_spin_unlock(&db->ctrl_lock);
+    knl_securec_check(ret);
+
+    node = (dtc_node_ctrl_t *)image[node_page].buf;
+    node->rcy_point = g_bak_para_rcy_point;
+    ctrlinfo->rcy_point = g_bak_para_rcy_point;
+    if (session->kernel->attr.clustered) {
+        ctrlinfo->dtc_rcy_point[inst] = g_bak_para_rcy_point;
+    }
+    bak_para_note_redo_end(session, inst, g_bak_para_copied_end, g_bak_para_rcy_point.lsn);
+    if (session->kernel->attr.clustered) {
+        lrp = ctrlinfo->dtc_lrp_point[inst];
+    } else {
+        lrp = ctrlinfo->lrp_point;
+    }
+    if (lrp.lsn > 0) {
+        node->lrp_point = lrp;
+    } else if (g_bak_para_copied_end > 0 && node->lrp_point.lsn > g_bak_para_copied_end) {
+        node->lrp_point.lsn = g_bak_para_copied_end;
+        node->lrp_point.lfn = g_bak_para_copied_end;
+        ctrlinfo->lrp_point = node->lrp_point;
+        if (session->kernel->attr.clustered) {
+            ctrlinfo->dtc_lrp_point[inst] = node->lrp_point;
+        }
+    }
+    bak_calc_ctrlfile_checksum(session, bak->ctrl_backup_buf, g_bak_para_ctrl_pages);
+    OG_LOG_RUN_INF("[BACKUP][PARA] control image matches switched redo, rcy_lsn=%llu lrp_lsn=%llu copied_end=%llu",
+        node->rcy_point.lsn, node->lrp_point.lsn, g_bak_para_copied_end);
+    return OG_SUCCESS;
+}
+
+static status_t bak_para_send_ctrl(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    char *saved = bak->backup_buf;
+    uint32 page_count = g_bak_para_ctrl_pages;
+    uint32 tail;
+
+    if (bak_paral_task_enable(session)) {
+        bak->curr_file_index = bak->file_count;
+    }
+    bak->backup_buf = bak->ctrl_backup_buf;
+    bak->ctrlfile_completed = OG_FALSE;
+    bak_set_progress(session, BACKUP_CTRL_STAGE, CTRL_MAX_PAGES(session) * OG_DFLT_CTRL_BLOCK_SIZE);
+    bak_record_new_file(bak, BACKUP_CTRL_FILE, 0, 0, 0, OG_FALSE, 0, 0);
+    if (bak_wait_write_ctrl(bak, page_count) != OG_SUCCESS) {
+        bak->backup_buf = saved;
+        return OG_ERROR;
+    }
+    tail = CTRL_MAX_PAGES(session) - page_count;
+    bak_read_arch_pages(session, bak, tail);
+    if (bak_wait_write_ctrl(bak, tail) != OG_SUCCESS) {
+        bak->backup_buf = saved;
+        return OG_ERROR;
+    }
+    bak->backup_buf = saved;
+    OG_LOG_RUN_INF("[BACKUP][PARA] wrote control image after the redo switch");
+    return OG_SUCCESS;
+}
+
+static status_t bak_para_write_ctrl(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    uint64 rcy_lsn = g_bak_para_rcy_point.lsn;
+    uint32 round;
+
+    for (round = 0; round < OG_MAX_LOG_FILES; round++) {
+        bool32 missing = OG_FALSE;
+
+        if (bak_para_online_gap(session, rcy_lsn, &missing) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (missing == OG_TRUE) {
+            if (bak_para_copy_missing(session, rcy_lsn) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            bak_wait_paral_proc(session, OG_FALSE);
+            if (bak->failed) {
+                return OG_ERROR;
+            }
+            continue;
+        }
+        if (bak_para_refresh_ctrl_log(session) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (bak_para_online_gap(session, rcy_lsn, &missing) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (missing != OG_TRUE) {
+            bak->arch_end_lsn[bak->inst_id] = (g_bak_para_copied_end == 0) ?
+                bak->record.ctrlinfo.dtc_lrp_point[bak->inst_id].lsn : g_bak_para_copied_end;
+            return bak_para_send_ctrl(session);
+        }
+    }
+    OG_LOG_RUN_ERR("[BACKUP][PARA] redo kept switching while the backup copied it");
+    return OG_ERROR;
+}
+
+static status_t bak_para_read_disk_head(knl_session_t *session, const char *name, device_type_t type,
+    log_file_head_t *head)
+{
+    log_file_head_t *buf = (log_file_head_t *)cm_malloc_align(FILE_BLOCK_SIZE, sizeof(log_file_head_t));
+    int32 handle = OG_INVALID_HANDLE;
+    status_t status;
+
+    if (buf == NULL || name == NULL || name[0] == '\0') {
+        CM_FREE_PTR(buf);
+        return OG_ERROR;
+    }
+    if (cm_open_device(name, type, knl_arch_io_flag(session, OG_FALSE), &handle) != OG_SUCCESS) {
+        CM_FREE_PTR(buf);
+        return OG_ERROR;
+    }
+    status = cm_read_device(type, handle, 0, buf, (int32)sizeof(log_file_head_t));
+    cm_close_device(type, &handle);
+    if (status == OG_SUCCESS) {
+        *head = *buf;
+    }
+    CM_FREE_PTR(buf);
+    return status;
+}
+
+static bool32 bak_para_peer_needed(const log_file_ctrl_t *ctrl, const log_file_head_t *head, uint64 rcy_lsn)
+{
+    if (head->asn == 0 || head->asn == OG_INVALID_ASN) {
+        return OG_FALSE;
+    }
+    if (ctrl->status == LOG_FILE_CURRENT || ctrl->status == LOG_FILE_ACTIVE) {
+        return OG_TRUE;
+    }
+    return (head->last_lsn != 0 && head->last_lsn != OG_INVALID_ID64 && head->last_lsn > rcy_lsn) ? OG_TRUE :
+        OG_FALSE;
+}
+
+status_t bak_para_copy_peer_logs(knl_session_t *session, uint32 inst_id)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    database_t *db = &session->kernel->db;
+    dtc_node_ctrl_t *node;
+    uint32 saved_inst = bak->inst_id;
+    uint64 rcy_lsn;
+    uint64 max_end = 0;
+    uint32 copied_count = 0;
+    uint32 hwm;
+    uint32 i;
+    status_t status = OG_SUCCESS;
+    bool32 peer_alive = OG_FALSE;
+    bak_para_asn_t copied[OG_MAX_LOG_FILES] = { 0 };
+    cluster_view_t view;
+
+    if (inst_id >= OG_MAX_INSTANCES) {
+        return OG_ERROR;
+    }
+    rcy_lsn = bak->record.ctrlinfo.dtc_rcy_point[inst_id].lsn;
+    if (g_bak_para_rcy_saved == OG_TRUE && bak->ctrl_backup_buf != NULL &&
+        CTRL_LOG_SEGMENT + inst_id < g_bak_para_ctrl_pages) {
+        dtc_node_ctrl_t *image =
+            (dtc_node_ctrl_t *)(((ctrl_page_t *)bak->ctrl_backup_buf)[CTRL_LOG_SEGMENT + inst_id].buf);
+
+        if (image->rcy_point.lsn != 0) {
+            rcy_lsn = image->rcy_point.lsn;
+        }
+    }
+    rc_get_cluster_view(&view, OG_FALSE);
+    if (rc_bitmap64_exist(&view.bitmap, inst_id)) {
+        peer_alive = OG_TRUE;
+        OG_LOG_RUN_INF("[BACKUP][PARA] switch peer node %u before copying redo, rcy_lsn=%llu", inst_id, rcy_lsn);
+        if (dtc_log_switch(session, 0, inst_id) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] peer node %u failed to switch redo", inst_id);
+            return OG_ERROR;
+        }
+    }
+    bak->inst_id = inst_id;
+    node = dtc_get_ctrl(session, inst_id);
+    hwm = (node == NULL || node->log_hwm == 0 || node->log_hwm > OG_MAX_LOG_FILES) ? OG_MAX_LOG_FILES : node->log_hwm;
+    for (i = 0; i < hwm; i++) {
+        log_file_ctrl_t *ctrl = (log_file_ctrl_t *)db_get_log_ctrl_item(db->ctrl.pages, i, sizeof(log_file_ctrl_t),
+            db->ctrl.log_segment, inst_id);
+        log_file_head_t head;
+        uint32 block_size;
+        uint64 head_size;
+        uint64 snap;
+        uint32 slot;
+        uint32 group_id;
+
+        if (ctrl == NULL || ctrl->name[0] == '\0' || ctrl->size == 0 || LOG_IS_DROPPED(ctrl->flg)) {
+            continue;
+        }
+        if (bak_para_read_disk_head(session, ctrl->name, ctrl->type, &head) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] peer node %u cannot read redo %s", inst_id, ctrl->name);
+            status = OG_ERROR;
+            break;
+        }
+        block_size = (ctrl->block_size == 0) ? OG_DFLT_LOG_BLOCK_SIZE : ctrl->block_size;
+        head_size = (uint64)CM_CALC_ALIGN(sizeof(log_file_head_t), block_size);
+        if ((ctrl->status == LOG_FILE_CURRENT || ctrl->status == LOG_FILE_ACTIVE) &&
+            (head.asn == 0 || head.asn == OG_INVALID_ASN)) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] peer node %u redo %s was recycled during backup", inst_id, ctrl->name);
+            status = OG_ERROR;
+            break;
+        }
+        if (bak_para_peer_needed(ctrl, &head, rcy_lsn) != OG_TRUE) {
+            continue;
+        }
+        slot = (uint32)ctrl->file_id;
+        group_id = ctrl->group_id;
+        snap = (head.write_pos < head_size) ? head_size : head.write_pos;
+        OG_LOG_RUN_INF("[BACKUP][PARA] copy peer redo node=%u group=%u file=%u asn=%u write_pos=%llu",
+            inst_id, group_id, slot, head.asn, head.write_pos);
+        if (bak_copy_para_device(session, ctrl->name, ctrl->type, slot, head.asn, head.rst_id, group_id,
+            head.first_lsn, head.last_lsn, snap, block_size, BACKUP_LOG_FILE) != OG_SUCCESS) {
+            status = OG_ERROR;
+            break;
+        }
+        bak_para_remember_asn(copied, &copied_count, group_id, head.asn);
+        if (head.last_lsn != 0 && head.last_lsn != OG_INVALID_ID64 && head.last_lsn > max_end) {
+            max_end = head.last_lsn;
+        }
+    }
+    if (status == OG_SUCCESS &&
+        bak_copy_para_archives(session, inst_id, rcy_lsn, &max_end, copied, copied_count, NULL) != OG_SUCCESS) {
+        status = OG_ERROR;
+    }
+    if (status == OG_SUCCESS) {
+        bak_wait_paral_proc(session, OG_FALSE);
+        if (bak->failed) {
+            status = OG_ERROR;
+        }
+    }
+    if (status == OG_SUCCESS) {
+        log_point_t lrp = bak->record.ctrlinfo.dtc_lrp_point[inst_id];
+
+        /*
+         * An online peer publishes file heads before this read, so a higher
+         * ctrl lrp is the Lamport clock. An offline peer still has the head
+         * that was last flushed; redo past that head must fail the backup.
+         */
+        if (peer_alive == OG_TRUE) {
+            bak_para_note_redo_end(session, inst_id, max_end, rcy_lsn);
+            lrp = bak->record.ctrlinfo.dtc_lrp_point[inst_id];
+        } else if (lrp.lsn > 0 && max_end > 0 && lrp.lsn > max_end) {
+            OG_LOG_RUN_ERR("[BACKUP][PARA] peer node %u copied redo ends at %llu, before lrp %llu",
+                inst_id, max_end, lrp.lsn);
+            status = OG_ERROR;
+        }
+        if (status == OG_SUCCESS) {
+            bak->arch_end_lsn[inst_id] = (max_end == 0) ? lrp.lsn : max_end;
+            OG_LOG_RUN_INF("[BACKUP][PARA] peer node %u redo end lsn is %llu", inst_id, bak->arch_end_lsn[inst_id]);
+        }
+    }
+    bak->inst_id = saved_inst;
+    return status;
+}
+
 static status_t bak_read_logfiles(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;
@@ -2890,6 +3738,9 @@ static status_t bak_read_logfiles(knl_session_t *session)
 
     bak->inst_id = g_dtc->profile.inst_id;
     knl_panic(bak->inst_id < OG_MAX_INSTANCES);
+    if (bak_para_log_backup(session) == OG_TRUE) {
+        return bak_read_para_logfiles(session);
+    }
     if (bak_read_log_check_param(session, &curr_asn) == OG_FALSE) {
         bak->arch_end_lsn[bak->inst_id] = bak->record.ctrlinfo.dtc_lrp_point[bak->inst_id].lsn;
         OG_LOG_RUN_INF("[BACKUP] node %u archive log end lsn is %llu", bak->inst_id, bak->arch_end_lsn[bak->inst_id]);
@@ -3221,11 +4072,21 @@ void bak_read_proc(thread_t *thread)
             }
         }
 
-        if (!bak->record.log_only) {
-            OG_LOG_RUN_INF("[BACKUP] start backup ctrl files");
-            if (bak_read_ctrlfile(session) != OG_SUCCESS) {
+        bool32 para_defer_ctrl = (bak_para_log_backup(session) == OG_TRUE && !bak->record.data_only);
+
+        if (para_defer_ctrl) {
+            if (bak_para_load_ctrl_image(session) != OG_SUCCESS) {
                 bak->failed = OG_TRUE;
                 break;
+            }
+        }
+        if (!bak->record.log_only) {
+            if (!para_defer_ctrl) {
+                OG_LOG_RUN_INF("[BACKUP] start backup ctrl files");
+                if (bak_read_ctrlfile(session) != OG_SUCCESS) {
+                    bak->failed = OG_TRUE;
+                    break;
+                }
             }
             OG_LOG_RUN_INF("[BACKUP] start backup data files");
             if (bak_read_datafiles(session, process) != OG_SUCCESS) {
@@ -3265,6 +4126,14 @@ void bak_read_proc(thread_t *thread)
 
         if (session->kernel->attr.clustered) {
             if (dtc_bak_read_all_logfiles(session) != OG_SUCCESS) {
+                bak->failed = OG_TRUE;
+                break;
+            }
+        }
+
+        if (para_defer_ctrl) {
+            OG_LOG_RUN_INF("[BACKUP] start backup ctrl files");
+            if (bak_para_write_ctrl(session) != OG_SUCCESS) {
                 bak->failed = OG_TRUE;
                 break;
             }

@@ -21,6 +21,7 @@
 #include "mes_tcp.h"
 #include "mes_func.h"
 #include "knl_database.h"
+#include "cm_cpu.h"
 
 mes_instance_t g_mes;
 
@@ -47,6 +48,37 @@ mes_alloc_msgitem_t g_alloc_msgitem_func;
 bool32 g_enable_dbstor = OG_FALSE;
 
 ssl_auth_file_t g_mes_ssl_auth_file = {0};
+
+uint32 mes_build_cpu_bind_array(uint32 *cpu_bind_array)
+{
+    hw_topo_info_t topo;
+    uint32 groups_per_numa;
+    uint32 cpus_per_numa;
+    uint32 total_count = 0;
+
+    if (cpu_bind_array == NULL) {
+        return 0;
+    }
+
+    if (hw_topo_get_info(&topo) != OG_SUCCESS || topo.numa_count == 0 || topo.group_count < topo.numa_count ||
+        topo.cpu_of_each_g == 0) {
+        return 0;
+    }
+
+    /* node N's 2nd and 3rd CPU: N * cpu_of_each_g * (group_count / numa_count) + 1, + 2 */
+    groups_per_numa = topo.group_count / topo.numa_count;
+    cpus_per_numa = topo.cpu_of_each_g * groups_per_numa;
+    if (cpus_per_numa <= 1) {
+        return 0;
+    }
+
+    for (uint32 node = 0; node < topo.numa_count && total_count + 2 <= MES_CPU_BIND_TOTAL; node++) {
+        uint32 base = node * cpus_per_numa;
+        cpu_bind_array[total_count++] = base + 1;
+        cpu_bind_array[total_count++] = base + 2;
+    }
+    return total_count;
+}
 
 #define MES_CONNECT(inst_id) g_connect_func(inst_id)
 #define MES_DISCONNECT(inst_id) g_disconnect_func(inst_id)

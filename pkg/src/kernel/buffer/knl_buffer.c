@@ -1871,6 +1871,9 @@ buf_ctrl_t *buf_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_mode
 
     cm_atomic32_set(&item->ref_num, 1);
     item->page_id = page_id;
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        item->para_redo_pub = 0;
+    }
     item->bucket_id = hash_id;
     item->buf_pool_id = buf_pool_id;
     buf_init_ctrl_options(session, item, options);
@@ -2011,6 +2014,9 @@ buf_ctrl_t *buf_try_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_
 
     cm_atomic32_set(&item->ref_num, 1);
     item->page_id = page_id;
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        item->para_redo_pub = 0;
+    }
     item->bucket_id = hash_id;
     item->buf_pool_id = buf_pool_id;
     buf_init_ctrl_options(session, item, options);

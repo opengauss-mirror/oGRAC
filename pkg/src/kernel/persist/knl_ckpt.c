@@ -15,6 +15,7 @@
 #include "cm_thread.h"
 #include "cm_types.h"
 #include "knl_common.h"
+#include "cm_malloc.h"
 #include "knl_context.h"
 #include "knl_database.h"
 #include "knl_log_persistent.h"
@@ -58,6 +59,8 @@ static bool32 ckpt_switchover_pp_chase(knl_session_t *session)
 
 #define CKPT_WAIT_ENABLE_MS 2
 #define CKPT_FLUSH_WAIT_MS 10
+#define CKPT_PARA_FULL_EXTRA_PASS 3
+
 #define CKPT_QUICK_GROUP_COUNT 2
 #define CKPT_REFORM_WAIT_GROUP_IDLE_MS 200
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
@@ -736,17 +739,191 @@ void ckpt_close(knl_session_t *session)
 #endif
 }
 
+static void ckpt_para_heap_swap(ckpt_queue_t *queue, uint32 i, uint32 j)
+{
+    buf_ctrl_t *a = queue->para_trunc_heap[i];
+    buf_ctrl_t *b = queue->para_trunc_heap[j];
+
+    queue->para_trunc_heap[i] = b;
+    queue->para_trunc_heap[j] = a;
+    b->para_trunc_heap_idx = i;
+    a->para_trunc_heap_idx = j;
+}
+
+static void ckpt_para_heap_up(ckpt_queue_t *queue, uint32 i)
+{
+    while (i > 1) {
+        uint32 parent = i / 2;
+        if (queue->para_trunc_heap[parent]->trunc_point.lsn <= queue->para_trunc_heap[i]->trunc_point.lsn) {
+            break;
+        }
+        ckpt_para_heap_swap(queue, parent, i);
+        i = parent;
+    }
+}
+
+static void ckpt_para_heap_down(ckpt_queue_t *queue, uint32 i)
+{
+    uint32 n = queue->para_trunc_heap_n;
+
+    for (;;) {
+        uint32 left = i * 2;
+        uint32 right = left + 1;
+        uint32 best = i;
+
+        if (left <= n && queue->para_trunc_heap[left]->trunc_point.lsn < queue->para_trunc_heap[best]->trunc_point.lsn) {
+            best = left;
+        }
+        if (right <= n &&
+            queue->para_trunc_heap[right]->trunc_point.lsn < queue->para_trunc_heap[best]->trunc_point.lsn) {
+            best = right;
+        }
+        if (best == i) {
+            break;
+        }
+        ckpt_para_heap_swap(queue, i, best);
+        i = best;
+    }
+}
+
+static bool32 ckpt_para_heap_grow(ckpt_queue_t *queue)
+{
+    uint32 cap = (queue->para_trunc_heap_cap == 0) ? 1024 : queue->para_trunc_heap_cap * 2;
+    uint32 i;
+    buf_ctrl_t **mem = (buf_ctrl_t **)cm_malloc(sizeof(buf_ctrl_t *) * ((size_t)cap + 1));
+
+    if (mem == NULL) {
+        return OG_FALSE;
+    }
+    for (i = 1; i <= queue->para_trunc_heap_n; i++) {
+        mem[i] = queue->para_trunc_heap[i];
+    }
+    if (queue->para_trunc_heap != NULL) {
+        cm_free(queue->para_trunc_heap);
+    }
+    queue->para_trunc_heap = mem;
+    queue->para_trunc_heap_cap = cap;
+    return OG_TRUE;
+}
+
+static void ckpt_para_heap_push(ckpt_queue_t *queue, buf_ctrl_t *ctrl)
+{
+    uint32 n;
+
+    if (queue->para_trunc_heap_broken) {
+        ctrl->para_trunc_heap_idx = 0;
+        return;
+    }
+    if (queue->para_trunc_heap_n == queue->para_trunc_heap_cap && !ckpt_para_heap_grow(queue)) {
+        queue->para_trunc_heap_broken = OG_TRUE;
+        ctrl->para_trunc_heap_idx = 0;
+        return;
+    }
+
+    n = ++queue->para_trunc_heap_n;
+    queue->para_trunc_heap[n] = ctrl;
+    ctrl->para_trunc_heap_idx = n;
+    ckpt_para_heap_up(queue, n);
+}
+
+static void ckpt_para_heap_remove(ckpt_queue_t *queue, buf_ctrl_t *ctrl)
+{
+    uint32 i = ctrl->para_trunc_heap_idx;
+    uint32 n;
+    buf_ctrl_t *moved;
+
+    ctrl->para_trunc_heap_idx = 0;
+    if (queue->para_trunc_heap_broken || i == 0 || queue->para_trunc_heap == NULL || i > queue->para_trunc_heap_n) {
+        return;
+    }
+
+    n = queue->para_trunc_heap_n;
+    if (i == n) {
+        queue->para_trunc_heap_n = n - 1;
+        return;
+    }
+
+    moved = queue->para_trunc_heap[n];
+    queue->para_trunc_heap[i] = moved;
+    moved->para_trunc_heap_idx = i;
+    queue->para_trunc_heap_n = n - 1;
+    if (i > 1 && moved->trunc_point.lsn < queue->para_trunc_heap[i / 2]->trunc_point.lsn) {
+        ckpt_para_heap_up(queue, i);
+    } else {
+        ckpt_para_heap_down(queue, i);
+    }
+}
+
+/*
+ * Partial restart may finish once every page pinned at or before snapshot_lsn
+ * is gone. FIFO order is not lsn order, so the oldest pin is the trunc heap
+ * minimum. This does not choose which page is written. A broken heap cannot
+ * prove the oldest pin, and the caller keeps waiting until the queue is empty.
+ */
+bool32 ckpt_para_prcy_flushed(knl_session_t *session, uint64 snapshot_lsn)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    ckpt_queue_t *queue = &ogx->queue;
+    bool32 done = OG_FALSE;
+    uint64 oldest;
+
+    cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (queue->count == 0) {
+        done = OG_TRUE;
+    } else if (snapshot_lsn != 0 && !queue->para_trunc_heap_broken && queue->para_trunc_heap != NULL &&
+               queue->para_trunc_heap_n > 0) {
+        oldest = queue->para_trunc_heap[1]->trunc_point.lsn;
+        done = (bool32)(oldest > snapshot_lsn);
+    }
+    cm_spin_unlock(&queue->lock);
+    return done;
+}
+
+static void ckpt_para_protect_locked(ckpt_queue_t *queue, log_point_t *trunc_point)
+{
+    uint64 pin;
+
+    if (queue->para_trunc_heap_broken || queue->para_trunc_heap_n == 0 || queue->para_trunc_heap == NULL) {
+        trunc_point->asn = 0;
+        trunc_point->block_id = 0;
+        trunc_point->rst_id = 0;
+        trunc_point->lfn = 0;
+        trunc_point->lsn = 0;
+        return;
+    }
+
+    *trunc_point = queue->para_trunc_heap[1]->trunc_point;
+    pin = trunc_point->lsn;
+    if (pin <= 1) {
+        trunc_point->lsn = 0;
+        trunc_point->lfn = 0;
+    } else {
+        trunc_point->lsn = pin - 1;
+        trunc_point->lfn = pin - 1;
+    }
+}
+
 static inline void ckpt_assign_page_trunc_point(knl_session_t *session, buf_ctrl_t *ctrl,
                                                   const log_point_t *queue_trunc)
 {
     /*
-     * Parallel must not use page->lsn as trunc. That LSN is stamped in para_log_write when
-     * redo is only copied to the WAL buffer; using it as rcy skips groups that still apply
-     * to unflushed sibling pages (typically undo). Same as serial: pin the page to the
-     * already-durable queue trunc (lgwr advances it via ckpt_set_trunc_point).
+     * Serial: pin the page to the already-durable queue trunc (lgwr advances it).
+     * Parallel: a per-lane flush high-water is not a prefix. Pin to this page's
+     * dirty_redo_lsn. ckpt_enque_page raises that to the kernel lsn before the
+     * atomic op's redo is assigned, so a long DDL cannot publish a stale
+     * session curr_lsn and pull rcy backwards.
      */
     ctrl->trunc_point = *queue_trunc;
-    (void)session;
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        uint64 pin = ctrl->dirty_redo_lsn;
+
+        if (pin == 0) {
+            pin = (session->curr_lsn != 0) ? session->curr_lsn : 1;
+            ctrl->dirty_redo_lsn = pin;
+        }
+        ctrl->trunc_point.lsn = pin;
+        ctrl->trunc_point.lfn = pin;
+    }
 }
 
 // Parallel: safe point is global commit prefix (compare by lsn); serial: compare by original log_point.
@@ -763,25 +940,37 @@ static bool32 ckpt_get_valid_trunc_point(knl_session_t *session, ckpt_group_t *g
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
 
-    if (group->trunc_point_valid) {
-        *trunc_point = group->trunc_point;
-        return OG_TRUE;
+    if (!ENABLE_PARA_LOG_FLUSH(session)) {
+        if (group->trunc_point_valid) {
+            *trunc_point = group->trunc_point;
+            return OG_TRUE;
+        }
+
+        cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+        if (ogx->queue.count != 0) {
+            *trunc_point = ogx->queue.first->trunc_point;
+            cm_spin_unlock(&ogx->queue.lock);
+            return OG_TRUE;
+        }
+        cm_spin_unlock(&ogx->queue.lock);
+
+        return OG_FALSE;
     }
 
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
-    if (ogx->queue.count != 0) {
-        *trunc_point = ogx->queue.first->trunc_point;
+    if (ogx->queue.count == 0) {
         cm_spin_unlock(&ogx->queue.lock);
-        return OG_TRUE;
+        return OG_FALSE;
     }
+    ckpt_para_protect_locked(&ogx->queue, trunc_point);
     cm_spin_unlock(&ogx->queue.lock);
-
-    return OG_FALSE;
+    return OG_TRUE;
 }
 
 static inline bool32 ckpt_rbp_private_lsn_enabled(knl_session_t *session)
 {
-    return (bool32)(KNL_RBP_ENABLE(session->kernel) && !cm_dbs_is_enable_dbs());
+    return ckpt_rbp_strips_private_lsn((bool32)KNL_RBP_ENABLE(session->kernel), cm_dbs_is_enable_dbs(),
+                                       (bool32)ENABLE_PARA_LOG_FLUSH(session));
 }
 
 static inline bool32 ckpt_same_log_point(log_point_t *left, log_point_t *right)
@@ -794,6 +983,11 @@ static inline void ckpt_strip_rbp_private_lsn(knl_session_t *session, log_point_
 {
     if (ckpt_rbp_private_lsn_enabled(session)) {
         point->lsn = 0;
+        return;
+    }
+    if (ENABLE_PARA_LOG_FLUSH(session) && KNL_RBP_ENABLE(session->kernel) && point->lsn != 0) {
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                             "[CKPT][PARA RBP] keep rcy curr_lsn=%llu lfn=%llu", point->lsn, (uint64)point->lfn);
     }
 }
 
@@ -860,6 +1054,86 @@ static void ckpt_set_rbp_reset_from_lrp(knl_session_t *session, log_point_t *lrp
     cm_spin_unlock(&ogx->queue.lock);
 }
 
+/* True when a session still holds redo that log_atomic_op_end has not enqueued. */
+static bool32 ckpt_para_session_redo_pending(knl_instance_t *kernel)
+{
+    uint32 i;
+
+    for (i = 0; i < OG_MAX_SESSIONS; i++) {
+        knl_session_t *se = kernel->sessions[i];
+
+        if (se == NULL) {
+            continue;
+        }
+        if (se->atomic_op || se->dirty_count > 0 || se->changed_count > 0 || se->rbp_dirty_count > 0) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+/*
+ * Queue empty does not mean lrp is a safe trunc point: parallel curr_lsn is not a
+ * dense prefix, and lrp may still be the recovery end. log_atomic_op_end enqueues
+ * dirty pages before it assigns the new curr_lsn. Once the queue is empty and no
+ * session is inside an atomic op, kernel->lsn is the last completed redo.
+ * Called only from the parallel branch, and only after the queue was observed empty.
+ */
+static void ckpt_para_publish_idle_rcy(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    dtc_node_ctrl_t *ctrl = dtc_my_ctrl(session);
+    log_point_t point;
+    uint64 target;
+    uint64 prev;
+
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    target = (uint64)cm_atomic_get(&session->kernel->lsn);
+    cm_spin_unlock(&ogx->queue.lock);
+    if (target == 0 || target <= ctrl->rcy_point.lsn) {
+        return;
+    }
+    if (ckpt_para_session_redo_pending(session->kernel)) {
+        return;
+    }
+
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0 || (uint64)cm_atomic_get(&session->kernel->lsn) != target) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    cm_spin_unlock(&ogx->queue.lock);
+    if (ckpt_para_session_redo_pending(session->kernel)) {
+        return;
+    }
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    cm_spin_unlock(&ogx->queue.lock);
+
+    prev = ctrl->rcy_point.lsn;
+    point = ctrl->rcy_point;
+    point.asn = 0;
+    point.block_id = 0;
+    point.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    point.lfn = target;
+    point.lsn = target;
+    ctrl->rcy_point = point;
+    if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &ogx->lrp_point, &ctrl->rcy_point) < 0) {
+        ogx->lrp_point = ctrl->rcy_point;
+        ctrl->lrp_point = ctrl->rcy_point;
+        ckpt_set_rbp_lrp_point(session, &point, target);
+    }
+    ckpt_set_rbp_reset_point(session, &point, target);
+    OG_LOG_RUN_INF("[CKPT][PARA] empty ckpt queue, publish rcy curr_lsn=%llu prev=%llu", target, prev);
+}
+
 static void ckpt_update_log_point(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
@@ -872,6 +1146,16 @@ static void ckpt_update_log_point(knl_session_t *session)
      * of the file to recover in queue.
      */
     if (IS_FILE_RECOVER(session)) {
+        return;
+    }
+
+    /*
+     * Parallel replay leaves the new heap and index images in the buffer and keeps
+     * rcy_point at the pre-recovery checkpoint. Moving rcy from a partial flush makes
+     * the next crash skip redo for whichever of those pages is not on disk yet.
+     * ckpt_publish_rcy_to_lrp advances rcy once the buffer is clean.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && DB_NOT_READY(session)) {
         return;
     }
 
@@ -895,7 +1179,8 @@ static void ckpt_update_log_point(knl_session_t *session)
      * Serial mode may promote rcy to lrp after recovery is finished (DB ready or
      * recover_for_restore). Parallel LSN is not a dense prefix: empty-queue must
      * not copy lrp (recovered_end) into rcy. rcy advances from trunc_point of
-     * pages this ckpt wrote, or from ckpt_publish_rcy_to_lrp() after a waited FULL.
+     * pages this ckpt wrote, from the idle publish below when no atomic op is in
+     * progress, or from ckpt_publish_rcy_to_lrp() after a waited FULL.
      */
     if (!DB_NOT_READY(session) || session->kernel->db.recover_for_restore) {
         if (ENABLE_PARA_LOG_FLUSH(session)) {
@@ -916,6 +1201,9 @@ static void ckpt_update_log_point(knl_session_t *session)
                 ckpt_cmp_point(session, &group->trunc_point_snapshot, &ogx->lrp_point) < 0) {
                 dtc_my_ctrl(session)->rcy_point = group->trunc_point_snapshot;
                 return;
+            }
+            if (!DB_NOT_READY(session)) {
+                ckpt_para_publish_idle_rcy(session);
             }
             return;
         } else {
@@ -1261,12 +1549,135 @@ void ckpt_reset_point(knl_session_t *session, log_point_t *point)
     ckpt_set_rbp_reset_point(session, point, 0);
 }
 
+static bool32 ckpt_para_page_dirty_unqueued(knl_session_t *session)
+{
+    buf_context_t *buf_ctx = &session->kernel->buf_ctx;
+    uint32 set_id;
+
+    for (set_id = 0; set_id < buf_ctx->buf_set_count; set_id++) {
+        buf_set_t *set = &buf_ctx->buf_set[set_id];
+        uint32 i;
+
+        for (i = 0; i < set->hwm; i++) {
+            buf_ctrl_t *ctrl = &set->ctrls[i];
+
+            if (!ctrl->is_dirty || ctrl->in_ckpt || ctrl->bucket_id == OG_INVALID_ID32) {
+                continue;
+            }
+            if (ctrl->page == NULL || ctrl->page->size_units == 0) {
+                continue;
+            }
+            if (ctrl->page_id.file >= OG_MAX_DATA_FILES) {
+                continue;
+            }
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+static void ckpt_para_requeue_dirty(knl_session_t *session)
+{
+    buf_context_t *buf_ctx = &session->kernel->buf_ctx;
+    uint32 set_id;
+
+    for (set_id = 0; set_id < buf_ctx->buf_set_count; set_id++) {
+        buf_set_t *set = &buf_ctx->buf_set[set_id];
+        uint32 i;
+
+        for (i = 0; i < set->hwm; i++) {
+            buf_ctrl_t *ctrl = &set->ctrls[i];
+
+            if (!ctrl->is_dirty || ctrl->in_ckpt || ctrl->is_marked || ctrl->bucket_id == OG_INVALID_ID32) {
+                continue;
+            }
+            if (ctrl->page == NULL || ctrl->page->size_units == 0) {
+                continue;
+            }
+            if (ctrl->page_id.file >= OG_MAX_DATA_FILES || ctrl->ckpt_prev != NULL || ctrl->ckpt_next != NULL) {
+                continue;
+            }
+            ckpt_enque_one_page(session, ctrl);
+        }
+    }
+}
+
+static bool32 ckpt_para_rcy_publish_safe(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+
+    if (ogx->queue.count != 0 || ckpt_para_session_redo_pending(session->kernel)) {
+        return OG_FALSE;
+    }
+    if (ckpt_para_page_dirty_unqueued(session)) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+bool32 ckpt_para_replay_durable(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+
+    /*
+     * Only crash recovery, before the database is open, may refuse to publish.
+     * Partial recovery and shutdown already waited for their own checkpoint and
+     * still have to move rcy; a clean-buffer test there drops the new point or
+     * trips the shutdown equality check.
+     */
+    if (!ENABLE_PARA_LOG_FLUSH(session) || !DB_NOT_READY(session)) {
+        return OG_TRUE;
+    }
+    if (!ckpt_para_rcy_publish_safe(session) && !ckpt_para_session_redo_pending(session->kernel)) {
+        ckpt_para_requeue_dirty(session);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
+    }
+    if (!ckpt_para_rcy_publish_safe(session)) {
+        /*
+         * Pages already in the ckpt queue keep rcy behind their pin after open.
+         * Only a dirty page outside that queue still needs a shutdown requeue.
+         * Do not freeze rcy here: after open, user atomic ops also look unqueued.
+         */
+        if (ckpt_para_page_dirty_unqueued(session)) {
+            ogx->para_hold_rcy = OG_TRUE;
+        }
+        return OG_FALSE;
+    }
+    ogx->para_hold_rcy = OG_FALSE;
+    return OG_TRUE;
+}
+
 void ckpt_publish_rcy_to_lrp(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     dtc_node_ctrl_t *ctrl = dtc_my_ctrl(session);
 
     if (ckpt_cmp_point(session, &ctrl->rcy_point, &ogx->lrp_point) > 0) {
+        return;
+    }
+
+    /*
+     * Shutdown is the only caller once the database is open. Background work is
+     * already stopped, so stragglers can be queued and flushed before rcy moves.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !DB_NOT_READY(session) && ogx->para_hold_rcy &&
+        !ckpt_para_session_redo_pending(session->kernel)) {
+        ckpt_para_requeue_dirty(session);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
+        if (!ckpt_para_page_dirty_unqueued(session)) {
+            ogx->para_hold_rcy = OG_FALSE;
+        }
+    }
+
+    /*
+     * lrp may already be recovered_end while the replayed heap page is on disk and the
+     * index page is only in the buffer. Publishing that lrp drops the index redo.
+     * Flush the leftovers first. If any page is still dirty, keep the old rcy.
+     * This refusal applies only while the database is still in recovery.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !ckpt_para_replay_durable(session)) {
+        OG_LOG_RUN_WAR("[CKPT][PARA] keep rcy=%llu lrp=%llu queue=%u, dirty pages are not durable",
+                       ctrl->rcy_point.lsn, ogx->lrp_point.lsn, ogx->queue.count);
         return;
     }
 
@@ -1391,6 +1802,7 @@ static status_t ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     status_t result = OG_ERROR;
+    uint32 para_pass = 0;
     ogx->batch_end = NULL;
     OG_LOG_RUN_INF("start trigger full checkpoint, expect process pages %d", ogx->queue.count);
     uint64 curr_flush_count = stat->flush_pages;
@@ -1457,6 +1869,21 @@ static status_t ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *
 
         if (session->kernel->attr.enable_quick_ckpt) {
             ckpt_wait_flush_group(&ogx->group[ogx->fid]);
+        }
+
+        /*
+         * batch_end is the tail from the previous pass. Pages queued after that tail
+         * are still dirty. A few extra passes cover them. Stop even if the queue is
+         * still shrinking: after open, new redo keeps arriving and this checkpoint
+         * has to return. Leftover queued pages keep rcy behind their pin.
+         */
+        if (ENABLE_PARA_LOG_FLUSH(session) && ogx->queue.count != 0 && para_pass < CKPT_PARA_FULL_EXTRA_PASS) {
+            para_pass++;
+            ogx->batch_end = NULL;
+            continue;
+        }
+        if (ENABLE_PARA_LOG_FLUSH(session) && ogx->queue.count != 0) {
+            OG_LOG_RUN_WAR("[CKPT][PARA] full checkpoint left %u pages queued", ogx->queue.count);
         }
 
         if (ckpt_save_ctrl(session) != OG_SUCCESS) {
@@ -1545,6 +1972,11 @@ static void ckpt_inc_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 void ckpt_pop_page(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl)
 {
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        ckpt_para_heap_remove(&ogx->queue, ctrl);
+        ctrl->dirty_redo_lsn = 0;
+        para_log_retire_page_redo(session, ctrl);
+    }
     ogx->queue.count--;
 
     if (ogx->queue.count == 0) {
@@ -3528,6 +3960,23 @@ void ckpt_enque_page(knl_session_t *session)
     queue->last->ckpt_next = NULL;
     queue->count += session->dirty_count;
 
+    /*
+     * buf_leave_page records session->curr_lsn, which is this session's previous
+     * redo. These pages are not on the queue until now, and log_write assigns
+     * their redo just after this enqueue. Pin to the kernel lsn already issued:
+     * the record about to be written is above it, and rcy already published from
+     * other pages stays put.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !DB_NOT_READY(session)) {
+        uint64 issued = (uint64)cm_atomic_get(&session->kernel->lsn);
+
+        for (i = 0; i < session->dirty_count; i++) {
+            if (issued > session->dirty_pages[i]->dirty_redo_lsn) {
+                session->dirty_pages[i]->dirty_redo_lsn = issued;
+            }
+        }
+    }
+
     /** set log truncate point for every dirty page in current session */
     for (i = 0; i < session->dirty_count; i++) {
         knl_panic_log(session->dirty_pages[i]->in_ckpt == OG_FALSE,
@@ -3541,6 +3990,9 @@ void ckpt_enque_page(knl_session_t *session)
         }
         session->dirty_pages[i]->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
         ckpt_assign_page_trunc_point(session, session->dirty_pages[i], &queue->trunc_point);
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            ckpt_para_heap_push(queue, session->dirty_pages[i]);
+        }
         session->dirty_pages[i]->ckpt_enque_time = enque_time;
         session->dirty_pages[i]->in_ckpt = OG_TRUE;
     }
@@ -3582,6 +4034,9 @@ void ckpt_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl)
     }
     ctrl->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
     ckpt_assign_page_trunc_point(session, ctrl, &queue->trunc_point);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        ckpt_para_heap_push(queue, ctrl);
+    }
     ctrl->in_ckpt = OG_TRUE;
     cm_spin_unlock(&queue->lock);
 }

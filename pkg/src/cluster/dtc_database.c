@@ -18,33 +18,152 @@
 #include "knl_db_create.h"
 #include "knl_create_space.h"
 #include "cm_dbs_intf.h"
+#include "cm_thread.h"
+#include "cm_atomic.h"
+#include "cm_error.h"
 #include "rc_reform.h"
 #include "knl_redo_mailbox.h"
 #include "knl_redo_source.h"
 
 CM_STATIC_ASSERT(sizeof(dtc_node_ctrl_t) <= CTRL_MAX_BUF_SIZE);
 
+typedef struct st_dtc_logfile_ctx {
+    thread_t thread;
+    knl_session_t *session;
+    galist_t *logfiles;
+    uint32 node_id;
+    spinlock_t *head_lock;
+    atomic32_t finished;
+    status_t status;
+    int32 err_code;
+    source_location_t err_loc;
+    char err_msg[OG_MESSAGE_BUFFER_SIZE];
+} dtc_logfile_ctx_t;
+
+static void dtc_copy_tls_error(dtc_logfile_ctx_t *ctx)
+{
+    const char *message = NULL;
+    size_t msg_len;
+    errno_t err;
+
+    ctx->err_code = 0;
+    ctx->err_msg[0] = '\0';
+    cm_get_error(&ctx->err_code, &message, &ctx->err_loc);
+    if (ctx->err_code == 0 || message == NULL) {
+        return;
+    }
+    msg_len = strlen(message);
+    if (msg_len >= sizeof(ctx->err_msg)) {
+        msg_len = sizeof(ctx->err_msg) - 1;
+    }
+    err = memcpy_sp(ctx->err_msg, sizeof(ctx->err_msg), message, msg_len);
+    if (err != EOK) {
+        ctx->err_code = 0;
+        ctx->err_msg[0] = '\0';
+        return;
+    }
+    ctx->err_msg[msg_len] = '\0';
+}
+
+static void dtc_build_logfile_proc(thread_t *thread)
+{
+    dtc_logfile_ctx_t *ctx = (dtc_logfile_ctx_t *)thread->argument;
+
+    ctx->status = dbc_build_logfiles(ctx->session, ctx->logfiles, (uint8)ctx->node_id, ctx->head_lock);
+    if (ctx->status != OG_SUCCESS) {
+        dtc_copy_tls_error(ctx);
+    }
+    (void)cm_atomic32_set(&ctx->finished, 1);
+}
+
 // build logfiles for each instance
 status_t dtc_build_logfiles(knl_session_t *session, knl_database_def_t *def)
 {
     dtc_node_def_t *inst = NULL;
+    dtc_logfile_ctx_t *ctxs = NULL;
+    spinlock_t head_lock = 0;
     uint32 i;
+    uint32 node_count;
+    uint32 started;
     uint32 total_log_count = 0;
+    status_t status = OG_SUCCESS;
+    errno_t mem_ret;
 
-    for (i = 0; i < def->nodes.count; i++) {
+    node_count = def->nodes.count;
+    for (i = 0; i < node_count; i++) {
         inst = cm_galist_get(&def->nodes, i);
         total_log_count += inst->logfiles.count;
         if (total_log_count >= OG_MAX_LOG_FILES) {
             OG_THROW_ERROR(ERR_TOO_MANY_OBJECTS, OG_MAX_LOG_FILES, "logfiles");
             return OG_ERROR;
         }
-
-        if (dbc_build_logfiles(session, &inst->logfiles, i) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
     }
 
-    return OG_SUCCESS;
+    if (node_count <= 1) {
+        if (node_count == 0) {
+            return OG_SUCCESS;
+        }
+        inst = cm_galist_get(&def->nodes, 0);
+        return dbc_build_logfiles(session, &inst->logfiles, 0, NULL);
+    }
+
+    ctxs = (dtc_logfile_ctx_t *)malloc(sizeof(dtc_logfile_ctx_t) * node_count);
+    if (ctxs == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY_REACH_LIMIT, (int64)(sizeof(dtc_logfile_ctx_t) * node_count));
+        return OG_ERROR;
+    }
+    mem_ret = memset_sp(ctxs, sizeof(dtc_logfile_ctx_t) * node_count, 0,
+                        sizeof(dtc_logfile_ctx_t) * node_count);
+    if (mem_ret != EOK) {
+        free(ctxs);
+        OG_THROW_ERROR(ERR_SYSTEM_CALL, mem_ret);
+        return OG_ERROR;
+    }
+
+    for (i = 0; i < node_count; i++) {
+        inst = cm_galist_get(&def->nodes, i);
+        ctxs[i].session = session;
+        ctxs[i].logfiles = &inst->logfiles;
+        ctxs[i].node_id = i;
+        ctxs[i].head_lock = &head_lock;
+        ctxs[i].status = OG_ERROR;
+    }
+
+    started = 0;
+    for (i = 0; i < node_count; i++) {
+        if (cm_create_thread(dtc_build_logfile_proc, 0, &ctxs[i], &ctxs[i].thread) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to create logfile build thread for node %u", i);
+            break;
+        }
+        started++;
+    }
+
+    for (i = 0; i < started; i++) {
+        while (cm_atomic32_get(&ctxs[i].finished) == 0) {
+            cm_spin_sleep();
+        }
+        cm_close_thread(&ctxs[i].thread);
+    }
+
+    if (started != node_count) {
+        status = OG_ERROR;
+    }
+    for (i = 0; i < started; i++) {
+        if (ctxs[i].status != OG_SUCCESS) {
+            status = OG_ERROR;
+            OG_LOG_RUN_ERR("[DB] failed to build logfiles for node %u", i);
+        }
+    }
+    if (status != OG_SUCCESS && cm_get_error_code() == 0) {
+        for (i = 0; i < node_count; i++) {
+            if (ctxs[i].err_code != 0) {
+                (void)cm_revert_error(ctxs[i].err_code, ctxs[i].err_msg, &ctxs[i].err_loc);
+                break;
+            }
+        }
+    }
+    free(ctxs);
+    return status;
 }
 
 /*

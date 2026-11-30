@@ -24,6 +24,7 @@
 #include "knl_recovery.h"
 #include "dtc_recovery.h"
 #include "dtc_database.h"
+#include "knl_parallel_log.h"
 #include "dtc_context.h"
 #include "dtc_drc.h"
 #include "knl_ckpt.h"
@@ -2182,8 +2183,9 @@ static uint64 rbp_get_local_verify_lsn(knl_session_t *session, page_id_t page_id
     uint8 saved_queue_index = session->rbp_queue_index;
 
     /*
-    * rbp_knl_end_read() holds buf_read_lock[] while verifying. Entering the page must not trigger
-    * buf_check_page_version()->PAGE_READ, otherwise this session can self-deadlock on the same read lock.
+    * rcy_with_rbp is already clear, so this enter must not take buf_read_lock again. ckpt_copy_item
+    * takes that lock while it holds the page S latch; holding it here and then waiting for the page
+    * latch deadlocks with checkpoint.
     */
     session->rbp_queue_index = 1;
     buf_enter_page(session, page_id, LATCH_MODE_X, ENTER_PAGE_NO_READ);
@@ -3734,6 +3736,20 @@ static void rbp_assemble_write_request(knl_session_t *session, thread_t *thread,
             return;
         }
 
+        if (ENABLE_PARA_LOG_FLUSH(session) && !para_log_ctrl_image_durable(session, ctrl)) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                                 "[RBP][PARA] page %u-%u redo not durable, flush before accepting batch popped=%u",
+                                 ctrl->page_id.file, ctrl->page_id.page, pop_num);
+            buf_unlatch(session, ctrl, OG_FALSE);
+            (void)para_log_flush_page_redo(session, ctrl);
+            if (pop_num > 0) {
+                *request_frontier = rbp_queue_get_write_frontier(session, rbp_queue, last_safe_frontier);
+            }
+            request->page_num = pop_num;
+            request->page_num_tail = pop_num;
+            return;
+        }
+
         if (ctrl->page->size_units != 0) {
             knl_panic_log(IS_SAME_PAGID(ctrl->page_id, AS_PAGID(ctrl->page->id)), "ctrl's page id and ctrl page's id "
                           "are not same, panic info: ctrl_page %u-%u type %u, ctrl page %u-%u type %u",
@@ -3875,6 +3891,45 @@ static void rbp_log_min_flush_point(knl_session_t *session, log_point_t *min_flu
   * rbp_wait_redo_visible: wait until redo through max_page_lfn is durable enough for RBP PAGE_WRITE
 * (local flush, lsnd quorum wait, then bottleneck from peers / cluster quorum_lfn; see rbp_log_min_flush_point).
   */
+static void rbp_apply_para_batch_points(knl_session_t *session, rbp_write_req_t *request)
+{
+    uint64 prefix;
+    uint32 i;
+    uint32 rst_id;
+
+    if (session == NULL || request == NULL || !ENABLE_PARA_LOG_FLUSH(session)) {
+        return;
+    }
+    prefix = para_log_load_durable_prefix(session);
+    rst_id = (uint32)session->kernel->db.ctrl.core.resetlogs.rst_id;
+    /*
+     * A point with only rst_id set is not zero: RBPS would store it as a frontier whose lfn is 0
+     * and then reject the recovery window. Leave a real frontier in place, or send a true zero.
+     */
+    if (prefix != 0) {
+        para_log_fill_curr_lsn_point(rst_id, prefix, &request->batch_trunc_point);
+    } else if (request->batch_trunc_point.lfn == 0) {
+        request->batch_trunc_point = (log_point_t){ 0 };
+    }
+    for (i = 0; i < request->page_num; i++) {
+        para_log_fill_curr_lsn_point(rst_id, request->pages[i].writer_global_seq, &request->pages[i].rbp_lrp_point);
+        if (request->pages[i].rbp_trunc_point.lfn != 0) {
+            continue;
+        }
+        /*
+         * Enqueued before the first durable prefix. trunc lfn 0 becomes the RBPS window begin,
+         * and a zero begin makes the window unusable. LSN 0 is unset; the first curr_lsn is 1.
+         */
+        para_log_fill_curr_lsn_point(rst_id, 1, &request->pages[i].rbp_trunc_point);
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                             "[RBP][PARA] page %u-%u trunc lfn was 0, use 1",
+                             request->pages[i].page_id.file, request->pages[i].page_id.page);
+    }
+    OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                         "[RBP][PARA] batch trunc=%llu pages=%u first_page_lsn=%llu", prefix, request->page_num,
+                         (request->page_num == 0) ? 0 : request->pages[0].writer_global_seq);
+}
+
 status_t rbp_wait_redo_visible(knl_session_t *session, thread_t *thread, uint64 max_page_lsn, uint64 max_page_lfn,
                                 log_point_t *rbp_lrp_point)
 {
@@ -3883,6 +3938,19 @@ status_t rbp_wait_redo_visible(knl_session_t *session, thread_t *thread, uint64 
     log_point_t curr_point = { 0, 0, 0, 0 };
     log_point_t min_flush_point;
     uint64 quorum_out = 0;
+
+    /*
+     * Parallel durability is the page lane LRC and its cross-lane deps. Assemble already
+     * refused an undurable page. flushed_lfn is not a prefix, and lsnd is not supported.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_fill_curr_lsn_point((uint32)session->kernel->db.ctrl.core.resetlogs.rst_id,
+                                     para_log_load_durable_prefix(session), rbp_lrp_point);
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                             "[RBP][PARA] redo visible by lane LRC prefix=%llu max_page_lsn=%llu max_page_lfn=%llu",
+                             rbp_lrp_point->lsn, max_page_lsn, max_page_lfn);
+        return OG_SUCCESS;
+    }
 
     /* make sure log is flushed to local disk(primary DN disk) */
     if (max_page_lfn > redo_ctx->flushed_lfn && !rbp_context->log_flushing) {
@@ -3917,6 +3985,52 @@ status_t rbp_wait_redo_visible(knl_session_t *session, thread_t *thread, uint64 
     return OG_SUCCESS;
 }
 
+/* Parallel curr_lsn is stored in lfn with asn 0. Prefer the published durable prefix over
+ * redo_ctx->curr_point, which recovery leaves at the last recovered LSN. */
+static uint64 rbp_para_gap_curr_lsn(knl_session_t *session, log_point_t *point)
+{
+    uint64 prefix = 0;
+    uint64 from_point = 0;
+
+    if (session != NULL && session->kernel != NULL) {
+        prefix = cm_atomic_barrier_read(&session->kernel->redo_ctx.para_rbp_prefix_lsn);
+    }
+    if (point != NULL) {
+        from_point = (point->lsn != 0) ? point->lsn : point->lfn;
+    }
+    return (prefix > from_point) ? prefix : from_point;
+}
+
+static void rbp_prepare_para_gap_end(knl_session_t *session, log_point_t *gap_end)
+{
+    uint64 curr_lsn;
+    uint32 rst_id;
+
+    if (!ENABLE_PARA_LOG_FLUSH(session)) {
+        return;
+    }
+    curr_lsn = rbp_para_gap_curr_lsn(session, gap_end);
+    if (curr_lsn == 0) {
+        return;
+    }
+    rst_id = (uint32)session->kernel->db.ctrl.core.resetlogs.rst_id;
+    para_log_fill_curr_lsn_point(rst_id, curr_lsn, gap_end);
+    /* lsn 0 keeps this a window barrier. RBPS uses it for guard cleanup when lsn is set. */
+    gap_end->lsn = 0;
+}
+
+/* asn 0 is OG_INVALID_ASN for a serial file point, and the normal parallel curr_lsn point. */
+static bool32 rbp_reset_request_sendable(knl_session_t *session, log_point_t *point)
+{
+    if (point->lfn == 0) {
+        return OG_FALSE;
+    }
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return OG_TRUE;
+    }
+    return (bool32)!log_point_is_invalid(point);
+}
+
 static uint32 rbp_remove_gap_pages(knl_session_t *session, thread_t *thread, rbp_queue_t *rbp_queue,
                                    log_point_t *gap_end_point, bool32 *cleanup_deferred)
 {
@@ -3936,6 +4050,7 @@ static uint32 rbp_remove_gap_pages(knl_session_t *session, thread_t *thread, rbp
         cm_spin_unlock(&rbp_queue->lock);
 
         *gap_end_point = redo_ctx->curr_point;
+        rbp_prepare_para_gap_end(session, gap_end_point);
         removed += rbp_queue_remove_gap_pages(session, thread, rbp_queue, *gap_end_point, cleanup_deferred);
         if (*cleanup_deferred) {
             cm_spin_lock(&rbp_queue->lock, &session->stat->spin_stat.stat_rbp_queue);
@@ -4296,6 +4411,7 @@ static status_t rbp_knl_write_to_rbp(knl_session_t *session, thread_t *thread)
                 }
                 wait_redo_us = (uint64)(g_timer()->now - step_begin);
                 rbp_complete_write_lrp_points(request);
+                rbp_apply_para_batch_points(session, request);
             }
         } else if (rbp_take_ckpt_reset(rbp_queue, &ckpt_reset_point)) {
             took_ckpt_reset = OG_TRUE;
@@ -4350,7 +4466,12 @@ static status_t rbp_knl_write_to_rbp(knl_session_t *session, thread_t *thread)
             return OG_ERROR;
         }
 
-        if (request->page_num == 0 && log_point_is_invalid(&request->batch_lrp_point)) {
+        if (request->page_num == 0 && !rbp_reset_request_sendable(session, &request->batch_lrp_point)) {
+            /* The gap flag was already consumed. Put it back so the next loop retries RESET
+             * instead of shipping pages on a connection that has not passed the fence. */
+            if (took_gap_reset) {
+                rbp_queue->has_gap = OG_TRUE;
+            }
             break;
         }
 
@@ -7418,11 +7539,18 @@ static void rbp_knl_end_read_internal(knl_session_t *session, bool32 verify_page
     notify_end_us = (uint64)(cm_now() - stage_begin);
     stage_begin = cm_now();
 
-    /* concurrency with buf_load_page_from_RBP */
+    /* concurrency with buf_load_page_from_RBP. Publish under the locks, then drop them. */
     rbp_context->recovery_local_guard_active = OG_FALSE;
     redo->rcy_with_rbp = OG_FALSE;
     CM_MFENCE;
+    for (lock_id = OG_RBP_RD_LOCK_COUNT - 1; lock_id >= 0; lock_id--) {
+        cm_spin_unlock(&rbp_context->buf_read_lock[lock_id]);
+    }
 
+    /*
+     * Verify takes the page X latch. ckpt already holds that page's S latch and then waits for
+     * buf_read_lock. Keeping these locks across the latch wait deadlocks the two threads.
+     */
     if (verify_pages && !read_failed) {
         rbp_verify_skiped_redo_pages(session);
     } else {
@@ -7430,10 +7558,6 @@ static void rbp_knl_end_read_internal(knl_session_t *session, bool32 verify_page
                        (reason == NULL) ? "unknown" : reason, (uint32)read_failed);
     }
     verify_us = (uint64)(cm_now() - stage_begin);
-
-    for (lock_id = OG_RBP_RD_LOCK_COUNT - 1; lock_id >= 0; lock_id--) {
-        cm_spin_unlock(&rbp_context->buf_read_lock[lock_id]); // unlock 8 rbp read locks
-    }
 
     /* when read from RBP end, stop temp connections */
     stage_begin = cm_now();

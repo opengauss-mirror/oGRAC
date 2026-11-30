@@ -13,6 +13,7 @@
 #include "knl_database.h"
 #include "knl_redo_mailbox.h"
 #include "knl_archive.h"
+#include "knl_para_archive.h"
 #include "cm_file.h"
 #include "knl_context.h"
 #include "knl_ctrl_restore.h"
@@ -52,6 +53,8 @@ const arch_func_context g_arch_func[] = {
     {"ARCHIVE_FORMAT_WITH_LSN_STANDBY", DBSTOR_ARCH_RW_BUF_NUM, arch_proc_init_dbstor, arch_need_archive_dbstor,
      arch_dbstor_archive, arch_check_cont_archived_log_dbstor, arch_write_proc_dbstor, arch_log_point_dbstor,
      arch_auto_clean_standby},
+    {"ARCHIVE_FORMAT", ARCH_RW_BUF_NUM, arch_proc_init_file, arch_need_archive_para, arch_para_archive,
+     arch_check_cont_archived_log_file, arch_write_proc_file, arch_log_point_para, arch_auto_clean_para},
 };
 
 typedef struct st_arch_file_attr {
@@ -3775,7 +3778,8 @@ status_t arch_init(knl_session_t *session)
     arch_ctx->force_archive_param.force_archive = OG_FALSE;
     arch_ctx->force_archive_param.end_lsn = OG_INVALID_ID64;
     arch_ctx->force_archive_param.failed = OG_FALSE;
-    arch_ctx->data_type = cm_dbs_is_enable_dbs() == OG_TRUE ? ARCH_DATA_TYPE_DBSTOR : ARCH_DATA_TYPE_FILE;
+    arch_ctx->data_type = para_arch_select_data_type(cm_dbs_is_enable_dbs() == OG_TRUE,
+                                                     ENABLE_PARA_LOG_FLUSH(session));
     value = cm_get_config_value(config, g_arch_func[arch_ctx->data_type].archive_format_name);
     if (arch_set_format(arch_ctx, value)) {
         return OG_ERROR;
@@ -3805,6 +3809,10 @@ status_t arch_init(knl_session_t *session)
     }
 
     arch_ctx->initialized = OG_TRUE;
+    if (arch_ctx->data_type == ARCH_DATA_TYPE_PARA) {
+        OG_LOG_RUN_INF("[PARA ARCH] mode data_type=PARA node=%u dest=%s", session->kernel->id,
+                       arch_ctx->arch_proc[0].arch_dest);
+    }
     OG_LOG_RUN_INF("[ARCH] Initialization complete");
     return OG_SUCCESS;
 }
@@ -4723,7 +4731,8 @@ status_t arch_process_existed_archfile(knl_session_t *session, const char *arch_
     dtc_node_ctrl_t *node_ctrl = dtc_my_ctrl(session);
     for (uint32 i = node_ctrl->archived_start; i != node_ctrl->archived_end;) {
         arch_ctrl = db_get_arch_ctrl(session, i, session->kernel->id);
-        if (arch_ctrl->asn == head.asn && arch_ctrl->rst_id == head.rst_id) {
+        if (arch_ctrl->asn == head.asn && arch_ctrl->rst_id == head.rst_id &&
+            strcmp(arch_ctrl->name, arch_name) == 0) {
             proc_ctx->curr_arch_size -= (int64)arch_ctrl->blocks * arch_ctrl->block_size;
             arch_ctrl->recid = 0;
             if (db_save_arch_ctrl(session, i, session->kernel->id,

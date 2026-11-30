@@ -11,6 +11,7 @@
  */
 #include "knl_buffer_module.h"
 #include "knl_buffer_access.h"
+#include "knl_parallel_log.h"
 #include "knl_buflatch.h"
 #include "pcr_heap_scan.h"
 #include "knl_abr.h"
@@ -2083,6 +2084,14 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 
         if (!ctrl->is_dirty) {
             ctrl->is_dirty = 1;
+            if (ENABLE_PARA_LOG_FLUSH(session) && ctrl->dirty_redo_lsn == 0) {
+                /*
+                 * session->curr_lsn is only this session's previous redo.
+                 * ckpt_enque_page replaces it with the kernel lsn before the
+                 * redo for this atomic op is assigned.
+                 */
+                ctrl->dirty_redo_lsn = (session->curr_lsn != 0) ? session->curr_lsn : 1;
+            }
             knl_panic_log(session->dirty_count < KNL_MAX_ATOMIC_PAGES,
                           "the dirty page count of current session is abnormal, panic info: page %u-%u type %u "
                           "dirty_count %u changed_count %u rbp_dirty_count %u sid %u dtc_type %u",
@@ -2099,6 +2108,9 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
         if (!ctrl->is_readonly) {
             ctrl->is_readonly = 1;
             session->changed_pages[session->changed_count++] = ctrl;
+            if (ENABLE_PARA_LOG_FLUSH(session)) {
+                para_log_note_page_redo(session, ctrl);
+            }
             knl_panic_log(session->changed_count <= KNL_MAX_ATOMIC_PAGES,
                           "the changed page count of current session "
                           "is abnormal, panic info: page %u-%u type %u changed_count %u",
@@ -2179,6 +2191,14 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             session->page_stack.gbp_lock_modes[stack_idx] = DRC_LOCK_NULL;
         }
     }
+    /*
+     * Parallel LSN is assigned once in para_log_write, after every page in this
+     * atomic op has been modified and before is_readonly is cleared. Assigning it
+     * on the first leave lets a later page in the same group keep that early LSN
+     * while another session modifies the page and seals a higher LSN in between.
+     * Replay is global curr_lsn order and then skips curr_lsn <= page->lsn, so the
+     * later modification is never applied.
+     */
     buf_unlatch(session, ctrl, OG_TRUE);
     buf_pop_page(session);
 }

@@ -236,9 +236,18 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
 
     struct st_buf_ctrl *ckpt_prev;
     struct st_buf_ctrl *ckpt_next;
-    struct st_buf_ctrl *prev;  // for LRU queue or free control list
-    struct st_buf_ctrl *next;  // for LRU queue or free control list
-    knl_scn_t edp_scn;         // set when become edp
+    struct st_buf_ctrl *prev;       // for LRU queue or free control list
+    struct st_buf_ctrl *next;       // for LRU queue or free control list
+    knl_scn_t edp_scn;   // set when become edp
+    /* Parallel only: first redo of this dirty period, and 1-based min-heap index (0 = not in heap). */
+    uint64 dirty_redo_lsn;
+    uint32 para_trunc_heap_idx;
+    /*
+     * Latest copied redo of this page (parallel WAL). Published before the next
+     * modifier runs, so a later group on another lane is not flushed first.
+     * 0 means none. Layout is private to knl_parallel_log.c.
+     */
+    volatile uint64 para_redo_pub;
 } buf_ctrl_t;
 
 typedef struct st_buf_rbp_ctrl {

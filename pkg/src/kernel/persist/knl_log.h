@@ -114,12 +114,17 @@ typedef struct st_log_file_head {
     uint8 pad[4];
     /*
      * ckpt-flushed prefix watermark (write_pos at ckpt time). Used as START for
-     * CURRENT replay, not as LIMIT: the normal write_pos on the header is not
-     * flushed on the hot path and lags behind the real write area.
-     * 0 means unknown, scan from file head. Old files have unused=0, same behavior.
+     * CURRENT replay, not as LIMIT. 0 means unknown, scan from file head.
      */
     uint64 rcy_off;
-    uint8 unused[OG_LOG_HEAD_RESERVED_BYTES];  // padded log_file_head_t to 512 bytes
+    /*
+     * unused[0..7] is the dual-cluster source file id: RFS magic, version, then uint32.
+     * unused[8..15] is the parallel write_pos bound: magic then uint32 scan slack.
+     * The bound stays 0 until a parallel flush publishes write_pos. Old files and the
+     * header-only head of a just-switched file keep a full-file CURRENT scan.
+     * The rest of unused pads log_file_head_t to 512 bytes.
+     */
+    uint8 unused[OG_LOG_HEAD_RESERVED_BYTES];
 } log_file_head_t;
 
 /* Reserved-byte layout: RFS magic, format version, then a little-endian uint32 file id. */
@@ -163,14 +168,26 @@ static inline bool32 log_head_file_id_is_legacy(const log_file_head_t *head)
     return OG_TRUE;
 }
 
+/* Parallel write_pos bound follows the 8-byte file id. */
+#define OG_LOG_WPOS_BOUND_MAGIC 0x4F475042u
+#define OG_LOG_WPOS_MAGIC_OFF 8u
+#define OG_LOG_WPOS_SLACK_OFF 12u
+#define OG_LOG_WPOS_BOUND_SIZE 8u
+
 static inline void log_head_clear_unused_preserve_file_id(log_file_head_t *head)
 {
-    /* Keep the raw identity, including unsupported versions and damaged markers.
-     * Clearing an unrecognized identity would turn it into a zero-filled legacy
-     * header and allow the sender's compatibility fallback to reinterpret it. */
+    /* File identity stays raw, including unsupported versions and damaged markers.
+     * The parallel write_pos bound also survives. Other reserved bytes are cleared. */
+    uint8 wpos_bound[OG_LOG_WPOS_BOUND_SIZE];
     uint32 identity_size = LOG_HEAD_FILE_ID_OFFSET + sizeof(uint32);
-    errno_t err = memset_sp(head->unused + identity_size, OG_LOG_HEAD_RESERVED_BYTES - identity_size,
+    errno_t err = memcpy_s(wpos_bound, sizeof(wpos_bound), head->unused + OG_LOG_WPOS_MAGIC_OFF,
+        OG_LOG_WPOS_BOUND_SIZE);
+    knl_securec_check(err);
+    err = memset_sp(head->unused + identity_size, OG_LOG_HEAD_RESERVED_BYTES - identity_size,
         0, OG_LOG_HEAD_RESERVED_BYTES - identity_size);
+    knl_securec_check(err);
+    err = memcpy_s(head->unused + OG_LOG_WPOS_MAGIC_OFF,
+        (size_t)OG_LOG_HEAD_RESERVED_BYTES - OG_LOG_WPOS_MAGIC_OFF, wpos_bound, OG_LOG_WPOS_BOUND_SIZE);
     knl_securec_check(err);
 }
 
@@ -501,6 +518,8 @@ typedef struct st_log_context {
     date_t promote_begin_time;
     date_t promote_temp_time;
     date_t promote_end_time;
+    /* Last durable curr_lsn prefix published to RBP. Commit wait does not read this. */
+    volatile uint64 para_rbp_prefix_lsn;
 } log_context_t;
 
 typedef struct st_callback {
@@ -605,6 +624,8 @@ void log_commit(knl_session_t *session);
 
 bool32 log_need_flush(knl_session_t *session);
 status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, uint64 *lsn, uint64* queue_max_lfn);
+/* Parallel: this page's lane LRC. Serial: flushed_lfn against lastest_lfn, then log_flush. */
+status_t log_flush_for_page(knl_session_t *session, struct st_buf_ctrl *ctrl);
 void log_recycle_file(knl_session_t *session, log_point_t *point);
 
 void log_set_page_lsn(knl_session_t *session, uint64 lsn, uint64 lfn);
@@ -621,7 +642,8 @@ uint32 log_get_free_count(knl_session_t *session);
 void log_add_freesize(knl_session_t *session, uint32 inx);
 void log_decrease_freesize(knl_session_t *session, log_file_t *logfile);
 bool32 log_file_can_drop(log_context_t *ogx, uint32 file);
-void log_flush_head(knl_session_t *session, log_file_t *file);
+void log_set_flush_head_return_error(bool32 enable);
+status_t log_flush_head(knl_session_t *session, log_file_t *file);
 uint32 log_get_id_by_asn(knl_session_t *session, uint32 rst_id, uint32 asn, bool32 *is_curr_file);
 status_t log_check_blocksize(knl_session_t *session);
 status_t log_check_minsize(knl_session_t *session);

@@ -395,7 +395,7 @@ def _execute_sql(sql, message="execute sql", timeout=600):
     return stdout
 
 
-def _execute_sql_file(sql_file, timeout=3600):
+def _execute_sql_file(sql_file, timeout=None):
     """Execute SQL file via ogsql sysdba."""
     ogsql = _find_ogsql_bin()
     cmd = f"source ~/.bashrc && {ogsql} / as sysdba -q -D {data_path} -f {sql_file}"
@@ -1006,17 +1006,6 @@ def _patch_create_sql(sql_file, dp):
             LOG.info("ENABLE_PARA_LOG_FLUSH=TRUE, hw_groups=%s, redo files per node=%s",
                      groups, n)
         _patch_redo_config(sql_file, n, redo_size)
-
-    if para_flush:
-        with open(sql_file, "r", encoding="utf-8") as f:
-            sql_content = f.read()
-        patched = re.sub(r"\barchivelog\b", "noarchivelog", sql_content, count=1, flags=re.IGNORECASE)
-        if patched != sql_content:
-            flags = os.O_WRONLY | os.O_TRUNC | os.O_CREAT
-            modes = stat.S_IWUSR | stat.S_IRUSR
-            with os.fdopen(os.open(sql_file, flags, modes), "w", encoding="utf-8") as f:
-                f.write(patched)
-            LOG.info("ENABLE_PARA_LOG_FLUSH=TRUE, create database with noarchivelog")
 
     if dp.use_gss:
         _sed_replace(sql_file, "dbfiles1", "+vg1")

@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include "cm_encrypt.h"
 #include "cm_file.h"
+#include "ogbackup_log.h"
 
 #define OGBAK_SCHEME_D_MAX_JSON_SIZE SIZE_M(1)
 #define OGBAK_SCHEME_D_MARKER_FIRST_WRITE ".ogbackup_scheme_d_first_write"
@@ -1079,12 +1080,25 @@ status_t ogbak_scheme_d_validate_current_user(const ogbak_scheme_d_evidence_t *e
     return OG_SUCCESS;
 }
 
+static void ogbak_scheme_d_trim_trailing_slashes(char *path)
+{
+    size_t len;
+    if (path == NULL) {
+        return;
+    }
+    len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+}
+
 status_t ogbak_scheme_d_parse_dssserver_cmdline(const char *cmdline, const char *expected_dss_home,
     char *parsed_dss_home, uint32 home_size)
 {
     if (cmdline == NULL || expected_dss_home == NULL || parsed_dss_home == NULL || home_size == 0) {
         return OG_ERROR;
     }
+    parsed_dss_home[0] = '\0';
     char copy[OG_MAX_CONFIG_LINE_SIZE] = {0};
     if (strlen(cmdline) >= sizeof(copy) || strcpy_s(copy, sizeof(copy), cmdline) != EOK) {
         return OG_ERROR;
@@ -1109,8 +1123,15 @@ status_t ogbak_scheme_d_parse_dssserver_cmdline(const char *cmdline, const char 
         }
         token = strtok_r(NULL, " \t\r\n", &save);
     }
+    ogbak_scheme_d_trim_trailing_slashes(parsed_dss_home);
+    char expected_home[OG_MAX_FILE_PATH_LENGH] = {0};
+    if (strlen(expected_dss_home) >= sizeof(expected_home) ||
+        strcpy_s(expected_home, sizeof(expected_home), expected_dss_home) != EOK) {
+        return OG_ERROR;
+    }
+    ogbak_scheme_d_trim_trailing_slashes(expected_home);
     if (forbidden == OG_TRUE || has_m != OG_TRUE || has_d != OG_TRUE ||
-        strcmp(parsed_dss_home, expected_dss_home) != 0) {
+        strcmp(parsed_dss_home, expected_home) != 0) {
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -1297,6 +1318,74 @@ static status_t ogbak_scheme_d_run_dsscmd_getstatus(const char *dsscmd, const ch
         }
     }
     (void)close(pipefd[0]);
+    return OG_SUCCESS;
+}
+
+static void ogbak_dss_flatten_output(const char *output, char *detail, uint32 detail_size)
+{
+    if (detail == NULL || detail_size == 0) {
+        return;
+    }
+    detail[0] = '\0';
+    if (output == NULL) {
+        return;
+    }
+    uint32 used = 0;
+    for (const char *pos = output; *pos != '\0' && used + 1 < detail_size; pos++) {
+        char ch = (*pos == '\n' || *pos == '\r' || *pos == '\t') ? ' ' : *pos;
+        if (ch == ' ' && (used == 0 || detail[used - 1] == ' ')) {
+            continue;
+        }
+        detail[used++] = ch;
+    }
+    while (used > 0 && detail[used - 1] == ' ') {
+        used--;
+    }
+    detail[used] = '\0';
+}
+
+static status_t ogbak_dss_resolve_dsscmd(const char *dss_home, char *dsscmd, uint32 dsscmd_size)
+{
+    char home[OG_MAX_FILE_PATH_LENGH] = {0};
+    if (dss_home == NULL || dss_home[0] == '\0' || strlen(dss_home) >= sizeof(home) ||
+        strcpy_s(home, sizeof(home), dss_home) != EOK) {
+        return OG_ERROR;
+    }
+    size_t len = strlen(home);
+    while (len > 1 && home[len - 1] == '/') {
+        home[--len] = '\0';
+    }
+    if (snprintf_s(dsscmd, dsscmd_size, dsscmd_size - 1, "%s/bin/dsscmd", home) == -1 ||
+        access(dsscmd, X_OK) != 0) {
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t ogbak_dss_confirm_maintain_mode(const char *dss_home, char *detail, uint32 detail_size)
+{
+    if (dss_home == NULL || dss_home[0] == '\0') {
+        ogbak_scheme_d_set_error(detail, detail_size, "DSS_HOME is unset");
+        return OG_ERROR;
+    }
+    char dsscmd[OG_MAX_FILE_PATH_LENGH] = {0};
+    if (ogbak_dss_resolve_dsscmd(dss_home, dsscmd, sizeof(dsscmd)) != OG_SUCCESS) {
+        ogbak_scheme_d_set_error(detail, detail_size, "dsscmd not found under DSS_HOME/bin");
+        return OG_ERROR;
+    }
+    char output[OG_MAX_CONFIG_LINE_SIZE] = {0};
+    int status = 0;
+    bool32 timed_out = OG_FALSE;
+    char flat[OG_MAX_CONFIG_LINE_SIZE] = {0};
+    if (ogbak_scheme_d_run_dsscmd_getstatus(dsscmd, dss_home, output, sizeof(output), &status, &timed_out) !=
+        OG_SUCCESS || timed_out == OG_TRUE || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        ogbak_scheme_d_provider_getstatus_ready(output) != OG_TRUE) {
+        ogbak_dss_flatten_output(output, flat, sizeof(flat));
+        ogbak_scheme_d_set_error(detail, detail_size, "dsscmd=%s status=%d timeout=%u output=%s", dsscmd, status,
+            (uint32)timed_out, flat[0] == '\0' ? "<empty>" : flat);
+        return OG_ERROR;
+    }
+    ogbak_dss_flatten_output(output, detail, detail_size);
     return OG_SUCCESS;
 }
 

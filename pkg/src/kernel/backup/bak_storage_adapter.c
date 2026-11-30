@@ -24,6 +24,7 @@
 #include "cm_error.h"
 #include "cm_file.h"
 #include "srv_device_adpt.h"
+#include "ogbackup_log.h"
 
 #define BAK_OFFLINE_COPY_BUFFER_SIZE SIZE_M(1)
 #define BAK_OFFLINE_DSS_CONN_PREFIX "UDS:"
@@ -179,6 +180,12 @@ status_t bak_offline_resolve_target_path(const char *target_dir, const char *tar
     return bak_offline_check_no_symlink(path, OG_TRUE);
 }
 
+/*
+ * oGRAC publishes its data directory through a directory symlink, and CONTROL_FILES
+ * keeps that path. Follow a symlink only when it resolves to a directory. A symlink
+ * to a file, or a dangling symlink, is refused so open(O_TRUNC) cannot overwrite
+ * an unrelated file.
+ */
 status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exist)
 {
     if (path == NULL || path[0] == '\0' || strlen(path) >= OG_MAX_FILE_PATH_LENGH) {
@@ -223,8 +230,11 @@ status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exis
             return OG_ERROR;
         }
         if (S_ISLNK(st.st_mode)) {
-            printf("[ogbackup]offline restore refuses symlink path component: %s\n", partial);
-            return OG_ERROR;
+            struct stat followed;
+            if (stat(partial, &followed) != 0 || S_ISDIR(followed.st_mode) == 0) {
+                printf("[ogbackup]offline restore refuses symlink path component: %s\n", partial);
+                return OG_ERROR;
+            }
         }
         token = strtok_r(NULL, "/", &save_ptr);
     }

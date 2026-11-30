@@ -45,7 +45,16 @@ extern "C" {
 #define OG_RCY_SET_SIZE                 SIZE_M(64)
 #define OG_RCY_SET_BUCKET               1048573
 #define RCY_SET_BUCKET_TIMES            3 // the times of buckets against buffer ctrl
+/* Serial analyze workers, and the cap for RBP runtime parse/owner workers. */
 #define PARAL_ANALYZE_THREAD_NUM        8
+/* Analyze workers used only while ENABLE_PARA_LOG_FLUSH is on. */
+#define PARA_LOG_ANALYZE_THREAD_NUM     32
+#define DTC_RCY_ANALYZE_THREAD_CAP                                                         \
+    (((PARA_LOG_ANALYZE_THREAD_NUM) > (PARAL_ANALYZE_THREAD_NUM)) ? (PARA_LOG_ANALYZE_THREAD_NUM) : \
+     (PARAL_ANALYZE_THREAD_NUM))
+#define DTC_RCY_ANALYZE_PACK_MAGIC      0x4F475041U
+#define DTC_RCY_ANALYZE_PACK_MAX_GROUPS 256
+#define DTC_RCY_ANALYZE_PACK_TARGET_BYTES SIZE_K(64)
 #define DTC_RCY_GROUP_NUM_BASE          SIZE_M(1)
 // wait alive nodes send collected page info of rcy_set back to reformer timeout (seconds)
 #ifdef DB_DEBUG_VERSION
@@ -168,13 +177,14 @@ typedef struct st_dtc_rcy_analyze_ctx {
     aligned_buf_t *buf_list;
     uint32 *node_ids;
     log_point_t *batch_points;
-    thread_t thread[PARAL_ANALYZE_THREAD_NUM];
+    uint32 worker_num;
+    thread_t thread[DTC_RCY_ANALYZE_THREAD_CAP];
     dtc_rcy_atomic_list free_list;
     dtc_rcy_atomic_list used_list;
     atomic32_t running_thread_num;
     bool8 read_log_end_flag;
     bool8 killed_flag;
-    dtc_rcy_local_set_t local_rcy[PARAL_ANALYZE_THREAD_NUM];
+    dtc_rcy_local_set_t local_rcy[DTC_RCY_ANALYZE_THREAD_CAP];
     bool8 local_rcy_inited;
 } dtc_rcy_analyze_ctx_t;
 
@@ -293,6 +303,7 @@ struct st_rbp_partial_item {
     atomic_t local_guard_lsn;
     uint64 best_lsn;
     uint64 selected_lsn;
+    uint64 pulled_lsn;
     uint32 best_source_node;
     uint32 selected_node;
     uint64 seen_node_bitmap;
@@ -586,6 +597,7 @@ typedef struct st_dtc_rcy_context {
     uint64 rbp_tail_find_max_invalid_first_lfn;
     uint64 rbp_tail_find_max_invalid_last_lfn;
     uint64 rbp_tail_invalid_cursor_count;
+    bool8 para_rbp_force_redo;
 } dtc_rcy_context_t;
 
 void dtc_rcy_log_pcn_mismatch_diag(knl_session_t *session, const char *stage, uint32 log_pcn, uint32 page_pcn,

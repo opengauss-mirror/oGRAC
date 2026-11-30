@@ -121,6 +121,7 @@ status_t ogbak_scheme_d_mark_complete(const char *target_dir, const ogbak_scheme
 status_t ogbak_scheme_d_parse_dssserver_cmdline(const char *cmdline, const char *expected_dss_home,
     char *parsed_dss_home, uint32 home_size);
 bool32 ogbak_scheme_d_provider_getstatus_ready(const char *output);
+status_t ogbak_dss_confirm_maintain_mode(const char *dss_home, char *detail, uint32 detail_size);
 status_t ogbak_scheme_d_sha256_file(const char *path, char *hex, uint32 hex_size, char *err_buf, uint32 err_size);
 
 #ifdef __cplusplus

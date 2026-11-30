@@ -7168,6 +7168,7 @@ knl_dynview_t g_dynamic_views[] = {
     { DYN_VIEW_SYNCPOINT_STAT, vw_describe_stat },
     { DYN_VIEW_REDO_STAT, vw_describe_stat },
     { DYN_VIEW_RCY_THROUGHPUT, vw_describe_stat },
+    { DYN_VIEW_PARA_LOG_WRITER, vw_describe_stat },
     { DYN_VIEW_CKPT_PART_STAT, vw_describe_local },
     { DYN_VIEW_SELF, vw_describe_local },
     { DYN_VIEW_CTRL_VERSION, vw_describe_local },
