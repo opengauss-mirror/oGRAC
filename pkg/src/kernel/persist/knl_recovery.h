@@ -110,8 +110,8 @@ typedef struct st_rcy_paral_group {
     uint16 curr_enter_id;
     uint32 tx_id;
     uint32 id;
-    uint8 tx_next_bid;   // the bucket id which will replay next tx entry
-    uint8 unused[3];
+    uint16 tx_next_bid;  // the bucket id which will replay next tx entry
+    uint8 unused[2];
     uint32 group_list_idx;
     uint64 ddl_lsn_pitr;
     knl_scn_t group_scn;
@@ -213,32 +213,9 @@ static inline bool32 rcy_pp_task_is_batch_fence(uint32 type)
 
 typedef struct st_rcy_pp_batch_result rcy_pp_batch_result_t;
 
-/* Reader-stamped diagnostics. PP keeps one trace with each in-flight ring entry. */
-#define RCY_BATCH_TRACE_SAMPLE_RATE 1024U
-
-static inline bool32 rcy_batch_trace_sample(uint64 lfn)
-{
-    return (bool32)(lfn % RCY_BATCH_TRACE_SAMPLE_RATE == 0);
-}
-
+/* Batch completion metadata used by both group and page replay. */
 typedef struct st_rcy_batch_trace {
-    date_t begin_time;
-    date_t parse_begin_time;
-    date_t dispatch_done_time;
-    date_t read_begin_mono;
-    date_t read_ready_mono;
-    date_t admit_mono;
-    date_t parse_done_mono;
-    date_t workers_done_mono;
-    date_t applied_mono;
     uint64 sequence;
-    uint64 fetch_us;
-    uint64 slot_wait_us;
-    uint64 copy_us;
-    uint64 parse_dispatch_us;
-    uint64 group_count;
-    uint64 enter_page_count;
-    uint64 logic_group_count;
     uint64 lfn;
     uint64 lsn;
     log_point_t point;
@@ -248,9 +225,6 @@ typedef struct st_rcy_batch_trace {
     /* Source mailbox identity this batch was read under. */
     uint64 owner_epoch;
     uint64 configuration;
-    bool32 sampled;
-    bool32 enabled;
-    bool32 page_parallel;
 } rcy_batch_trace_t;
 
 /* Batch-local task: workers use a local cursor; only parser writes before parse_done release. */
@@ -513,7 +487,6 @@ typedef struct st_rcy_pp_ctx {
     /* Max LSN/SCN from BATCH_PASS fences not yet published; flushed on BATCH_END or wait. */
     volatile uint64 deferred_lsn;
     volatile uint64 deferred_scn;
-    volatile uint64 replay_batch_time; /* sum of PP batch lifetimes, added at retire */
 
     /* ---- parser pool ---- */
     thread_t parser_thread[RCY_PP_MAX_PARSERS];
@@ -529,8 +502,6 @@ typedef struct st_rcy_pp_ctx {
     rcy_pp_buf_ring_t buf_ring; /* unused while page-parallel recovery is off */
 
     /* ---- diagnostics and correctness falsifiers ---- */
-    /* groups containing this redo type while the physical page stack is empty */
-    uint64 stray_type_groups[256];
     /* A fragment entered a foreign page, two workers used one page, or the PCN guard fired. */
     uint64 foreign_page_touches;   /* a fragment entered a page it does not own */
     uint64 owner_conflicts;        /* one page applied by two different workers */
@@ -641,16 +612,9 @@ typedef struct st_rcy_context {
     volatile uint32 tx_end_count;
     volatile uint32 current_tid;
     rcy_paral_group_t *prev_tx_group;
-    /* group buffer accounting: the buffer that rcy_paral_group_t records are carved from */
+    /* Descriptor arena bounds, required before constructing a replay group. */
     char *group_buf_base;
     uint64 group_buf_size;
-    uint64 group_buf_hwm;
-    uint64 group_buf_exceed_num;
-    /*
-     * Diagnostic only: per-log-type count of the records that forced a group onto the
-     * barrier path (see rcy_add_pages).  Indexed by log->type.
-     */
-    uint64 barrier_log_type_cnt[256];
     /* page level parallel replay state, see rcy_pp_ctx_t */
     rcy_pp_ctx_t pp;
     /* repair corrupted page using old page in backup, need replay it to latest status */
@@ -703,7 +667,7 @@ status_t rcy_init(knl_session_t *session);
 void rcy_close(knl_session_t *session);
 bool32 rcy_validate_batch(log_batch_t *batch, log_batch_tail_t *tail);
 void rcy_init_log_cursor(log_cursor_t *cursor, log_batch_t *batch);
-void rcy_replay_batch(knl_session_t *session, log_batch_t *batch);
+status_t rcy_replay_batch(knl_session_t *session, log_batch_t *batch);
 
 /*
  * The standby durable receive point advances after persistence, including logs fetched by LFTC.
@@ -740,8 +704,8 @@ bool32 rcy_wait_replay_complete(knl_session_t *session);
 status_t rcy_alloc_cmp(rcy_context_t *rcy);
 bool32 db_terminate_lfn_reached(knl_session_t *session, uint64 curr_lfn);
 
-void rcy_add_pages(rcy_paral_group_t *paral_group, log_group_t *group, uint32 group_slot, rcy_context_t *rcy,
-                   bool32 *logic, rcy_paral_group_t **next_group);
+status_t rcy_add_pages(knl_session_t *session, rcy_paral_group_t *paral_group, log_group_t *group, uint32 group_slot,
+                   rcy_context_t *rcy, bool32 *logic, rcy_paral_group_t **next_group);
 status_t rcy_replay_logic_group(knl_session_t *session, rcy_paral_group_t *paral_group);
 void rcy_add_replay_bucket(rcy_paral_group_t *paral_group, rcy_context_t *rcy);
 /* group enter-page guard, see rcy_group_guard_t; diagnostic only */
@@ -778,9 +742,6 @@ void rcy_pp_wait_pipeline(knl_session_t *session);
 /* TASK sched: workers own SERIAL / BATCH_END barriers (no coordinator thread). */
 void rcy_pp_task_barrier_step(knl_session_t *session, rcy_pp_task_t *task);
 void rcy_pp_task_depart(knl_session_t *session, rcy_pp_task_t *task);
-/* Reader-stamped batch trace: formatted once at the batch retire fence.  Shared by
- * both schedulers (legacy bucket pool and PP ring). */
-void rcy_log_batch_trace(rcy_batch_trace_t *trace);
 /* ---- task broadcast scheduler ---- */
 /* returns previous arrive_cnt (0 => first arriver / SERIAL owner) */
 uint32 rcy_pp_task_arrive(rcy_pp_ctx_t *pp, rcy_pp_task_t *task);

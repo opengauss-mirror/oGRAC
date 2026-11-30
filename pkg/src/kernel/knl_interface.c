@@ -42,6 +42,7 @@
 #include "knl_map.h"
 #include "knl_tran.h"
 #include "knl_database.h"
+#include "knl_recovery.h"
 #include "knl_datafile.h"
 #include "knl_space_manage.h"
 #include "knl_temp_space.h"
@@ -924,6 +925,9 @@ void knl_init_session(knl_handle_t kernel, knl_handle_t knl_session, uint32 uid,
     session->ssn = 0;
     session->curr_lsn = DB_CURR_LSN(session);
     session->ddl_lsn_pitr = session->curr_lsn;
+    session->rcy_group_guard = NULL;
+    session->rcy_pp_worker_id = RCY_PP_NO_WORKER;
+    session->rcy_pp_guard_active = 0;
     session->commit_batch = (bool8)ogx->attr.commit_batch;
     session->commit_nowait = (bool8)ogx->attr.commit_nowait;
     session->lock_wait_timeout = ogx->attr.lock_wait_timeout;

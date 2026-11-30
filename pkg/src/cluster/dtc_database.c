@@ -36,6 +36,7 @@ static status_t dtc_update_standby_ctrl(knl_session_t *session, uint32 id, stand
     uint32 first, uint32 last);
 static status_t dtc_merge_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
     const log_point_t *lrp, uint32 first, uint32 last);
+static status_t dtc_save_ctrl_internal(knl_session_t *session, uint32 id, const log_point_t *standby_recovery_lrp);
 
 status_t dtc_build_logfiles(knl_session_t *session, knl_database_def_t *def)
 {
@@ -290,6 +291,42 @@ status_t dtc_save_standby_log_layout(knl_session_t *session, uint32 id, uint32 f
     return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_LOG_LAYOUT, first, last);
 }
 
+static status_t dtc_save_ctrl_internal(knl_session_t *session, uint32 id, const log_point_t *standby_recovery_lrp)
+{
+    ctrlfile_t *ctrlfile = NULL;
+    database_t *db = &session->kernel->db;
+
+    cm_spin_lock(&db->ctrl_lock, NULL);
+
+    if (standby_recovery_lrp != NULL) {
+        dtc_get_ctrl(session, id)->lrp_point = *standby_recovery_lrp;
+    }
+
+    for (uint32 i = 0; i < db->ctrlfiles.count; i++) {
+        ctrlfile = &db->ctrlfiles.items[i];
+
+        /* ctrlfile can be opened for a long time, closed in db_close_ctrl_files */
+        if (cm_open_device(ctrlfile->name, ctrlfile->type, knl_io_flag(session), &ctrlfile->handle) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to open %s ", ctrlfile->name);
+            cm_spin_unlock(&db->ctrl_lock);
+            CM_ABORT_REASONABLE(0, "[DB] ABORT INFO: save core control file failed when open device");
+            return OG_ERROR;
+        }
+
+        if (db_save_ctrl_page(session, ctrlfile, CTRL_LOG_SEGMENT + id) != OG_SUCCESS ||
+            (standby_recovery_lrp != NULL && !session->kernel->attr.enable_fdatasync &&
+             cm_fdatasync_device(ctrlfile->type, ctrlfile->handle) != OG_SUCCESS)) {
+            OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
+            cm_spin_unlock(&db->ctrl_lock);
+            CM_ABORT_REASONABLE(0, "[DB] ABORT INFO: save core control file failed");
+            return OG_ERROR;
+        }
+    }
+
+    cm_spin_unlock(&db->ctrl_lock);
+    return OG_SUCCESS;
+}
+
 status_t dtc_save_ctrl(knl_session_t *session, uint32 id)
 {
     ctrlfile_t *ctrlfile = NULL;
@@ -318,6 +355,121 @@ status_t dtc_save_ctrl(knl_session_t *session, uint32 id)
 
     cm_spin_unlock(&db->ctrl_lock);
     return OG_SUCCESS;
+}
+
+static status_t dtc_validate_standby_replay(knl_session_t *session, uint32 id, const log_point_t *point,
+    const redo_replay_identity_t *identity, log_point_t *valid_end)
+{
+    redo_mb_snapshot_t *snapshot = malloc(sizeof(*snapshot));
+    bool32 exists = OG_FALSE;
+    status_t status = snapshot == NULL ? OG_ERROR : redo_mailbox_load(session, id, snapshot, &exists);
+    if (status == OG_SUCCESS && exists) {
+        const log_point_t *end = (snapshot->flags & REDO_MB_CONTINUOUS) ?
+            &snapshot->continuous_end : &snapshot->receive_end;
+        if (snapshot->identity.history != identity->runtime_id ||
+            snapshot->identity.configuration != identity->configuration ||
+            snapshot->owner_epoch != identity->owner_epoch || snapshot->reuse.prepared) {
+            OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DTC RCY] retry replay admission for source %u: history/epoch/configuration "
+                "batch %llu/%llu/%llu, mailbox %llu/%llu/%llu, reuse prepared %u, "
+                "batch end [%u-%u/%u/%llu], continuous end [%u-%u/%u/%llu]",
+                id, identity->runtime_id, identity->owner_epoch, identity->configuration,
+                (unsigned long long)snapshot->identity.history, (unsigned long long)snapshot->owner_epoch,
+                (unsigned long long)snapshot->identity.configuration, (uint32)snapshot->reuse.prepared,
+                point->rst_id, point->asn, point->block_id, (uint64)point->lfn,
+                end->rst_id, end->asn, end->block_id, (uint64)end->lfn);
+            status = OG_EAGAIN;
+        } else if (end->lfn < point->lfn || redo_mb_point_compare(end, point) < 0) {
+            OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DTC RCY] retry replay admission for source %u, epoch %llu: "
+                "batch end [%u-%u/%u/%llu] exceeds continuous end [%u-%u/%u/%llu]",
+                id, identity->owner_epoch, point->rst_id, point->asn, point->block_id, (uint64)point->lfn,
+                end->rst_id, end->asn, end->block_id, (uint64)end->lfn);
+            status = OG_EAGAIN;
+        } else {
+            *valid_end = *end;
+        }
+    } else if (status == OG_SUCCESS) {
+        status = OG_ERROR;
+    }
+    free(snapshot);
+    return status;
+}
+
+status_t dtc_admit_standby_replay(knl_session_t *session, uint32 id, const log_point_t *point,
+    const redo_replay_identity_t *identity)
+{
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    cm_spin_lock(&ctx->replay_lock, NULL);
+    log_point_t *admitted = &ctx->admitted_replay[id];
+    const redo_replay_identity_t *cached = &ctx->replay_identity[id];
+    if (cached->runtime_id == identity->runtime_id && cached->configuration == identity->configuration &&
+        cached->owner_epoch == identity->owner_epoch && ctx->replay_valid_end[id].lfn >= point->lfn &&
+        redo_mb_point_compare(&ctx->replay_valid_end[id], point) >= 0) {
+        if (point->lfn > admitted->lfn) {
+            *admitted = *point;
+        }
+        cm_spin_unlock(&ctx->replay_lock);
+        return OG_SUCCESS;
+    }
+    cm_spin_unlock(&ctx->replay_lock);
+
+    drlatch_t *latch = &ctx->recovery_lrp_latch[id];
+    dls_latch_x(session, latch, session->id, NULL);
+    log_point_t valid_end;
+    status_t status = dtc_validate_standby_replay(session, id, point, identity, &valid_end);
+    cm_spin_lock(&ctx->replay_lock, NULL);
+    if (status == OG_SUCCESS) {
+        ctx->replay_identity[id] = *identity;
+        ctx->replay_valid_end[id] = valid_end;
+        if (point->lfn > admitted->lfn) {
+            *admitted = *point;
+        }
+    } else if (status == OG_EAGAIN || status == OG_TIMEDOUT) {
+        ctx->replay_identity[id].owner_epoch = 0;
+    }
+    cm_spin_unlock(&ctx->replay_lock);
+    dls_unlatch(session, latch, NULL);
+    return status;
+}
+
+status_t dtc_ckpt_publish_standby_lrp(knl_session_t *session, bool32 open_doublewrite)
+{
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    log_point_t points[OG_MAX_INSTANCES];
+    cm_spin_lock(&ctx->replay_lock, NULL);
+    knl_securec_check(memcpy_sp(points, sizeof(points), ctx->admitted_replay, sizeof(points)));
+    cm_spin_unlock(&ctx->replay_lock);
+
+    for (uint32 id = 0; id < count; id++) {
+        bool32 publish_dw = open_doublewrite && id == session->kernel->id;
+        const log_point_t *point = points[id].lfn != 0 ? &points[id] : NULL;
+        if (point == NULL && !publish_dw) {
+            continue;
+        }
+        drlatch_t *latch = &ctx->recovery_lrp_latch[id];
+        dls_latch_x(session, latch, session->id, NULL);
+        status_t status = dtc_use_shared_standby_ctrl(session) ?
+            dtc_merge_standby_ctrl(session, id, STANDBY_CTRL_RECOVERY_LRP, point, publish_dw, 0) :
+            dtc_save_ctrl_internal(session, id, point);
+        dls_unlatch(session, latch, NULL);
+        OG_RETURN_IFERR(status);
+    }
+
+    cm_spin_lock(&ctx->replay_lock, NULL);
+    for (uint32 id = 0; id < count; id++) {
+        if (ctx->admitted_replay[id].lfn == points[id].lfn) {
+            ctx->admitted_replay[id] = (log_point_t){ 0 };
+        }
+    }
+    cm_spin_unlock(&ctx->replay_lock);
+    return OG_SUCCESS;
+}
+
+status_t dtc_ckpt_save_standby_recovery_lrp(knl_session_t *session)
+{
+    return dtc_ckpt_publish_standby_lrp(session, OG_FALSE);
 }
 
 status_t dtc_read_node_ctrl(knl_session_t *session, uint8 node_id)

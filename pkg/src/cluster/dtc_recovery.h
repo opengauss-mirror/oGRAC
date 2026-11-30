@@ -374,8 +374,6 @@ typedef struct st_dtc_rcy_node {
     log_batch_t *checksum_cached_batch;
     uint32 checksum_cached_pos;
     bool32 checksum_cached_valid;
-    date_t read_begin_mono[OG_MAX_RCY_NODE_BUF_SIZE];
-    date_t read_ready_mono[OG_MAX_RCY_NODE_BUF_SIZE];
     redo_replay_identity_t *read_buf_identity;
     bool32 recover_done;
     bool32 wait_for_stream;
@@ -506,31 +504,6 @@ typedef struct st_dtc_rcy_frontier_ctx {
     uint64 active_configuration[OG_MAX_INSTANCES];
 } dtc_rcy_frontier_ctx_t;
 
-typedef struct st_dtc_rcy_analyze_paral_node {
-    aligned_buf_t *buf_list;
-    uint32 *node_ids;
-    log_point_t *batch_points;
-    thread_t thread[PARAL_ANALYZE_THREAD_NUM];
-    dtc_rcy_atomic_list free_list;
-    dtc_rcy_atomic_list used_list;
-    atomic32_t running_thread_num;
-    bool8 read_log_end_flag;
-    bool8 killed_flag;
-    dtc_rcy_local_set_t local_rcy[PARAL_ANALYZE_THREAD_NUM];
-    bool8 local_rcy_inited;
-} dtc_rcy_analyze_paral_node_t;
-
-typedef struct st_dtc_rcy_replay_paral_node {
-    aligned_buf_t *buf_list;
-    aligned_buf_t *group_list;
-    atomic32_t *group_num;
-    knl_scn_t *batch_scn;
-    uint32 *node_id;
-    date_t *batch_rpl_start_time;
-    dtc_rcy_atomic_list free_list;
-    log_point_t rcy_point[OG_MAX_INSTANCES];
-} dtc_rcy_replay_paral_node_t;
-
 typedef struct st_dtc_rcy_context {
     spinlock_t lock;
     dtc_rcy_frontier_ctx_t frontier_ctx;
@@ -572,7 +545,6 @@ typedef struct st_dtc_rcy_context {
     uint32 msg_recv;
     date_t rcy_set_send_time;
     dtc_rcy_stat_t rcy_stat;
-    date_t batch_admit_mono;
     dtc_rcy_replay_ctx_t replay_ctx; /* see dtc_rcy_replay_ctx_t */
     dtc_rcy_analyze_ctx_t analyze_ctx; /* see dtc_rcy_analyze_ctx_t */
     uint32 paral_rcy_size;
@@ -613,8 +585,6 @@ typedef struct st_dtc_rcy_context {
     uint64 rbp_tail_find_max_invalid_first_lfn;
     uint64 rbp_tail_find_max_invalid_last_lfn;
     uint64 rbp_tail_invalid_cursor_count;
-    rcy_bucket_t bucket[OG_MAX_PARAL_RCY];
-    thread_t read_log_thread;
 } dtc_rcy_context_t;
 
 void dtc_rcy_log_pcn_mismatch_diag(knl_session_t *session, const char *stage, uint32 log_pcn, uint32 page_pcn,
@@ -765,7 +735,6 @@ bool32 dtc_rcy_uses_standby_recovery_lrp(knl_session_t *session);
 /* OGRAC_{FULL,PARTIAL}_RECOVER_SESSION() / OGRAC_SESSION_IN_RECOVERY() moved to
  * knl_session.h: they only read session->dtc_session_type. */
 
-bool32 dtc_rcy_need_continue(knl_session_t *session, log_batch_t **batch, uint32 *curr_node_idx);
 #ifdef __cplusplus
 }
 #endif

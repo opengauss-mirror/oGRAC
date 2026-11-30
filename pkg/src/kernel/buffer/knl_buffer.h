@@ -215,6 +215,9 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
 
     log_point_t trunc_point;
     uint64 lastest_lfn;
+    /* Monotonic position in the standby checkpoint queue, assigned at enqueue.
+     * Used to order per-source replay-completion watermarks against page flush. */
+    uint64 ckpt_enqueue_seq;
 
     volatile uint8 is_fixed;  // true means this control has been fixed according to buf res after recovery
                               // reset to 0 when get page ownership

@@ -33,10 +33,14 @@
 #include "dtc_recovery.h"
 #include "dtc_remote_lock.h"
 #include "dtc_shmem_scn.h"
+#include "knl_redo_mailbox.h"
 
 extern bool32 g_crc_verify;
 
 // log_buf_init: init log buffer
+
+static void log_write(knl_session_t *session);
+
 static inline void log_buf_init(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;
@@ -1236,6 +1240,86 @@ static void log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *ctrl)
         ctrl->gbp_store_pending = 0;
         // OG_LOG_DEBUG_INF("[GBP-BUF][%u-%u]end page store fence, gbp_lock %d", ctrl->page_id.file,
         //                    ctrl->page_id.page, ctrl->gbp_lock_mode);
+    }
+}
+
+void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, uint64 lfn)
+{
+    if (ctrl == NULL) {
+        OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] null ctrl: sid=%u spid=%u inst=%u lsn=%llu lfn=%llu",
+                       session->id, session->spid, session->kernel->id, lsn, lfn);
+        knl_panic(ctrl != NULL);
+        return;
+    }
+    if (!DB_CLUSTER_NO_CMS) {
+        bool32 ub_page = session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL;
+        bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
+        if (!is_owner) {
+            OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u ctrl=%p page=%p "
+                           "ctrl_page=%u-%u lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u "
+                           "lsn=%llu page_lsn=%llu",
+                           session->id, session->spid, session->kernel->id, (void *)ctrl, (void *)ctrl->page,
+                           ctrl->page_id.file, ctrl->page_id.page, ctrl->lock_mode, ctrl->is_edp, ctrl->is_dirty,
+                           ctrl->is_remote_dirty, ctrl->is_readonly, lsn,
+                           ctrl->page == NULL ? 0 : ctrl->page->lsn);
+        }
+        knl_panic(is_owner);
+    }
+    ctrl->lastest_lfn = lfn;
+
+    /* diagnostic: trace where a replayed page gets its lsn raised (see rcy_pp_event_t) */
+    if (db_dual_cluster_enabled(session)) {
+        rcy_pp_note_lsn_stamp(session, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page, lsn,
+                              (uint32)ctrl->page->pcn);
+    }
+    DB_SET_LSN(ctrl->page->lsn, lsn);
+    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+        ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
+        remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
+            session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+    }
+    log_calc_checksum(session, ctrl->page, g_cks_level);
+
+#ifdef __PROTECT_BUF__
+    if (!IS_BLOCK_RECOVER(session)) {
+        BUF_PROTECT_PAGE(ctrl->page);
+    }
+#endif
+
+#if defined(__arm__) || defined(__aarch64__)
+    CM_MFENCE;
+#endif
+    if (!DB_CLUSTER_NO_CMS) {
+        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+            // A GBP page is stored under its distributed lock below.
+        } else {
+            knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
+        }
+    }
+
+    // Re-acquire GBP X at commit, store this page's stamped LSN, then unlock before cleaning read-only.
+    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+        if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
+            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
+                     ctrl->page_id.file, ctrl->page_id.page);
+        }
+        dtc_buf_try_store_to_gbp(session, ctrl, lsn);
+        log_gbp_unlock_after_store(session, ctrl);
+    }
+
+    log_reset_readonly(session, ctrl);
+
+    if (OGRAC_PARTIAL_RECOVER_SESSION(session) && dtc_rcy_rbp_partial_enabled(session)) {
+        rbp_partial_item_t *partial_item = dtc_rcy_rbp_partial_get_item(ctrl->page_id);
+        uint64 expect_lsn;
+
+        if (partial_item != NULL && partial_item->required && partial_item->rcy_item != NULL &&
+            partial_item->rcy_item->need_replay && partial_item->selected_pulled && !partial_item->verified) {
+            expect_lsn = dtc_rcy_rbp_partial_get_expect_lsn(partial_item);
+            if (expect_lsn > 0 && lsn >= expect_lsn) {
+                dtc_rcy_rbp_partial_mark_item_verified(partial_item);
+            }
+        }
     }
 }
 

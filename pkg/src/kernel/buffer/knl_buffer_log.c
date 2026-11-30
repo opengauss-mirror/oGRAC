@@ -17,6 +17,7 @@
 #include "dtc_recovery.h"
 #include "dtc_drc.h"
 #include "knl_rbp.h"
+#include "knl_database.h"
 
 static void buf_enter_invalid_page(knl_session_t *session, latch_mode_t mode)
 {
@@ -52,6 +53,8 @@ static void rd_enter_page_internal(knl_session_t *session, log_entry_t *log, boo
     datafile_t *df = DATAFILE_GET(session, redo->file);
     uint32 options = redo->options & RD_ENTER_PAGE_MASK;
     page_id_t page_id = MAKE_PAGID(redo->file, redo->page);
+    /* Both PP diagnostics and the standby PCN-skip report consume these fields. */
+    bool32 record_diagnostics = db_dual_cluster_standby(session);
 
     if (!DB_IS_CLUSTER(session) && session->kernel->db.status == DB_STATUS_OPEN) {
         /* NO_READ page does not need to be loaded from disk when standby lrpl perform */
@@ -76,18 +79,30 @@ static void rd_enter_page_internal(knl_session_t *session, log_entry_t *log, boo
     if (!DATAFILE_IS_ONLINE(df) || !df->ctrl->used || DF_FILENO_IS_INVAILD(df)) {
         buf_enter_invalid_page(session, LATCH_MODE_X);
         session->page_stack.is_skip[session->page_stack.depth - 1] = OG_TRUE;
+        if (record_diagnostics) {
+            session->rcy_pp_skip_reason[session->page_stack.depth - 1] = 1;
+            session->rcy_pp_page_lsn[session->page_stack.depth - 1] = 0;
+        }
         return;
     }
     space_t *space = SPACE_GET(session, df->space_id);
     if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
         buf_enter_invalid_page(session, LATCH_MODE_X);
         session->page_stack.is_skip[session->page_stack.depth - 1] = OG_TRUE;
+        if (record_diagnostics) {
+            session->rcy_pp_skip_reason[session->page_stack.depth - 1] = 2;
+            session->rcy_pp_page_lsn[session->page_stack.depth - 1] = 0;
+        }
         return;
     }
 
     if (IS_FILE_RECOVER(session) && redo->file != session->kernel->rcy_ctx.repair_file_id) {
         buf_enter_invalid_page(session, LATCH_MODE_X);
         session->page_stack.is_skip[session->page_stack.depth - 1] = OG_TRUE;
+        if (record_diagnostics) {
+            session->rcy_pp_skip_reason[session->page_stack.depth - 1] = 3;
+            session->rcy_pp_page_lsn[session->page_stack.depth - 1] = 0;
+        }
         return;
     }
 
@@ -103,6 +118,10 @@ static void rd_enter_page_internal(knl_session_t *session, log_entry_t *log, boo
                 if ((dtc_add_dirtypage_for_recovery(session, page_id) == OG_SUCCESS)) {
                     buf_enter_invalid_page(session, LATCH_MODE_X);
                     session->page_stack.is_skip[session->page_stack.depth - 1] = OG_TRUE;
+                    if (record_diagnostics) {
+                        session->rcy_pp_skip_reason[session->page_stack.depth - 1] = 4;
+                        session->rcy_pp_page_lsn[session->page_stack.depth - 1] = 0;
+                    }
                     OG_LOG_DEBUG_INF("[DTC RCY] skip enter page [%u-%u] due to no need, pcn=%u", page_id.file,
                         page_id.page, redo->pcn);
                     return;
@@ -139,6 +158,11 @@ static void rd_enter_page_internal(knl_session_t *session, log_entry_t *log, boo
         }
     }
     session->page_stack.is_skip[session->page_stack.depth - 1] = need_skip;
+    if (record_diagnostics) {
+        session->rcy_pp_skip_reason[session->page_stack.depth - 1] =
+            need_skip ? ((status == OG_SUCCESS) ? 5 : 6) : 0;
+        session->rcy_pp_page_lsn[session->page_stack.depth - 1] = curr_page_lsn;
+    }
     knl_panic(need_skip || session->curr_page_ctrl != NULL);
     OG_LOG_DEBUG_INF("[DTC RCY] rd enter page [%u-%u] skiped %d curr_lsn %llu page_lsn %llu, staus=%d", page_id.file,
         page_id.page, session->page_stack.is_skip[session->page_stack.depth - 1],

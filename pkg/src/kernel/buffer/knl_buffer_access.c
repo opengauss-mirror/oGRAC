@@ -18,10 +18,10 @@
 #include "dtc_drc.h"
 #include "dtc_dcs.h"
 #include "dtc_context.h"
-#include "dtc_recovery.h"
 #include "dtc_database.h"
 #include "knl_rbp.h"
 #include "dtc_remote_lock.h"
+#include "knl_recovery.h"
 
 static inline void buf_free_iocb(knl_aio_iocbs_t *buf_iocbs, buf_iocb_t *buf_iocb);
 
@@ -948,6 +948,14 @@ status_t buf_read_page_asynch(knl_session_t *session, page_id_t page_id)
     page_id_t head;
     bool32 is_compress = page_compress(session, page_id);
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     if (!session->kernel->attr.enable_asynch || session->kernel->attr.enable_dss) {
         return OG_SUCCESS;
     }
@@ -1738,6 +1746,19 @@ status_t buf_read_page(knl_session_t *session, page_id_t page_id, latch_mode_t m
         return OG_ERROR;
     }
 
+    /*
+     * Diagnostic for the redo reorder design: while a reorderable group is being
+     * replayed, record any page that is entered without being declared by the
+     * group's enter-page set.  No-op unless _RCY_CHECK_GROUP_PAGES is enabled.
+     */
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     if (DB_IS_CLUSTER(session)) {
         buf_read_assist_t ra;
         dtc_read_init(&ra, page_id, mode, options, OG_INVALID_ID64, DTC_BUF_READ_ONE);
@@ -1845,6 +1866,14 @@ status_t buf_read_prefetch_page(knl_session_t *session, page_id_t page_id, latch
         return OG_ERROR;
     }
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     /* RTO = 0, disable prefetch when db is recovery from RBP */
     if (KNL_RECOVERY_WITH_RBP(session->kernel)) {
         return buf_read_page(session, page_id, mode, options);
@@ -1943,6 +1972,14 @@ status_t buf_read_prefetch_page_num(knl_session_t *session, page_id_t page_id, u
         return OG_ERROR;
     }
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     /* RTO = 0, disable prefetch when db is recovery from RBP */
     if (KNL_RECOVERY_WITH_RBP(session->kernel)) {
         return buf_read_page(session, page_id, mode, options);
@@ -2038,6 +2075,11 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 
         ctrl->page->pcn++;
         PAGE_TAIL(ctrl->page)->pcn++;
+        /* page level parallel replay: trace the change for the panic dump */
+        if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+            rcy_pp_note_leave(session, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page,
+                              (uint32)ctrl->page->pcn);
+        }
 
         if (!ctrl->is_dirty) {
             ctrl->is_dirty = 1;
@@ -2061,6 +2103,14 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
                           "the changed page count of current session "
                           "is abnormal, panic info: page %u-%u type %u changed_count %u",
                           ctrl->page_id.file, ctrl->page_id.page, ctrl->page->type, session->changed_count);
+            /*
+             * Page level parallel replay: remember which group changed this page, so its lsn
+             * is later written with that group's lsn.  A page changed here must not see a
+             * higher lsn while its group may still visit it again (see rcy_pp_stamp_pending).
+             */
+            if (SECUREC_UNLIKELY(session->rcy_pp_worker_id != RCY_PP_NO_WORKER)) {
+                rcy_pp_note_changed_page(session, ctrl);
+            }
         }
 
         if (SECUREC_UNLIKELY(buf_rbp_should_mark_dirty(session))) {
