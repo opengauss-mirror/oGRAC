@@ -96,72 +96,82 @@ typedef struct st_dtc_switch_ctrl {
  */
 status_t dtc_alter_switchover(knl_session_t *session, knl_alterdb_def_t *def);
 status_t dtc_alter_failover(knl_session_t *session, knl_alterdb_def_t *def);
+/* Explicit cluster failover only; storage role callbacks leave these hooks idle. */
+bool32 dtc_failover_active(void);
+bool32 dtc_failover_is_reformer(knl_session_t *session);
+bool32 dtc_failover_same_view(void);
+bool32 dtc_failover_commit_allowed(knl_session_t *session);
+bool32 dtc_failover_core_committed(void);
+status_t dtc_failover_publish_commit(knl_session_t *session);
+bool32 dtc_failover_draining(void);
+bool32 dtc_failover_drain_finished(void);
+bool32 dtc_failover_drain_begin(void);
+void dtc_failover_drain_complete(bool32 completed);
+status_t dtc_failover_prepared(knl_session_t *session);
+status_t dtc_failover_drain_ddl(knl_session_t *session);
+bool32 dtc_failover_enter_ddl(knl_session_t *session, uint64 standby_epoch);
+void dtc_failover_leave_ddl(void);
+status_t dtc_failover_wait_ddl_receiver(knl_session_t *session);
+void dtc_failover_commit_epoch(knl_session_t *session);
+status_t dtc_failover_done(knl_session_t *session);
 
 /* ---- hooks called from other modules (isolation boundaries) ---- */
 
 /* dtc_context.c: initialize the cluster switch state at DTC startup */
 void dtc_switch_init(void);
+void dtc_switch_close(void);
 /* srv_instance.c: is a cluster demote in progress on this node? */
 bool32 dtc_switch_in_progress(void);
 /* standby side: is the cluster switchover waiting for the primary demote response? */
 bool32 dtc_switch_in_demote_wait(void);
+bool32 dtc_switch_source_approved(uint32 node_id);
 /* srv_instance.c: is this node the primary-side demote coordinator? */
 bool32 dtc_switch_am_coordinator(void);
+bool32 dtc_switch_is_requester(void);
+bool32 dtc_switch_demote_committed(void);
+uint64 dtc_switch_request_id(void);
+status_t dtc_switch_reply_requester(knl_session_t *session, bool32 approve);
+status_t dtc_switch_wait_request_reply(void);
 /* srv_instance.c: called at the end of srv_process_demote_request */
 void dtc_switch_notify_demote_done(knl_session_t *session);
-/* srv_instance.c: coordinator waits for all other primary nodes' demote acks */
+/* srv_instance.c: coordinate mailbox prepare, demote commit and completion */
 status_t dtc_switch_wait_peers_demoted(void);
+status_t dtc_switch_report_prepared(knl_session_t *session, bool32 prepared);
+status_t dtc_switch_wait_peers_prepared(void);
+status_t dtc_switch_release_peers(knl_session_t *session, bool32 commit);
+status_t dtc_switch_wait_demote_decision(void);
+bool32 dtc_switch_demote_aborted(void);
+void dtc_switch_reset_local(void);
+void dtc_switch_save_readonly(knl_session_t *session);
+void dtc_switch_restore_readonly(knl_session_t *session);
 /* srv_instance.c: wait until every active lsnd stream is caught up (cluster demote) */
 status_t dtc_switch_wait_local_sync(knl_session_t *session);
 
 /* repl_log_send.c: primary coordinator starts the in-cluster demote broadcast */
 status_t dtc_switch_start_primary_demote(knl_session_t *session, uint32 epoch, uint64 *request_id);
+status_t dtc_switch_cancel_primary_demote(knl_session_t *session, uint32 epoch, uint64 request_id);
+bool32 dtc_switch_forwarding_failed(uint64 request_id);
+void dtc_switch_finish_forwarded_request(uint64 request_id);
 /* repl_log_send.c: build the cluster switch response payload */
 void dtc_switch_fill_resp(rep_cluster_switch_resp_t *resp);
 
 /* repl_log_recv.c: lrcv thread reports the cross-cluster switch response */
 status_t dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes);
+bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch);
+struct st_lrcv_context;
+bool32 dtc_switch_get_cancel(struct st_lrcv_context *lrcv, rep_cluster_switch_cancel_t *cancel);
 
 /* MES handlers (registered in dtc_context.c) */
 void dtc_switch_process_demote_req(void *sess, mes_message_t *msg);
+void dtc_switch_process_coordinate_req(void *sess, mes_message_t *msg);
+void dtc_switch_process_request_reply(void *sess, mes_message_t *msg);
 void dtc_switch_process_demote_ack(void *sess, mes_message_t *msg);
+void dtc_switch_process_prepare_ack(void *sess, mes_message_t *msg);
+void dtc_switch_process_demote_decision(void *sess, mes_message_t *msg);
 void dtc_switch_process_promote_notify(void *sess, mes_message_t *msg);
+void dtc_switch_process_standby_check(void *sess, mes_message_t *msg);
+void dtc_switch_process_cancel(void *sess, mes_message_t *msg);
 
-bool32 dtc_failover_active(void);
-
-bool32 dtc_failover_same_view(void);
-
-bool32 dtc_failover_draining(void);
-
-bool32 dtc_failover_drain_finished(void);
-
-bool32 dtc_failover_drain_begin(void);
-
-void dtc_failover_drain_complete(bool32 completed);
-
-bool32 dtc_failover_commit_allowed(knl_session_t *session);
-
-bool32 dtc_failover_core_committed(void);
-
-void dtc_switch_close(void);
-
-uint64 dtc_switch_request_id(void);
-
-status_t dtc_switch_cancel_primary_demote(knl_session_t *session, uint32 epoch, uint64 request_id);
-
-bool32 dtc_switch_forwarding_failed(uint64 request_id);
-
-void dtc_switch_finish_forwarded_request(uint64 request_id);
-
-bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch);
-
-bool32 dtc_switch_get_cancel(struct st_lrcv_context *lrcv, rep_cluster_switch_cancel_t *cancel);
-
-bool32 dtc_failover_is_reformer(knl_session_t *session);
-
-bool32 dtc_switch_demote_aborted(void);
-
-bool32 dtc_switch_source_approved(uint32 node_id);
 #ifdef __cplusplus
 }
 #endif

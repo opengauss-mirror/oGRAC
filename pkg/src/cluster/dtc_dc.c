@@ -66,6 +66,10 @@ static status_t dtc_send_sync_ddl_msg(knl_handle_t knl_session, char *logic_log_
     info.log_len = logic_log_size;
     mes_init_send_head(&info.head, MES_CMD_DDL_BROADCAST, (uint16)(sizeof(msg_ddl_info_t) + logic_log_size),
         OG_INVALID_ID32, session->kernel->dtc_attr.inst_id, 0, session->id, OG_INVALID_ID16);
+    if (db_dual_cluster_standby(session)) {
+        /* Zero identifies ordinary DDL. Tag standby replay with its original epoch. */
+        info.head.unused = (uint64)session->kernel->db.ctrl.core.cluster_epoch + 1;
+    }
     uint64 target_bits = 0;
     status_t status = dtc_get_alive_bitmap(&target_bits);
     if (status != OG_SUCCESS) {
@@ -432,6 +436,7 @@ void dtc_process_btree_split_status(knl_session_t *session, mes_message_t *req_m
     msg_btree_split_status_t msg;
     knl_dictionary_t dc;
     bool32 dc_opened = OG_FALSE;
+    bool32 is_dual_cluster = db_dual_cluster_enabled(session);
 
     /*
      * Unknown status is reported as splitting. Dropping the ack makes the requester time out and
@@ -441,34 +446,60 @@ void dtc_process_btree_split_status(knl_session_t *session, mes_message_t *req_m
     msg.is_splitting = OG_TRUE;
 
     if (knl_try_open_dc_by_id(session, bcast->uid, bcast->table_id, &dc) != OG_SUCCESS) {
-        cm_reset_error();
-        OG_LOG_RUN_ERR("[DTC] failed to open dc user id %u, table id %u, index id %u", bcast->uid, bcast->table_id,
-                       bcast->index_id);
-    } else {
-        dc_entity_t *entity = DC_ENTITY(&dc);
-        if (entity == NULL) {
+        if (!is_dual_cluster) {
             cm_reset_error();
-            OG_LOG_RUN_WAR("[DTC] broadcast btree entity is null, uid/table_id/index_id/part/subpart:[%d-%d-%d-%u-%u]",
-                           bcast->uid, bcast->table_id, bcast->index_id, bcast->part_loc.part_no,
-                           bcast->part_loc.subpart_no);
-            msg.is_splitting = OG_FALSE;
-        } else {
-            btree_t *btree = dc_get_btree_by_id(session, entity, bcast->index_id, bcast->part_loc, bcast->is_shadow);
-            dc_opened = OG_TRUE;
-            if (btree == NULL) {
-                OG_LOG_RUN_ERR("[DTC] failed to get btree by id, part_no %u is_shadow %u, index id %u",
-                               bcast->part_loc.part_no, bcast->is_shadow, bcast->index_id);
-            } else {
-                msg.split_owner = btree->split_owner;
-                msg.is_splitting = btree->is_splitting;
-            }
+            OG_LOG_RUN_ERR("[DTC] failed to open dc user id %u, table id %u, index id %u", bcast->uid,
+                           bcast->table_id, bcast->index_id);
+            goto reply;
         }
+        /*
+         * The broadcast races with the local dc: the entry of another node's table may not be
+         * loaded/ready here yet (this node never touched the table itself), or the worker may
+         * lose the non blocking entry trylock against a concurrent load.  That is a normal
+         * race, not an impossible state - asserting here used to take the whole instance down
+         * (the peer loop back on node0 then finds node1 dead).  Answer conservatively and
+         * always send the ack back so the requester does not wait for its timeout:
+         *   - the object is really unknown on this node: it cannot be splitting it, say no;
+         *   - the open only failed on the entry trylock: the state is unknown, say yes so the
+         *     requester keeps its hands off the btree for this round (it asks again later).
+         */
+        int32 err_code = cm_get_error_code();
+        cm_reset_error();
+        msg.split_owner = OG_INVALID_ID8;
+        msg.is_splitting = (err_code == ERR_TABLE_ID_NOT_EXIST) ? OG_FALSE : OG_TRUE;
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC] failed to open dc user id %u, table id %u, index id %u, error %d, "
+            "reply split status %d", bcast->uid, bcast->table_id, bcast->index_id, err_code, msg.is_splitting);
+        goto reply;
     }
 
+    dc_opened = OG_TRUE;
+    dc_entity_t *entity = DC_ENTITY(&dc);
+    if (entity == NULL) {
+        cm_reset_error();
+        OG_LOG_RUN_WAR("[DTC] broadcast btree entity is null, uid/table_id/index_id/part/subpart:[%d-%d-%d-%u-%u]",
+                       bcast->uid, bcast->table_id, bcast->index_id, bcast->part_loc.part_no,
+                       bcast->part_loc.subpart_no);
+        msg.split_owner = OG_INVALID_ID8;
+        msg.is_splitting = OG_FALSE;
+    } else {
+        btree_t *btree = dc_get_btree_by_id(session, entity, bcast->index_id, bcast->part_loc, bcast->is_shadow);
+        if (btree == NULL) {
+            /* Dual-cluster replay reports no local split when the btree is absent.
+             * Ordinary clusters retain the conservative unknown-as-splitting reply. */
+            OG_LOG_RUN_ERR("[DTC] failed to get btree by id, part_no %u is_shadow %u, index id %u",
+                           bcast->part_loc.part_no, bcast->is_shadow, bcast->index_id);
+            msg.split_owner = OG_INVALID_ID8;
+            msg.is_splitting = is_dual_cluster ? OG_FALSE : OG_TRUE;
+        } else {
+            msg.split_owner = btree->split_owner;
+            msg.is_splitting = btree->is_splitting;
+        }
+    }
     if (dc_opened) {
         dc_close(&dc);
     }
-
+reply:
     mes_init_ack_head(req_msg->head, &msg.head, MES_CMD_BROADCAST_DATA_ACK,
                       sizeof(msg_btree_split_status_t), session->id);
     mes_release_message_buf(req_msg->buffer);
@@ -542,10 +573,25 @@ status_t dtc_process_heap_extend(knl_session_t *session, char *data, uint8 src_i
     SYNC_POINT_GLOBAL_END;
 
     if (knl_try_open_dc_by_id(session, bcast->uid, bcast->table_id, &dc) != OG_SUCCESS) {
+        if (!db_dual_cluster_enabled(session)) {
+            cm_reset_error();
+            OG_LOG_RUN_ERR("[DTC] process heap extend, failed to open dc user id %u, table id %u",
+                           bcast->uid, bcast->table_id);
+            CM_ASSERT(0);
+            return OG_SUCCESS;
+        }
+        /*
+         * Same race as in dtc_process_btree_split_status: the entry of a table this node never
+         * opened itself may still be loading, or the non blocking entry trylock is lost against
+         * a concurrent load.  The remote heap is not marked as extending, which is exactly what
+         * this function does when the entity is unknown - so keep that behaviour instead of
+         * asserting and killing the instance.
+         */
+        int32 err_code = cm_get_error_code();
         cm_reset_error();
-        OG_LOG_RUN_ERR("[DTC] process heap extend, failed to open dc user id %u, table id %u",
-                       bcast->uid, bcast->table_id);
-        CM_ASSERT(0);
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC] process heap extend, failed to open dc user id %u, table id %u, error %d",
+            bcast->uid, bcast->table_id, err_code);
         return OG_SUCCESS;
     }
 
@@ -716,8 +762,17 @@ void dtc_process_user_status(knl_session_t * session, char *data)
     if (dtc_modify_drop_uid(session, user_data->uid) != OG_SUCCESS ||
         dc_open_user_by_id(session, user_data->uid, &user) != OG_SUCCESS) {
         cm_reset_error();
-        OG_LOG_RUN_ERR("[DDL] failed to open user id %u", user_data->uid);
-        CM_ASSERT(0);
+        if (!db_dual_cluster_enabled(session)) {
+            OG_LOG_RUN_ERR("[DDL] failed to open user id %u", user_data->uid);
+            CM_ASSERT(0);
+            return;
+        }
+        /*
+         * The user may not be loaded on this node yet (or at all) while a drop-user broadcast
+         * arrives; a debug build used to turn that race into an instance crash.  The caller
+         * still sends the broadcast ack, so just report it.
+         */
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[DDL] failed to open user id %u", user_data->uid);
         return;
     }
 

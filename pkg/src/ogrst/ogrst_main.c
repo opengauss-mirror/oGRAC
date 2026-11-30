@@ -1665,6 +1665,9 @@ static status_t ogrst_read_ctrlfile(char *buf, const char *src_name, bool32 *ret
     cm_close_device(type, &handle);
 
     for (uint32 i = 0; i < CTRL_MAX_PAGES_CLUSTERED; i++) {
+        if (i == 0 || i >= CTRL_REDO_MAILBOX_BEGIN) {
+            continue;
+        }
         if (pages[i].tail.checksum == OG_INVALID_CHECKSUM) {
             continue;
         }
@@ -1699,7 +1702,7 @@ static void ogrst_invalid_ctrlfile_dataitem(ctrl_page_t *ctrl_pages)
         df_ctrl->used = OG_FALSE;
     }
 
-    for (id = 0; id < CTRL_MAX_PAGES_CLUSTERED; id++) {
+    for (id = 0; id < CTRL_REDO_MAILBOX_BEGIN; id++) {
         page_calc_checksum((page_head_t *)&ctrl_pages[id], OG_DFLT_CTRL_BLOCK_SIZE);
     }
 }
@@ -1736,6 +1739,9 @@ static void ogrst_calc_ctrlfile_checksum(database_ctrl_t *ctrl)
     uint32 max_pages = ctrl->core.clustered ? CTRL_MAX_PAGES_CLUSTERED : CTRL_MAX_PAGES_NONCLUSTERED;
 
     for (i = 1; i < max_pages; i++) {
+        if (ctrl->core.clustered && i >= CTRL_REDO_MAILBOX_BEGIN) {
+            continue;
+        }
         page_calc_checksum((page_head_t *)&pages[i], OG_DFLT_CTRL_BLOCK_SIZE);
     }
 }

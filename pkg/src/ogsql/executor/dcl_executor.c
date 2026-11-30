@@ -12,6 +12,7 @@
 #include "cm_defs.h"
 #include "cm_log.h"
 #include "pl_executor.h"
+#include "pl_context.h"
 #include "ogsql_expr.h"
 #include "ogsql_privilege.h"
 #include "srv_instance.h"
@@ -919,10 +920,23 @@ static status_t sql_execute_lock_table(sql_stmt_t *ogsql_stmt)
     return knl_lock_tables(KNL_SESSION(ogsql_stmt), def);
 }
 
+static void sql_report_build_baseline(void *arg)
+{
+    sql_stmt_t *stmt = (sql_stmt_t *)arg;
+    text_t message;
+    cm_str2text("[BUILD] build baseline ctrl fields saved. BUILD is still running.", &message);
+    if (pl_send_serveroutput(stmt, &message) != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("[BUILD] could not send baseline progress to the SQL client");
+        cm_reset_error();
+    }
+}
+
 static status_t sql_execute_build(sql_stmt_t *ogsql_stmt)
 {
-    knl_build_def_t *param = (knl_build_def_t *)ogsql_stmt->context->entry;
-    return knl_build(&ogsql_stmt->session->knl_session, param);
+    knl_build_def_t param = *(knl_build_def_t *)ogsql_stmt->context->entry;
+    param.on_baseline = sql_report_build_baseline;
+    param.on_baseline_arg = ogsql_stmt;
+    return knl_build(&ogsql_stmt->session->knl_session, &param);
 }
 
 #ifdef DB_DEBUG_VERSION

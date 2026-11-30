@@ -1241,6 +1241,27 @@ static status_t sql_init_exec_data(sql_stmt_t *stmt)
     return sql_init_pl_ref_dc(stmt);
 }
 
+/*
+ * Page level parallel replay (_RCY_PAGE_PARALLEL) keeps no transaction or commit
+ * ordering, so a standby running it must not answer read queries: only privileged
+ * (sysdba) sessions stay usable, so the instance can still be monitored, backed up and
+ * switched over.
+ */
+static inline bool32 sql_standby_read_service_disabled(sql_stmt_t *stmt)
+{
+    session_t *session = stmt->session;
+    knl_session_t *knl_session = &session->knl_session;
+
+    if (!db_dual_cluster_enabled(knl_session) ||
+        knl_session->kernel->attr.rcy_page_parallel == RCY_PAGE_PARALLEL_OFF) {
+        return OG_FALSE;
+    }
+    if (session->type != SESSION_TYPE_USER || knl_session->uid == DB_SYS_USER_ID) {
+        return OG_FALSE;
+    }
+    return (bool32)(!DB_IS_PRIMARY(&knl_session->kernel->db) && !DB_NOT_READY(knl_session));
+}
+
 status_t sql_execute(sql_stmt_t *stmt)
 {
     status_t status = OG_SUCCESS;
@@ -1249,6 +1270,13 @@ status_t sql_execute(sql_stmt_t *stmt)
     /* execute DDL/DCL multi-times after prepare will cause null pointer access for context */
     if (sql_check_pre_exec(stmt) != OG_SUCCESS) {
         sql_release_exec_resource(stmt);
+        return OG_ERROR;
+    }
+
+    if (SECUREC_UNLIKELY(sql_standby_read_service_disabled(stmt))) {
+        sql_release_exec_resource(stmt);
+        cm_reset_error();
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "query on standby: page parallel replay is enabled");
         return OG_ERROR;
     }
     

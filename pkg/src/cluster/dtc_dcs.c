@@ -37,6 +37,7 @@
 #include "knl_rbp.h"
 #include "dtc_remote_lock.h"
 #include "dtc_remote_buffer.h"
+#include "dtc_switchover.h"
 
 bool32 dcs_page_latch_usable[][DRC_LOCK_MODE_MAX] = {
     // DRC_LOCK_NULL,  DRC_LOCK_SHARE, DRC_LOCK_EXCLUSIVE, DRC_LOCK_MODE_MAX
@@ -1188,6 +1189,13 @@ status_t static inline dcs_owner_transfer_page(knl_session_t *session, uint8 own
        before sending the page to another node to maintain ACID properties. */
     knl_panic(!ctrl->is_readonly);
     if (ctrl->is_dirty || ctrl->is_marked) {
+        if (dtc_rcy_uses_standby_recovery_lrp(session) &&
+            dtc_ckpt_save_standby_recovery_lrp(session) != OG_SUCCESS) {
+            ctrl->transfer_status = BUF_TRANS_NONE;
+            dcs_leave_page(session);
+            mes_send_error_msg(&page_req->head);
+            return OG_ERROR;
+        }
         knl_begin_session_wait(session, DCS_TRANSFER_PAGE_FLUSHLOG, OG_TRUE);
         if (OGRAC_NEED_FLUSH_LOG(session, ctrl)) {
             if (log_flush(session, NULL, NULL, NULL, NULL) != OG_SUCCESS) {
@@ -1391,6 +1399,12 @@ static status_t dcs_owner_copy_page_to_gbp(knl_session_t *session, uint8 master_
     knl_panic(ctrl != NULL);
     knl_panic(!ctrl->is_readonly);
     if (ctrl->is_dirty || ctrl->is_marked) {
+        if (dtc_rcy_uses_standby_recovery_lrp(session) &&
+            dtc_ckpt_save_standby_recovery_lrp(session) != OG_SUCCESS) {
+            dcs_leave_page(session);
+            mes_send_error_msg(&page_req->head);
+            return OG_ERROR;
+        }
         knl_begin_session_wait(session, DCS_TRANSFER_PAGE_FLUSHLOG, OG_TRUE);
         if (OGRAC_NEED_FLUSH_LOG(session, ctrl)) {
             if (log_flush(session, NULL, NULL, NULL, NULL) != OG_SUCCESS) {
@@ -3629,6 +3643,18 @@ void dcs_process_ddl_broadcast(void *sess, mes_message_t *msg)
             verify_offset);
         return;
     }
+    uint64 standby_epoch = msg->head->unused;
+    bool32 is_dual_cluster = db_dual_cluster_enabled(session);
+    bool32 standby_ddl = is_dual_cluster && standby_epoch != 0;
+    bool32 admitted = !is_dual_cluster || (standby_ddl ? dtc_failover_enter_ddl(session, standby_epoch) :
+        dtc_failover_wait_ddl_receiver(session) == OG_SUCCESS);
+    if (!admitted) {
+        mes_init_ack_head(msg->head, &head, MES_CMD_DDL_BROADCAST_ACK, sizeof(head), OG_INVALID_ID16);
+        head.status = OG_ERROR;
+        mes_release_message_buf(msg->buffer);
+        (void)mes_send_data(&head);
+        return;
+    }
     DB_SET_CURR_SCN(session, lamport_scn);
 
     SYNC_POINT_GLOBAL_START(OGRAC_SYNC_DDL_BEFORE_BCAST_ABORT, NULL, 0);
@@ -3638,6 +3664,10 @@ void dcs_process_ddl_broadcast(void *sess, mes_message_t *msg)
         log = (log_entry_t *)((char *)info + offset);
         if (dtc_refresh_ddl(session, log) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("refresh ddl failed, not process this sync ddl message, wait retry message");
+            if (standby_ddl) {
+                dtc_failover_leave_ddl();
+                mes_release_message_buf(msg->buffer);
+            }
             return;
         }
         offset += log->size;
@@ -3659,6 +3689,9 @@ void dcs_process_ddl_broadcast(void *sess, mes_message_t *msg)
     knl_panic(session->dirty_count == 0);
     knl_panic(session->changed_count == 0);
     knl_panic(OGRAC_REPLAY_NODE(session));
+    if (standby_ddl) {
+        dtc_failover_leave_ddl();
+    }
 }
 
 static void dcs_init_pcr_request(knl_session_t *session, cr_cursor_t *cursor, cr_type_t type,

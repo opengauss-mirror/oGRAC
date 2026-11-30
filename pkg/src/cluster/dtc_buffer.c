@@ -22,6 +22,7 @@
 #include "knl_datafile.h"
 #include "knl_buflatch.h"
 #include "knl_rbp.h"
+#include "knl_redo_source.h"
 #include "cm_ubs_mem.h"
 #include "dtc_remote_lock.h"
 #include "knl_ckpt.h"
@@ -780,6 +781,27 @@ bool32 dtc_dls_readable(knl_session_t *session, drid_t *lock_id)
     drc_part_mngr_t *part_mngr = (&g_drc_res_ctx.part_mngr);
     if (part_mngr->remaster_status != REMASTER_DONE) {
         return OG_FALSE;
+    }
+
+    /* The source writer must publish durable redo and drain certificates while
+     * standby recovery is waiting for them. These metadata locks do not depend
+     * on recovered data pages. Keep distributed ownership (and the caller's
+     * reform-version check), but do not wait for redo recovery to finish after
+     * remaster has already made the lock map usable. */
+    if (db_dual_cluster_enabled(session) && !DB_IS_PRIMARY(&session->kernel->db) &&
+        DB_STATUS(session) >= DB_STATUS_MOUNT &&
+        lock_id->uid >= 2 && lock_id->uid < OG_MAX_INSTANCES + 2 &&
+        memcmp(lock_id, &session->kernel->redo_source_ctx.writer_lock[lock_id->uid - 2].drid,
+               sizeof(*lock_id)) == 0) {
+        return OG_TRUE;
+    }
+
+    /* RFS can need to rewind a log slot to supply redo before startup recovery finishes. */
+    if (lock_id->uid >= OG_MAX_INSTANCES + 2 && lock_id->uid < 2 * OG_MAX_INSTANCES + 2 &&
+        DB_STATUS(session) >= DB_STATUS_MOUNT && redo_source_uses_recovery_lrp(session) &&
+        memcmp(lock_id, &session->kernel->redo_source_ctx.recovery_lrp_latch[lock_id->uid - OG_MAX_INSTANCES - 2].drid,
+               sizeof(*lock_id)) == 0) {
+        return OG_TRUE;
     }
 
     bool32 readable = (part_mngr->remaster_status == REMASTER_DONE &&

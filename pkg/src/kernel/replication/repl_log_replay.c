@@ -550,68 +550,488 @@ static void lrpl_reset_loginfo(knl_session_t *session, uint32 replay_asn)
     log_unlock_logfile(session);
 }
 
-void lrpl_reset_logfile_for_promote(knl_session_t *session)
+static bool32 lrpl_promote_keeps_file(const redo_mb_file_t *file, const log_point_t *point)
 {
+    return (file->flags & REDO_MB_FILE_READY) &&
+        (file->rst_id < point->rst_id || (file->rst_id == point->rst_id && file->asn <= point->asn));
+}
+
+static bool32 lrpl_promote_can_reuse(const redo_mb_file_t *file, const log_point_t *persistent_rcy)
+{
+    if (persistent_rcy->asn == OG_INVALID_ASN || persistent_rcy->asn == OG_INVALID_ID32 ||
+        persistent_rcy->rst_id > REDO_MB_RST_MAX) {
+        return OG_FALSE;
+    }
+    if (file->flags & (REDO_MB_FILE_RETIRED | REDO_MB_FILE_DROPPED)) {
+        return OG_FALSE;
+    }
+    if (file->committed_end == file->valid_begin && file->last_lfn == 0) {
+        return OG_TRUE;
+    }
+    /* Applied redo may still have dirty pages. Require the durable checkpoint,
+     * and retain its file even at EOF so restart can discover the successor. */
+    return (file->flags & (REDO_MB_FILE_READY | REDO_MB_FILE_SEALED)) ==
+        (REDO_MB_FILE_READY | REDO_MB_FILE_SEALED) && file->last_lfn != 0 &&
+        file->last_lfn <= persistent_rcy->lfn &&
+        (file->rst_id < persistent_rcy->rst_id ||
+         (file->rst_id == persistent_rcy->rst_id && file->asn < persistent_rcy->asn));
+}
+
+static bool32 lrpl_promote_can_discard_tail(knl_session_t *session, const redo_mb_file_t *file,
+    const log_point_t *cut, const log_point_t *persistent_rcy)
+{
+    /* Only explicit cluster failover accepts received redo beyond its frozen,
+     * checkpointed cut. Ordinary slot recycling must retain its old rules. */
+    return db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) &&
+        !cm_dbs_is_enable_dbs() && dtc_failover_active() &&
+        !session->kernel->lrpl_ctx.is_replaying && cut->rst_id == persistent_rcy->rst_id &&
+        cut->asn == persistent_rcy->asn && cut->block_id == persistent_rcy->block_id &&
+        cut->lfn == persistent_rcy->lfn && (file->flags & REDO_MB_FILE_READY) &&
+        !(file->flags & (REDO_MB_FILE_RETIRED | REDO_MB_FILE_DROPPED)) &&
+        file->rst_id == cut->rst_id && file->asn != OG_INVALID_ASN && file->asn != OG_INVALID_ID32 &&
+        file->asn > cut->asn &&
+        file->committed_end > file->valid_begin && file->last_lfn > cut->lfn;
+}
+
+static status_t lrpl_archive_promote_slot(knl_session_t *session, uint32 slot, const log_file_head_t *head)
+{
+    if (!session->kernel->arch_ctx.is_archive) {
+        return OG_SUCCESS;
+    }
+    /* The standby archiver is stopped. Archive synchronously before reusing
+     * a retained slot instead of waiting for a worker that cannot run. */
+    log_file_t file = session->kernel->redo_ctx.files[slot];
+    file.head = *head;
+    aligned_buf_t log_buf, arch_buf;
+    knl_compress_t compress_ctx = {0};
+    OG_RETURN_IFERR(arch_redo_alloc_resource(session, &log_buf, &arch_buf, &compress_ctx));
+    char name[OG_FILE_NAME_BUFFER_SIZE];
+    arch_set_archive_log_name(session, head->rst_id, head->asn, ARCH_DEFAULT_DEST,
+        name, sizeof(name), session->kernel->id);
+    status_t status = arch_archive_file(session, arch_buf, &file, name, &compress_ctx);
+    if (status == OG_SUCCESS) {
+        if (DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+            status = arch_try_record_promote_archinfo(session, ARCH_DEFAULT_DEST, name, &file.head, &arch_buf);
+        } else {
+            status = arch_try_record_archinfo(session, ARCH_DEFAULT_DEST, name, &file.head);
+        }
+    }
+    cm_aligned_free(&log_buf);
+    cm_aligned_free(&arch_buf);
+    cm_aligned_free(&compress_ctx.compress_buf);
+    knl_compress_free(DEFAULT_ARCH_COMPRESS_ALGO, &compress_ctx, OG_TRUE);
+    return status;
+}
+
+/* This is deliberately separate from ordinary archive reset: failover must
+ * reject an I/O error, including removal of an archive covering the cut ASN. */
+static status_t lrpl_remove_tail_archives(knl_session_t *session, const log_point_t *cut)
+{
+    arch_proc_context_t *proc = &session->kernel->arch_ctx.arch_proc[0];
+    uint32 start = arch_get_arch_start(session, session->kernel->id);
+    uint32 end = arch_get_arch_end(session, session->kernel->id);
+    status_t status = OG_SUCCESS;
+    cm_spin_lock(&proc->record_lock, NULL);
+    for (uint32 i = start; i != end; i = (i + 1) % OG_MAX_ARCH_NUM) {
+        arch_ctrl_t *ctrl = db_get_arch_ctrl(session, i, session->kernel->id);
+        if (ctrl->recid == 0 || ctrl->rst_id != cut->rst_id || ctrl->asn < cut->asn) {
+            continue;
+        }
+        device_type_t type = arch_get_device_type(ctrl->name);
+        if (cm_exist_device(type, ctrl->name) && cm_remove_device(type, ctrl->name) != OG_SUCCESS) {
+            status = OG_ERROR;
+            break;
+        }
+        proc->curr_arch_size -= arch_get_ctrl_real_size(ctrl);
+        ctrl->recid = 0;
+        if (db_save_arch_ctrl(session, i, session->kernel->id, start, end) != OG_SUCCESS) {
+            status = OG_ERROR;
+            break;
+        }
+    }
+    if (status == OG_SUCCESS && proc->last_archived_log.rst_id == cut->rst_id &&
+        proc->last_archived_log.asn >= cut->asn) {
+        proc->last_archived_log.asn = cut->asn == 0 ? 0 : cut->asn - 1;
+    }
+    cm_spin_unlock(&proc->record_lock);
+    return status;
+}
+
+static status_t lrpl_clear_promote_tail(knl_session_t *session, const redo_mb_snapshot_t *layout,
+    log_file_head_t *heads, uint32 boundary, uint32 next, const log_point_t *cut)
+{
+    log_context_t *redo = &session->kernel->redo_ctx;
+    aligned_buf_t buf;
+    OG_RETURN_IFERR(cm_aligned_malloc(SIZE_M(1), "failover tail", &buf));
+    status_t status = OG_SUCCESS;
+    log_file_t *file = &redo->files[boundary];
+    uint64 limit = (uint64)cut->block_id * file->ctrl->block_size;
+    uint64 offset = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+    uint64 last_lfn = cut->lfn;
+    heads[boundary].first = OG_INVALID_ID64;
+    heads[boundary].last = OG_INVALID_ID64;
+    heads[boundary].first_lsn = 0;
+    heads[boundary].last_lsn = 0;
+    /* Read only batch headers in the already replayed prefix to rebuild its
+     * end metadata. Never scan the discarded bytes to infer a new cut. */
+    while (offset < limit) {
+        status = cm_read_device(file->ctrl->type, file->handle, offset, buf.aligned_buf,
+            file->ctrl->block_size);
+        if (status != OG_SUCCESS) {
+            break;
+        }
+        log_batch_t *batch = (log_batch_t *)buf.aligned_buf;
+        if (batch->head.point.rst_id != cut->rst_id || batch->head.point.asn != cut->asn ||
+            batch->space_size < file->ctrl->block_size ||
+            batch->space_size % file->ctrl->block_size != 0 || batch->space_size > limit - offset) {
+            status = OG_ERROR;
+            break;
+        }
+        if (heads[boundary].first == OG_INVALID_ID64) {
+            heads[boundary].first = batch->scn;
+            heads[boundary].first_lsn = batch->lsn;
+        }
+        heads[boundary].last = batch->scn;
+        heads[boundary].last_lsn = batch->lsn;
+        last_lfn = batch->head.point.lfn;
+        offset += batch->space_size;
+    }
+    if (status == OG_SUCCESS && (offset != limit || last_lfn != cut->lfn)) {
+        status = OG_ERROR;
+    }
+    if (status == OG_SUCCESS) {
+        status = lrpl_remove_tail_archives(session, cut);
+    }
+    /* A completed copy can exist before its archive control record is saved. */
+    for (uint32 i = 0; status == OG_SUCCESS && session->kernel->arch_ctx.is_archive &&
+        i < layout->file_hwm; i++) {
+        const redo_mb_file_t *range = &layout->files[i];
+        if (!(range->flags & REDO_MB_FILE_READY) || range->rst_id != cut->rst_id || range->asn < cut->asn) {
+            continue;
+        }
+        char name[OG_FILE_NAME_BUFFER_SIZE];
+        arch_set_archive_log_name(session, range->rst_id, range->asn, ARCH_DEFAULT_DEST,
+            name, sizeof(name), session->kernel->id);
+        device_type_t type = arch_get_device_type(name);
+        if (cm_exist_device(type, name) && cm_remove_device(type, name) != OG_SUCCESS) {
+            status = OG_ERROR;
+        }
+    }
+    errno_t ret = memset_sp(buf.aligned_buf, SIZE_M(1), 0, SIZE_M(1));
+    knl_securec_check(ret);
+    for (uint32 i = 0; status == OG_SUCCESS && i < layout->file_hwm; i++) {
+        file = &redo->files[i];
+        if (LOG_IS_DROPPED(file->ctrl->flg) ||
+            (i != boundary && i != next && lrpl_promote_keeps_file(&layout->files[i], cut))) {
+            continue;
+        }
+        offset = i == boundary ? limit : CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+        /* Clear the entire remainder, not just a stop marker which a future
+         * write could overwrite and expose another valid old batch. */
+        while (offset < (uint64)file->ctrl->size) {
+            int32 size = (int32)MIN((uint64)SIZE_M(1), (uint64)file->ctrl->size - offset);
+            status = cm_write_device(file->ctrl->type, file->handle, offset, buf.aligned_buf, size);
+            if (status != OG_SUCCESS) {
+                break;
+            }
+            offset += size;
+        }
+        if (status == OG_SUCCESS) {
+            status = cm_fsync_device(file->ctrl->type, file->handle);
+        }
+    }
+    cm_aligned_free(&buf);
+    return status;
+}
+
+static bool32 lrpl_promote_view_changed(const cluster_view_t *view)
+{
+    cluster_view_t current;
+    rc_get_cluster_view(&current, OG_FALSE);
+    return !current.is_stable || current.version != view->version || current.bitmap != view->bitmap;
+}
+
+static status_t lrpl_load_promote_layout(knl_session_t *session, const redo_mb_snapshot_t *layout,
+    log_file_head_t *heads, uint32 *boundary, uint32 *next, bool32 *discard_tail)
+{
+    *discard_tail = OG_FALSE;
     log_context_t *redo_ctx = &session->kernel->redo_ctx;
     log_point_t rcy_point = dtc_my_ctrl(session)->rcy_point;
-    log_file_t *file = NULL;
-    uint16 new_curr_file;
-    errno_t ret;
-
-    OG_LOG_RUN_INF("[Log Replayer] reset log file group for cluster promote, rcy [%u-%u/%llu]",
-        rcy_point.rst_id, rcy_point.asn, (uint64)rcy_point.lfn);
-
-    /*
-     * The standby's file heads use the receiver's own asn sequence while the
-     * node ctrl rcy/lrp asn follows the source numbering, so they must be
-     * reconciled when the node becomes primary:
-     *  1. reset the archiver tracking and discard files ahead of the replay
-     *     point (their redo was never applied);
-     *  2. renumber the file holding the redo tail to rcy.asn (it is the
-     *     boundary the new primary's log sender must read from);
-     *  3. rotate to a fresh current file with asn = rcy.asn + 1 so
-     *     log_check_asn (current asn == rcy.asn + 1) passes on restart and
-     *     the node's own redo starts in an empty file.
-     */
-    arch_reset_archfile(session, rcy_point.asn);
-    lrpl_reset_loginfo(session, rcy_point.asn);
-
-    file = &redo_ctx->files[redo_ctx->curr_file];
-    file->head.rst_id = rcy_point.rst_id;
-    file->head.asn = rcy_point.asn;
-    file->ctrl->status = LOG_FILE_INACTIVE;
-    file->ctrl->archived = OG_FALSE;
-    log_flush_head(session, file);
-    if (db_save_log_ctrl(session, redo_ctx->curr_file, session->kernel->id) != OG_SUCCESS) {
-        CM_ABORT(0, "[Log Replayer] ABORT INFO: save control space file failed when reset log file for promote");
+    log_point_t end = (layout->flags & REDO_MB_CONTINUOUS) ?
+        layout->continuous_end : layout->receive_end;
+    if (layout->file_hwm != redo_ctx->logfile_hwm || layout->file_hwm == 0 ||
+        layout->current_file >= layout->file_hwm || layout->active_file >= layout->file_hwm ||
+        layout->reuse.prepared || (layout->flags & REDO_MB_REBUILD) ||
+        rcy_point.asn == OG_INVALID_ASN || rcy_point.asn == OG_INVALID_ID32 ||
+        log_cmp_point(&rcy_point, &end) > 0 || rcy_point.lfn > end.lfn ||
+        ((layout->flags & REDO_MB_FINAL) && rcy_point.lfn != layout->final_point.lfn)) {
+        OG_LOG_RUN_ERR("[Log Replayer] invalid mailbox or replay boundary for promote, node=%u",
+            session->kernel->id);
+        return OG_ERROR;
     }
 
-    new_curr_file = (uint16)((redo_ctx->curr_file + 1) % redo_ctx->logfile_hwm);
-    file = &redo_ctx->files[new_curr_file];
-    ret = memset_sp(&file->head, sizeof(file->head), 0, sizeof(file->head));
-    knl_securec_check(ret);
-    file->head.rst_id = rcy_point.rst_id;
-    file->head.asn = rcy_point.asn + 1;
-    file->head.block_size = file->ctrl->block_size;
-    file->head.write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
-    file->ctrl->status = LOG_FILE_CURRENT;
-    file->ctrl->archived = OG_FALSE;
-    log_flush_head(session, file);
-    if (db_save_log_ctrl(session, new_curr_file, session->kernel->id) != OG_SUCCESS) {
-        CM_ABORT(0, "[Log Replayer] ABORT INFO: save control space file failed when reset log file for promote");
+    *boundary = OG_INVALID_ID32;
+    for (uint32 i = 0; i < layout->file_hwm; i++) {
+        const redo_mb_file_t *range = &layout->files[i];
+        log_file_t *file = &redo_ctx->files[i];
+        if (LOG_IS_DROPPED(file->ctrl->flg)) {
+            continue;
+        }
+        if (file->ctrl->block_size == 0 || file->ctrl->type == DEV_TYPE_ULOG ||
+            (uint64)range->committed_end * file->ctrl->block_size > (uint64)file->ctrl->size) {
+            return OG_ERROR;
+        }
+        if (!(range->flags & REDO_MB_FILE_READY)) {
+            continue;
+        }
+        for (uint32 j = 0; j < i; j++) {
+            if ((layout->files[j].flags & REDO_MB_FILE_READY) &&
+                range->rst_id == layout->files[j].rst_id && range->asn == layout->files[j].asn) {
+                OG_LOG_RUN_ERR("[Log Replayer] duplicate redo identity %u-%u in slots %u and %u",
+                    range->rst_id, range->asn, j, i);
+                return OG_ERROR;
+            }
+        }
+        /* Use the source's published head, not the startup writer's cursor.
+         * For sealed files, read and validate the head without modifying it. */
+        if (i == layout->current_file) {
+            heads[i] = *(const log_file_head_t *)layout->current_head;
+        } else {
+            aligned_buf_t buf;
+            uint32 size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+            OG_RETURN_IFERR(cm_aligned_malloc(size, "promote redo head", &buf));
+            status_t status = cm_read_device(file->ctrl->type, file->handle, 0, buf.aligned_buf, size);
+            if (status == OG_SUCCESS) {
+                heads[i] = *(log_file_head_t *)buf.aligned_buf;
+            }
+            cm_aligned_free(&buf);
+            OG_RETURN_IFERR(status);
+        }
+        if (log_verify_head_checksum(session, &heads[i], file->ctrl->name) != OG_SUCCESS ||
+            heads[i].rst_id != range->rst_id || heads[i].asn != range->asn ||
+            heads[i].block_size != file->ctrl->block_size) {
+            OG_LOG_RUN_ERR("[Log Replayer] promote redo head conflicts with mailbox, slot=%u", i);
+            return OG_ERROR;
+        }
+        heads[i].write_pos = (uint64)range->committed_end * file->ctrl->block_size;
+        if (range->rst_id == rcy_point.rst_id && range->asn == rcy_point.asn &&
+            range->valid_begin <= rcy_point.block_id && rcy_point.block_id <= range->committed_end) {
+            *boundary = i;
+        }
+    }
+    if (*boundary == OG_INVALID_ID32) {
+        OG_LOG_RUN_ERR("[Log Replayer] mailbox does not cover replay boundary for promote");
+        return OG_ERROR;
+    }
+    *next = (*boundary + 1) % layout->file_hwm;
+    while (*next != *boundary && LOG_IS_DROPPED(redo_ctx->files[*next].ctrl->flg)) {
+        *next = (*next + 1) % layout->file_hwm;
+    }
+    const redo_mb_file_t *candidate = &layout->files[*next];
+    dtc_node_ctrl_t durable;
+    OG_RETURN_IFERR(redo_mailbox_read_node(session, session->kernel->id, &durable));
+    *discard_tail = lrpl_promote_can_discard_tail(session, candidate, &rcy_point, &durable.rcy_point);
+    if (durable.log_hwm != layout->file_hwm || log_cmp_point(&durable.rcy_point, &rcy_point) > 0 ||
+        durable.rcy_point.lfn > rcy_point.lfn || *next == *boundary ||
+        (!lrpl_promote_can_reuse(candidate, &durable.rcy_point) && !*discard_tail)) {
+        OG_LOG_RUN_ERR("[Log Replayer] no safe next redo slot after boundary slot %u", *boundary);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t lrpl_reset_logfile_for_promote(knl_session_t *session)
+{
+    uint64 epoch = session->kernel->db.ctrl.core.cluster_epoch;
+    cluster_view_t view;
+    bool32 distributed = session->kernel->attr.clustered && !DB_CLUSTER_NO_CMS;
+    if (distributed) {
+        rc_get_cluster_view(&view, OG_FALSE);
+        if (!view.is_stable || !(view.bitmap & ((uint64)1 << session->kernel->id))) {
+            return OG_EAGAIN;
+        }
+    }
+    log_context_t *redo_ctx = &session->kernel->redo_ctx;
+    log_point_t rcy_point = dtc_my_ctrl(session)->rcy_point;
+    redo_mb_snapshot_t *layout = malloc(sizeof(*layout));
+    log_file_head_t *heads = calloc(redo_ctx->logfile_hwm, sizeof(*heads));
+    if (layout == NULL || heads == NULL) {
+        free(layout);
+        free(heads);
+        return OG_ERROR;
+    }
+    /* Also exclude a receiver hosted on another standby node. A busy owner
+     * is an incomplete handover, not permission to rewrite its file heads. */
+    drlock_t *writer = &session->kernel->redo_source_ctx.writer_lock[session->kernel->id];
+    bool32 local = DB_CLUSTER_NO_CMS || !session->kernel->attr.clustered;
+    bool32 acquired = local ? cm_spin_try_lock(&writer->lock) : dls_spin_try_lock(session, writer);
+    if (!acquired) {
+        free(layout);
+        free(heads);
+        return OG_EAGAIN;
+    }
+    bool32 exists = OG_FALSE;
+    bool32 discard_tail = OG_FALSE;
+    uint32 boundary = OG_INVALID_ID32;
+    uint32 next = OG_INVALID_ID32;
+    status_t status = distributed && lrpl_promote_view_changed(&view) ? OG_EAGAIN :
+        redo_mailbox_load(session, session->kernel->id, layout, &exists);
+    status = status == OG_TIMEDOUT ? OG_EAGAIN : status;
+    if (status == OG_SUCCESS) {
+        status = exists ? lrpl_load_promote_layout(session, layout, heads, &boundary, &next, &discard_tail) : OG_ERROR;
+    }
+    if (status == OG_SUCCESS && (boundary >= layout->file_hwm || next >= layout->file_hwm)) {
+        status = OG_ERROR;
+    }
+    if (status == OG_SUCCESS && !discard_tail &&
+        layout->files[next].committed_end > layout->files[next].valid_begin) {
+        status = lrpl_archive_promote_slot(session, next, &heads[next]);
+    }
+    if (status == OG_SUCCESS && distributed && lrpl_promote_view_changed(&view)) {
+        status = OG_EAGAIN;
+    }
+    if (session->kernel->db.ctrl.core.cluster_epoch != epoch ||
+        !DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        status = OG_ERROR;
+    }
+    bool32 clear_tail = db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) &&
+        !cm_dbs_is_enable_dbs() && dtc_failover_active();
+    if (status == OG_SUCCESS && clear_tail) {
+        dtc_node_ctrl_t durable;
+        status = redo_mailbox_read_node(session, session->kernel->id, &durable);
+        if (status == OG_SUCCESS && (session->kernel->lrpl_ctx.is_replaying ||
+            durable.rcy_point.rst_id != rcy_point.rst_id || durable.rcy_point.asn != rcy_point.asn ||
+            durable.rcy_point.block_id != rcy_point.block_id || durable.rcy_point.lfn != rcy_point.lfn)) {
+            status = OG_ERROR;
+        }
+        if (status == OG_SUCCESS) {
+            status = lrpl_clear_promote_tail(session, layout, heads, boundary, next, &rcy_point);
+        }
+    }
+    if (status != OG_SUCCESS) {
+        if (status != OG_EAGAIN) {
+            OG_LOG_RUN_ERR("[Log Replayer] cannot adopt local redo layout at [%u-%u/%u/%llu]",
+                rcy_point.rst_id, rcy_point.asn, rcy_point.block_id, (uint64)rcy_point.lfn);
+        }
+        if (local) {
+            cm_spin_unlock(&writer->lock);
+        } else {
+            dls_spin_unlock(session, writer);
+        }
+        free(layout);
+        free(heads);
+        return status;
     }
 
-    redo_ctx->curr_file = new_curr_file;
-    redo_ctx->active_file = new_curr_file;
-    dtc_my_ctrl(session)->log_first = redo_ctx->active_file;
-    dtc_my_ctrl(session)->log_last = redo_ctx->curr_file;
-    if (db_save_core_ctrl(session) != OG_SUCCESS) {
-        CM_ABORT(0, "[Log Replayer] ABORT INFO: save core control file failed when reset log file for promote");
+    /* Validation above is read-only. Install the same snapshot only after
+     * replay and receivers have stopped, before rollback can generate redo. */
+    if (discard_tail) {
+        OG_LOG_RUN_WAR("[Log Replayer] cluster failover discards unapplied tail in slot %u asn %u "
+            "last_lfn=%llu beyond checkpointed cut [%u-%u/%u/%llu]",
+            next, layout->files[next].asn, (uint64)layout->files[next].last_lfn,
+            rcy_point.rst_id, rcy_point.asn, rcy_point.block_id, (uint64)rcy_point.lfn);
     }
-
-    OG_LOG_RUN_INF("[Log Replayer] log file group reset done, boundary file %u asn %u, curr file %u asn %u",
-        (redo_ctx->curr_file + redo_ctx->logfile_hwm - 1) % redo_ctx->logfile_hwm,
-        rcy_point.asn, redo_ctx->curr_file, rcy_point.asn + 1);
+    if (!clear_tail) {
+        arch_reset_archfile(session, rcy_point.asn);
+    }
+    log_lock_logfile(session);
+    redo_ctx->free_size = 0;
+    for (uint32 i = 0; i < layout->file_hwm; i++) {
+        log_file_t *file = &redo_ctx->files[i];
+        if (LOG_IS_DROPPED(file->ctrl->flg)) {
+            continue;
+        }
+        uint32 header = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+        if (lrpl_promote_keeps_file(&layout->files[i], &rcy_point)) {
+            file->head = heads[i];
+            file->ctrl->status = LOG_FILE_ACTIVE;
+            if (i == boundary) {
+                file->head.write_pos = (uint64)rcy_point.block_id * file->ctrl->block_size;
+                if (clear_tail) {
+                    file->head.rcy_off = MIN(file->head.rcy_off, file->head.write_pos);
+                    file->ctrl->archived = OG_FALSE;
+                    file->arch_pos = 0;
+                }
+            }
+        } else {
+            errno_t ret = memset_sp(&file->head, sizeof(file->head), 0, sizeof(file->head));
+            knl_securec_check(ret);
+            file->head.rst_id = rcy_point.rst_id;
+            file->head.asn = OG_INVALID_ASN;
+            file->head.block_size = file->ctrl->block_size;
+            file->head.write_pos = header;
+            file->ctrl->status = LOG_FILE_INACTIVE;
+            file->ctrl->archived = OG_FALSE;
+        }
+        if (i == next) {
+            errno_t ret = memset_sp(&file->head, sizeof(file->head), 0, sizeof(file->head));
+            knl_securec_check(ret);
+            file->head.rst_id = rcy_point.rst_id;
+            file->head.asn = rcy_point.asn + 1;
+            file->head.block_size = file->ctrl->block_size;
+            file->head.write_pos = header;
+            file->head.first = OG_INVALID_ID64;
+            file->head.last = OG_INVALID_ID64;
+            file->ctrl->status = LOG_FILE_CURRENT;
+            file->ctrl->archived = OG_FALSE;
+            file->arch_pos = 0;
+        }
+        if (i == next || file->ctrl->status == LOG_FILE_INACTIVE) {
+            redo_ctx->free_size += log_file_freesize(file);
+        }
+        log_flush_head(session, file);
+        if (db_save_log_ctrl(session, i, session->kernel->id) != OG_SUCCESS) {
+            status = OG_ERROR;
+            break;
+        }
+    }
+    redo_ctx->curr_file = next;
+    /* The new current may reuse the former oldest slot. Preserve ring order
+     * for the remaining ACTIVE files instead of making active == current. */
+    redo_ctx->active_file = (next + 1) % layout->file_hwm;
+    while (redo_ctx->active_file != next &&
+        (LOG_IS_DROPPED(redo_ctx->files[redo_ctx->active_file].ctrl->flg) ||
+         redo_ctx->files[redo_ctx->active_file].ctrl->status != LOG_FILE_ACTIVE)) {
+        redo_ctx->active_file = (redo_ctx->active_file + 1) % redo_ctx->logfile_hwm;
+    }
+    dtc_node_ctrl_t *ctrl = dtc_my_ctrl(session);
+    ctrl->log_first = redo_ctx->active_file;
+    ctrl->log_last = redo_ctx->curr_file;
+    if (status == OG_SUCCESS) {
+        /* The installed redo ends at the recovery cut. The next file's header
+         * is the writer cursor, and any old LRP beyond the cut is obsolete. */
+        ctrl->lrp_point = rcy_point;
+        status = db_save_node_ctrl(session);
+    }
+    log_unlock_logfile(session);
+    if (status == OG_SUCCESS) {
+        session->kernel->ckpt_ctx.lrp_point = rcy_point;
+        log_point_t point = rcy_point;
+        point.asn++;
+        point.block_id = (uint32)(redo_ctx->files[next].head.write_pos / redo_ctx->files[next].ctrl->block_size);
+        log_reset_point(session, &point);
+        log_reset_analysis_point(session, &point);
+        DB_SET_LFN(&redo_ctx->lfn, rcy_point.lfn);
+        /* Rebase the drain certificate on the durable redo inherited at promotion.
+         * An idle new primary may never flush a locally generated batch. */
+        cm_spin_lock(&redo_ctx->drain_lock, NULL);
+        redo_ctx->write_lsn = rcy_point.lsn;
+        cm_atomic_set((atomic_t *)&redo_ctx->flushed_lsn, (int64)rcy_point.lsn);
+        cm_atomic_set((atomic_t *)&redo_ctx->flushed_lfn, (int64)rcy_point.lfn);
+        cm_spin_unlock(&redo_ctx->drain_lock);
+        redo_ctx->buf_lfn[0] = rcy_point.lfn + 1;
+        redo_ctx->buf_lfn[1] = rcy_point.lfn + 2;
+        OG_LOG_RUN_INF("[Log Replayer] adopted redo layout: boundary file %u asn %u, current file %u asn %u",
+            boundary, rcy_point.asn, next, point.asn);
+    }
+    free(layout);
+    free(heads);
+    if (local) {
+        cm_spin_unlock(&writer->lock);
+    } else {
+        dls_spin_unlock(session, writer);
+    }
+    return status;
 }
 
 static void lrpl_process_for_failover(knl_session_t *session)
@@ -710,10 +1130,10 @@ static inline bool32 lrpl_can_failover(knl_session_t *session)
     if (lrcv == NULL) {
         return (bool32)(lrpl->has_gap || lrpl->load_fail_cnt >= LOAD_FAIL_THRESHOLD);
     }
-    
+
     return (bool32)(lrcv->status == LRCV_NEED_REPAIR || lrpl->has_gap ||
-            !lrpl_need_replay(session, &lrpl->curr_point) ||
-            lrpl->load_fail_cnt >= LOAD_FAIL_THRESHOLD);
+        !lrpl_need_replay(session, &lrpl->curr_point) ||
+        lrpl->load_fail_cnt >= LOAD_FAIL_THRESHOLD);
 }
 
 /* Get redo log size between begin point and end point */
@@ -1130,6 +1550,8 @@ bool32 dtc_lrpl_can_recover(knl_session_t *session)
     return status >= REFORM_RECOVERING && status < REFORM_DONE && rc_is_master();
 }
 
+static void dtc_lrpl_stop(knl_session_t *session, bool32 drain, bool32 release_owner);
+
 status_t dtc_lrpl_start_master(knl_session_t *session)
 {
     knl_session_t *replay_session = session->kernel->sessions[SESSION_ID_REPLAY];
@@ -1146,7 +1568,7 @@ status_t dtc_lrpl_start_master(knl_session_t *session)
         if (!lrpl->thread.closed) {
             return OG_SUCCESS;
         }
-        dtc_lrpl_stop_master(session);
+        dtc_lrpl_stop(session, OG_FALSE, OG_TRUE);
     }
 
     __atomic_store_n(&lrpl->is_closing, OG_FALSE, __ATOMIC_RELEASE);
@@ -1193,13 +1615,18 @@ static void dtc_lrpl_stop(knl_session_t *session, bool32 drain, bool32 release_o
     }
 }
 
-void dtc_lrpl_stop_master(knl_session_t *session)
-{
-    dtc_lrpl_stop(session, OG_FALSE, OG_TRUE);
-}
-
 /* Joining LRPL for promotion is not an ownership transfer. Keep the existing
  * owner until reform revokes it; never re-grant ownership after joining. */
+void dtc_lrpl_stop_for_promote(knl_session_t *session)
+{
+    if (dtc_lrpl_uses_reform_owner(session)) {
+        dtc_lrpl_stop(session, OG_TRUE, OG_FALSE);
+    } else {
+        /* Preserve ordinary shutdown semantics outside file-based dual-cluster replay. */
+        lrpl_close(session);
+    }
+}
+
 void dtc_lrpl_stop_for_reform(knl_session_t *session)
 {
     dtc_lrpl_stop(session, OG_TRUE, OG_TRUE);
@@ -1265,7 +1692,7 @@ void lrpl_close(knl_session_t *session)
         cm_close_thread(&lrpl->thread);
         return;
     }
-    dtc_lrpl_stop_master(session);
+    dtc_lrpl_stop(session, OG_FALSE, OG_TRUE);
 }
 
 bool32 lrpl_replay_blocked(knl_session_t *session)

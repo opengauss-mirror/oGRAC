@@ -10,8 +10,11 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "srv_module.h"
+#include "knl_database.h"
 #include "cm_file.h"
 #include "srv_instance.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
 #include "cm_cpu.h"
 #include "load_others.h"
 #include "load_kernel.h"
@@ -53,6 +56,7 @@
 #include "rc_reform.h"
 #include "knl_ckpt.h"
 #include "cm_debug.h"
+#include "dtc_reform.h"
 #include "dtc_switchover.h"
 
 #ifdef __cplusplus
@@ -407,6 +411,7 @@ static bool32 srv_demote_approved(knl_instance_t *kernel)
 {
     lsnd_context_t *ogx = &kernel->lsnd_ctx;
     lsnd_t *lsnd = NULL;
+    uint64 request_id = dtc_switch_in_progress() ? dtc_switch_request_id() : 0;
 
     cm_latch_s(&ogx->latch, SESSION_ID_KERNEL, OG_FALSE, NULL);
 
@@ -415,7 +420,8 @@ static bool32 srv_demote_approved(knl_instance_t *kernel)
             continue;
         }
 
-        if (ogx->lsnd[i]->state == REP_STATE_DEMOTE_REQUEST) {
+        if (ogx->lsnd[i]->state == REP_STATE_DEMOTE_REQUEST &&
+            (request_id == 0 || ogx->lsnd[i]->cluster_switch_id == request_id)) {
             ogx->lsnd[i]->state = REP_STATE_PROMOTE_APPROVE;
             lsnd = ogx->lsnd[i];
             break;
@@ -448,6 +454,38 @@ static inline void srv_reset_switch_request(switch_ctrl_t *ctrl)
     ctrl->keep_sid = 0;
     ctrl->handling = OG_FALSE;
     cm_spin_unlock(&ctrl->lock);
+}
+
+static void srv_abort_cluster_demote(knl_session_t *session, switch_ctrl_t *ctrl)
+{
+    bool32 coordinator = dtc_switch_am_coordinator();
+    (void)dtc_switch_report_prepared(session, OG_FALSE);
+    if (dtc_switch_demote_committed()) {
+        /* Some members may already be standbys. Never restore writes after
+         * a committed role change, including a failed reply relay. */
+        srv_reset_switch_request(ctrl);
+        OG_LOG_RUN_ERR("[INST] [SWITCHOVER] committed demote needs recovery; writes remain stopped");
+        return;
+    }
+    arch_resume_primary(session);
+    dtc_switch_restore_readonly(session);
+    if (ctrl->handling && ctrl->state == SWITCH_WAIT_SESSIONS) {
+        reactor_resume_pool();
+        srv_resume_lsnr(LSNR_TYPE_SERVICE);
+    }
+    /* Deliver ABORT before the request owner may report cancellation complete. */
+    if (coordinator) {
+        (void)dtc_switch_release_peers(session, OG_FALSE);
+    }
+    if (dtc_switch_is_requester()) {
+        if (lsnd_reject_cluster_switch(session, dtc_switch_request_id()) != OG_SUCCESS) {
+            lsnd_reset_state(session);
+        }
+    } else if (coordinator) {
+        (void)dtc_switch_reply_requester(session, OG_FALSE);
+    }
+    dtc_switch_reset_local();
+    srv_reset_switch_request(ctrl);
 }
 
 static bool32 srv_killed_session_flush_end(bool32 demote)
@@ -515,7 +553,7 @@ static void srv_process_demote_request_core(knl_session_t *session, knl_instance
         CM_ABORT(0, "[INST] [SWITCHOVER] ABORT INFO: failed to save ctrlfile, demote failed");
     }
 
-    if (DB_IS_CLUSTER(session)) {
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
         /*
          * Cluster standby replay is DTC-driven: the rcy buffers are owned by
          * the recovery cycle (dtc_rcy_init_replay_proc allocates them and the
@@ -531,6 +569,10 @@ static void srv_process_demote_request_core(knl_session_t *session, knl_instance
          * (observed under load as a switchover timeout).  The new primary
          * pushes redo to this side after promote; no local sender is needed.
          */
+        if (dtc_standby_prepare_txn_info(session) != OG_SUCCESS) {
+            CM_ABORT(0, "[INST] ABORT INFO: failed to prepare standby transaction lookup, demote failed");
+        }
+        redo_mailbox_resume_merge(session);
         if (lrpl_init(session) != OG_SUCCESS) {
             CM_ABORT(0, "[INST] ABORT INFO: failed to create lrpl thread, demote failed");
         }
@@ -572,7 +614,18 @@ static void srv_process_demote_request(void)
     }
 
     OG_RETVOID_IFTRUE(KNL_RBP_ENABLE(kernel) && KNL_RECOVERY_WITH_RBP(kernel));
+    if (cluster_demote && dtc_switch_demote_aborted()) {
+        srv_abort_cluster_demote(session, ctrl);
+        cm_spin_unlock(&db->lock);
+        return;
+    }
     if (!srv_killed_session_flush_end(OG_TRUE)) {
+        if (cluster_demote && dtc_switch_demote_aborted()) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_WAR("[INST] [SWITCHOVER] cluster demote aborted while draining local sessions");
+            return;
+        }
         cm_spin_unlock(&db->lock);
         return;
     }
@@ -584,12 +637,19 @@ static void srv_process_demote_request(void)
          * and advancing the redo tail, so the sync point would never be
          * reached (the standby can never catch up to a moving target).
          */
+        dtc_switch_save_readonly(session);
         db->is_readonly = OG_TRUE;
         db->readonly_reason = PHYSICAL_STANDBY_SET;
     }
 
     if (ctrl->state == SWITCH_WAIT_LOG_SYNC) {
         if (srv_wait_sync_log(kernel)) {
+            if (cluster_demote && dtc_switch_demote_aborted()) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
+                OG_LOG_RUN_WAR("[INST] [SWITCHOVER] cluster demote aborted while waiting handshake stream sync");
+                return;
+            }
             cm_spin_unlock(&db->lock);
             return;
         }
@@ -597,30 +657,70 @@ static void srv_process_demote_request(void)
 
     if (cluster_demote) {
         /*
-         * Cluster demote: wait until every active redo stream is caught up on
-         * the standby cluster, then (coordinator only) wait for all primary
-         * peers to finish demote and approve through the existing lsnd path.
+         * Cluster demote: sync and persist this node's receiver baseline,
+         * then let the coordinator commit only after every primary node is
+         * prepared. The coordinator waits for peer role changes before it
+         * approves the standby through the existing lsnd path.
          */
         if (dtc_switch_wait_local_sync(session) != OG_SUCCESS) {
-            srv_reset_switch_request(ctrl);
+            srv_abort_cluster_demote(session, ctrl);
             cm_spin_unlock(&db->lock);
-            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: local stream sync timeout");
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: local stream sync failed or aborted");
+            return;
+        }
+
+        if (arch_pause_primary(session) != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            return;
+        }
+        status_t mailbox_status = lrcv_switchover_handoff(session);
+        if (mailbox_status != OG_SUCCESS || dtc_switch_report_prepared(session, OG_TRUE) != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: mailbox baseline preparation");
             return;
         }
         if (dtc_switch_am_coordinator()) {
-            if (dtc_switch_wait_peers_demoted() != OG_SUCCESS) {
-                srv_reset_switch_request(ctrl);
+            if (dtc_switch_wait_peers_prepared() != OG_SUCCESS ||
+                dtc_switch_release_peers(session, OG_TRUE) != OG_SUCCESS) {
+                srv_abort_cluster_demote(session, ctrl);
                 cm_spin_unlock(&db->lock);
-                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: wait peers demote timeout");
+                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: peer mailbox preparation/commit");
                 return;
             }
-            if (!srv_demote_approved(kernel)) {
-                srv_reset_switch_request(ctrl);
+            if (dtc_switch_wait_peers_demoted() != OG_SUCCESS) {
+                srv_abort_cluster_demote(session, ctrl);
                 cm_spin_unlock(&db->lock);
-                lsnd_reset_state(session);
+                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: a peer aborted demote");
+                return;
+            }
+            bool32 approved;
+            if (dtc_switch_is_requester()) {
+                approved = srv_demote_approved(kernel);
+            } else {
+                /* Other peers are down. Release the request owner to send
+                 * approval over its still-live LSND, then wait for its demote. */
+                approved = dtc_switch_reply_requester(session, OG_TRUE) == OG_SUCCESS &&
+                    dtc_switch_wait_peers_demoted() == OG_SUCCESS;
+            }
+            if (!approved) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
                 OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: not approved");
                 return;
             }
+        } else if (dtc_switch_wait_demote_decision() != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: coordinator aborted commit");
+            return;
+        } else if (dtc_switch_is_requester() &&
+            (dtc_switch_wait_request_reply() != OG_SUCCESS || !srv_demote_approved(kernel))) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to relay reformer approval to standby");
+            return;
         }
     } else {
         if (!srv_demote_approved(kernel)) {
@@ -632,7 +732,17 @@ static void srv_process_demote_request(void)
         }
     }
 
+    if (!cluster_demote && arch_pause_primary(session) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] failed to pause archive before demote");
+        return;
+    }
     lrcv_set_reconnected(session, OG_TRUE);
+    /* A primary becoming a standby starts a different source lifetime.
+     * Reset before the role is visible and before standby writers/replay start. */
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && rc_is_master() && redo_source_reset_frontiers(session) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[INST] failed to reset redo frontier mailbox during demote");
+        return;
+    }
     db->is_readonly = OG_TRUE;
     db->readonly_reason = PHYSICAL_STANDBY_SET;
     db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
@@ -1277,9 +1387,12 @@ static status_t srv_adjust_log_sender(void)
         return OG_SUCCESS;
     }
 
+    bool32 cluster_primary = db_dual_cluster_primary(session) && DB_IS_CLUSTER(session);
+    // Leave changes arriving during the close scan for the next cluster-primary pass.
+    bool32 cluster_state_changed = cluster_primary && ogx->arch_dest_state_changed;
     lsnd_close_disabled_thread(session);
 
-    if (ogx->arch_dest_state_changed) {
+    if (cluster_primary ? cluster_state_changed : ogx->arch_dest_state_changed) {
         if (lsnd_init(session) != OG_SUCCESS) {
             ogx->arch_dest_state_changed = OG_FALSE;
             return OG_ERROR;
@@ -1557,6 +1670,16 @@ status_t srv_instance_loop(void)
         OG_RETURN_IFERR(srv_adjust_log_sender());
 
         srv_process_record_backup_task();
+        knl_session_t *mailbox_session = g_instance->kernel.sessions[SESSION_ID_KERNEL];
+        if (db_dual_cluster_standby(mailbox_session) && DB_IS_CLUSTER(mailbox_session) &&
+            mailbox_session->kernel->db.status >= DB_STATUS_MOUNT && rc_is_master() &&
+            redo_mailbox_poll(mailbox_session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[INST] redo mailbox control merge failed");
+        }
+        if (db_dual_cluster_enabled(mailbox_session) &&
+            redo_source_retry_final_frontiers(mailbox_session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[INST] final redo frontier publication still pending");
+        }
         srv_instance_request();
 
         cm_sleep(5);

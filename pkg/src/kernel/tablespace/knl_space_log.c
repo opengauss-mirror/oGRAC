@@ -483,7 +483,9 @@ void rd_spc_extend_undo_segments(knl_session_t *session, log_entry_t *log)
     }
 
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
-        undo_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments);
+        if (undo_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments) != OG_SUCCESS) {
+            CM_ABORT(0, "[SPACE] ABORT INFO: failed to initialize extended undo segments");
+        }
         if (tx_area_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments, OG_TRUE) != OG_SUCCESS) {
             uint16 extend_cnt = redo->undo_segments - redo->old_undo_segments;
             CM_ABORT(0, "[SPACE] ABORT INFO: failed to allocate memory for extend %u undo segments", extend_cnt);

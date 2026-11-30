@@ -75,18 +75,6 @@ typedef enum en_degrade_type {
     DEGRADE_SESSION_KILL = 3,
 } degrade_type_t;
 
-
-
-typedef struct st_lsnd_rebalance_candidate {
-    uint32 dest_idx;
-    uint32 standby_node_id;
-    uint32 active_stream_count;
-    log_point_t contflush_point;
-} lsnd_rebalance_candidate_t;
-
-#define LSND_REBALANCE_RETRY_SECS 30
-
-
 static void lsnd_set_tmp_async(lsnd_t *lsnd, degrade_type_t type);
 static bool32 lsnd_flush_need_exit(knl_session_t *session);
 static void lsnd_ack_recv_proc(thread_t *thread);
@@ -95,22 +83,6 @@ static void lsnd_start_recv_thread(knl_session_t *session);
 static void lsnd_stop_recv_thread(knl_session_t *session);
 static bool32 lsnd_recv_busy(lsnd_t *lsnd);
 static inline bool32 lsnd_is_running(lsnd_context_t *ogx, arch_attr_t *arch_attr);
-static void lsnd_mark_route_failed(lsnd_t *lsnd);
-static status_t lsnd_process_query_route(lsnd_t *lsnd);
-static bool32 lsnd_select_alternate_target(lsnd_t *lsnd);
-static void lsnd_set_rebalance_destination(lsnd_t *lsnd, uint32 dest_idx, uint32 node_id);
-static bool32 lsnd_try_rebalance(lsnd_t *lsnd);
-static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *active_stream_count,
-                                         uint32 *standby_node_id, uint32 *cluster_epoch,
-                                         uint64 *alive_bitmap, uint64 *view_version, bool32 rebalance_probe,
-                                         uint64 *source_stream_bitmap, log_point_t *contflush_point);
-static void lsnd_refresh_route_failure_view(lsnd_t *lsnd, uint32 cluster_epoch, uint64 alive_bitmap,
-                                            uint64 view_version, time_t now);
-static bool32 lsnd_rebalance_disconnect_to_target(lsnd_t *lsnd, lsnd_rebalance_candidate_t *target,
-                                                  uint32 epoch, uint64 bitmap, uint64 version);
-static inline bool32 lsnd_recv_busy(lsnd_t *lsnd);
-static bool32 lsnd_copy_batch(lsnd_t *lsnd, log_batch_t *batch, log_file_t *file, log_point_t *point);
-static inline bool32 lsnd_flush_need_exit(knl_session_t *session);
 
 /* Slot 0 is the legacy single buffer, or the dual-cluster async/oversized buffer. */
 static inline rep_buffer_t *lsnd_io_buf(lsnd_t *lsnd)
@@ -967,7 +939,71 @@ static inline void lsnd_process_hb_resp(lsnd_t *lsnd)
     lsnd->peer_flush_scn = hb_resp->flush_scn;
     lsnd->peer_current_scn = hb_resp->current_scn;
     if (lsnd->pipe.version >= CS_VERSION_13) {
-        lsnd->peer_contflush_point = hb_resp->contflush_point;
+        lsnd_update_peer_contflush_point(lsnd, &hb_resp->contflush_point);
+        lsnd_finish_build_handoff(lsnd);
+    }
+
+    /* Membership metadata is appended to the heartbeat for old-peer safety. */
+    uint32 legacy_size = sizeof(rep_msg_header_t) + OFFSET_OF(rep_hb_resp_t, view_version);
+    if (lsnd_cluster_route_enabled(lsnd->session) && lsnd->peer_node_id < 64 &&
+        lsnd->last_recv_msg_size >= legacy_size) {
+        bool32 schedule_rebalance = OG_FALSE;
+        bool32 peer_not_member = OG_FALSE;
+        uint32 connected_node_id;
+        uint64 view_version = (lsnd->last_recv_msg_size >= sizeof(rep_msg_header_t) +
+            OFFSET_OF(rep_hb_resp_t, view_version) + sizeof(hb_resp->view_version)) ?
+            hb_resp->view_version : OG_INVALID_ID64;
+        cm_spin_lock(&lsnd->lock, NULL);
+        bool32 view_changed = hb_resp->view_stable &&
+            (!lsnd->peer_view_stable || lsnd->peer_stable_bitmap != hb_resp->alive_bitmap ||
+             lsnd->peer_cluster_epoch == OG_INVALID_ID32 ||
+             lsnd->peer_cluster_epoch != hb_resp->cluster_epoch ||
+             (view_version != OG_INVALID_ID64 && lsnd->peer_view_version != view_version));
+        bool32 view_became_unstable = lsnd->peer_view_stable && !hb_resp->view_stable;
+        if (view_changed || view_became_unstable) {
+            lsnd->peer_view_generation++;
+        }
+        lsnd->peer_view_stable = hb_resp->view_stable;
+        connected_node_id = lsnd->peer_node_id;
+        if (hb_resp->view_stable) {
+            peer_not_member = connected_node_id < 64 &&
+                (hb_resp->alive_bitmap & ((uint64)1 << connected_node_id)) == 0;
+            if (view_changed) {
+                lsnd->route_failed_node_bitmap = 0;
+                lsnd->route_failed_cluster_epoch = hb_resp->cluster_epoch;
+                lsnd->route_failed_alive_bitmap = hb_resp->alive_bitmap;
+                lsnd->route_failed_view_version = view_version;
+                lsnd->route_failed_expire_time = 0;
+            }
+            lsnd->peer_cluster_epoch = hb_resp->cluster_epoch;
+            lsnd->peer_stable_bitmap = hb_resp->alive_bitmap;
+            lsnd->peer_view_version = view_version;
+            if (lsnd->peer_node_id < 64 &&
+                (hb_resp->alive_bitmap & ((uint64)1 << lsnd->peer_node_id)) != 0) {
+                lsnd->route_target_node_id = lsnd->peer_node_id;
+                lsnd->route_target_cluster_epoch = hb_resp->cluster_epoch;
+                lsnd->route_target_alive_bitmap = hb_resp->alive_bitmap;
+                lsnd->route_target_view_version = view_version;
+                lsnd->route_failed_node_bitmap &= ~((uint64)1 << lsnd->peer_node_id);
+            }
+            if (view_changed && DB_IS_PRIMARY(&lsnd->session->kernel->db)) {
+                lsnd->rebalance_pending = OG_TRUE;
+                lsnd->last_rebalance_check_time = 0;
+                schedule_rebalance = OG_TRUE;
+            }
+        }
+        cm_spin_unlock(&lsnd->lock);
+        if (schedule_rebalance) {
+            OG_LOG_RUN_INF("[Log Sender] standby membership changed (epoch %u, view version %llu, bitmap %llx), "
+                           "schedule stream rebalancing", hb_resp->cluster_epoch, view_version,
+                           hb_resp->alive_bitmap);
+        }
+        if (peer_not_member) {
+            OG_LOG_RUN_WAR("[Log Sender] connected standby node %u is absent from its stable membership view "
+                           "(epoch %u, view version %llu, bitmap %llx), reconnect through a live endpoint",
+                           connected_node_id, hb_resp->cluster_epoch, view_version, hb_resp->alive_bitmap);
+            lsnd_ack_report_error(lsnd);
+        }
     }
 }
 
@@ -3136,6 +3172,8 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
     return OG_TRUE;
 }
 
+/* On a failed primary route, inspect configured ALTERNATE services and choose
+ * the ready standby with the fewest currently bound redo streams. */
 static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
 {
     knl_instance_t *kernel = lsnd->session->kernel;
@@ -3251,6 +3289,15 @@ static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
     return OG_TRUE;
 }
 
+#define LSND_REBALANCE_RETRY_SECS 30
+
+typedef struct st_lsnd_rebalance_candidate {
+    uint32 dest_idx;
+    uint32 standby_node_id;
+    uint32 active_stream_count;
+    log_point_t contflush_point;
+} lsnd_rebalance_candidate_t;
+
 static uint32 lsnd_rebalance_bitmap_count(uint64 bitmap)
 {
     uint32 count = 0;
@@ -3314,6 +3361,13 @@ static bool32 lsnd_rebalance_disconnect_to_target(lsnd_t *lsnd, lsnd_rebalance_c
     return OG_TRUE;
 }
 
+/*
+ * Rebalance one stream at a time. Every primary LSND builds the same plan
+ * from the receiver-reported ownership bitmap and picks the same source stream
+ * (the target's matching source if present, otherwise the lowest source ID
+ * on the most loaded standby). Only that source LSND migrates,
+ * so independent primary nodes cannot all race toward the same empty target.
+ */
 static bool32 lsnd_try_rebalance(lsnd_t *lsnd)
 {
     knl_session_t *session = lsnd->session;

@@ -60,10 +60,6 @@ undo_type_descriptor_t g_undo_type_desc[] = {
     { UNDO_CREATE_LOB, "create hash partition lob entry" },
 };
 
-
-
-static void undo_init_proc(thread_t *thread);
-
 const char *undo_type(uint8 type)
 {
     uint32 undo_count = sizeof(g_undo_type_desc) / sizeof(undo_type_descriptor_t);
@@ -304,7 +300,9 @@ void undo_init(knl_session_t *session, uint32 lseg_no, uint32 rseg_no)
     undo_set->space = ogx->space;
     undo_set->inst_id = session->kernel->id;
     if (!cm_dbs_is_enable_dbs() || DB_IS_PRIMARY(&session->kernel->db) || rc_is_master()) {
-        undo_init_impl(session, undo_set, lseg_no, rseg_no);
+        if (undo_init_impl(session, undo_set, lseg_no, rseg_no) != OG_SUCCESS) {
+            CM_ABORT(0, "[UNDO] failed to initialize undo area");
+        }
     }
 
     temp2_undo_init(session);

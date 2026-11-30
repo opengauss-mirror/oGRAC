@@ -31,6 +31,7 @@
 #include "dtc_smon.h"
 #include "dtc_rbp_rt_aly.h"
 #include "dtc_switchover.h"
+#include "repl_log_recv.h"
 #include "cm_io_record.h"
 #include "tms_monitor.h"
 #include "cs_ub.h"
@@ -398,8 +399,21 @@ static status_t dtc_register_proc(void)
                                              OG_TRUE, "cluster switch demote req"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_DEMOTE_ACK, dtc_switch_process_demote_ack,
                                              OG_TRUE, "cluster switch demote ack"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_PREPARE_ACK, dtc_switch_process_prepare_ack,
+                                             OG_TRUE, "cluster switch mailbox prepare ack"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_DEMOTE_DECISION,
+                                             dtc_switch_process_demote_decision, OG_TRUE,
+                                             "cluster switch demote decision"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_PROMOTE_NOTIFY, dtc_switch_process_promote_notify,
                                              OG_TRUE, "cluster switch promote notify"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_COORDINATE_REQ, dtc_switch_process_coordinate_req,
+                                             OG_TRUE, "cluster switch coordinate req"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_REQUEST_REPLY, dtc_switch_process_request_reply,
+                                             OG_TRUE, "cluster switch request reply"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_STANDBY_CHECK, dtc_switch_process_standby_check,
+                                             OG_TRUE, "cluster switch standby check"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_CANCEL, dtc_switch_process_cancel,
+                                             OG_TRUE, "cluster switch cancel"));
     for (uint32 i = 0; i < MES_CMD_CEIL; i++) {
         mes_set_msg_enqueue(i, g_processors[i].is_enqueue);
     }

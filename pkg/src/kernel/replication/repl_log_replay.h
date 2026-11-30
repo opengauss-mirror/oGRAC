@@ -93,7 +93,6 @@ status_t lrpl_init(knl_session_t *session);
 void lrpl_close(knl_session_t *session);
 /* DTC standby LRPL ownership follows the reform master. */
 status_t dtc_lrpl_start_master(knl_session_t *session);
-void dtc_lrpl_stop_master(knl_session_t *session);
 void dtc_lrpl_stop_for_reform(knl_session_t *session);
 void dtc_lrpl_stop_for_promote(knl_session_t *session);
 bool32 dtc_lrpl_uses_reform_owner(knl_session_t *session);
@@ -105,7 +104,7 @@ bool32 dtc_lrpl_can_recover(knl_session_t *session);
  * OG_EAGAIN means no redo heads were changed: retry after writer handover or
  * cluster stabilization. Other errors are not treated as temporary lock busy.
  */
-void lrpl_reset_logfile_for_promote(knl_session_t *session);
+status_t lrpl_reset_logfile_for_promote(knl_session_t *session);
 status_t lrpl_prepare_archfile(knl_session_t *session, log_point_t *point, bool32 *reset);
 bool32 lrpl_need_replay(knl_session_t *session, log_point_t *point);
 bool32 lrpl_replay_blocked(knl_session_t *session);
