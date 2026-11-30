@@ -2937,7 +2937,7 @@ void rcy_pp_note_leave(knl_session_t *session, uint32 file, uint32 page, uint32 
     rcy_pp_event_add(session, 1, file, page, pcn);
 }
 
-/* dump the last events of one page, used right before the pcn verifier panics */
+/* The caller rate-limits the complete report before scanning the event ring. */
 static void rcy_pp_event_dump(knl_session_t *session, uint32 file, uint32 page)
 {
     rcy_context_t *rcy = &session->kernel->rcy_ctx;
@@ -2963,14 +2963,11 @@ static void rcy_pp_event_dump(knl_session_t *session, uint32 file, uint32 page)
             have_last = OG_TRUE;
         }
     }
-    /* Rate-limit: unlimited dumps on soft PCN precheck fill the rlog and hide the real fault. */
-    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-        "[RCY PP]   page %u-%u has %u traced events in the ring (capacity %u)",
+    OG_LOG_RUN_ERR("[RCY PP] page %u-%u has %u traced events in the ring (capacity %u)",
         file, page, total, pp->event_slots);
     if (have_last) {
         rcy_pp_event_t *ev = &pp->events[last_pos];
-        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-            "[RCY PP]   oldest still traced: kind %u lsn %llu worker %u pcn %u",
+        OG_LOG_RUN_ERR("[RCY PP] oldest still traced: kind %u lsn %llu worker %u pcn %u",
             ev->log_type, (unsigned long long)ev->lsn, ev->worker, ev->pcn);
     }
     for (i = 0; i < pp->event_slots && printed < 32; i++) {
@@ -2980,8 +2977,7 @@ static void rcy_pp_event_dump(knl_session_t *session, uint32 file, uint32 page)
         if (ev->page != page || ev->file != file || ev->lsn == 0) {
             continue;
         }
-        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-            "[RCY PP]   event[-%u]: kind %u lsn %llu worker %u pcn %u",
+        OG_LOG_RUN_ERR("[RCY PP] event[-%u]: kind %u lsn %llu worker %u pcn %u",
             i, ev->log_type, (unsigned long long)ev->lsn, ev->worker, ev->pcn);
         printed++;
     }
@@ -3068,10 +3064,20 @@ static void rcy_pp_owner_check(knl_session_t *session, rcy_pp_seg_t *seg, rcy_pp
     }
 }
 
-/*
- * Print the replay context *before* rcy_replay_pcn_verify() panics: which worker, which
- * page, expected vs actual pcn, and the page stack that worker currently holds.
- */
+/* Admit one complete diagnostic report per 20 seconds across all replay workers. */
+static bool32 rcy_pp_pcn_report_allowed(void)
+{
+    static atomic_t next_report_us = 0;
+    int64 now = cm_monotonic_now();
+    int64 next = cm_atomic_get(&next_report_us);
+
+    if (now < next) {
+        return OG_FALSE;
+    }
+    return cm_atomic_cas(&next_report_us, next, now + 20 * MICROSECS_PER_SECOND_LL);
+}
+
+/* Print genuine PCN mismatches before the authoritative verifier runs. */
 static void rcy_pp_pcn_precheck(knl_session_t *session, rcy_pp_worker_t *w, log_entry_t *log)
 {
     rcy_pp_ctx_t *pp = &session->kernel->rcy_ctx.pp;
@@ -3079,6 +3085,13 @@ static void rcy_pp_pcn_precheck(knl_session_t *session, rcy_pp_worker_t *w, log_
     uint32 i;
 
     if (depth == 0 || session->curr_page_ctrl == NULL) {
+        return;
+    }
+    /* Match rcy_replay_pcn_verify(): skipped redo must not trigger diagnostics. */
+    pcn_verify_t log_pcn = w->pcn_stack[depth - 1];
+    if (log_pcn.skip || rcy_pcn_verify_skip_page(session, &log_pcn) ||
+        (DB_IS_OPEN(session) && (log->type == RD_TX_END || log->type == RD_XA_PHASE1) &&
+         session->page_stack.is_skip[depth - 1])) {
         return;
     }
     if (!rcy_pcn_verifiable(session, log)) {
@@ -3089,8 +3102,10 @@ static void rcy_pp_pcn_precheck(knl_session_t *session, rcy_pp_worker_t *w, log_
         return;
     }
     (void)__atomic_fetch_add(&pp->pcn_precheck_hits, 1, __ATOMIC_RELAXED);
-    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-        "[RCY PP] pcn will mismatch: worker %u depth %u top %u-%u stack_top_pcn %u page_pcn %u "
+    if (!rcy_pp_pcn_report_allowed()) {
+        return;
+    }
+    OG_LOG_RUN_ERR("[RCY PP] pcn will mismatch: worker %u depth %u top %u-%u stack_top_pcn %u page_pcn %u "
         "page_lsn %llu curr_lsn %llu is_skip %u skip_reason %u "
         "entry_type %u lsn %llu fragment_page %u-%u, total %llu",
         w->worker_id, depth, (uint32)session->curr_page_ctrl->page_id.file,
@@ -3108,8 +3123,8 @@ static void rcy_pp_pcn_precheck(knl_session_t *session, rcy_pp_worker_t *w, log_
         if (ctrl == NULL) {
             continue;
         }
-        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-        "[RCY PP]   page stack[%u]: %u-%u pcn %u expected_pcn %u page_lsn %llu is_skip %u skip_reason %u",
+        OG_LOG_RUN_ERR("[RCY PP] page stack[%u]: %u-%u pcn %u expected_pcn %u "
+            "page_lsn %llu is_skip %u skip_reason %u",
             i, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page, (uint32)ctrl->page->pcn,
             w->pcn_stack[i].pcn, (unsigned long long)ctrl->page->lsn,
             (uint32)session->page_stack.is_skip[i], session->rcy_pp_skip_reason[i]);

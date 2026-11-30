@@ -1838,7 +1838,7 @@ static bak_block_head_t rst_fetch_stream_block(bak_t *bak, bak_process_t *proc, 
 
     assign_ctrl->section_start = block_head.offset;
     assign_ctrl->section_end = block_head.offset + block_head.read_size;
-    assign_ctrl->fill_offset = MAX(recv_stream->base_filesize, recv_stream->curr_file_tail);
+    assign_ctrl->fill_offset = MAX(recv_stream->base_filesize, block_head.offset);
 
     knl_panic(recv_stream->curr_file_tail <= block_head.offset);
     recv_stream->curr_file_tail = block_head.offset + block_head.read_size;

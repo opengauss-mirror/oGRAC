@@ -31,12 +31,6 @@
 #include "srv_view.h"
 #include "cm_ubs_mem.h"
 #include "dtc_shmem_scn.h"
-#include "dtc_recovery.h"
-#include "dtc_reform.h"
-#include "dtc_switchover.h"
-#include "knl_redo_source.h"
-#include "knl_redo_mailbox.h"
-#include "repl_log_replay.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,17 +40,14 @@ extern "C" {
 #define DB_DSS_RECOVER_CTRL_RETRY_TIMES 7
 #define DB_DSS_RECOVER_CTRL_RETRY_INTERVAL 5000
 
+static status_t db_start_daemon(knl_session_t *session);
 static char *db_get_role(database_t *db);
+static void db_wait_repl_ready(knl_session_t *session);
 
 uint32 g_local_inst_id = OG_INVALID_ID32;
 bool8 g_local_set_disaster_cluster_role = OG_FALSE;
 bool32 g_get_role_from_dbs = OG_FALSE;
 bool8 g_standby_will_promote = OG_FALSE;
-
-static char *db_get_role(database_t *db);
-
-static status_t db_start_daemon(knl_session_t *session);
-static void db_wait_repl_ready(knl_session_t *session);
 
 bool32 db_dual_cluster_enabled(knl_session_t *session)
 {
@@ -1628,7 +1619,7 @@ static bool32 db_build_check_peer_role(knl_session_t *session, build_type_t buil
 
     // cluster standby build is decoupled from redo transport (build first, configure
     // LOG_ARCHIVE_DEST_n later), so there is no need to wait for the log shipping handshake
-    if (DB_ATTR_CLUSTER(session)) {
+    if (db_dual_cluster_enabled(session)) {
         return OG_TRUE;
     }
 
@@ -1668,7 +1659,7 @@ static status_t db_build_restore_precheck(knl_session_t *session, knl_build_def_
         return OG_ERROR;
     }
 
-    if (DB_ATTR_CLUSTER(session)) {
+    if (db_dual_cluster_enabled(session)) {
         // cluster build is only supported on standby cluster node 0, full build only
         if (session->kernel->id != 0) {
             OG_THROW_ERROR(ERR_INVALID_OPERATION, ",cluster build can only be executed on node 0");
@@ -1714,7 +1705,7 @@ static status_t db_build_restore_precheck(knl_session_t *session, knl_build_def_
     }
 
     OG_LOG_RUN_INF("[DB] build restore precheck passed, clustered:%u, node_id:%u, build_type:%u, increment:%u, "
-                   "repair:%u", DB_ATTR_CLUSTER(session), session->kernel->id, def->build_type,
+                   "repair:%u", db_dual_cluster_enabled(session), session->kernel->id, def->build_type,
                    def->param_ctrl.is_increment, def->param_ctrl.is_repair);
 
     return OG_SUCCESS;
@@ -1741,6 +1732,7 @@ static status_t db_build_restore(knl_session_t *session, knl_build_def_t *def)
         lrcv->is_building = OG_TRUE;
     }
 
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_FALSE, __ATOMIC_RELEASE);
     db->status = def->param_ctrl.is_increment || def->param_ctrl.is_repair ? db->status : DB_STATUS_CREATING;
     db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
     bak->build_retry_time = BAK_BUILD_INIT_RETRY_TIME;

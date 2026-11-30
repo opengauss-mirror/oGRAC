@@ -9,8 +9,8 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include "knl_database.h"
 #include "knl_persist_module.h"
+#include "knl_database.h"
 #include "knl_log.h"
 #include "cm_log.h"
 #include "cm_file.h"
@@ -20,6 +20,7 @@
 #include "knl_buffer_access.h"
 #include "repl_log_send.h"
 #include "knl_ctrl_restore.h"
+#include "knl_redo_mailbox.h"
 #include "knl_page.h"
 #include "dtc_dcs.h"
 #include "dtc_remote_buffer.h"
@@ -33,14 +34,10 @@
 #include "dtc_recovery.h"
 #include "dtc_remote_lock.h"
 #include "dtc_shmem_scn.h"
-#include "knl_redo_mailbox.h"
 
 extern bool32 g_crc_verify;
 
 // log_buf_init: init log buffer
-
-static void log_write(knl_session_t *session);
-
 static inline void log_buf_init(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;
@@ -167,6 +164,14 @@ status_t log_init_file_head(knl_session_t *session, log_file_t *file)
         return OG_ERROR;
     }
 
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        bool32 exists = OG_FALSE;
+        if (redo_mailbox_adjust_head(session, file->ctrl->node_id, file->ctrl->file_id,
+            (log_file_head_t *)log_buf.aligned_buf, &exists) != OG_SUCCESS) {
+            cm_aligned_free(&log_buf);
+            return OG_ERROR;
+        }
+    }
     if (log_verify_head_checksum(session, (log_file_head_t *)log_buf.aligned_buf, file->ctrl->name) != OG_SUCCESS) {
         cm_close_device(file->ctrl->type, &file->handle);
         cm_aligned_free(&log_buf);
@@ -228,6 +233,21 @@ static status_t log_file_init(knl_session_t *session)
         return OG_SUCCESS;
     }
 
+    redo_mb_snapshot_t published;
+    bool32 exists = OG_FALSE;
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
+        status_t loaded = redo_mailbox_load(session, kernel->id, &published, &exists);
+        if (loaded != OG_SUCCESS && loaded != OG_TIMEDOUT) {
+            return OG_ERROR;
+        }
+        if (exists) {
+            if (published.file_hwm != ogx->logfile_hwm) {
+                return OG_ERROR;
+            }
+            ogx->active_file = published.active_file;
+            ogx->curr_file = published.current_file;
+        }
+    }
     for (uint32 i = 0; i < ogx->logfile_hwm; i++) {
         para_log_context_t *para_ogx = NULL;
 
@@ -263,6 +283,19 @@ static status_t log_file_init(knl_session_t *session)
         }
 
         if (LOG_IS_DROPPED(file->ctrl->flg)) {
+            continue;
+        }
+
+        if (exists && (i == published.current_file || !(published.files[i].flags & REDO_MB_FILE_READY))) {
+            if (i == published.current_file) {
+                file->head = *(log_file_head_t *)published.current_head;
+            } else {
+                file->head.rst_id = published.files[i].rst_id;
+                file->head.asn = published.files[i].asn;
+                file->head.block_size = file->ctrl->block_size;
+                file->head.write_pos = (uint64)published.files[i].committed_end * file->ctrl->block_size;
+            }
+            ogx->free_size += log_file_freesize(file);
             continue;
         }
 
@@ -376,7 +409,8 @@ status_t log_load(knl_session_t *session)
         }
     }
 
-    return log_file_init(session);
+    OG_RETURN_IFERR(log_file_init(session));
+    return dtc_rcy_init_standby_logfiles(session);
 }
 
 void log_close(knl_session_t *session)
@@ -419,6 +453,8 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
         return;
     }
     
+    /* File identity is persistent metadata, independent of transport mode. */
+    log_head_set_file_id(&file->head, file->ctrl->file_id);
     log_calc_head_checksum(session, &file->head);
     if (DB_IS_RAFT_ENABLED(session->kernel)) {
         raft_log_flush_async_head(&session->kernel->raft_ctx, file);
@@ -435,7 +471,7 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
      */
     int32 head_size = size;
     if (cm_read_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
-        if (!DB_IS_CLUSTER(session) || DB_IS_PRIMARY(&session->kernel->db) ||
+        if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || DB_IS_PRIMARY(&session->kernel->db) ||
             cm_dbs_is_enable_dbs() || ENABLE_PARA_LOG_FLUSH(session)) {
             OG_LOG_RUN_ERR("[LOG] failed to read %s", file->ctrl->name);
             CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s failed.", file->ctrl->name);
@@ -1003,28 +1039,18 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
     log_file_t *file = &ogx->files[ogx->curr_file];
 
     batch->head.magic_num = LOG_MAGIC_NUMBER;
-    /*
-     * Allocate the batch lfn with an atomic add.  lsnd reads redo_ctx.lfn
-     * without holding flush_lock to build the drain certificate (its
-     * "every allocated batch has been flushed" watermark), so on aarch64 the
-     * seq_cst RMW guarantees the new value is published strictly and the
-     * reader cannot observe a stale lfn that would make an unflushed batch
-     * look flushed.
-     */
-    batch->head.point.lfn = (uint64)cm_atomic_inc((atomic_t *)&ogx->lfn);
+    /* Only dual-cluster drain readers require atomic publication outside flush_lock. */
+    if (db_dual_cluster_enabled(session)) {
+        batch->head.point.lfn = (uint64)cm_atomic_inc((atomic_t *)&ogx->lfn);
+    } else {
+        batch->head.point.lfn = DB_INC_LFN(ogx->lfn);
+    }
     batch->head.point.block_id = (uint32)(file->head.write_pos / file->ctrl->block_size);
     batch->head.point.asn = file->head.asn;
     batch->head.point.rst_id = file->head.rst_id;
-    /*
-     * The batch head's point.lsn must carry the real Lamport-clock LSN on
-     * every device type.  DBStor (ULOG) redo is addressed by LSN so it was
-     * always written here, but raw/DSS devices skipped it and left the
-     * initial sentinel (2^41) in the field: the standby's per-node rcy point
-     * then kept that sentinel forever and DV_STANDBYS.REPLAY_LSN showed an
-     * abnormally large value.  log_cmp_point ignores lsn on non-DBStor
-     * devices, so writing the real value does not change point ordering.
-     */
-    batch->head.point.lsn = batch->lsn;
+    if (cm_dbs_is_enable_dbs() || db_dual_cluster_enabled(session)) {
+        batch->head.point.lsn = batch->lsn;
+    }
     log_batch_tail_t *tail = (log_batch_tail_t *)(ogx->logwr_buf + ogx->logwr_buf_pos);
     tail->magic_num = batch->head.magic_num;
     tail->point = batch->head.point;
@@ -1077,19 +1103,16 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
         }
     }
 
-    /*
-     * Publish the flush watermarks with seq_cst stores: lsnd reads them
-     * without holding flush_lock to build the drain certificate, so on
-     * aarch64 the atomic store guarantees the reader cannot observe a stale
-     * or half-ordered value.  Both fields are written only after the batch has
-     * reached disk (and, for lsnd_flush_log, after it has been queued for the
-     * log sender), so "flushed_lfn/flushed_lsn >= X" always means every batch
-     * with lfn/lsn <= X is durable and was handed to the sender in order.
-     */
-    cm_atomic_set((atomic_t *)&ogx->flushed_lfn, (int64)batch->head.point.lfn);
+    if (db_dual_cluster_enabled(session)) {
+        cm_atomic_set((atomic_t *)&ogx->flushed_lfn, (int64)batch->head.point.lfn);
+    } else {
+        ogx->flushed_lfn = batch->head.point.lfn;
+    }
     ogx->curr_point = batch->head.point;
     ogx->curr_point.block_id += (uint32)(batch->space_size / file->ctrl->block_size);
-    ogx->curr_point.lsn = batch->lsn;
+    if (cm_dbs_is_enable_dbs() || db_dual_cluster_enabled(session)) {
+        ogx->curr_point.lsn = batch->lsn;
+    }
     ogx->curr_replay_point = ogx->curr_point;
     ckpt_set_trunc_point_with_rbp_lsn(session, &ogx->curr_point, batch->lsn);
     rbp_queue_set_trunc_point(session, &ogx->curr_point);
@@ -1105,7 +1128,11 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
     }
 
     knl_panic(ogx->flushed_lsn < batch->lsn || !cm_dbs_is_enable_dbs());
-    cm_atomic_set((atomic_t *)&ogx->flushed_lsn, (int64)batch->lsn);
+    if (db_dual_cluster_enabled(session)) {
+        cm_atomic_set((atomic_t *)&ogx->flushed_lsn, (int64)batch->lsn);
+    } else {
+        ogx->flushed_lsn = batch->lsn;
+    }
     ogx->curr_scn = batch->scn;
     log_stat(ogx, batch->space_size);
 
@@ -1243,6 +1270,12 @@ static void log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *ctrl)
     }
 }
 
+/*
+ * Raise one page's lsn (and finish the bookkeeping that goes with it).  This is the body of
+ * log_set_page_lsn(), split out so the page parallel replay path can stamp a single page
+ * with the lsn of the group that actually changed it instead of stamping every page of the
+ * session with one lsn.
+ */
 void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, uint64 lfn)
 {
     if (ctrl == NULL) {
@@ -1326,83 +1359,7 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
 void log_set_page_lsn(knl_session_t *session, uint64 lsn, uint64 lfn)
 {
     for (uint32 i = 0; i < session->changed_count; i++) {
-        buf_ctrl_t *ctrl = session->changed_pages[i];
-        if (ctrl == NULL) {
-            OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] null ctrl: sid=%u spid=%u inst=%u index=%u changed_count=%u "
-                           "lsn=%llu lfn=%llu",
-                           session->id, session->spid, session->kernel->id, i, session->changed_count, lsn, lfn);
-            knl_panic(ctrl != NULL);
-        }
-        if (!DB_CLUSTER_NO_CMS) {
-            /* UB/GBP pages may keep lock_mode NULL while dirty; align with UB_dev0905 and skip owner check. */
-            bool32 ub_page = session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL;
-            bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
-            if (!is_owner) {
-                OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u index=%u/%u "
-                               "ctrl=%p page=%p ctrl_page=%u-%u page_id=%u-%u "
-                               "lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u lsn=%llu page_lsn=%llu",
-                               session->id, session->spid, session->kernel->id, i, session->changed_count, (void *)ctrl,
-                               (void *)ctrl->page, ctrl->page_id.file, ctrl->page_id.page,
-                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).file,
-                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).page, ctrl->lock_mode, ctrl->is_edp,
-                               ctrl->is_dirty, ctrl->is_remote_dirty, ctrl->is_readonly, lsn,
-                               ctrl->page == NULL ? 0 : ctrl->page->lsn);
-            }
-            knl_panic(is_owner);
-        }
-        ctrl->lastest_lfn = lfn;
-
-        DB_SET_LSN(ctrl->page->lsn, lsn);
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
-            remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
-                session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
-        }
-        log_calc_checksum(session, ctrl->page, g_cks_level);
-
-#ifdef __PROTECT_BUF__
-        if (!IS_BLOCK_RECOVER(session)) {
-            BUF_PROTECT_PAGE(ctrl->page);
-        }
-#endif
-
-#if defined(__arm__) || defined(__aarch64__)
-        CM_MFENCE;
-#endif
-        if (!DB_CLUSTER_NO_CMS) {
-            if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-                // OG_LOG_DEBUG_INF("[LBP-COPY-TO-GBP][%u-%u] update session lsn: %llu page_type %u page_lsn %llu",
-                //                ctrl->page_id.file, ctrl->page_id.page, session->curr_lsn,
-                //                (uint32)ctrl->page->type, (uint64)ctrl->page->lsn);
-            } else {
-                knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
-            }
-        }
-
-        // re-acquire GBP X at commit, store, then unlock before clean readonly
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
-                CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
-                    ctrl->page_id.file, ctrl->page_id.page);
-            }
-            dtc_buf_try_store_to_gbp(session, ctrl, session->curr_lsn);
-            log_gbp_unlock_after_store(session, ctrl);
-        }
-
-        log_reset_readonly(session, ctrl);
-
-        if (OGRAC_PARTIAL_RECOVER_SESSION(session) && dtc_rcy_rbp_partial_enabled(session)) {
-            rbp_partial_item_t *partial_item = dtc_rcy_rbp_partial_get_item(ctrl->page_id);
-            uint64 expect_lsn;
-
-            if (partial_item != NULL && partial_item->required && partial_item->rcy_item != NULL &&
-                partial_item->rcy_item->need_replay && partial_item->selected_pulled && !partial_item->verified) {
-                expect_lsn = dtc_rcy_rbp_partial_get_expect_lsn(partial_item);
-                if (expect_lsn > 0 && lsn >= expect_lsn) {
-                    dtc_rcy_rbp_partial_mark_item_verified(partial_item);
-                }
-            }
-        }
+        log_set_page_lsn_one(session, session->changed_pages[i], lsn, lfn);
     }
 
     session->changed_count = 0;
@@ -2023,6 +1980,24 @@ void log_recycle_file(knl_session_t *session, log_point_t *point)
             break;
         }
 
+        /*
+         * [RST-DIAG] This recycle path discards by the file-head ASN test
+         * (LOG_POINT_FILE_LT) and never consults the receiver's per-file
+         * last-batch watermark, unlike lrcv_recycle_file().  On a standby the
+         * redo files may still hold batches replay has not applied, so record
+         * every discard with the file's real write position: a discard with
+         * content (write_pos beyond the head) on a standby is a prime
+         * redo-loss candidate.
+         */
+        if (db_dual_cluster_enabled(session)) {
+            OG_LOG_RUN_WAR("[RST-DIAG] log_recycle_file discard: file %u [%u-%u] write_pos %llu (head_size %llu) "
+                           "point [%u-%u/%u/%llu] role %s curr_file %u active_file %u",
+                           file_id, file->head.rst_id, file->head.asn, (uint64)file->head.write_pos,
+                           (uint64)CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size), point->rst_id,
+                           point->asn, point->block_id, (uint64)point->lfn,
+                           DB_IS_PRIMARY(&session->kernel->db) ? "primary" : "standby", ogx->curr_file,
+                           ogx->active_file);
+        }
         file->ctrl->status = LOG_FILE_INACTIVE;
         file->ctrl->archived = OG_FALSE;
         OG_LOG_RUN_INF("recycle log file[%u] [%u-%u] rcy_point [%u-%u]",

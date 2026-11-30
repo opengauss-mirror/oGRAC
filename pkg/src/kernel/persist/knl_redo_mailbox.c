@@ -51,10 +51,6 @@ CM_STATIC_ASSERT(REDO_MB_HEAD_SIZE == sizeof(log_file_head_t));
 CM_STATIC_ASSERT(REDO_MB_PAGE_BEGIN == CTRL_REDO_MAILBOX_BEGIN);
 CM_STATIC_ASSERT(CTRL_MAX_PAGES_CLUSTERED == CTRL_REDO_MAILBOX_BEGIN + REDO_MB_SOURCE_COUNT);
 
-
-
-static status_t redo_mailbox_request_reuse_checkpoint(knl_session_t *session, const redo_mb_snapshot_t *snapshot);
-
 static void redo_mailbox_base_identity(knl_session_t *session, uint32 node_id, redo_mb_identity_t *identity)
 {
     database_t *db = &session->kernel->db;

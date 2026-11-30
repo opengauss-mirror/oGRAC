@@ -46,6 +46,7 @@ void rst_close_log_files(knl_session_t *session);
 status_t rst_read_data(bak_context_t *ogx, void *buf, int32 buf_size, int32 *read_size, bool32 *end,
                        uint64 file_offset);
 status_t rst_wait_ctrlfile_ready(bak_t *bak);
+status_t rst_wait_build_datafile_ready(knl_session_t *session);
 status_t rst_wait_agent_process(bak_t *bak);
 void rst_wait_write_end(bak_t *ctrl);
 status_t rst_set_head(knl_session_t *session, bak_head_t *head, bool32 set_config);

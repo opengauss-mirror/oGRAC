@@ -1150,7 +1150,7 @@ void dtc_calculate_rcy_redo_size(knl_session_t *session, buf_ctrl_t *ckpt_first_
         rc_redo_stat_list_t redo_stat_list = { 0 };
         uint32 redo_stat_insert_ind = 0;
 
-        is_standby = !DB_IS_PRIMARY(&session->kernel->db);
+        is_standby = db_dual_cluster_enabled(session) && !DB_IS_PRIMARY(&session->kernel->db);
         if (is_standby != last_standby) {
             /* role changed (switchover/failover): restart sampling from scratch */
             first_sample = OG_TRUE;
@@ -1174,7 +1174,7 @@ void dtc_calculate_rcy_redo_size(knl_session_t *session, buf_ctrl_t *ckpt_first_
             return;
         }
 
-        if (first_sample) {
+        if (db_dual_cluster_enabled(session) && first_sample) {
             /* first sample in this role: only establish the baseline */
             if (is_standby) {
                 dtc_save_standby_redo_points(session, pre_stdby_lrp_points, pre_stdby_rcy_points);

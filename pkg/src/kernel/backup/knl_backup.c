@@ -10,12 +10,15 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_backup_module.h"
+#include "knl_database.h"
+#include "knl_redo_mailbox.h"
 #include "knl_backup.h"
 #include "cm_file.h"
 #include "bak_paral.h"
 #include "bak_log_paral.h"
 #include "cm_kmc.h"
 #include "knl_context.h"
+#include "bak_redo_layout.h"
 #include "knl_space_ddl.h"
 #include "dtc_dls.h"
 #include "dtc_ckpt.h"
@@ -1433,24 +1436,39 @@ status_t bak_backup_proc(knl_session_t *session)
 {
     bak_context_t *ogx = &session->kernel->backup_ctx;
     bak_t *bak = &ogx->bak;
+    bool32 need_ddl_lock = bak->is_building && db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session);
+    status_t status;
+
+    if (need_ddl_lock && knl_ddl_latch_sx(session, NULL) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BUILD] Failed to lock ddl for build");
+        bak->failed = OG_TRUE;
+        (void)bak_end_check(session);
+        return OG_ERROR;
+    }
 
     if (bak_start(session) != OG_SUCCESS) {
         bak->failed = OG_TRUE;
         (void)bak_end_check(session);
+        if (need_ddl_lock) {
+            knl_ddl_unlatch_x(session);
+        }
         return OG_ERROR;
     }
     if (bak_write_proc(session, ogx) != OG_SUCCESS) {
         bak->failed = OG_TRUE;
         (void)bak_end_check(session);
+        if (need_ddl_lock) {
+            knl_ddl_unlatch_x(session);
+        }
         return OG_ERROR;
     }
 
     bak_print_log_point(session, ogx);
-    if (bak_end_check(session) != OG_SUCCESS) {
-        return OG_ERROR;
+    status = bak_end_check(session);
+    if (need_ddl_lock) {
+        knl_ddl_unlatch_x(session);
     }
-    
-    return OG_SUCCESS;
+    return status;
 }
  
 status_t bak_check_increment_type(knl_session_t *session, knl_backup_t *param)
@@ -1597,11 +1615,18 @@ static status_t bak_set_read_range(knl_session_t *session, bak_assignment_t *ass
     datafile_t *df = DATAFILE_GET(session, assign_ctrl->file_id);
     uint32 sec_id = assign_ctrl->sec_id;
     uint64 success_inst = 0;
+    bak_t *bak = &session->kernel->backup_ctx.bak;
 
     bool32 contains_dw = bak_datafile_contains_dw(session, assign_ctrl);
     if (contains_dw && offset == 2 * DEFAULT_PAGE_SIZE(session)) {      /* skip double write area */
         offset = DW_SPC_HWM_START * DEFAULT_PAGE_SIZE(session);
         OG_LOG_RUN_INF("[BACKUP] skip double write area, offset %llu", offset);
+    }
+
+    if (bak->is_building && !bak_paral_task_enable(session) && assign_ctrl->section_start == offset_input) {
+        // The first serial read may skip the double-write area; keep the
+        // section start aligned with the actual first read offset.
+        assign_ctrl->section_start = offset;
     }
 
     uint64 read_size = bak_set_datafile_read_size(session, offset, contains_dw,
@@ -2045,6 +2070,14 @@ void bak_read_prepare(knl_session_t *session, bak_process_t *process, datafile_t
     assign_ctrl->sec_id = sec_id;
     assign_ctrl->type = ctrl->type;
 
+    if (bak->is_building && !bak_paral_task_enable(session)) {
+        // Serial BUILD has no parallel sections: one process reads the whole
+        // datafile from ctrl->offset to the file HWM. Keep the range for
+        // bak_read_end_check().
+        assign_ctrl->section_start = ctrl->offset;
+        assign_ctrl->section_end = assign_ctrl->file_size;
+    }
+
     process->total_read_size = 0;
     process->page_filter_num = 0;
 
@@ -2088,7 +2121,7 @@ status_t bak_write_datafile(bak_process_t *bak_proc, bak_context_t *bak_ctx, boo
     if (to_disk) {
         bak_set_read_done(&bak_proc->backup_rw_buf);
     } else {
-        if (bak_write_to_write_buf(bak_ctx, bak_proc->read_buf, bak_proc->write_size) != OG_SUCCESS) {
+        if (bak_write_to_write_buf(bak_ctx, bak_proc->read_buf->data_addr, bak_proc->write_size) != OG_SUCCESS) {
             return OG_ERROR;
         }
     }
@@ -2123,9 +2156,10 @@ status_t bak_read_end_check(knl_session_t *session, bak_process_t *bak_proc)
 
     bak_t *bak = &session->kernel->backup_ctx.bak;
     bak_assignment_t *assign_ctrl = &bak_proc->assign_ctrl;
+    bool32 serial_build = bak->is_building && !bak_paral_task_enable(session);
     bool32 contains_dw = bak_datafile_contains_dw(session, assign_ctrl);
     uint64 skip_size = 0;
-    if (assign_ctrl->sec_id == 0) {
+    if (!serial_build && assign_ctrl->sec_id == 0) {
         if (contains_dw) {
             skip_size = (DW_SPC_HWM_START - 1) * DEFAULT_PAGE_SIZE(session);
         } else {
@@ -2136,6 +2170,14 @@ status_t bak_read_end_check(knl_session_t *session, bak_process_t *bak_proc)
         OG_LOG_RUN_ERR("[BACKUP] total read size %llu, section start %llu, section end %llu, bak file id %u",
             bak_proc->total_read_size, assign_ctrl->section_start, assign_ctrl->section_end, assign_ctrl->bak_index);
         return OG_ERROR;
+    }
+    if (serial_build && bak->record.attr.compress == COMPRESS_NONE &&
+        bak->encrypt_info.encrypt_alg == ENCRYPT_NONE) {
+        // Serial BUILD sends data to the standby directly and does not maintain
+        // a local backup-file size; the sent bytes are all read pages except
+        // the filtered ones.
+        assign_ctrl->bak_file.size = bak_proc->total_read_size -
+            bak_proc->page_filter_num * DEFAULT_PAGE_SIZE(session);
     }
     if (bak->record.attr.compress == COMPRESS_NONE && bak->encrypt_info.encrypt_alg == ENCRYPT_NONE) {
         if (bak_proc->page_filter_num * DEFAULT_PAGE_SIZE(session) !=
@@ -2390,6 +2432,25 @@ status_t bak_verify_log_head_checksum(knl_session_t *session, bak_process_t *bak
     ctrl->offset = 0;
     if (bak_read_data(bak_proc, ctrl, head, head_len) != OG_SUCCESS) {
         return OG_ERROR;
+    }
+
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        for (uint32 node_id = 0; node_id < session->kernel->db.ctrl.core.node_count; node_id++) {
+            dtc_node_ctrl_t *node = dtc_get_ctrl(session, node_id);
+            for (uint32 file_id = 0; file_id < node->log_hwm; file_id++) {
+                log_file_ctrl_t *file = (log_file_ctrl_t *)db_get_log_ctrl_item(session->kernel->db.ctrl.pages,
+                    file_id, sizeof(log_file_ctrl_t), session->kernel->db.ctrl.log_segment, node_id);
+                if (strcmp(file->name, ctrl->name) != 0) {
+                    continue;
+                }
+                bool32 exists = OG_FALSE;
+                OG_RETURN_IFERR(redo_mailbox_adjust_head(session, node_id, file_id, head, &exists));
+                if (exists) {
+                    bak_proc->assign_ctrl.file_size = head->write_pos;
+                }
+                return log_verify_head_checksum(session, head, ctrl->name);
+            }
+        }
     }
 
     if (log_verify_head_checksum(session, head, ctrl->name) != OG_SUCCESS) {
@@ -3067,7 +3128,7 @@ static status_t bak_generate_backupset_head(knl_session_t *session, bak_context_
         if (bak_wait_write(bak) != OG_SUCCESS) {
             return OG_ERROR;
         }
-        return OG_SUCCESS;
+        return bak_send_redo_layout(session);
     }
 
     uint32 offset = sizeof(bak_head_t);

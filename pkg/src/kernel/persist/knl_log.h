@@ -153,15 +153,25 @@ static inline uint32 log_head_file_id(const log_file_head_t *head)
     return file_id;
 }
 
+static inline bool32 log_head_file_id_is_legacy(const log_file_head_t *head)
+{
+    for (uint32 i = 0; i < LOG_HEAD_FILE_ID_OFFSET + sizeof(uint32); i++) {
+        if (head->unused[i] != 0) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
 static inline void log_head_clear_unused_preserve_file_id(log_file_head_t *head)
 {
-    /* Source file identity is immutable; only unknown reserved bytes are cleared. */
-    uint32 file_id = log_head_file_id(head);
-    errno_t err = memset_sp(head->unused, OG_LOG_HEAD_RESERVED_BYTES, 0, OG_LOG_HEAD_RESERVED_BYTES);
+    /* Keep the raw identity, including unsupported versions and damaged markers.
+     * Clearing an unrecognized identity would turn it into a zero-filled legacy
+     * header and allow the sender's compatibility fallback to reinterpret it. */
+    uint32 identity_size = LOG_HEAD_FILE_ID_OFFSET + sizeof(uint32);
+    errno_t err = memset_sp(head->unused + identity_size, OG_LOG_HEAD_RESERVED_BYTES - identity_size,
+        0, OG_LOG_HEAD_RESERVED_BYTES - identity_size);
     knl_securec_check(err);
-    if (file_id != OG_INVALID_ID32) {
-        log_head_set_file_id(head, file_id);
-    }
 }
 
 typedef struct st_logfile {
