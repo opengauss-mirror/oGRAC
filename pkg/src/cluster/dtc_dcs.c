@@ -301,7 +301,9 @@ static status_t dcs_handle_gbp_from_owner(knl_session_t *session, buf_ctrl_t *ct
     if (ack->scn != 0) {
         DB_RAISE_LOCAL_SCN(session, ack->scn);
     }
-    session->ub_page_req_kind = (uint8)UB_PAGE_REQ_COLD_PROMOTE; // UB-stats
+    if (GBP_STATS_ENABLED(session)) {
+        session->ub_page_req_kind = (uint8)UB_PAGE_REQ_COLD_PROMOTE;
+    }
 
     DTC_DCS_DEBUG_INF(
         "[DCS][%u-%u][%s]: handle shmem addr from Master, lock mode=%u, edp=%d, src_id=%u, src_sid=%u, dest_id=%u,"
@@ -480,7 +482,7 @@ static void dcs_gbp_apply_evict_flush_lsn(knl_session_t *session, buf_ctrl_t *ct
     uint64 local_lsn;
 
     /* Non-GBP / ordinary grant: no-op. */
-    if (!session->kernel->attr.enable_ubsmem || evict_flush_lsn == 0) {
+    if (!session->kernel->attr.enable_gbp || evict_flush_lsn == 0) {
         return;
     }
     local_lsn = ctrl->page != NULL ? (uint64)ctrl->page->lsn : 0ULL;
@@ -566,8 +568,8 @@ static inline status_t dcs_handle_ack_need_load(knl_session_t *session, mes_mess
     DB_SET_CURR_SCN(session, ack->scn);
 
     dcs_set_ctrl4granted(session, ctrl);
-    /* GBP eviction reload only when enable_ubsmem; ordinary need_load keeps evict_flush_lsn==0. */
-    if (session->kernel->attr.enable_ubsmem && msg->head->size >= sizeof(msg_pg_ack_ld_t) &&
+    /* GBP eviction reload only when enable_gbp; ordinary need_load keeps evict_flush_lsn==0. */
+    if (session->kernel->attr.enable_gbp && msg->head->size >= sizeof(msg_pg_ack_ld_t) &&
         ack->evict_flush_lsn != 0) {
         dcs_gbp_apply_evict_flush_lsn(session, ctrl, ack->evict_flush_lsn);
     }
@@ -611,7 +613,9 @@ static status_t dcs_handle_ack_need_check_gbp(knl_session_t *session, uint32 mas
     ctrl->gbp_slot_generation = (ack->gbp_slot_generation != 0) ? ack->gbp_slot_generation :
         shmem_page_meta->generation;
 
-    session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_FIRST_COPY; // UB-stats
+    if (GBP_STATS_ENABLED(session)) {
+        session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_FIRST_COPY;
+    }
 
     cm_reset_error();
     OG_THROW_ERROR(ERR_DCS_MSG_EAGAIN, "failed to send ask master request. Try again later");
@@ -714,8 +718,10 @@ static inline status_t dcs_handle_ack_already_in_gbp(knl_session_t *session, uin
     ctrl->gbp_slot_generation = (ack->gbp_slot_generation != 0) ? ack->gbp_slot_generation :
         ctrl->shmem_page_meta->generation;
 
-    session->ub_page_req_kind = (flags & MES_FLAG_GBP_PROMOTED) ? (uint8)UB_PAGE_REQ_COLD_PROMOTE // UB-stats
-                                                                : (uint8)UB_PAGE_REQ_HOT_FIRST_COPY; // UB-stats
+    if (GBP_STATS_ENABLED(session)) {
+        session->ub_page_req_kind = (flags & MES_FLAG_GBP_PROMOTED) ? (uint8)UB_PAGE_REQ_COLD_PROMOTE
+                                                                    : (uint8)UB_PAGE_REQ_HOT_FIRST_COPY;
+    }
 
     if (ack->gbp_owner_id != ctrl->shmem_page_meta->claimed_owner) {
         OG_LOG_RUN_ERR("[DCS-GBP][%u-%u]: ack->gbp_owner_id %d, ctrl->shmem_page_meta->claimed_owner %d, meta addr:%p",
@@ -779,7 +785,7 @@ static inline status_t dcs_handle_ack_page_ready(knl_session_t *session, uint32 
     mode = ack_mode;
     bool32 is_gbp = ((msg->head->flags & MES_FLAG_MOVED_TO_GBP) != 0);
     // if we recieved remote address from the msg, then go to the remote session
-    if (session->kernel->attr.enable_ubsmem && is_gbp) {
+    if (session->kernel->attr.enable_gbp && is_gbp) {
         if (dcs_handle_ack_already_in_gbp(session, master_id, msg, ctrl, mode) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DCS] handle page from shmem failed.");
             return OG_ERROR;
@@ -2113,7 +2119,7 @@ void dcs_process_ask_master_for_page(void *sess, mes_message_t *receive_msg)
 
     page_id_t page_id = page_req.page_id;
     status_t ret = OG_FALSE;
-    if (session->kernel->attr.enable_ubsmem && page_req.gbp_to_lbp == DRC_NEED_MOVE_TO_LBP) {
+    if (session->kernel->attr.enable_gbp && page_req.gbp_to_lbp == DRC_NEED_MOVE_TO_LBP) {
         ret = drc_gbp_invalidate_shmem_page(session, page_req.page_id);
         if (SECUREC_UNLIKELY(ret != OG_SUCCESS)) {
             OG_LOG_RUN_ERR(
@@ -2539,7 +2545,7 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
 
     status_t ret = OG_ERROR;
 
-    if (session->kernel->attr.enable_ubsmem && gbp_to_lbp == DRC_NEED_MOVE_TO_LBP) {
+    if (session->kernel->attr.enable_gbp && gbp_to_lbp == DRC_NEED_MOVE_TO_LBP) {
         ret = drc_gbp_invalidate_shmem_page(session, page_id);
         if (SECUREC_UNLIKELY(ret != OG_SUCCESS)) {
             OG_LOG_RUN_ERR("[DCS][%u-%u]failed to invalidate shmem page for gbp to lbp, page_id=%u-%u", page_id.file,
@@ -2590,8 +2596,8 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
         case DRC_REQ_OWNER_GRANTED: {
             knl_panic(result.action == DRC_RES_INVALID_ACTION);
             dcs_set_ctrl4granted(session, ctrl);
-            /* enable_ubsmem + non-zero only after GBP slot eviction (DRC_GBP_EVICT_RELOAD_MARK). */
-            if (session->kernel->attr.enable_ubsmem && result.evict_flush_lsn != 0) {
+            /* enable_gbp + non-zero only after GBP slot eviction (DRC_GBP_EVICT_RELOAD_MARK). */
+            if (session->kernel->attr.enable_gbp && result.evict_flush_lsn != 0) {
                 dcs_gbp_apply_evict_flush_lsn(session, ctrl, result.evict_flush_lsn);
             }
 
@@ -2704,7 +2710,9 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
             ctrl->is_in_gbp = OG_TRUE;
             ctrl->gbp_slot_generation = ctrl->shmem_page_meta->generation;
             dcs_get_page_from_gbp(session, ctrl, result.req_mode);
-            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_FIRST_COPY; // (page was already hot in GBP before this request, no promotion) // UB-stats
+            if (GBP_STATS_ENABLED(session)) {
+                session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_FIRST_COPY;
+            }
             knl_end_session_wait_ex(session, DCS_REQ_MASTER4PAGE_1WAY, DCS_REQ_OWNER4PAGE);
 
             DTC_DCS_DEBUG_INF("[DCS-GBP][%u-%u][ask master local for hot page]: , src_id=%u, dest_id=%u, "
@@ -2857,7 +2865,7 @@ status_t dcs_try_get_page_exclusive_owner(knl_session_t *session, buf_ctrl_t **c
             case DRC_REQ_OWNER_GRANTED: {
                 knl_panic(result[i].action == DRC_RES_INVALID_ACTION);
                 dcs_set_ctrl4granted(session, ctrl_array[i]);
-                if (session->kernel->attr.enable_ubsmem && result[i].evict_flush_lsn != 0) {
+                if (session->kernel->attr.enable_gbp && result[i].evict_flush_lsn != 0) {
                     dcs_gbp_apply_evict_flush_lsn(session, ctrl_array[i], result[i].evict_flush_lsn);
                 }
                 page_ids[i] = INVALID_PAGID;
@@ -3270,8 +3278,8 @@ status_t dcs_gbp_get_page_ckpt_guard(knl_session_t *session, page_id_t page_id, 
     if (is_in_gbp != NULL) {
         *is_in_gbp = OG_FALSE;
     }
-    /* GBP ckpt barrier / is_in_gbp are meaningful only with enable_ubsmem. */
-    if (session == NULL || !DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem) {
+    /* GBP ckpt barrier / is_in_gbp are meaningful only with enable_gbp. */
+    if (session == NULL || !DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         return OG_SUCCESS;
     }
     if (drc_get_page_master_id(page_id, &master_id) != OG_SUCCESS) {

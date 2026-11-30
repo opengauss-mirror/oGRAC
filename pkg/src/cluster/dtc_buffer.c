@@ -108,7 +108,7 @@ static inline bool32 dtc_buf_gbp_try_local(knl_session_t *session, buf_read_assi
 
 static inline bool32 dtc_buf_try_local(knl_session_t *session, buf_read_assist_t *ra, buf_ctrl_t *ctrl)
 {
-    if (!session->kernel->attr.enable_ubsmem || !DB_IS_CLUSTER(session)) {
+    if (!session->kernel->attr.enable_gbp || !DB_IS_CLUSTER(session)) {
         return dcs_local_page_usable(session, ctrl, ra->mode);
     }
     return dtc_buf_gbp_try_local(session, ra, ctrl);
@@ -332,8 +332,8 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
                 ctrl->rbp_ctrl->guard_lsn = 0;
             }
         }
-        if (try_load) {
-            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_LOAD_FROM_DISK; // UB-stats
+        if (try_load && GBP_STATS_ENABLED(session)) {
+            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_LOAD_FROM_DISK;
         }
     } else {
         /* case enter
@@ -343,7 +343,7 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
          */
         bool32 is_load_from_gbp = false;
         status_t ret;
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
             ret = dtc_buf_check_local_page(session, ctrl, ra->mode, &is_load_from_gbp);
             if (ret != OG_SUCCESS) {
                 /* Generation retire returns EAGAIN by design; do not flood run log. */
@@ -359,9 +359,15 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
 
             if (!is_load_from_gbp && ctrl->gbp_reload_in_progress &&
                 !dtc_buf_gbp_reload_owned_by_session(session, ctrl)) {
-                date_t reload_wait_start = cm_monotonic_now(); // UB-stats
+                date_t reload_wait_start = 0;
+                bool32 gbp_stats = GBP_STATS_ENABLED(session);
+                if (gbp_stats) {
+                    reload_wait_start = cm_monotonic_now();
+                }
                 ret = dtc_buf_gbp_wait_reload_done(session, ctrl);
-                session->ub_req_reload_wait_us += (uint64)(cm_monotonic_now() - reload_wait_start); // UB-stats
+                if (gbp_stats) {
+                    session->ub_req_reload_wait_us += (uint64)(cm_monotonic_now() - reload_wait_start);
+                }
                 if (ret != OG_SUCCESS) {
                     (void)dtc_buf_gbp_unhold(session, ctrl, ra->mode);
                     return ret;
@@ -381,7 +387,7 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
             }
         }
 
-        if (session->kernel->attr.enable_ubsmem &&
+        if (session->kernel->attr.enable_gbp &&
             (ctrl->load_status == (uint8)BUF_NEED_LOAD_FROM_GBP || is_load_from_gbp)) {
             ret = dtc_buf_try_load_from_gbp(session, ctrl, ra->mode);
             if (ret != OG_SUCCESS) {
@@ -390,22 +396,24 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
                 return ret;
             }
 
-            if (session->ub_page_req_kind != (uint8)UB_PAGE_REQ_COLD_PROMOTE && // UB-stats
-                session->ub_page_req_kind != (uint8)UB_PAGE_REQ_HOT_FIRST_COPY) { // UB-stats
-                session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_REFRESH; // UB-stats
-            } // UB-stats
-        } else if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) { // UB-stats
-            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_VALIDATED_HIT; // UB-stats
+            if (GBP_STATS_ENABLED(session) &&
+                session->ub_page_req_kind != (uint8)UB_PAGE_REQ_COLD_PROMOTE &&
+                session->ub_page_req_kind != (uint8)UB_PAGE_REQ_HOT_FIRST_COPY) {
+                session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_REFRESH;
+            }
+        } else if (GBP_STATS_ENABLED(session) && session->kernel->attr.enable_gbp &&
+            ctrl->shmem_page_meta != NULL) {
+            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_VALIDATED_HIT;
         }
 
         if (!buf_check_loaded_page_checksum(session, ctrl, ra->mode, ra->options)) {
             OG_LOG_RUN_WAR("[DTC-BUFFER][%u-%u] page is mismatch",
                                ctrl->page_id.file, ctrl->page_id.page);
-            if (session->kernel->attr.enable_ubsmem && gbp_held) {
+            if (session->kernel->attr.enable_gbp && gbp_held) {
                 (void)dtc_buf_gbp_unhold(session, ctrl, ra->mode);
             }
             OG_THROW_ERROR(ERR_PAGE_CORRUPTED, ctrl->page_id.file, ctrl->page_id.page);
-            if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL &&
+            if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
                 ctrl->gbp_lock_mode != DRC_LOCK_NULL) {
                 drc_gbp_distribute_unlock(session, ctrl->shmem_page_meta->lock_ptr, ctrl->page_id,
                                           ctrl->gbp_lock_mode);
@@ -446,11 +454,11 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
     session->curr_page_ctrl = ctrl;
     session->stat->buffer_gets++;
 
-    if (session->kernel->attr.enable_ubsmem && ra->mode == LATCH_MODE_X && ctrl->shmem_page_meta != NULL &&
+    if (session->kernel->attr.enable_gbp && ra->mode == LATCH_MODE_X && ctrl->shmem_page_meta != NULL &&
         ctrl->shmem_page_meta->xlog_owner_node != DCS_SELF_INSTID(session) && ctrl->page->lsn != 0) {
         status_t wait_ret = dtc_wait_peer_flush_lsn(session, ctrl);
         if (wait_ret != OG_SUCCESS) {
-            if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL &&
+            if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
                 ctrl->gbp_lock_mode != DRC_LOCK_NULL) {
                 drc_gbp_distribute_unlock(session, ctrl->shmem_page_meta->lock_ptr, ctrl->page_id,
                                           ctrl->gbp_lock_mode);
@@ -475,7 +483,7 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
 
     //    stats_buf_record(session, &temp_stat, ctrl);
     buf_push_page(session, ctrl, ra->mode);
-    if (session->kernel->attr.enable_ubsmem && gbp_held) {
+    if (session->kernel->attr.enable_gbp && gbp_held) {
         session->page_stack.gbp_lock_modes[session->page_stack.depth - 1] = (uint8)ra->mode;
     }
     buf_log_enter_page(session, ctrl, ra->mode, ra->options);
@@ -496,6 +504,9 @@ static status_t dtc_buf_finish(knl_session_t *session, buf_read_assist_t *ra, bu
 
 static inline void dtc_read_page_record_stat(knl_session_t *session, date_t elapsed_us) // UB-stats
 { // UB-stats
+    if (!GBP_STATS_ENABLED(session)) {
+        return;
+    }
     switch ((ub_page_req_kind_t)session->ub_page_req_kind) { // UB-stats
         case UB_PAGE_REQ_LOCAL_HIT: // UB-stats
             session->stat->ub_local_hit_count++; // UB-stats
@@ -569,7 +580,7 @@ static inline bool32 dtc_is_gbp_evict_reuse_eagain(void)
 
 static inline bool32 dtc_read_page_retry_after_eagain(knl_session_t *session, buf_ctrl_t *ctrl)
 {
-    if (!session->kernel->attr.enable_ubsmem || !dtc_is_gbp_evict_reuse_eagain()) {
+    if (!session->kernel->attr.enable_gbp || !dtc_is_gbp_evict_reuse_eagain()) {
         return OG_FALSE;
     }
 
@@ -599,15 +610,19 @@ status_t dtc_read_page(knl_session_t *session, buf_read_assist_t *ra)
 {
     buf_ctrl_t *ctrl = NULL;
     knl_buf_wait_t temp_stat;
-    date_t req_start_time = cm_monotonic_now(); // UB-stats
+    date_t req_start_time = 0;
     date_t last_time = 0;
     status_t ret;
+    bool32 gbp_stats = GBP_STATS_ENABLED(session);
 
-    session->ub_page_req_kind = (uint8)UB_PAGE_REQ_LOCAL_HIT; // UB-stats
-    session->ub_req_gbp_lock_mode = OG_INVALID_ID8; // UB-stats
-    session->ub_req_gbp_lock_us = 0; // UB-stats
-    session->ub_req_reload_wait_us = 0; // UB-stats
-    session->ub_req_readonly_wait_us = 0; // UB-stats
+    if (gbp_stats) {
+        req_start_time = cm_monotonic_now();
+        session->ub_page_req_kind = (uint8)UB_PAGE_REQ_LOCAL_HIT;
+        session->ub_req_gbp_lock_mode = OG_INVALID_ID8;
+        session->ub_req_gbp_lock_us = 0;
+        session->ub_req_reload_wait_us = 0;
+        session->ub_req_readonly_wait_us = 0;
+    }
     stats_buf_init(session, &temp_stat);
 
     for (;;) {
@@ -633,7 +648,7 @@ status_t dtc_read_page(knl_session_t *session, buf_read_assist_t *ra)
         } else if (dtc_buf_give_up_try(session, ra, ctrl)) {
             /* B: ENTER_PAGE_TRY — caller accepts miss */
             return OG_SUCCESS;
-        } else if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+        } else if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
             /*
              * C: UB mapping present. Skip try_remote this round.
              * finish -> check_local_page: still-this-gen holds gbp lock;
@@ -641,7 +656,9 @@ status_t dtc_read_page(knl_session_t *session, buf_read_assist_t *ra)
              */
         } else {
             /* D: cold miss */
-            session->ub_page_req_kind = (uint8)UB_PAGE_REQ_OLD_ROUTE; // UB-stats
+            if (gbp_stats) {
+                session->ub_page_req_kind = (uint8)UB_PAGE_REQ_OLD_ROUTE;
+            }
             if (!dtc_buf_try_remote(session, ra, ctrl)) {
                 cm_sleep(DCS_RESEND_MSG_INTERVAL);
                 continue;
@@ -651,11 +668,11 @@ status_t dtc_read_page(knl_session_t *session, buf_read_assist_t *ra)
         /* -------- finish: disk load / gbp check+hold / reload -------- */
         /* RBP NO_READ validity must see the ctrl after local/DCS resolution. */
         ra->rbp_keep_local = dtc_rbp_local_page_valid_for_no_read(session, ra, ctrl);
-        ret = dtc_buf_finish(session, ra, ctrl, &temp_stat); // UB-stats
+        ret = dtc_buf_finish(session, ra, ctrl, &temp_stat);
         if (ret == OG_SUCCESS) {
-            if (session->kernel->attr.enable_ubsmem) { // UB-stats
-                dtc_read_page_record_stat(session, cm_monotonic_now() - req_start_time); // UB-stats
-            } // UB-stats
+            if (gbp_stats && session->kernel->attr.enable_gbp) {
+                dtc_read_page_record_stat(session, cm_monotonic_now() - req_start_time);
+            }
             return OG_SUCCESS;
         }
 

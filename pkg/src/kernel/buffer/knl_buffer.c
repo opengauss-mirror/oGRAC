@@ -1050,7 +1050,7 @@ static bool32 buf_gbp_shmem_flush_recheck(buf_ctrl_t *ctrl, uint64 lock_ptr, uin
 status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, remote_page_info_t *out_shmem_page_meta,
                          bool32 list_locked)
 {
-    if (session == NULL || !session->kernel->attr.enable_ubsmem) {
+    if (session == NULL || !session->kernel->attr.enable_gbp) {
         return OG_ERROR;
     }
     // retreive shmem set from global buffer context
@@ -1286,7 +1286,7 @@ static bool32 buf_gbp_recycle_shmem_victim_still_valid(buf_ctrl_t *item, buf_lru
 
 /*
  * Reclaim a ctrl from the global buffer pool (GBP) so it can hold a page loaded from shared memory.
- * Only reached when the UB scenario is enabled (attr.enable_ubsmem).
+ * Only reached when the UB scenario is enabled (attr.enable_gbp).
  * Only master prepares slots for promotion; hot pages in this node's shmem belong to this node.
  *
  * Hot eviction must NOT block on slot X while holding list->lock (MES/TMS starvation).
@@ -1307,7 +1307,7 @@ static buf_ctrl_t *buf_gbp_recycle_shmem(knl_session_t *session, buf_set_t *shme
     bool32 need_ckpt_pending = OG_FALSE;
     page_id_t victim_page = INVALID_PAGID;
 
-    if (!session->kernel->attr.enable_ubsmem) {
+    if (!session->kernel->attr.enable_gbp) {
         return NULL;
     }
     if (threshold < OG_MIN_GBP_RECYCLE_SCAN_BUDGET) {
@@ -1702,7 +1702,7 @@ static void buf_latch_ctrl(knl_session_t *session, buf_bucket_t *bucket, buf_ctr
          * otherwise spin forever in READ_BY_OTHER_SESSION. Only the GBP path may
          * leave this state; non-UB keeps the original wait behavior.
          */
-        if (session->kernel->attr.enable_ubsmem && mode == LATCH_MODE_X &&
+        if (session->kernel->attr.enable_gbp && mode == LATCH_MODE_X &&
             ctrl->load_status == (uint8)BUF_NEED_LOAD) {
             break;
         }
@@ -2593,7 +2593,7 @@ status_t buf_check_page_version(knl_session_t *session, buf_ctrl_t *ctrl)
  */
 static bool32 buf_session_gbp_x_covers_s(knl_session_t *session, buf_ctrl_t *ctrl)
 {
-    if (ctrl == NULL || ctrl->shmem_page_meta == NULL || !session->kernel->attr.enable_ubsmem) {
+    if (ctrl == NULL || ctrl->shmem_page_meta == NULL || !session->kernel->attr.enable_gbp) {
         return OG_FALSE;
     }
 
@@ -2628,7 +2628,7 @@ bool32 buf_check_resident_page_version(knl_session_t *session, page_id_t page_id
             return OG_TRUE;
         }
 
-        if (session->kernel->attr.enable_ubsmem && ctrl != NULL && ctrl->shmem_page_meta != NULL &&
+        if (session->kernel->attr.enable_gbp && ctrl != NULL && ctrl->shmem_page_meta != NULL &&
             ctrl->transfer_status != BUF_TRANS_REL_OWNER) {
             if (buf_session_gbp_x_covers_s(session, ctrl)) {
                 cm_spin_unlock(&bucket->lock);
@@ -2714,7 +2714,7 @@ bool32 buf_check_resident_page_version_with_ctrl(knl_session_t *session, void *b
             }
         }
 
-        if (session->kernel->attr.enable_ubsmem && ctrl != NULL && IS_SAME_PAGID(ctrl->page_id, page_id) &&
+        if (session->kernel->attr.enable_gbp && ctrl != NULL && IS_SAME_PAGID(ctrl->page_id, page_id) &&
             ctrl->shmem_page_meta != NULL && ctrl->transfer_status != BUF_TRANS_REL_OWNER) {
             if (buf_session_gbp_x_covers_s(session, ctrl)) {
                 return OG_TRUE;

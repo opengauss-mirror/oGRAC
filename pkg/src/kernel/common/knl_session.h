@@ -252,6 +252,9 @@ typedef enum en_ub_page_req_kind { // UB-stats
     UB_PAGE_REQ_LOAD_FROM_DISK // UB-stats
 } ub_page_req_kind_t; // UB-stats
 
+/* Runtime gate for GBP page-path stats (_ENABLE_GBP_STATS). */
+#define GBP_STATS_ENABLED(session) ((session)->kernel->attr.enable_gbp_stats)
+
 typedef enum en_waitstat_id {
     DATA_BLOCK = 0,
     SEGMENT_HEADER,

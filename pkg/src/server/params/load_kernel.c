@@ -1753,19 +1753,19 @@ status_t srv_load_kernel_params(void)
     OG_RETURN_IFERR(srv_get_param_uint32("_SMALL_TABLE_SAMPLING_THRESHOLD", &num32));
 
     // for ub gbp
-    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_REMOTE_DISTRIBUTE_LOCK", &attr->enable_remote_distribute_lock));
-    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_UBSMEM", &attr->enable_ubsmem));
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP", &attr->enable_gbp));
     OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_SCN_UBSMEM", &attr->enable_scn_ubsmem));
-    if (attr->enable_ubsmem && attr->enable_scn_ubsmem) {
-        OG_LOG_RUN_WAR("[SHMEM-SCN] _ENABLE_SCN_UBSMEM has no layout effect while _ENABLE_UBSMEM is TRUE "
+    if (attr->enable_gbp && attr->enable_scn_ubsmem) {
+        OG_LOG_RUN_WAR("[SHMEM-SCN] _ENABLE_SCN_UBSMEM has no layout effect while _ENABLE_GBP is TRUE "
             "(SCN stays in GBP remote SGA)");
     }
-    OG_RETURN_IFERR(srv_get_param_size_uint32("_UB_PAGE_HOT_THRESHOLD", &attr->ub_page_hot_threshold));
-    if (attr->ub_page_hot_threshold < OG_MIN_UB_PAGE_HOT_THRESHOLD) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_UB_PAGE_HOT_THRESHOLD", OG_MIN_UB_PAGE_HOT_THRESHOLD);
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP_STATS", &attr->enable_gbp_stats));
+    OG_RETURN_IFERR(srv_get_param_size_uint32("_GBP_PAGE_HOT_THRESHOLD", &attr->gbp_page_hot_threshold));
+    if (attr->gbp_page_hot_threshold < OG_MIN_GBP_PAGE_HOT_THRESHOLD) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_PAGE_HOT_THRESHOLD", OG_MIN_GBP_PAGE_HOT_THRESHOLD);
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(srv_get_param_uint32("_UB_PAGE_HOT_TIMEOUT", &attr->ub_page_hot_timeout));
+    OG_RETURN_IFERR(srv_get_param_uint32("_GBP_PAGE_HOT_TIMEOUT", &attr->gbp_page_hot_timeout));
 
     OG_RETURN_IFERR(srv_get_param_uint32("_GBP_RECYCLE_SCAN_BUDGET", &attr->gbp_recycle_scan_budget));
     if (attr->gbp_recycle_scan_budget < OG_MIN_GBP_RECYCLE_SCAN_BUDGET ||
@@ -1783,17 +1783,17 @@ status_t srv_load_kernel_params(void)
     }
 
     {
-        char *ubs_hosts = srv_get_param("UBS_CLUSTER_HOSTS");
+        char *ubs_hosts = srv_get_param("GBP_UBS_CLUSTER_HOSTS");
         uint32 ubs_hosts_len = (uint32)strlen(ubs_hosts);
-        if (ubs_hosts_len >= sizeof(attr->ubs_cluster_hosts)) {
-            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "UBS_CLUSTER_HOSTS");
+        if (ubs_hosts_len >= sizeof(attr->gbp_ubs_cluster_hosts)) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "GBP_UBS_CLUSTER_HOSTS");
             return OG_ERROR;
         }
         if (ubs_hosts_len > 0) {
-            MEMS_RETURN_IFERR(strncpy_s(attr->ubs_cluster_hosts, sizeof(attr->ubs_cluster_hosts),
+            MEMS_RETURN_IFERR(strncpy_s(attr->gbp_ubs_cluster_hosts, sizeof(attr->gbp_ubs_cluster_hosts),
                 ubs_hosts, ubs_hosts_len));
         } else {
-            attr->ubs_cluster_hosts[0] = '\0';
+            attr->gbp_ubs_cluster_hosts[0] = '\0';
         }
     }
 

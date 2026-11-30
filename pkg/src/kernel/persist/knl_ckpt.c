@@ -79,7 +79,7 @@ static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 /* GBP-backed ctrl may have DRC lock_mode NULL after load-from-gbp; still flush local copy. */
 static inline bool32 ckpt_need_check_owner(knl_session_t *session, buf_ctrl_t *ctrl)
 {
-    return (bool32)(!session->kernel->attr.enable_ubsmem || (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL));
+    return (bool32)(!session->kernel->attr.enable_gbp || (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL));
 }
 
 static bool32 ckpt_ctrl_in_buffer_pool(knl_session_t *session, const buf_ctrl_t *ctrl)
@@ -287,7 +287,7 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_enforce_drc_barrier(knl_session_t *ses
     bool32 page_in_gbp = OG_FALSE;
 
     (void)allow_catchup_retry;
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         return CKPT_GBP_PREPARE_FLUSHABLE;
     }
     /* Same leftover gate as try_local: ordinary dirty (no GBP flags) must not query DRC. */
@@ -335,7 +335,7 @@ ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_co
     *gbp_ckpt_lsn = 0;
     *gbp_claimed_state = 0;
     *gbp_old_state = 0;
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         return CKPT_GBP_PREPARE_FLUSHABLE;
     }
 
@@ -503,7 +503,7 @@ static void ckpt_gbp_finish_remote_flush(knl_session_t *session, ckpt_sort_item 
 
 static inline void ckpt_finish_flushed_item(knl_session_t *session, ckpt_sort_item *item)
 {
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         ckpt_gbp_finish_remote_flush(session, item);
     }
     item->ctrl->is_marked = 0;
@@ -2174,7 +2174,7 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
     knl_panic_log(CHECK_PAGE_PCN(to_flush_ctrl->page), "page pcn is abnormal, panic info: page %u-%u type %u",
         to_flush_ctrl->page_id.file, to_flush_ctrl->page_id.page, to_flush_ctrl->page->type);
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         knl_begin_session_wait(session, CKPT_GBP_PREPARE_FLUSH, OG_TRUE);
         gbp_result = ckpt_gbp_prepare_flush(session, ogx, to_flush_ctrl, &gbp_ckpt_lsn, &gbp_claimed_state,
             &gbp_old_state);
@@ -2229,7 +2229,7 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
     group->items[group->count].buf_id = group->count;
     group->items[group->count].need_punch = OG_FALSE;
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         ckpt_init_sort_item(&group->items[group->count], to_flush_ctrl, group->count, OG_FALSE,
             (bool8)(gbp_result == CKPT_GBP_PREPARE_CLAIMED), gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
     }
@@ -2277,7 +2277,7 @@ status_t ckpt_prepare_compress(knl_session_t *session, ckpt_context_t *ogx, buf_
     }
 
     first_page_id = page_first_group_id(session, curr_ctrl->page_id);
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         to_flush_pageid = first_page_id;
         for (uint16 i = 0; i < PAGE_GROUP_COUNT; i++) {
             to_flush_pageid.page = first_page_id.page + i;
@@ -2412,7 +2412,7 @@ static status_t ckpt_prepare_normal(knl_session_t *session, ckpt_context_t *ogx,
                     (uint32)to_flush_ctrl->lock_mode, (uint64)to_flush_ctrl->page->lsn);
             }
 
-            if (session->kernel->attr.enable_ubsmem) {
+            if (session->kernel->attr.enable_gbp) {
                 need_remote_clean = to_flush_ctrl->is_remote_dirty;
                 if (need_remote_clean && ogx->remote_edp_clean_group.count >= OG_CKPT_GROUP_SIZE(session)) {
                     buf_unlatch(session, to_flush_ctrl, OG_FALSE);
@@ -2445,7 +2445,7 @@ static status_t ckpt_prepare_normal(knl_session_t *session, ckpt_context_t *ogx,
             continue;
         }
 
-        if (session->kernel->attr.enable_ubsmem && need_remote_clean) {
+        if (session->kernel->attr.enable_gbp && need_remote_clean) {
             (void)dtc_add_to_edp_group(session, &ogx->remote_edp_clean_group, OG_CKPT_GROUP_SIZE(session),
                 to_flush_ctrl->page_id, to_flush_ctrl->page->lsn);
         }
@@ -4518,7 +4518,7 @@ static status_t ckpt_clean_prepare_compress(knl_session_t *session, ckpt_context
         return OG_SUCCESS; // continue the next
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         for (i = 0; i < PAGE_GROUP_COUNT; i++) {
             if (ctrl_group[i]->shmem_page_meta != NULL) {
                 for (j = 0; j < PAGE_GROUP_COUNT; j++) {
@@ -4572,7 +4572,7 @@ static status_t ckpt_clean_prepare_compress(knl_session_t *session, ckpt_context
         group->items[group->count].buf_id = group->count;
         group->items[group->count].need_punch = OG_FALSE;
 
-        if (session->kernel->attr.enable_ubsmem) {
+        if (session->kernel->attr.enable_gbp) {
             ckpt_init_sort_item(&group->items[group->count], ctrl_group[i], group->count, OG_FALSE,
                 OG_FALSE, 0, 0, 0);
         }
@@ -4634,7 +4634,7 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
                 "page_lsn(%llu)", shift->page_id.file, shift->page_id.page, (uint32)shift->lock_mode,
                 (uint64)shift->page->lsn);
         }
-        if (session->kernel->attr.enable_ubsmem) {
+        if (session->kernel->attr.enable_gbp) {
             need_remote_clean = shift->is_remote_dirty;
             if (need_remote_clean && ogx->remote_edp_clean_group.count >= OG_CKPT_GROUP_SIZE(session)) {
                 buf_unlatch(session, shift, OG_FALSE);
@@ -4656,7 +4656,7 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
         shift->page->type, AS_PAGID(shift->page->id).file,
         AS_PAGID(shift->page->id).page, shift->page->type);
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         knl_begin_session_wait(session, CKPT_GBP_PREPARE_FLUSH, OG_TRUE);
         gbp_result = ckpt_gbp_prepare_flush(session, ogx, shift, &gbp_ckpt_lsn, &gbp_claimed_state, &gbp_old_state);
         knl_end_session_wait(session, CKPT_GBP_PREPARE_FLUSH);
@@ -4691,12 +4691,12 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
     group->items[group->count].buf_id = group->count;
     group->items[group->count].need_punch = OG_FALSE;
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         ckpt_init_sort_item(&group->items[group->count], shift, group->count, OG_FALSE,
             (bool8)(gbp_result == CKPT_GBP_PREPARE_CLAIMED), gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
     }
 
-    if (session->kernel->attr.enable_ubsmem && need_remote_clean) {
+    if (session->kernel->attr.enable_gbp && need_remote_clean) {
         (void)dtc_add_to_edp_group(session, &ogx->remote_edp_clean_group, OG_CKPT_GROUP_SIZE(session),
             shift->page_id, shift->page->lsn);
     }

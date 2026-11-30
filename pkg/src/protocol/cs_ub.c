@@ -96,7 +96,7 @@ static status_t ub_get_cluster_host(const char *cluster_hosts, uint32 host_idx,
     char *host, uint32 host_size)
 {
     if (cluster_hosts == NULL || cluster_hosts[0] == '\0') {
-        OG_LOG_RUN_ERR("[UBS] UBS_CLUSTER_HOSTS is not configured");
+        OG_LOG_RUN_ERR("[UBS] GBP_UBS_CLUSTER_HOSTS is not configured");
         return OG_ERROR;
     }
 
@@ -121,7 +121,7 @@ static status_t ub_get_cluster_host(const char *cluster_hosts, uint32 host_idx,
         token = strtok_s(NULL, ",", &saveptr);
     }
 
-    OG_LOG_RUN_ERR("[UBS] host index %u not found in UBS_CLUSTER_HOSTS, config: %s",
+    OG_LOG_RUN_ERR("[UBS] host index %u not found in GBP_UBS_CLUSTER_HOSTS, config: %s",
         host_idx, cluster_hosts);
     return OG_ERROR;
 }

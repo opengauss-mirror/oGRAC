@@ -574,12 +574,11 @@ status_t dtc_startup(void)
     g_dtc->profile.inst_id = kernel->dtc_attr.inst_id;
     g_dtc->profile.node_count = kernel->db.ctrl.core.node_count;
 
-    if ((kernel->attr.enable_ubsmem || kernel->attr.enable_scn_ubsmem) &&
+    if ((kernel->attr.enable_gbp || kernel->attr.enable_scn_ubsmem) &&
         ub_init_ubsm_mem() != OG_SUCCESS) {
-        OG_LOG_RUN_WAR("UB shared memory is unavailable, disable UB features for this instance");
-        kernel->attr.enable_ubsmem = OG_FALSE;
+        OG_LOG_RUN_WAR("UB shared memory is unavailable, disable GBP/SCN UB features for this instance");
+        kernel->attr.enable_gbp = OG_FALSE;
         kernel->attr.enable_scn_ubsmem = OG_FALSE;
-        kernel->attr.enable_remote_distribute_lock = OG_FALSE;
     }
     dtc_switch_init();
 
@@ -638,12 +637,12 @@ status_t dtc_startup(void)
         return OG_ERROR;
     }
 
-    if ((g_instance->kernel.attr.enable_ubsmem || g_instance->kernel.attr.enable_scn_ubsmem) &&
+    if ((g_instance->kernel.attr.enable_gbp || g_instance->kernel.attr.enable_scn_ubsmem) &&
         shmem_scn_sync_to_ub() != OG_SUCCESS) {
         OG_LOG_RUN_WAR("[SHMEM-SCN] sync to UB deferred at startup, will retry at db open");
     }
 
-    if ((g_instance->kernel.attr.enable_ubsmem || g_instance->kernel.attr.enable_scn_ubsmem) &&
+    if ((g_instance->kernel.attr.enable_gbp || g_instance->kernel.attr.enable_scn_ubsmem) &&
         shmem_scn_start_persist() != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[SHMEM-SCN] start persist thread failed");
         return OG_ERROR;
@@ -723,7 +722,7 @@ void dtc_shutdown(knl_session_t *session, bool32 need_ckpt)
     drc_res_ctx_t *ogx = DRC_RES_CTX;
 
     shmem_scn_cleanup();
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         if (drc_deinit_ubsm_mem(&ogx->remote_sga, g_dtc->profile.node_count) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("failed to deinit ubsm_mem");
         }

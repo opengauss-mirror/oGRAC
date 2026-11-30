@@ -90,7 +90,7 @@ static status_t drc_check_remote_lock_capacity(remote_sga_t *remote_sga, remote_
     uint64 lock_mem_needed;
     uint64 max_lock_count;
 
-    if (!g_dtc->kernel->attr.enable_remote_distribute_lock) {
+    if (!g_dtc->kernel->attr.enable_gbp) {
         remote_sga->remote_lock_alloc_size = 0;
         return OG_SUCCESS;
     }
@@ -143,7 +143,7 @@ static status_t drc_check_remote_pool_layout(remote_sga_t *remote_sga)
     uint64 scn_size = drc_get_gbp_shmem_scn_size();
     uint64 layout_end = scn_offset + scn_size;
 
-    if (g_instance->kernel.attr.enable_ubsmem) {
+    if (g_instance->kernel.attr.enable_gbp) {
         layout_end = dtc_txn_hot_pool_layout_end(remote_sga, g_instance->kernel.attr.undo_segments,
             g_instance->kernel.attr.tran_buf_size);
     }
@@ -157,13 +157,11 @@ static status_t drc_check_remote_pool_layout(remote_sga_t *remote_sga)
     if (layout_end > remote_sga->remote_total_pool_size) {
         OG_LOG_RUN_ERR("[DRC-GBP] remote pool layout %llu exceeds total pool size %llu, "
                        "data_region %llu, que_size %llu, lock_alloc_size %llu, node_flush_lsn_size %llu, "
-                       "shmem_scn_offset %llu, shmem_scn_size %llu, enable_ubsmem %u, enable_scn_ubsmem %u, "
-                       "txn_hot_layout_end %llu",
+                       "shmem_scn_offset %llu, shmem_scn_size %llu, enable_gbp %u, txn_hot_layout_end %llu",
                        layout_end, remote_sga->remote_total_pool_size, remote_sga->remote_buf_alloc_size,
                        (uint64)DRC_DIST_QUE_SIZE, remote_sga->remote_lock_alloc_size,
-                       (uint64)DRC_NODE_FLUSH_LSN_SIZE, scn_offset, scn_size,
-                       (uint32)g_instance->kernel.attr.enable_ubsmem,
-                       (uint32)g_instance->kernel.attr.enable_scn_ubsmem, layout_end);
+                       (uint64)DRC_NODE_FLUSH_LSN_SIZE, scn_offset, (uint64)DRC_SHMEM_SCN_SIZE,
+                       (uint32)g_instance->kernel.attr.enable_gbp, layout_end);
         OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "DTC_REMOTE_DATA_BUF_SIZE", (int64)remote_sga->remote_total_pool_size);
         return OG_ERROR;
     }
@@ -380,7 +378,7 @@ static void drc_init_remote_buf_struct(remote_sga_t *remote_sga, remote_buf_cont
     uint64 page_slot = gbp_page_slot_size(page_size);
     buf_set_t *set = NULL;
     uint64 offset;
-    if (g_dtc->kernel->attr.enable_remote_distribute_lock) {
+    if (g_dtc->kernel->attr.enable_gbp) {
         drc_init_remote_lock(&g_ub_lock, &g_ub_lock_config, &g_ub_lock_creator);
     }
 
@@ -420,7 +418,7 @@ static void drc_init_remote_buf_struct(remote_sga_t *remote_sga, remote_buf_cont
             if (page_info->generation == UINT32_MAX && gbp_slot_page_is_invalid(page_info)) {
                 page_info->generation = 0;
             }
-            if (g_dtc->kernel->attr.enable_remote_distribute_lock) {
+            if (g_dtc->kernel->attr.enable_gbp) {
                 uint64 lock_match_start = (uint64)((char *)g_ub_lock + i * set->capacity * UB_RW_LOCK_SIZE);
                 page_info->lock_ptr = (uint64)((char *)lock_match_start + j * UB_RW_LOCK_SIZE);
                 ub_rw_lock_create((ub_rw_lock_t *)(page_info->lock_ptr), &g_ub_lock_config, &g_ub_lock_creator);
@@ -639,7 +637,12 @@ status_t drc_init_remote_buffer()
         drc_set_node_timeline_id(&ogx->remote_sga, my_timeline_id);
     }
 
-    if (g_instance->kernel.attr.enable_ubsmem) {
+    /* SCN slot lives in remote SGA; zero local slot before shmem_scn_init binds it. */
+    if (ogx->remote_sga.shmem_scn != NULL) {
+        knl_reset_large_memory(ogx->remote_sga.shmem_scn, DRC_SHMEM_SCN_SIZE);
+    }
+
+    if (g_instance->kernel.attr.enable_gbp) {
         ret = dtc_txn_hot_region_init(&ogx->remote_sga);
         if (ret != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DRC] txn hot region init fail, return error:%u", ret);
@@ -668,16 +671,18 @@ status_t drc_init_remote_buffer()
             total_pages, (uint32)UB_RW_LOCK_SIZE, sga->remote_lock_alloc_size);
         OG_LOG_RUN_INF("[UB-SGA-LAYOUT] flush_lsn: total_size=%llu, offset=%llu",
             (uint64)DRC_NODE_FLUSH_LSN_SIZE, node_flush_lsn_offset);
-        OG_LOG_RUN_INF("[UB-SGA-LAYOUT] shmem_scn: slot_size=%llu, gbp_region_size=%llu, offset=%llu, addr=%p, "
-            "enable_scn_ubsmem=%u",
-            (uint64)SHMEM_SCN_SIZE, gbp_scn_size, shmem_scn_offset, sga->shmem_scn,
-            (uint32)g_instance->kernel.attr.enable_scn_ubsmem);
-        if (g_instance->kernel.attr.enable_ubsmem && sga->txn_hot_region_size > 0) {
-            uint32 hot_cap = (uint32)(sga->txn_hot_region_size > sizeof(dtc_txn_hot_hdr_t) ?
-                (sga->txn_hot_region_size - sizeof(dtc_txn_hot_hdr_t)) / sizeof(dtc_txn_hot_t) : 0);
-            OG_LOG_RUN_INF("[UB-SGA-LAYOUT] txn_hot: count=%u, slot_size=%llu, header_size=%llu, "
-                "total_size=%llu, offset=%llu",
-                hot_cap, (uint64)sizeof(dtc_txn_hot_t), (uint64)sizeof(dtc_txn_hot_hdr_t),
+        OG_LOG_RUN_INF("[UB-SGA-LAYOUT] shmem_scn: slot_size=%llu, region_size=%llu, offset=%llu, addr=%p",
+            (uint64)SHMEM_SCN_SIZE, (uint64)DRC_SHMEM_SCN_SIZE, shmem_scn_offset, sga->shmem_scn);
+        if (g_instance->kernel.attr.enable_gbp && sga->txn_hot_region_size > 0) {
+            uint32 segs = g_instance->kernel.attr.undo_segments;
+            uint32 prefix = (uint32)(sizeof(dtc_txn_hot_hdr_t) +
+                CM_CALC_ALIGN((uint64)segs * sizeof(atomic_t), 64));
+            uint32 hot_cap = (uint32)(sga->txn_hot_region_size > prefix ?
+                (sga->txn_hot_region_size - prefix) / sizeof(dtc_txn_hot_t) : 0);
+            OG_LOG_RUN_INF("[UB-SGA-LAYOUT] txn_hot: layout_ver=%u, count=%u, slot_size=%llu, "
+                "header_size=%llu, prefix_size=%u, ow_scn_segs=%u, total_size=%llu, offset=%llu",
+                DTC_TXN_HOT_LAYOUT_VER, hot_cap, (uint64)sizeof(dtc_txn_hot_t),
+                (uint64)sizeof(dtc_txn_hot_hdr_t), prefix, segs,
                 sga->txn_hot_region_size, sga->txn_hot_offset);
         }
         OG_LOG_RUN_INF("[UB-SGA-LAYOUT] used=%llu, remain=%llu",
@@ -865,16 +870,19 @@ status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl)
 static status_t dtc_buf_wait_readonly_clear(knl_session_t *session, ub_rw_lock_t *lock, page_id_t page_id)
 {
     uint32 times = 0;
-    date_t wait_start = cm_monotonic_now(); // UB-stats
+    bool32 gbp_stats = GBP_STATS_ENABLED(session);
+    date_t wait_start = gbp_stats ? cm_monotonic_now() : 0;
 
     while (ub_rw_lock_get_readonly(lock)) {
         times++;
         if (SECUREC_UNLIKELY(times > GBP_READONLY_WAIT_MAX_TIMES)) {
-            uint64 wait_us = (uint64)(cm_monotonic_now() - wait_start); // UB-stats
             OG_LOG_RUN_ERR("[DTC-GBP-COPY][%u-%u] wait readonly clear timeout", page_id.file, page_id.page);
-            session->ub_req_readonly_wait_us += wait_us; // UB-stats
-            session->stat->ub_reload_from_gbp_readonly_wait_count++; // UB-stats
-            session->stat->ub_reload_from_gbp_readonly_wait_time += wait_us; // UB-stats
+            if (gbp_stats) {
+                uint64 wait_us = (uint64)(cm_monotonic_now() - wait_start);
+                session->ub_req_readonly_wait_us += wait_us;
+                session->stat->ub_reload_from_gbp_readonly_wait_count++;
+                session->stat->ub_reload_from_gbp_readonly_wait_time += wait_us;
+            }
             return OG_ERROR;
         }
         if (times % 50 == 0) {
@@ -882,20 +890,23 @@ static status_t dtc_buf_wait_readonly_clear(knl_session_t *session, ub_rw_lock_t
         }
     }
 
-    if (times > 0) { // UB-stats
-        uint64 wait_us = (uint64)(cm_monotonic_now() - wait_start); // UB-stats
-        session->ub_req_readonly_wait_us += wait_us; // UB-stats
-        session->stat->ub_reload_from_gbp_readonly_wait_count++; // UB-stats
-        session->stat->ub_reload_from_gbp_readonly_wait_time += wait_us; // UB-stats
-    } // UB-stats
+    if (gbp_stats && times > 0) {
+        uint64 wait_us = (uint64)(cm_monotonic_now() - wait_start);
+        session->ub_req_readonly_wait_us += wait_us;
+        session->stat->ub_reload_from_gbp_readonly_wait_count++;
+        session->stat->ub_reload_from_gbp_readonly_wait_time += wait_us;
+    }
 
     return OG_SUCCESS;
 }
 
 static inline void dtc_buf_stat_gbp_raw_copy(knl_session_t *session, uint64 copy_us)
 {
-    session->stat->ub_reload_from_gbp_copy_buf_count++; // UB-stats
-    session->stat->ub_reload_from_gbp_copy_buf_time += copy_us; // UB-stats
+    if (!GBP_STATS_ENABLED(session)) {
+        return;
+    }
+    session->stat->ub_reload_from_gbp_copy_buf_count++;
+    session->stat->ub_reload_from_gbp_copy_buf_time += copy_us;
 }
 
 static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t *ctrl, char *temp_page,
@@ -904,7 +915,8 @@ static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t 
     char *page = (char *)ctrl->shmem_page_addr;
     uint32 page_size = DEFAULT_PAGE_SIZE(session);
     errno_t err;
-    date_t copy_start; // UB-stats
+    bool32 gbp_stats = GBP_STATS_ENABLED(session);
+    date_t copy_start = 0;
 
     if (temp_page == NULL || page == NULL || page_size == 0) {
         OG_LOG_RUN_ERR("[DTC-GBP-COPY][%u-%u] invalid copy args, temp_page=%p, shmem_page_addr=%p, page_size=%u",
@@ -913,9 +925,13 @@ static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t 
     }
 
     /* Raw GBP memcpy only (exclude PCN check / readonly wait / commit). */
-    copy_start = cm_monotonic_now(); // UB-stats
+    if (gbp_stats) {
+        copy_start = cm_monotonic_now();
+    }
     err = memcpy_s(temp_page, page_size, page, page_size);
-    dtc_buf_stat_gbp_raw_copy(session, (uint64)(cm_monotonic_now() - copy_start)); // UB-stats
+    if (gbp_stats) {
+        dtc_buf_stat_gbp_raw_copy(session, (uint64)(cm_monotonic_now() - copy_start));
+    }
     if (err != EOK) {
         OG_LOG_RUN_ERR("[DTC-GBP-COPY][%u-%u] memcpy_s from shmem failed, err=%d, temp_page=%p, shmem_page_addr=%p",
             ctrl->page_id.file, ctrl->page_id.page, (int32)err, temp_page, page);
@@ -1201,7 +1217,8 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
     bool32 skip_shmem_s_lock = OG_FALSE;
     uint32 s_upgraded[KNL_MAX_PAGE_STACK_DEPTH];
     uint32 s_upgraded_count = 0;
-    date_t gbp_lock_start = cm_monotonic_now(); // UB-stats
+    bool32 gbp_stats = GBP_STATS_ENABLED(session);
+    date_t gbp_lock_start = gbp_stats ? cm_monotonic_now() : 0;
 
     /*
      * Baseline hot hit: take GBP lock first, then validate. Generation check is only an
@@ -1230,10 +1247,10 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
         ret = drc_gbp_distribute_lock(session, lock_offset, ctrl->page_id, mode);
     }
 
-    if (!skip_shmem_s_lock) { // UB-stats
-        session->ub_req_gbp_lock_mode = (uint8)mode; // UB-stats
-        session->ub_req_gbp_lock_us = (uint64)(cm_monotonic_now() - gbp_lock_start); // UB-stats
-    } // UB-stats
+    if (gbp_stats && !skip_shmem_s_lock) {
+        session->ub_req_gbp_lock_mode = (uint8)mode;
+        session->ub_req_gbp_lock_us = (uint64)(cm_monotonic_now() - gbp_lock_start);
+    }
 
     if (ret != OG_SUCCESS) {
         if (mode == LATCH_MODE_X && did_s_upgrade) {
@@ -1322,9 +1339,14 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
      * Atomically compare remote/local LSN and mark gbp_reload_in_progress under bucket lock.
      * Followers wait and retry until leader finishes, eliminating TOCTOU between reload wait and try_begin.
      */
-    date_t reload_decide_start = cm_monotonic_now(); // UB-stats
+    date_t reload_decide_start = 0;
+    if (gbp_stats) {
+        reload_decide_start = cm_monotonic_now();
+    }
     ret = dtc_buf_gbp_reload_decide_or_wait(session, ctrl, shmem_page_meta, is_load);
-    session->ub_req_reload_wait_us += (uint64)(cm_monotonic_now() - reload_decide_start); // UB-stats
+    if (gbp_stats) {
+        session->ub_req_reload_wait_us += (uint64)(cm_monotonic_now() - reload_decide_start);
+    }
     if (ret != OG_SUCCESS) {
         if (mode == LATCH_MODE_X) {
             dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
@@ -1371,10 +1393,13 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
         /* leader: check 里 is_load=1 时已 try_begin */
     } else if (ctrl->gbp_reload_in_progress) {
         /* follower: 等 leader 完成 reload */
-        date_t wait_start = cm_monotonic_now(); // UB-stats
+        bool32 gbp_stats = GBP_STATS_ENABLED(session);
+        date_t wait_start = gbp_stats ? cm_monotonic_now() : 0;
         ret = dtc_buf_gbp_wait_reload_done(session, ctrl);
-        session->stat->ub_reload_from_gbp_wait_reload_count++; // UB-stats
-        session->stat->ub_reload_from_gbp_wait_reload_time += (uint64)(cm_monotonic_now() - wait_start); // UB-stats
+        if (gbp_stats) {
+            session->stat->ub_reload_from_gbp_wait_reload_count++;
+            session->stat->ub_reload_from_gbp_wait_reload_time += (uint64)(cm_monotonic_now() - wait_start);
+        }
         if (ret != OG_SUCCESS) {
             (void)dtc_buf_gbp_unhold(session, ctrl, mode);
             return ret;

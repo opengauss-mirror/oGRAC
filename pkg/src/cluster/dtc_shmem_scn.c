@@ -116,18 +116,18 @@ static bool32 shmem_scn_enabled(void)
     if (g_instance == NULL) {
         return OG_FALSE;
     }
-    /* GBP path (_ENABLE_UBSMEM) or dedicated SCN-only path (_ENABLE_SCN_UBSMEM). */
-    return (g_instance->kernel.attr.enable_ubsmem || g_instance->kernel.attr.enable_scn_ubsmem) ?
+    /* GBP path (_ENABLE_GBP) or dedicated SCN-only path (_ENABLE_SCN_UBSMEM). */
+    return (g_instance->kernel.attr.enable_gbp || g_instance->kernel.attr.enable_scn_ubsmem) ?
         OG_TRUE : OG_FALSE;
 }
 
 bool32 shmem_scn_use_dedicated_ub(void)
 {
     /*
-     * Dedicated SCN UB only when GBP is off. With _ENABLE_UBSMEM, SCN always
+     * Dedicated SCN UB only when GBP is off. With _ENABLE_GBP, SCN always
      * lives in remote SGA regardless of _ENABLE_SCN_UBSMEM.
      */
-    return (g_instance != NULL && !g_instance->kernel.attr.enable_ubsmem &&
+    return (g_instance != NULL && !g_instance->kernel.attr.enable_gbp &&
         g_instance->kernel.attr.enable_scn_ubsmem) ? OG_TRUE : OG_FALSE;
 }
 

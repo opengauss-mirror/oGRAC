@@ -1142,7 +1142,7 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
      * Parallel path publishes in para_log_note_flushed_curr when ENABLE_PARA_LOG_FLUSH is on.
      * Not maintained in no-CMS mode.
      */
-    if (session->kernel->attr.enable_ubsmem && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
+    if (session->kernel->attr.enable_gbp && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
         remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
         drc_set_node_flush_lsn(rsga, ogx->flushed_lsn);
     }
@@ -1286,7 +1286,8 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
         return;
     }
     if (!DB_CLUSTER_NO_CMS) {
-        bool32 ub_page = session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL;
+        /* GBP pages may keep lock_mode NULL while dirty; skip owner check when mapped to GBP. */
+        bool32 ub_page = session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL;
         bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
         if (!is_owner) {
             OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u ctrl=%p page=%p "
@@ -1307,7 +1308,7 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
                               (uint32)ctrl->page->pcn);
     }
     DB_SET_LSN(ctrl->page->lsn, lsn);
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
         ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
         remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
             session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
@@ -1324,15 +1325,15 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
     CM_MFENCE;
 #endif
     if (!DB_CLUSTER_NO_CMS) {
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            // A GBP page is stored under its distributed lock below.
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+            /* A GBP page is stored under its distributed lock below. */
         } else {
             knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
         }
     }
 
-    // Re-acquire GBP X at commit, store this page's stamped LSN, then unlock before cleaning read-only.
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+    /* Re-acquire GBP X at commit, store this page's stamped LSN, then unlock before cleaning read-only. */
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
         if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
             CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
                      ctrl->page_id.file, ctrl->page_id.page);
