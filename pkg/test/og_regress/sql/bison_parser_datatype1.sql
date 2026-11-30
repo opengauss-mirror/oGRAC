@@ -241,4 +241,56 @@ insert into nclob_table(id, nclob_col) values (1, N'测试用的NCLOB数据'); -
 select nclob_col from nclob_table WHERE id = 1;
 drop table nclob_table;
 
+-- Oracle dialect A: numeric special values
+select BINARY_FLOAT_INFINITY;
+select BINARY_FLOAT_NAN;
+select BINARY_DOUBLE_INFINITY;
+select BINARY_DOUBLE_NAN;
+select BINARY_FLOAT_INFINITY + 1;
+select BINARY_DOUBLE_INFINITY + 1;
+
+drop table if exists t_float_special;
+create table t_float_special(v number);
+insert into t_float_special values(1);
+select v from t_float_special where v < BINARY_FLOAT_INFINITY;
+drop table t_float_special;
+
+-- Oracle dialect A: FLOAT binary precision
+drop table if exists t_float_precision;
+create table t_float_precision(c1 FLOAT(53));
+insert into t_float_precision values(100);
+select * from t_float_precision;
+show create table t_float_precision;
+drop table t_float_precision;
+
+-- Oracle dialect A: LONG RAW column type
+drop table if exists t_ora_long_raw;
+create table t_ora_long_raw(c1 LONG RAW);
+show create table t_ora_long_raw;
+drop table t_ora_long_raw;
+
+-- Oracle dialect A: DEC(p) column type and numeric literal forms (gap250)
+DROP TABLE IF EXISTS c_ora_DEC_1;
+CREATE TABLE c_ora_DEC_1(c1 DEC(4));
+SHOW CREATE TABLE c_ora_DEC_1;
+DROP TABLE c_ora_DEC_1;
+
+DROP TABLE IF EXISTS c_ora_DEC_2;
+CREATE TABLE c_ora_DEC_2(c1 DEC);
+SHOW CREATE TABLE c_ora_DEC_2;
+DROP TABLE c_ora_DEC_2;
+
+DROP TABLE IF EXISTS gap250_t2;
+CREATE TABLE gap250_t2(c1 number);
+INSERT INTO gap250_t2 VALUES (1.23E+5);
+INSERT INTO gap250_t2 VALUES (-5E-3);
+INSERT INTO gap250_t2 VALUES (1.23f);
+INSERT INTO gap250_t2 VALUES (4.56d);
+INSERT INTO gap250_t2 VALUES (12345.6789);
+INSERT INTO gap250_t2 VALUES (123456789.0123456789);
+INSERT INTO gap250_t2 VALUES (1234567890123456.789);
+INSERT INTO gap250_t2 VALUES (12345678901234567890.123456789);
+SELECT * FROM gap250_t2 ORDER BY c1;
+DROP TABLE gap250_t2;
+
 alter system set use_bison_parser = false;

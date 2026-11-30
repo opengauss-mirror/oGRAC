@@ -83,3 +83,4 @@ test: og_fetch_offset_a_context
 test: og_fetch_offset_a_found_rows
 test: og_fetch_offset_a_integration
 test: og_fetch_offset_a_cost
+test: og_oracle_datatype_compat

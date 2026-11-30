@@ -1528,7 +1528,7 @@ status_t plc_bison_compile_type(pl_compiler_t *compiler, pmode_t pmod, typmode_t
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
-    if (lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
+    if (lex_try_match_datatype_bison(&typword, compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
 

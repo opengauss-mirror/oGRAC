@@ -22,7 +22,8 @@
 // invoker should input the first word
 static status_t sql_try_parse_column_datatype(lex_t *lex, knl_column_def_t *column, word_t *word, bool32 *found)
 {
-    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found));
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found, (sess != NULL) ? sess->dbcompatibility : '\0'));
 
     if (!(*found)) {
         return OG_SUCCESS;
@@ -1280,7 +1281,7 @@ static status_t og_try_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t 
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
-    if (lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
+    if (lex_try_match_datatype_bison(&typword, stmt->session->dbcompatibility) != OG_SUCCESS) {
         *found = OG_FALSE;
         return OG_SUCCESS;
     }

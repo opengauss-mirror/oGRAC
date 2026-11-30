@@ -4,12 +4,12 @@ SQL> alter system set use_bison_parser = true;
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> select n'abcd';
 
 N'ABCD'
 -------
-abcd   
+abcd
 
 1 rows fetched.
 
@@ -17,7 +17,7 @@ SQL> select N'abcd';
 
 N'ABCD'
 -------
-abcd   
+abcd
 
 1 rows fetched.
 
@@ -25,7 +25,7 @@ SQL> select n'1234';
 
 N'1234'
 -------
-1234   
+1234
 
 1 rows fetched.
 
@@ -33,7 +33,7 @@ SQL> select N'1234';
 
 N'1234'
 -------
-1234   
+1234
 
 1 rows fetched.
 
@@ -41,7 +41,7 @@ SQL> select N'1234', n'3456';
 
 N'1234' N'3456'
 ------- -------
-1234    3456   
+1234    3456
 
 1 rows fetched.
 
@@ -53,7 +53,7 @@ COL1 COL2 COL3
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> drop table if exists test1;
 
 Succeed.
@@ -88,18 +88,18 @@ SQL> insert into test1 values(N'1234');
 
 SQL> select * from test1;
 
-ID        
+ID
 ----------
-abcd      
-abcd      
-abcd      
-1234      
-1234      
-1234      
+abcd
+abcd
+abcd
+1234
+1234
+1234
 
 6 rows fetched.
 
-SQL> 
+SQL>
 SQL> drop table if exists test2;
 
 Succeed.
@@ -114,13 +114,13 @@ SQL> insert into test2(id2) values(1);
 
 SQL> select * from test2;
 
-ID         ID1        ID2         
+ID         ID1        ID2
 ---------- ---------- ------------
-1234       1234       1           
+1234       1234       1
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> create table test3(id varchar(10) default N'1234', id1 varchar(10) default '1234', id2 int);
 
 Succeed.
@@ -131,13 +131,13 @@ SQL> insert into test3(id2) values(1);
 
 SQL> select * from test3;
 
-ID         ID1        ID2         
+ID         ID1        ID2
 ---------- ---------- ------------
-1234       1234       1           
+1234       1234       1
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> create table test_clob(c1 clob, c2 nclob);
 
 Succeed.
@@ -148,13 +148,13 @@ SQL> insert into test_clob values('abcdefg', 'abcdefg');
 
 SQL> select * from test_clob;
 
-C1                                                               C2                                                              
+C1                                                               C2
 ---------------------------------------------------------------- ----------------------------------------------------------------
-abcdefg                                                          abcdefg                                                         
+abcdefg                                                          abcdefg
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> create table test_clob2(c1 clob not null);
 
 Succeed.
@@ -163,28 +163,28 @@ SQL> create table test_clob3(c1 nclob not null);
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> create index index2 on test_clob(c1); --error
 
 OG-00633, Cannot create normal index on column with datatype 'CLOB'
 SQL> create index index2 on test_clob(c2); --error
 
 OG-00633, Cannot create normal index on column with datatype 'CLOB'
-SQL> 
+SQL>
 SQL> select 'abcdefg'::clob; --error
 
 OG-01304, [1:19]Data type 'CLOB' is not supported
 SQL> select 'abcdefg'::nclob; --error
 
 OG-01304, [1:19]Data type 'CLOB' is not supported
-SQL> 
+SQL>
 SQL> create table test_clob_array(c1 clob[]); --error
 
 OG-01365, [1:33]Datatype CLOB does not support array type
 SQL> create table test_clob_array(c1 clob[]); --error
 
 OG-01365, [1:33]Datatype CLOB does not support array type
-SQL> 
+SQL>
 SQL> create table test_clob4(c1 clob(10));
 
 Succeed.
@@ -203,15 +203,15 @@ SQL> insert into test_clob4 values('01234567890000000000000000000000000');
 
 SQL> select * from test_clob4;
 
-C1                                                              
+C1
 ----------------------------------------------------------------
-0123456789                                                      
-0123456789000                                                   
-01234567890000000000000000000000000                             
+0123456789
+0123456789000
+01234567890000000000000000000000000
 
 3 rows fetched.
 
-SQL> 
+SQL>
 SQL> create table test_clob5(c1 nclob(10));
 
 Succeed.
@@ -226,14 +226,14 @@ SQL> insert into test_clob5 values('0123456789000');
 
 SQL> select * from test_clob5;
 
-C1                                                              
+C1
 ----------------------------------------------------------------
-0123456789                                                      
-0123456789000                                                   
+0123456789
+0123456789000
 
 2 rows fetched.
 
-SQL> 
+SQL>
 SQL> create table test_text(c1 text(10));
 
 Succeed.
@@ -248,14 +248,14 @@ SQL> insert into test_text values('0123456789000');
 
 SQL> select * from test_text;
 
-C1                                                              
+C1
 ----------------------------------------------------------------
-0123456789                                                      
-0123456789000                                                   
+0123456789
+0123456789000
 
 2 rows fetched.
 
-SQL> 
+SQL>
 SQL> -- char, nchar default value 1
 SQL> create table test_char1(
   2     c1 char,
@@ -287,7 +287,7 @@ FORMAT ASF;
 
 
 
-SQL> 
+SQL>
 SQL> create table test_char2(
   2     c1 varchar(10),
   3     c2 varchar(10 byte),
@@ -322,7 +322,7 @@ FORMAT ASF;
 
 
 
-SQL> 
+SQL>
 SQL> -- varchar, varchar2, nvarchar, nvarchar2, the column size must be specified
 SQL> create table test_char3(
   2     c1 varchar,
@@ -332,7 +332,7 @@ SQL> create table test_char3(
   6 ); --error
 
 OG-00601, [2:4]Sql syntax error: the column size must be specified
-SQL> 
+SQL>
 SQL> create table test_char3(
   2     c1 national character varying(10),
   3     c2 national char varying(10),
@@ -357,7 +357,7 @@ FORMAT ASF;
 
 
 
-SQL> 
+SQL>
 SQL> create table test_char3(
   2     c1 national character varying,
   3     c2 national char varying,
@@ -365,7 +365,7 @@ SQL> create table test_char3(
   5 ); --error
 
 OG-00601, [2:4]Sql syntax error: the column size must be specified
-SQL> 
+SQL>
 SQL> create table test_char4(
   2     c1 national character,
   3     c2 national char,
@@ -390,7 +390,7 @@ FORMAT ASF;
 
 
 
-SQL> 
+SQL>
 SQL> create table test_char5(
   2     c1 national character(10),
   3     c2 national char(10),
@@ -415,12 +415,12 @@ FORMAT ASF;
 
 
 
-SQL> 
+SQL>
 SQL> select '1234'::char;
 
 '1234'::CHAR
 ------------
-1           
+1
 
 1 rows fetched.
 
@@ -428,15 +428,15 @@ SQL> select '1234'::char(5);
 
 '1234'::CHAR(5)
 ---------------
-1234           
+1234
 
 1 rows fetched.
 
 SQL> select '1234'::char(5 char);
 
-'1234'::CHAR(5 CHAR)          
+'1234'::CHAR(5 CHAR)
 ------------------------------
-1234                          
+1234
 
 1 rows fetched.
 
@@ -444,24 +444,24 @@ SQL> select '1234'::char(5 byte);
 
 '1234'::CHAR(5 BYTE)
 --------------------
-1234                
+1234
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> select '1234'::nchar;
 
 '1234'::NCHAR
 -------------
-1            
+1
 
 1 rows fetched.
 
 SQL> select '1234'::nchar(5);
 
-'1234'::NCHAR(5)              
+'1234'::NCHAR(5)
 ------------------------------
-1234                          
+1234
 
 1 rows fetched.
 
@@ -471,7 +471,7 @@ OG-00601, [1:24]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::nchar(5 byte); --error
 
 OG-00601, [1:24]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::varchar; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
@@ -479,15 +479,15 @@ SQL> select '1234'::varchar(5);
 
 '1234'::VARCHAR(5)
 ------------------
-1234              
+1234
 
 1 rows fetched.
 
 SQL> select '1234'::varchar(5 char);
 
-'1234'::VARCHAR(5 CHAR) 
+'1234'::VARCHAR(5 CHAR)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
@@ -495,11 +495,11 @@ SQL> select '1234'::varchar(5 byte);
 
 '1234'::VARCHAR(5 BYTE)
 -----------------------
-1234                   
+1234
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> select '1234'::varchar2; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
@@ -507,7 +507,7 @@ SQL> select '1234'::varchar2(5);
 
 '1234'::VARCHAR2(5)
 -------------------
-1234               
+1234
 
 1 rows fetched.
 
@@ -515,7 +515,7 @@ SQL> select '1234'::varchar2(5 char);
 
 '1234'::VARCHAR2(5 CHAR)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
@@ -523,19 +523,19 @@ SQL> select '1234'::varchar2(5 byte);
 
 '1234'::VARCHAR2(5 BYTE)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
-SQL> 
+SQL>
 SQL> select '1234'::nvarchar; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
 SQL> select '1234'::nvarchar(5);
 
-'1234'::NVARCHAR(5)     
+'1234'::NVARCHAR(5)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
@@ -545,15 +545,15 @@ OG-00601, [1:27]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::nvarchar(5 byte); --error
 
 OG-00601, [1:27]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::nvarchar2; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
 SQL> select '1234'::nvarchar2(5);
 
-'1234'::NVARCHAR2(5)    
+'1234'::NVARCHAR2(5)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
@@ -563,20 +563,20 @@ OG-00601, [1:28]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::nvarchar2(5 byte); --error
 
 OG-00601, [1:28]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::national character;
 
 '1234'::NATIONAL CHARACTER
 --------------------------
-1                         
+1
 
 1 rows fetched.
 
 SQL> select '1234'::national character(5);
 
-'1234'::NATIONAL CHARACTER(5) 
+'1234'::NATIONAL CHARACTER(5)
 ------------------------------
-1234                          
+1234
 
 1 rows fetched.
 
@@ -586,20 +586,20 @@ OG-00601, [1:37]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::national character(5 byte); --error
 
 OG-00601, [1:37]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::national char;
 
 '1234'::NATIONAL CHAR
 ---------------------
-1                    
+1
 
 1 rows fetched.
 
 SQL> select '1234'::national char(5);
 
-'1234'::NATIONAL CHAR(5)      
+'1234'::NATIONAL CHAR(5)
 ------------------------------
-1234                          
+1234
 
 1 rows fetched.
 
@@ -609,7 +609,7 @@ OG-00601, [1:32]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::national char(5 byte); --error
 
 OG-00601, [1:32]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::national character varying; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
@@ -617,7 +617,7 @@ SQL> select '1234'::national character varying(5);
 
 '1234'::NATIONAL CHARACTER VARYING(5)
 -------------------------------------
-1234                                 
+1234
 
 1 rows fetched.
 
@@ -627,7 +627,7 @@ OG-00601, [1:45]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::national character varying(5 byte); --error
 
 OG-00601, [1:45]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::national char varying; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
@@ -635,7 +635,7 @@ SQL> select '1234'::national char varying(5);
 
 '1234'::NATIONAL CHAR VARYING(5)
 --------------------------------
-1234                            
+1234
 
 1 rows fetched.
 
@@ -645,7 +645,7 @@ OG-00601, [1:40]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::national char varying(5 byte); --error
 
 OG-00601, [1:40]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> select '1234'::nchar varying; --error
 
 OG-00601, [1:16]Sql syntax error: the column size must be specified
@@ -653,7 +653,7 @@ SQL> select '1234'::nchar varying(5);
 
 '1234'::NCHAR VARYING(5)
 ------------------------
-1234                    
+1234
 
 1 rows fetched.
 
@@ -663,32 +663,32 @@ OG-00601, [1:32]Sql syntax error: ')' expected but CHAR found
 SQL> select '1234'::nchar varying(5 byte); --error
 
 OG-00601, [1:32]Sql syntax error: ')' expected but BYTE found
-SQL> 
+SQL>
 SQL> create table char_test (char_col nvarchar2(50));
 
 Succeed.
 
-SQL> insert into char_test values (N'一二三四');	
+SQL> insert into char_test values (N'一二三四');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'こんにちは');	
+SQL> insert into char_test values (N'こんにちは');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'Hello World');	
+SQL> insert into char_test values (N'Hello World');
 
 1 rows affected.
 
-SQL> insert into char_test values (N' ograc ');	
+SQL> insert into char_test values (N' ograc ');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'Hello!');	
+SQL> insert into char_test values (N'Hello!');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'');	
+SQL> insert into char_test values (N'');
 
 1 rows affected.
 
@@ -698,16 +698,16 @@ SQL> insert into char_test values (N'L1' || CHR(10) || N'L2');
 
 SQL> select * from char_test;
 
-CHAR_COL                                                        
+CHAR_COL
 ----------------------------------------------------------------
-一二三四                                                    
-こんにちは                                                 
-Hello World                                                     
- ograc                                                          
-Hello!                                                          
-                                                                
+一二三四
+こんにちは
+Hello World
+ ograc
+Hello!
+
 L1
-L2                                                           
+L2
 
 7 rows fetched.
 
@@ -715,32 +715,32 @@ SQL> drop table char_test;
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> create table char_test(char_col nchar(50));
 
 Succeed.
 
-SQL> insert into char_test values (N'一二三四');	
+SQL> insert into char_test values (N'一二三四');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'こんにちは');	
+SQL> insert into char_test values (N'こんにちは');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'Hello World');	
+SQL> insert into char_test values (N'Hello World');
 
 1 rows affected.
 
-SQL> insert into char_test values (N' ograc ');	
+SQL> insert into char_test values (N' ograc ');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'Hello!');	
+SQL> insert into char_test values (N'Hello!');
 
 1 rows affected.
 
-SQL> insert into char_test values (N'');	
+SQL> insert into char_test values (N'');
 
 1 rows affected.
 
@@ -752,7 +752,7 @@ SQL> drop table char_test;
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> create table t_national_character(c1 national character(5));
 
 Succeed.
@@ -913,7 +913,7 @@ SQL> drop table test_tables;
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> create table c_nclob_1(c1 nclob);
 
 Succeed.
@@ -922,7 +922,7 @@ SQL> drop table c_nclob_1;
 
 Succeed.
 
-SQL> 
+SQL>
 SQL> create table nclob_table(id number, nclob_col nclob);
 
 Succeed.
@@ -933,9 +933,9 @@ SQL> insert into nclob_table(id, nclob_col) values (1, N'测试用的NCLOB数据
 
 SQL> select nclob_col from nclob_table WHERE id = 1;
 
-NCLOB_COL                                                       
+NCLOB_COL
 ----------------------------------------------------------------
-测试用的NCLOB数据                                         
+测试用的NCLOB数据
 
 1 rows fetched.
 
@@ -943,11 +943,266 @@ SQL> drop table nclob_table;
 
 Succeed.
 
-SQL> 
+SQL>
+SQL> -- Oracle dialect A: numeric special values
+SQL> select BINARY_FLOAT_INFINITY;
+
+BINARY_FLOAT_INFINITY
+---------------------
+inf
+
+1 rows fetched.
+
+SQL> select BINARY_FLOAT_NAN;
+
+BINARY_FLOAT_NAN
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_INFINITY;
+
+BINARY_DOUBLE_INFINITY
+----------------------
+inf
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_NAN;
+
+BINARY_DOUBLE_NAN
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select BINARY_FLOAT_INFINITY + 1;
+
+BINARY_FLOAT_INFINITY + 1
+-------------------------
+inf
+
+1 rows fetched.
+
+SQL> select BINARY_DOUBLE_INFINITY + 1;
+
+BINARY_DOUBLE_INFINITY + 1
+--------------------------
+inf
+
+1 rows fetched.
+
+SQL>
+SQL> drop table if exists t_float_special;
+
+Succeed.
+
+SQL> create table t_float_special(v number);
+
+Succeed.
+
+SQL> insert into t_float_special values(1);
+
+1 rows affected.
+
+SQL> select v from t_float_special where v < BINARY_FLOAT_INFINITY;
+
+V
+----------------------------------------
+
+0 rows fetched.
+
+SQL> drop table t_float_special;
+
+Succeed.
+
+SQL>
+SQL> -- Oracle dialect A: FLOAT binary precision
+SQL> drop table if exists t_float_precision;
+
+Succeed.
+
+SQL> create table t_float_precision(c1 FLOAT(53));
+
+Succeed.
+
+SQL> insert into t_float_precision values(100);
+
+1 rows affected.
+
+SQL> select * from t_float_precision;
+
+C1
+----------------------------------------
+100
+
+1 rows fetched.
+
+SQL> show create table t_float_precision;
+
+CREATE TABLE "T_FLOAT_PRECISION"
+(
+  "C1" NUMBER(15, -100)
+)
+TABLESPACE "SYSTEM"
+INITRANS 2
+MAXTRANS 255
+PCTFREE 8
+FORMAT ASF;
+
+
+
+SQL> drop table t_float_precision;
+
+Succeed.
+
+SQL>
+SQL> -- Oracle dialect A: LONG RAW column type
+SQL> drop table if exists t_ora_long_raw;
+
+Succeed.
+
+SQL> create table t_ora_long_raw(c1 LONG RAW);
+
+Succeed.
+
+SQL> show create table t_ora_long_raw;
+
+CREATE TABLE "T_ORA_LONG_RAW"
+(
+  "C1" BLOB
+)
+TABLESPACE "SYSTEM"
+INITRANS 2
+MAXTRANS 255
+PCTFREE 8
+FORMAT ASF;
+
+
+
+SQL> drop table t_ora_long_raw;
+
+Succeed.
+
+SQL>
+SQL> -- Oracle dialect A: DEC(p) column type and numeric literal forms (gap250)
+SQL> DROP TABLE IF EXISTS c_ora_DEC_1;
+
+Succeed.
+
+SQL> CREATE TABLE c_ora_DEC_1(c1 DEC(4));
+
+Succeed.
+
+SQL> SHOW CREATE TABLE c_ora_DEC_1;
+
+CREATE TABLE "C_ORA_DEC_1"
+(
+  "C1" NUMBER(4)
+)
+TABLESPACE "SYSTEM"
+INITRANS 2
+MAXTRANS 255
+PCTFREE 8
+FORMAT ASF;
+
+
+
+SQL> DROP TABLE c_ora_DEC_1;
+
+Succeed.
+
+SQL>
+SQL> DROP TABLE IF EXISTS c_ora_DEC_2;
+
+Succeed.
+
+SQL> CREATE TABLE c_ora_DEC_2(c1 DEC);
+
+Succeed.
+
+SQL> SHOW CREATE TABLE c_ora_DEC_2;
+
+CREATE TABLE "C_ORA_DEC_2"
+(
+  "C1" NUMBER
+)
+TABLESPACE "SYSTEM"
+INITRANS 2
+MAXTRANS 255
+PCTFREE 8
+FORMAT ASF;
+
+
+
+SQL> DROP TABLE c_ora_DEC_2;
+
+Succeed.
+
+SQL>
+SQL> DROP TABLE IF EXISTS gap250_t2;
+
+Succeed.
+
+SQL> CREATE TABLE gap250_t2(c1 number);
+
+Succeed.
+
+SQL> INSERT INTO gap250_t2 VALUES (1.23E+5);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (-5E-3);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (1.23f);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (4.56d);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (12345.6789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (123456789.0123456789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (1234567890123456.789);
+
+1 rows affected.
+
+SQL> INSERT INTO gap250_t2 VALUES (12345678901234567890.123456789);
+
+1 rows affected.
+
+SQL> SELECT * FROM gap250_t2 ORDER BY c1;
+
+C1
+----------------------------------------
+-.005
+1.23
+4.56
+12345.6789
+123000
+123456789.0123456789
+1234567890123456.789
+12345678901234567890.123456789
+
+8 rows fetched.
+
+SQL> DROP TABLE gap250_t2;
+
+Succeed.
+
+SQL>
 SQL> alter system set use_bison_parser = false;
 
 Succeed.
 
-SQL> 
-
-
+SQL>

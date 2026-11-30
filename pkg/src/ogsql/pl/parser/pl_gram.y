@@ -2047,7 +2047,7 @@ decl_datatype:
                         word_t typword = { 0 };
                         typword.text.str = typename;
                         typword.text.len = (uint32)strlen(typename);
-                        if (is_name_typemode || lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
+                        if (is_name_typemode || lex_try_match_datatype_bison(&typword, compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
                             parser_yyerror("array element must be a built-in datatype");
                         }
                     }

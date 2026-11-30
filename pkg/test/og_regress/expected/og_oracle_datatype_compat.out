@@ -1,0 +1,352 @@
+
+
+SQL> -- Oracle datatype compatibility rework: FLOAT, special values, LONG RAW and DEC.
+SQL> -- Exercise both parser paths; every section is independent and cleans up after itself.
+SQL>
+SQL> -- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)) with floating scale.
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> drop table if exists od_float;
+
+Succeed.
+
+SQL> create table od_float(c_float10 float(10), c_float126 float(126));
+
+Succeed.
+
+SQL> desc od_float;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_FLOAT10                                    NUMBER(3, -100)
+C_FLOAT126                                   NUMBER(37, -100)
+
+SQL> insert into od_float values(1.5, 123456.789);
+
+1 rows affected.
+
+SQL> select * from od_float;
+
+C_FLOAT10                                C_FLOAT126
+---------------------------------------- ----------------------------------------
+1.5                                      123456.789
+
+1 rows fetched.
+
+SQL> create table od_float_bad(c float(127)); --error
+
+OG-00601, [1:29]Sql syntax error: precision must between 1 and 126
+SQL> drop table od_float purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists od_float;
+
+Succeed.
+
+SQL> create table od_float(c_float10 float(10), c_float126 float(126));
+
+Succeed.
+
+SQL> desc od_float;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_FLOAT10                                    NUMBER(3, -100)
+C_FLOAT126                                   NUMBER(37, -100)
+
+SQL> insert into od_float values(1.5, 123456.789);
+
+1 rows affected.
+
+SQL> select * from od_float;
+
+C_FLOAT10                                C_FLOAT126
+---------------------------------------- ----------------------------------------
+1.5                                      123456.789
+
+1 rows fetched.
+
+SQL> create table od_float_bad(c float(127)); --error
+
+OG-00601, [1:35]Sql syntax error: precision must between 1 and 126
+SQL> drop table od_float purge;
+
+Succeed.
+
+SQL>
+SQL> -- 2. Predefined constants: real columns win; unresolvable names become constants.
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> select binary_float_infinity as bf_inf, binary_double_nan as bd_nan;
+
+BF_INF               BD_NAN
+-------------------- --------------------
+inf                  nan
+
+1 rows fetched.
+
+SQL> select binary_double_infinity + binary_float_nan as mixed_nan;
+
+MIXED_NAN
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select binary_double_infinity - binary_double_infinity as inf_sub_inf;
+
+INF_SUB_INF
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select binary_double_infinity + cast(1 as number) as inf_add_num;
+
+INF_ADD_NUM
+--------------------
+inf
+
+1 rows fetched.
+
+SQL> select cast(1 as number) + binary_float_nan as num_add_nan;
+
+NUM_ADD_NAN
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> drop table if exists od_special;
+
+Succeed.
+
+SQL> create table od_special(binary_float_infinity number, binary_double_nan int);
+
+Succeed.
+
+SQL> insert into od_special values(42, 7);
+
+1 rows affected.
+
+SQL> select binary_float_infinity, binary_double_nan from od_special;
+
+BINARY_FLOAT_INFINITY                    BINARY_DOUBLE_NAN
+---------------------------------------- -----------------
+42                                       7
+
+1 rows fetched.
+
+SQL> select binary_double_infinity as const_inf from od_special;
+
+CONST_INF
+--------------------
+inf
+
+1 rows fetched.
+
+SQL> drop table od_special purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> select binary_float_infinity as bf_inf_native, binary_double_nan as bd_nan_native;
+
+BF_INF_NATIVE        BD_NAN_NATIVE
+-------------------- --------------------
+inf                  nan
+
+1 rows fetched.
+
+SQL> select binary_double_infinity + cast(1 as number) as inf_add_num_native;
+
+INF_ADD_NUM_NATIVE
+--------------------
+inf
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> -- 3. Only Oracle LONG RAW consumes RAW and maps to BLOB; other types still fail.
+SQL> drop table if exists od_long;
+
+Succeed.
+
+SQL> create table od_long(c_long long, c_raw long raw);
+
+Succeed.
+
+SQL> desc od_long;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_LONG                                       CLOB
+C_RAW                                        BLOB
+
+SQL> create table od_clob_raw(c clob raw); --error
+
+OG-00601, [1:33]Sql syntax error: unexpected RAW
+SQL> create table od_text_raw(c text raw); --error
+
+OG-00601, [1:33]Sql syntax error: unexpected RAW
+SQL> create table od_nchar_raw(c nchar raw); --error
+
+OG-00601, [1:35]Sql syntax error: unexpected RAW
+SQL> drop table od_long purge;
+
+Succeed.
+
+SQL> drop table if exists od_long_ident;
+
+Succeed.
+
+SQL> create table od_long_ident(long int);
+
+Succeed.
+
+SQL> insert into od_long_ident values(1);
+
+1 rows affected.
+
+SQL> select long from od_long_ident;
+
+LONG
+------------
+1
+
+1 rows fetched.
+
+SQL> drop table od_long_ident purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists od_long;
+
+Succeed.
+
+SQL> create table od_long(c_long long, c_raw long raw);
+
+Succeed.
+
+SQL> desc od_long;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C_LONG                                       CLOB
+C_RAW                                        BLOB
+
+SQL> create table od_clob_raw(c clob raw); --error
+
+OG-00601, [1:33]Sql syntax error: constraint expected but raw found
+SQL> drop table od_long purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> -- 4. DEC aliases DECIMAL and remains usable as an identifier.
+SQL> drop table if exists od_dec;
+
+Succeed.
+
+SQL> create table od_dec(c_dec dec(10,2), c_decimal decimal(10,2));
+
+Succeed.
+
+SQL> insert into od_dec values(12.34, 56.78);
+
+1 rows affected.
+
+SQL> select * from od_dec;
+
+C_DEC                                    C_DECIMAL
+---------------------------------------- ----------------------------------------
+12.34                                    56.78
+
+1 rows fetched.
+
+SQL> drop table od_dec purge;
+
+Succeed.
+
+SQL> drop table if exists od_dec_ident;
+
+Succeed.
+
+SQL> create table od_dec_ident(dec int);
+
+Succeed.
+
+SQL> insert into od_dec_ident values(1);
+
+1 rows affected.
+
+SQL> select dec from od_dec_ident;
+
+DEC
+------------
+1
+
+1 rows fetched.
+
+SQL> drop table od_dec_ident purge;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists od_dec;
+
+Succeed.
+
+SQL> create table od_dec(c_dec dec(10,2), c_decimal decimal(10,2));
+
+Succeed.
+
+SQL> insert into od_dec values(12.34, 56.78);
+
+1 rows affected.
+
+SQL> select * from od_dec;
+
+C_DEC                                    C_DECIMAL
+---------------------------------------- ----------------------------------------
+12.34                                    56.78
+
+1 rows fetched.
+
+SQL> drop table od_dec purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

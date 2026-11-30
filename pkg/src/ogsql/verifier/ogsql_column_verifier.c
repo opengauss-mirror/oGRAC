@@ -799,6 +799,45 @@ static status_t sql_try_verify_column(sql_verifier_t *verif, expr_node_t *node)
     return OG_SUCCESS;
 }
 
+/* Oracle predefined BINARY_FLOAT/BINARY_DOUBLE special values (dialect A).
+ * Reached only after normal column resolution failed, so a real column with
+ * the same name always wins; a bare unresolvable reference becomes the constant. */
+static status_t sql_try_verify_binary_float_special(sql_verifier_t *verif, expr_node_t *node, bool32 *result)
+{
+    static const struct {
+        const char *name;
+        const char *val;
+    } specials[] = {
+        { "binary_float_infinity", "inf" },
+        { "binary_float_nan", "nan" },
+        { "binary_double_infinity", "inf" },
+        { "binary_double_nan", "nan" },
+    };
+    column_word_t *col = &node->word.column;
+    *result = OG_FALSE;
+
+    if (col->user.value.len != 0 || col->table.value.len != 0 || verif->stmt->session == NULL ||
+        verif->stmt->session->dbcompatibility != 'A') {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
+        if (cm_text_str_equal_ins(&col->name.value, specials[i].name)) {
+            cm_reset_error();
+            node->type = EXPR_NODE_CONST;
+            node->value.type = OG_TYPE_REAL;
+            node->value.is_null = OG_FALSE;
+            node->datatype = OG_TYPE_REAL;
+            node->size = sizeof(double);
+            if (cm_str2real(specials[i].val, &node->value.v_real) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            *result = OG_TRUE;
+            return OG_SUCCESS;
+        }
+    }
+    return OG_SUCCESS;
+}
+
 status_t sql_verify_column_expr(sql_verifier_t *verif, expr_node_t *node)
 {
     column_word_t *col = NULL;
@@ -830,7 +869,13 @@ status_t sql_verify_column_expr(sql_verifier_t *verif, expr_node_t *node)
         return OG_SUCCESS;
     }
 
-    OG_RETURN_IFERR(sql_try_verify_column(verif, node));
+    if (sql_try_verify_column(verif, node) != OG_SUCCESS) {
+        OG_RETURN_IFERR(sql_try_verify_binary_float_special(verif, node, &result));
+        if (result) {
+            return OG_SUCCESS;
+        }
+        return OG_ERROR;
+    }
 
     col = &node->word.column;
     if (verif->merge_insert_status != SQL_MERGE_INSERT_NONE && node->type != EXPR_NODE_USER_FUNC &&

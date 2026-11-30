@@ -465,7 +465,7 @@ newArray        :({identifier}|{integer}){space}*\]
 set_user_cont            [A-Za-z\377_0-9\$\.]
 set_user_escape_quote        [^']
 set_user_escape_dquote        [^"]
-set_user_escape_bquote        [^`]    
+set_user_escape_bquote        [^`]
 setUserIdentifier        @(({set_user_cont}+)|(\'{set_user_escape_quote}+\')|(\"{set_user_escape_dquote}+\")|(\`{set_user_escape_bquote}+\`))
 
 other            .
@@ -1728,7 +1728,7 @@ process_binary_float_double(char *token, int len, core_yyscan_t yyscanner, YYSTY
 
 /*$$exclude in dialect begin*/
 /* prejudge whether float const overflow */
-status_t 
+status_t
 handle_float_overflow(char *token, core_yyscan_t yyscanner, char **result)
 {
 
@@ -1760,7 +1760,7 @@ hexval(unsigned char c)
     return 0; /* not reached */
 }
 
-static status_t 
+static status_t
 check_unicode_value(uint32 c, const char *loc, core_yyscan_t yyscanner)
 {
     if (c > 0x7F)
