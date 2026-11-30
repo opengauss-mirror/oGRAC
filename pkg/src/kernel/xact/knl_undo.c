@@ -60,6 +60,10 @@ undo_type_descriptor_t g_undo_type_desc[] = {
     { UNDO_CREATE_LOB, "create hash partition lob entry" },
 };
 
+
+
+static void undo_init_proc(thread_t *thread);
+
 const char *undo_type(uint8 type)
 {
     uint32 undo_count = sizeof(g_undo_type_desc) / sizeof(undo_type_descriptor_t);
@@ -166,11 +170,13 @@ void temp2_undo_init(knl_session_t *session)
 
 static void undo_init_proc(thread_t *thread)
 {
+    undo_init_worker_t *worker = (undo_init_worker_t *)thread->argument;
     knl_session_t *session = NULL;
     if (g_knl_callback.alloc_knl_session(OG_TRUE, (knl_handle_t *)&session) != OG_SUCCESS) {
-        knl_panic(0);
+        worker->status = OG_ERROR;
+        (void)cm_atomic_dec(&worker->undo_ctx->undo_init_active_workers);
+        return;
     }
-    undo_init_worker_t *worker = (undo_init_worker_t *)thread->argument;
     undo_init_ctx_t *undo_ctx = worker->undo_ctx;
     undo_page_id_t *entry = worker->entry;
     uint32 lseg_no = worker->lseg_no;
@@ -193,6 +199,7 @@ static void undo_init_proc(thread_t *thread)
             }
         }
     }
+    worker->status = thread->closed ? OG_ERROR : OG_SUCCESS;
     thread->closed = OG_TRUE;
     if (undo_ctx->undo_init_active_workers > 0) {
         (void)cm_atomic_dec(&undo_ctx->undo_init_active_workers);
@@ -202,13 +209,14 @@ static void undo_init_proc(thread_t *thread)
     return;
 }
 
-void undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no, uint32 rseg_no)
+status_t undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no, uint32 rseg_no)
 {
     undo_page_id_t *entry = NULL;
     undo_init_ctx_t undo_ctx = { 0 };
     undo_ctx.undo_init_active_workers = UNDO_INIT_THREAD_NUMS;
 
-    undo_set->used = OG_TRUE;
+    status_t status = OG_SUCCESS;
+    uint32 started = 0;
     buf_enter_page(session, undo_set->space->entry, LATCH_MODE_S, ENTER_PAGE_RESIDENT);
     entry = (undo_page_id_t *)(CURR_PAGE(session) + PAGE_HEAD_SIZE + sizeof(space_head_t));
     for (int k = 0; k < UNDO_INIT_THREAD_NUMS; k++) {
@@ -218,10 +226,15 @@ void undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no
         undo_init_worker->rseg_no = rseg_no;
         undo_init_worker->undo_ctx = &undo_ctx;
         undo_init_worker->undo_set = undo_set;
+        undo_init_worker->status = OG_ERROR;
         if (cm_create_thread(undo_init_proc, 0, undo_init_worker, &undo_init_worker->thread) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("failed to create tx_rollback_proc %u", k);
-            return;
+            status = OG_ERROR;
+            /* Unstarted workers cannot decrement the completion counter. */
+            (void)cm_atomic_add(&undo_ctx.undo_init_active_workers, -(int64)(UNDO_INIT_THREAD_NUMS - k));
+            break;
         }
+        started++;
     }
 
     while (undo_ctx.undo_init_active_workers > 0) {
@@ -229,11 +242,18 @@ void undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no
         cm_sleep(5);
     }
 
-    for (int k = 0; k < UNDO_INIT_THREAD_NUMS; k++) {
+    for (uint32 k = 0; k < started; k++) {
         cm_close_thread(&undo_ctx.workers[k].thread);
+        if (undo_ctx.workers[k].status != OG_SUCCESS) {
+            status = OG_ERROR;
+        }
     }
 
     buf_leave_page(session, OG_FALSE);
+    if (status == OG_SUCCESS) {
+        undo_set->used = OG_TRUE;
+    }
+    return status;
 }
 
 void undo_set_release(knl_session_t *session, undo_set_t *undo_set)

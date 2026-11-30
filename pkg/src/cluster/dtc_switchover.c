@@ -167,6 +167,19 @@ bool32 dtc_failover_active(void)
     return __atomic_load_n(&g_failover.active, __ATOMIC_ACQUIRE);
 }
 
+bool32 dtc_failover_is_reformer(knl_session_t *session)
+{
+    return session->kernel->id == g_failover.reformer;
+}
+
+bool32 dtc_failover_same_view(void)
+{
+    cluster_view_t view;
+    rc_get_cluster_view(&view, OG_FALSE);
+    return view.is_stable && view.version == g_failover.view_version && view.bitmap == g_failover.members &&
+        g_rc_ctx->info.master_id == g_failover.reformer;
+}
+
 bool32 dtc_failover_draining(void)
 {
     return __atomic_load_n(&g_failover.draining, __ATOMIC_ACQUIRE);
@@ -203,6 +216,17 @@ void dtc_failover_drain_complete(bool32 completed)
         __atomic_store_n(&g_failover.replay_busy, OG_FALSE, __ATOMIC_RELEASE);
     }
     cm_spin_unlock(&g_dtc_switch.lock);
+}
+
+bool32 dtc_failover_commit_allowed(knl_session_t *session)
+{
+    return dtc_failover_active() && dtc_failover_is_reformer(session) &&
+        __atomic_load_n(&g_failover.released, __ATOMIC_ACQUIRE) && dtc_failover_same_view();
+}
+
+bool32 dtc_failover_core_committed(void)
+{
+    return __atomic_load_n(&g_failover.core_committed, __ATOMIC_ACQUIRE);
 }
 
 static void dtc_switch_reset_locked(void)
@@ -256,6 +280,21 @@ void dtc_switch_init(void)
 {
     g_dtc_switch.lock = 0;
     dtc_switch_reset();
+}
+
+void dtc_switch_close(void)
+{
+    cm_spin_lock(&g_dtc_switch_task.lifecycle_lock, NULL);
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    g_dtc_switch_task.closing = OG_TRUE;
+    cm_spin_unlock(&g_dtc_switch.lock);
+    if (g_dtc_switch_task.started) {
+        cm_close_thread(&g_dtc_switch_task.thread);
+        cm_spin_lock(&g_dtc_switch.lock, NULL);
+        g_dtc_switch_task.started = OG_FALSE;
+        cm_spin_unlock(&g_dtc_switch.lock);
+    }
+    cm_spin_unlock(&g_dtc_switch_task.lifecycle_lock);
 }
 
 bool32 dtc_switch_in_progress(void)

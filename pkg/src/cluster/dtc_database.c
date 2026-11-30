@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_cluster_module.h"
+#include "knl_database.h"
 #include "dtc_database.h"
 #include "dtc_context.h"
 #include "dtc_dls.h"
@@ -21,23 +22,9 @@
 #include "knl_redo_mailbox.h"
 #include "knl_redo_source.h"
 
+CM_STATIC_ASSERT(sizeof(dtc_node_ctrl_t) <= CTRL_MAX_BUF_SIZE);
+
 // build logfiles for each instance
-typedef enum en_standby_ctrl_update {
-    STANDBY_CTRL_CHECKPOINT,
-    STANDBY_CTRL_RECOVERY_LRP,
-    STANDBY_CTRL_LOG_LAYOUT,
-    STANDBY_CTRL_ARCHIVE_RANGE,
-    STANDBY_CTRL_DOUBLEWRITE_DONE,
-} standby_ctrl_update_t;
-
-
-
-static status_t dtc_update_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
-    uint32 first, uint32 last);
-static status_t dtc_merge_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
-    const log_point_t *lrp, uint32 first, uint32 last);
-static status_t dtc_save_ctrl_internal(knl_session_t *session, uint32 id, const log_point_t *standby_recovery_lrp);
-
 status_t dtc_build_logfiles(knl_session_t *session, knl_database_def_t *def)
 {
     dtc_node_def_t *inst = NULL;
@@ -167,12 +154,25 @@ status_t dtc_build_completed(knl_session_t *session)
     return OG_SUCCESS;
 }
 
-bool32 dtc_has_shared_standby_ctrl(knl_session_t *session)
+bool32 dtc_preserve_shared_standby_ctrl(knl_session_t *session)
 {
     database_t *db = &session->kernel->db;
-    return DB_IS_CLUSTER(session) && redo_source_uses_recovery_lrp(session) &&
-        db->ctrl.core.build_completed && db->ctrl.core.redo_build_phase == REDO_BUILD_COMPLETE &&
-        !DB_IS_MAXFIX(session);
+    if (!DB_IS_CLUSTER(session) || !DB_IS_PHYSICAL_STANDBY(db) || !db->ctrl.core.clustered ||
+        DB_CLUSTER_NO_CMS || cm_dbs_is_enable_dbs() || db->recover_for_restore ||
+        ENABLE_PARA_LOG_FLUSH(session) || db->ctrl.core.node_count <= 1 ||
+        !db->ctrl.core.build_completed || DB_IS_MAXFIX(session)) {
+        return OG_FALSE;
+    }
+
+    /* HANDOFF is durable before BUILD returns. A restart in that window must
+     * protect the shared controls without depending on the transport switch. */
+    return db->ctrl.core.redo_build_phase == REDO_BUILD_HANDOFF ||
+        db->ctrl.core.redo_build_phase == REDO_BUILD_COMPLETE;
+}
+
+bool32 dtc_has_shared_standby_ctrl(knl_session_t *session)
+{
+    return db_dual_cluster_enabled(session) && dtc_preserve_shared_standby_ctrl(session);
 }
 
 bool32 dtc_use_shared_standby_ctrl(knl_session_t *session)
@@ -180,6 +180,15 @@ bool32 dtc_use_shared_standby_ctrl(knl_session_t *session)
     return DB_STATUS(session) >= DB_STATUS_MOUNT && dtc_has_shared_standby_ctrl(session);
 }
 
+typedef enum en_standby_ctrl_update {
+    STANDBY_CTRL_CHECKPOINT,
+    STANDBY_CTRL_RECOVERY_LRP,
+    STANDBY_CTRL_LOG_LAYOUT,
+    STANDBY_CTRL_ARCHIVE_RANGE,
+    STANDBY_CTRL_DOUBLEWRITE_DONE,
+} standby_ctrl_update_t;
+
+/* The caller holds the source's distributed latch across the read and every mirror write. */
 static status_t dtc_merge_standby_ctrl(knl_session_t *session, uint32 id, standby_ctrl_update_t update,
     const log_point_t *lrp, uint32 first, uint32 last)
 {
@@ -339,34 +348,13 @@ static status_t dtc_save_ctrl_internal(knl_session_t *session, uint32 id, const 
 
 status_t dtc_save_ctrl(knl_session_t *session, uint32 id)
 {
-    ctrlfile_t *ctrlfile = NULL;
-    database_t *db = &session->kernel->db;
-
-    cm_spin_lock(&db->ctrl_lock, NULL);
-
-    for (uint32 i = 0; i < db->ctrlfiles.count; i++) {
-        ctrlfile = &db->ctrlfiles.items[i];
-
-        /* ctrlfile can be opened for a long time, closed in db_close_ctrl_files */
-        if (cm_open_device(ctrlfile->name, ctrlfile->type, knl_io_flag(session), &ctrlfile->handle) != OG_SUCCESS) {
-            OG_LOG_RUN_ERR("[DB] failed to open %s ", ctrlfile->name);
-            cm_spin_unlock(&db->ctrl_lock);
-            CM_ABORT_REASONABLE(0, "[DB] ABORT INFO: save core control file failed when open device");
-            return OG_ERROR;
-        }
-
-        if (db_save_ctrl_page(session, ctrlfile, CTRL_LOG_SEGMENT + id) != OG_SUCCESS) {
-            OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
-            cm_spin_unlock(&db->ctrl_lock);
-            CM_ABORT_REASONABLE(0, "[DB] ABORT INFO: save core control file failed");
-            return OG_ERROR;
-        }
+    if (dtc_use_shared_standby_ctrl(session)) {
+        return dtc_update_standby_ctrl(session, id, STANDBY_CTRL_CHECKPOINT, 0, 0);
     }
-
-    cm_spin_unlock(&db->ctrl_lock);
-    return OG_SUCCESS;
+    return dtc_save_ctrl_internal(session, id, NULL);
 }
 
+/* Preserve a transient mailbox read result so async replay can retry before ending the round. */
 static status_t dtc_validate_standby_replay(knl_session_t *session, uint32 id, const log_point_t *point,
     const redo_replay_identity_t *identity, log_point_t *valid_end)
 {
@@ -698,7 +686,8 @@ status_t dtc_reset_log(knl_session_t *session, bool32 reset_recover, bool32 rese
             knl_securec_check(err);
         }
 
-        if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
+        /* RESETLOGS establishes a new history, outside normal standby point publication. */
+        if (dtc_save_ctrl_internal(session, i, NULL) != OG_SUCCESS) {
             CM_ABORT(0, "[DB] ABORT INFO: save core control file failed when reset log.");
         }
     }

@@ -55,6 +55,7 @@ status_t rc_undo_init(instance_list_t *list);
 status_t rc_rollback_close(instance_list_t *list);
 
 status_t rc_start_new_reform(reform_mode_t mode);
+status_t dtc_standby_prepare_txn_info(knl_session_t *session);
 bool32 rc_finished(void);
 void rc_stop_cur_reform(void);
 status_t dtc_slave_load_my_undo(void);
@@ -66,6 +67,7 @@ status_t rc_master_start_remaster(reform_detail_t *detail);
 status_t rc_master_rollback_node(reform_detail_t *detail);
 status_t rc_master_reform(reform_mode_t mode, reform_detail_t *detail);
 status_t rc_master_wait_ckpt_finish(reform_mode_t mode);
+void rc_release_standby_follower_ckpt(knl_session_t *session);
 
 void rc_save_prcy_nodes_info(reform_rcy_node_t *rcy_node);
 bool32 rc_reform_cancled(void);
@@ -82,7 +84,6 @@ void rc_end_archive_log(arch_proc_context_t *arch_proc_ctx);
 status_t rc_wait_archive_log_finish(arch_proc_context_t *arch_proc_ctx);
 status_t rc_tx_area_load(instance_list_t *list);
 
-void rc_release_standby_follower_ckpt(knl_session_t *session);
 #ifdef __cplusplus
 }
 #endif

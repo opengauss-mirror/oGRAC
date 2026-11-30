@@ -22,7 +22,13 @@
 #include "knl_ctrl_restore.h"
 #include "knl_space_ddl.h"
 #include "dtc_database.h"
+#include "dtc_recovery.h"
+#include "dtc_reform.h"
+#include "dtc_switchover.h"
 #include "dtc_dls.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
+#include "repl_log_replay.h"
 #include "dtc_drc.h"
 #include "dtc_rbp_rt_aly.h"
 #include "cm_dbs_intf.h"
@@ -64,8 +70,6 @@ bool32 db_dual_cluster_standby(knl_session_t *session)
     return db_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
 }
 
-
-
 /*
  * Initialize member of database
  * @param    kernel handle of the open kernel
@@ -89,6 +93,7 @@ status_t db_init(knl_session_t *session)
     dls_init_latch(&(db->ddl_latch), DR_TYPE_DDL, DR_ID_DDL_OP, 0);
     dls_init_latch(&(db->ctrl_latch), DR_TYPE_DDL, DR_ID_DATABASE_CTRL, 0);
     db->disk_write_protected = OG_FALSE;
+    redo_source_init(session);
 
     OG_LOG_RUN_INF("[DB INIT] db init start.");
     if (cm_aligned_malloc((int64)size, "ctrl", &db->ctrl.buf) != OG_SUCCESS) {
@@ -437,12 +442,22 @@ void db_close_log_files(knl_session_t *session)
 
 void db_close(knl_session_t *session, bool32 need_ckpt)
 {
+    if (DB_IS_CLUSTER(session)) {
+        dtc_switch_close();
+    }
     log_point_t *rcy_point = &dtc_my_ctrl(session)->rcy_point;
     log_point_t *lrp_point = &dtc_my_ctrl(session)->lrp_point;
+    bool32 standby_checkpoint = need_ckpt && DB_IS_OPEN(session) && dtc_rcy_uses_standby_recovery_lrp(session);
+    bool32 owns_replay = standby_checkpoint &&
+        __atomic_load_n(&session->kernel->lrpl_ctx.reform_replay_owner, __ATOMIC_ACQUIRE);
 
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
         rbp_aly_close(session);
-        lrpl_close(session);
+        if (owns_replay) {
+            dtc_lrpl_stop_for_reform(session);
+        } else {
+            lrpl_close(session);
+        }
         lftc_clt_close(session);
     }
 
@@ -482,7 +497,11 @@ void db_close(knl_session_t *session, bool32 need_ckpt)
                        session->kernel->redo_ctx.flushed_lfn);
     }
 
-    if (DB_TO_RECOVERY(session) && need_ckpt) {
+    if (owns_replay) {
+        __atomic_store_n(&session->kernel->lrpl_ctx.reform_replay_owner, OG_TRUE, __ATOMIC_RELEASE);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+        __atomic_store_n(&session->kernel->lrpl_ctx.reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
+    } else if (DB_TO_RECOVERY(session) && need_ckpt && !standby_checkpoint) {
         OG_LOG_RUN_INF("begin full checkpoint");
         ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
         if (ENABLE_PARA_LOG_FLUSH(session)) {
@@ -757,6 +776,11 @@ status_t db_mount(knl_session_t *session)
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;
     }
+    if (lrcv_build_handoff(session) != OG_SUCCESS) {
+        cm_spin_unlock(&kernel->lock);
+        return OG_ERROR;
+    }
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_TRUE, __ATOMIC_RELEASE);
 
     if (dc_preload(session, DB_STATUS_MOUNT) != OG_SUCCESS) {
         cm_spin_unlock(&kernel->lock);
@@ -1238,10 +1262,24 @@ static status_t db_check_terminate_lfn(knl_session_t *session, uint64 lfn)
     return OG_SUCCESS;
 }
 
-/* Prepare both engines before dispatch, as rcy_recover no longer owns setup. */
+/*
+ * Dispatch a recovery cycle to whoever drives it.
+ *
+ * A clustered database runs the cross-node recovery in the cluster module
+ * (dtc_recover), a single-instance database runs the local replay engine.  The
+ * per-cycle replay state is prepared by the executor first, so both paths start
+ * from exactly the same points -- the executor itself (rcy_recover) no longer
+ * needs to know which deployment it is running under.
+ *
+ * The other two dtc_recover() callers are deliberately not routed through here:
+ * knl_abr.c (page-level ABR repair) and repl_log_replay.c (the standby LRPL
+ * loop) drive further cycles of an already-open database and prepare their own
+ * state.
+ */
 static status_t db_recover_dispatch(knl_session_t *session)
 {
     rcy_prepare_recover_cycle(session);
+
     if (session->kernel->attr.clustered) {
         return dtc_recover(session);
     }
@@ -1264,7 +1302,10 @@ static status_t db_recovery_to_initphase2(knl_session_t *session, bool32 has_off
         OG_LOG_RUN_INF("The last shutdown is inconsistent");
     }
 
-    if (db_recover_dispatch(session) != OG_SUCCESS) {
+    db->opening_for_recovery = OG_TRUE;
+    status_t status = db_recover_dispatch(session);
+    db->opening_for_recovery = OG_FALSE;
+    if (status != OG_SUCCESS) {
         session->kernel->rcy_ctx.is_working = OG_FALSE;
         return OG_ERROR;
     }
@@ -1542,6 +1583,11 @@ status_t db_recover(knl_session_t *session, knl_scn_t max_recover_scn, uint64 ma
 
     ckpt_load(session);
 
+    if (lrcv_build_handoff(session) != OG_SUCCESS) {
+        cm_spin_unlock(&kernel->lock);
+        return OG_ERROR;
+    }
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_TRUE, __ATOMIC_RELEASE);
     db->status = DB_STATUS_RECOVERY;
     session->kernel->rcy_ctx.max_scn = max_recover_scn;
     session->kernel->rcy_ctx.max_lrp_lsn = max_recover_lrp_lsn;
@@ -1927,6 +1973,10 @@ char *db_get_needrepair_reason(knl_session_t *session)
 
     if (DB_IS_PRIMARY(&kernel->db)) {
         return "NONE";
+    }
+
+    if (lrpl_recovery_need_repair(session)) {
+        return "REDO RECOVERY FAILED";
     }
 
     if (lrpl_replay_blocked(session)) {

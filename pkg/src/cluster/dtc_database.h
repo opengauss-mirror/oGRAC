@@ -89,6 +89,7 @@ status_t dtc_init_undo_spaces(knl_session_t *session, knl_database_def_t *def);
 status_t dtc_save_all_ctrls(knl_session_t *session, uint32 count);
 
 status_t dtc_save_ctrl(knl_session_t *session, uint32 id);
+bool32 dtc_preserve_shared_standby_ctrl(knl_session_t *session);
 bool32 dtc_has_shared_standby_ctrl(knl_session_t *session);
 bool32 dtc_use_shared_standby_ctrl(knl_session_t *session);
 status_t dtc_save_standby_log_layout(knl_session_t *session, uint32 id, uint32 first, uint32 last);

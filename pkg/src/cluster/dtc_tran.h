@@ -58,7 +58,7 @@ status_t dtc_get_remote_txn_info(knl_session_t *session, bool32 is_scan, xid_t x
                                  txn_info_t *txn_info);
 void dtc_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_info_t *txn_info);
 
-void dtc_undo_init(knl_session_t *session, uint8 inst_id);
+status_t dtc_undo_init(knl_session_t *session, uint8 inst_id);
 void dtc_undo_release(knl_session_t *session, uint8 inst_id);
 
 status_t dtc_tx_area_init(knl_session_t *session, uint8 inst_id);
@@ -70,6 +70,8 @@ void dtc_rollback_close(knl_session_t *session, uint8 inst_id);
 status_t dtc_tx_rollback_start(knl_session_t *session, uint8 inst_id);
 void dtc_tx_rollback_close(knl_session_t *session, uint8 inst_id);
 page_id_t dtc_get_txn_page_id(knl_session_t *session, xmap_t xmap);
+void dtc_standby_set_txn_ready(knl_session_t *session, bool32 ready);
+
 #ifdef __cplusplus
 }
 #endif

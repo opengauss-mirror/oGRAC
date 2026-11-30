@@ -23,11 +23,6 @@
 extern "C" {
 #endif
 
-
-
-static status_t db_save_ctrl_page_internal(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id,
-    const dtc_node_ctrl_t *node);
-
 void db_init_logfile_ctrl(knl_session_t *session, uint32 *offset)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
@@ -129,11 +124,18 @@ static status_t db_try_sync_ctrl_files(knl_session_t *session, uint32 main_file_
             return OG_ERROR;
         }
 
+        uint32 normal_pages = kernel->attr.clustered ? CTRL_REDO_MAILBOX_BEGIN : ctrlfile->blocks;
         if (cm_write_device(ctrlfile->type, ctrlfile->handle, 0, db->ctrl.pages,
-                            (int32)ctrlfile->blocks * ctrlfile->block_size) != OG_SUCCESS) {
+                            (int32)normal_pages * ctrlfile->block_size) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
             cm_close_device(ctrlfile->type, &ctrlfile->handle);
             return OG_ERROR;
+        }
+
+        int64 filesize = cm_device_size(ctrlfile->type, ctrlfile->handle);
+        if (kernel->attr.clustered && filesize >= (int64)CTRL_REDO_MAILBOX_BEGIN * ctrlfile->block_size &&
+            filesize < (int64)CTRL_MAX_PAGES_CLUSTERED * ctrlfile->block_size) {
+            ctrlfile->blocks = CTRL_REDO_MAILBOX_BEGIN;
         }
 
         if (db_fdatasync_file(session, ctrlfile->handle) != OG_SUCCESS) {
@@ -178,6 +180,12 @@ static bool32 db_is_ctrl_size_valid(knl_session_t *session, ctrlfile_t *ctrlfile
 
     max_size = (int64)(ctrlfile->blocks * ctrlfile->block_size);
     filesize = cm_device_size(ctrlfile->type, ctrlfile->handle);
+    /* A partial mailbox tail can remain after interrupted preallocation.
+     * The complete ordinary control area is still independently verifiable. */
+    if (DB_ATTR_CLUSTER(session) && ctrlfile->blocks == CTRL_REDO_MAILBOX_BEGIN &&
+        filesize >= max_size && filesize <= (int64)CTRL_MAX_PAGES_CLUSTERED * ctrlfile->block_size) {
+        return OG_TRUE;
+    }
     if (filesize != max_size) {
         OG_LOG_RUN_ERR("[DB] the size of ctrl file %s is abnormal, the expected size is: %lld, "
             "the actual size is: %lld",
@@ -195,6 +203,9 @@ static bool32 db_validate_ctrl(knl_session_t *session, ctrlfile_t *ctrlfile)
     ctrl_page_t *pages = kernel->db.ctrl.pages;
 
     for (i = 0; i < CTRL_MAX_PAGES(session); i++) {
+        if (i == 0 || (kernel->attr.clustered && i >= CTRL_REDO_MAILBOX_BEGIN)) {
+            continue;
+        }
         if (pages[i].head.pcn != pages[i].tail.pcn) {
             return OG_FALSE;
         }
@@ -220,6 +231,68 @@ static status_t db_try_load_oldctrl(ctrlfile_t *ctrlfile, knl_instance_t *kernel
         }
     }
     return OG_ERROR;
+}
+
+static status_t db_read_ctrlfile(knl_session_t *session, ctrlfile_t *ctrlfile, bool32 *upgrade)
+{
+    knl_instance_t *kernel = session->kernel;
+    int64 filesize = cm_device_size(ctrlfile->type, ctrlfile->handle);
+    int64 legacy_size = (int64)CTRL_REDO_MAILBOX_BEGIN * ctrlfile->block_size;
+    int64 full_size = (int64)CTRL_MAX_PAGES_CLUSTERED * ctrlfile->block_size;
+
+    ctrlfile->blocks = CTRL_MAX_PAGES(session);
+    if (DB_ATTR_CLUSTER(session) && filesize >= legacy_size && filesize < full_size) {
+        ctrlfile->blocks = CTRL_REDO_MAILBOX_BEGIN;
+        uint32 tail_size = (CTRL_MAX_PAGES_CLUSTERED - CTRL_REDO_MAILBOX_BEGIN) * ctrlfile->block_size;
+        errno_t ret = memset_sp(kernel->db.ctrl.pages + CTRL_REDO_MAILBOX_BEGIN, tail_size, 0, tail_size);
+        knl_securec_check(ret);
+    }
+    if (cm_read_device(ctrlfile->type, ctrlfile->handle, 0, kernel->db.ctrl.pages,
+        (int32)ctrlfile->blocks * ctrlfile->block_size) == OG_SUCCESS) {
+        return OG_SUCCESS;
+    }
+    return db_try_load_oldctrl(ctrlfile, kernel, upgrade);
+}
+
+static status_t db_extend_ctrl_mailboxes(knl_session_t *session)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        return OG_SUCCESS;
+    }
+    database_t *db = &session->kernel->db;
+    for (uint32 i = 0; i < db->ctrlfiles.count; i++) {
+        ctrlfile_t *file = &db->ctrlfiles.items[i];
+        if (cm_open_device(file->name, file->type, knl_io_flag(session), &file->handle) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        int64 legacy_size = (int64)CTRL_REDO_MAILBOX_BEGIN * file->block_size;
+        int64 full_size = (int64)CTRL_MAX_PAGES_CLUSTERED * file->block_size;
+        int64 filesize = cm_device_size(file->type, file->handle);
+        status_t status = OG_SUCCESS;
+        if (filesize < legacy_size || filesize > full_size) {
+            OG_THROW_ERROR(ERR_LOAD_CONTROL_FILE, file->name);
+            status = OG_ERROR;
+        } else if (filesize < full_size) {
+            /* Fixed-range preallocation preserves existing bytes and is
+             * idempotent when another instance expands this shared file. */
+            status = cm_prealloc_device(file->type, file->handle, legacy_size, full_size - legacy_size);
+            if (status == OG_SUCCESS && cm_device_size(file->type, file->handle) != full_size) {
+                OG_THROW_ERROR(ERR_LOAD_CONTROL_FILE, file->name);
+                status = OG_ERROR;
+            }
+        }
+        if (status == OG_SUCCESS) {
+            /* Also sync a prior attempt that expanded successfully but failed fsync. */
+            status = cm_fdatasync_device(file->type, file->handle);
+        }
+        cm_close_device(file->type, &file->handle);
+        if (status != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to prepare control mailbox area in %s", file->name);
+            return OG_ERROR;
+        }
+        file->blocks = CTRL_MAX_PAGES_CLUSTERED;
+    }
+    return OG_SUCCESS;
 }
 
 static status_t db_check_undo_space(knl_instance_t *kernel, database_t *db)
@@ -321,18 +394,11 @@ status_t db_load_ctrlspace(knl_session_t *session, text_t *files)
             continue;
         }
 
-        if (cm_read_device(ctrlfile->type, ctrlfile->handle, 0, db->ctrl.pages,
-                           (int32)ctrlfile->blocks * ctrlfile->block_size) != OG_SUCCESS) {
-            /*
-             * old version ctrl file size is 512*16k, new version change to 640*16k
-             * need to adapte old version and read 512*16k again when read error!
-             */
-            if (db_try_load_oldctrl(ctrlfile, kernel, &upgrade) != OG_SUCCESS) {
-                OG_LOG_RUN_ERR("[DB] failed to read %s ", ctrlfile->name);
-                OG_THROW_ERROR(ERR_LOAD_CONTROL_FILE, ctrlfile->name);
-                cm_close_device(ctrlfile->type, &ctrlfile->handle);
-                return OG_ERROR;
-            }
+        if (db_read_ctrlfile(session, ctrlfile, &upgrade) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DB] failed to read %s ", ctrlfile->name);
+            OG_THROW_ERROR(ERR_LOAD_CONTROL_FILE, ctrlfile->name);
+            cm_close_device(ctrlfile->type, &ctrlfile->handle);
+            return OG_ERROR;
         }
 
         if (!db_is_ctrl_size_valid(session, ctrlfile)) {
@@ -361,14 +427,12 @@ status_t db_load_ctrlspace(knl_session_t *session, text_t *files)
     bool is_slave = !DB_IS_PRIMARY(db);
     db_load_core(db);
     /*
-     * N-to-M physical standby: decide the role from the control file content
-     * just loaded, not from whatever db->ctrl.core held before (a zeroed
-     * role == PRIMARY).  Otherwise opening a standby that was cleanly shut
-     * down would always spawn the auto-promote thread and flip the cluster to
-     * PRIMARY as soon as the LRPL drains, instead of staying a read-only
-     * physical standby that keeps applying redo streams.
+     * Non-DBS clusters use the persisted role, including when dual-cluster
+     * transport is disabled. The pre-load core may be zeroed (PRIMARY), which
+     * must not trigger automatic promotion of an existing physical standby.
+     * DBS retains the pre-load role supplied by its external role callback.
      */
-    if (DB_ATTR_CLUSTER(session) && db->ctrl.core.clustered) {
+    if (DB_ATTR_CLUSTER(session) && db->ctrl.core.clustered && !cm_dbs_is_enable_dbs()) {
         is_slave = !DB_IS_PRIMARY(db);
     }
     if (is_slave) {
@@ -412,7 +476,20 @@ status_t db_load_ctrlspace(knl_session_t *session, text_t *files)
     if (upgrade) {
         main_file_id = db->ctrlfiles.count;
     }
-    return db_try_sync_ctrl_files(session, main_file_id);
+    /* MOUNT can overlap another standby's checkpoint or mailbox layout update.
+     * Protect an existing shared standby even when dual-cluster transport is
+     * disabled: its loaded image must not overwrite the live shared replicas.
+     * This does not enable the runtime shared-control merge path. */
+    if (!dtc_preserve_shared_standby_ctrl(session)) {
+        OG_RETURN_IFERR(db_try_sync_ctrl_files(session, main_file_id));
+    }
+    OG_RETURN_IFERR(db_extend_ctrl_mailboxes(session));
+    /* BUILD mounts before the reform context exists. This prepares only
+     * process-local state; mailbox frontiers are preserved on shared storage. */
+    if (db_dual_cluster_enabled(session) && !DB_IS_PRIMARY(db)) {
+        return redo_source_reset_frontiers(session);
+    }
+    return OG_SUCCESS;
 }
 
 status_t db_generate_ctrlitems(knl_session_t *session)
@@ -497,43 +574,6 @@ status_t db_create_ctrl_file(knl_session_t *session)
         (void)cm_atomic_inc(&stat->writes);
     }
 
-    return OG_SUCCESS;
-}
-
-status_t db_save_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id)
-{
-    knl_instance_t *kernel = (knl_instance_t *)session->kernel;
-    database_t *db = &kernel->db;
-    char *page_buf = (char *)cm_push(session->stack, (uint32)ctrlfile->block_size + (uint32)OG_MAX_ALIGN_SIZE_4K);
-    ctrl_page_t *page = (ctrl_page_t *)cm_aligned_buf(page_buf);
-    errno_t ret;
-
-    knl_panic(page_id < CTRL_MAX_PAGES(session));
-    CM_ABORT(page_id < CTRL_MAX_PAGES(session),
-             "[DB] ABORT INFO: the count of control page has reached max control page %u",
-             CTRL_MAX_PAGES(session));
-    ret = memcpy_sp(page, ctrlfile->block_size, &db->ctrl.pages[page_id], ctrlfile->block_size);
-    knl_securec_check(ret);
-
-    page->head.pcn++;
-    page->tail.pcn++;
-
-    db_calc_ctrl_checksum(session, page, (uint32)ctrlfile->block_size);
-
-    if (cm_write_device(ctrlfile->type, ctrlfile->handle, (int64)page_id * ctrlfile->block_size, (char *)page,
-                        ctrlfile->block_size) != OG_SUCCESS) {
-        cm_pop(session->stack);
-        OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
-        return OG_ERROR;
-    }
-
-    if (db_fdatasync_file(session, ctrlfile->handle) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[DB] failed to fdatasync datafile %s", ctrlfile->name);
-        cm_pop(session->stack);
-        return OG_ERROR;
-    }
-
-    cm_pop(session->stack);
     return OG_SUCCESS;
 }
 
@@ -643,13 +683,23 @@ status_t db_read_log_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 s
     return OG_SUCCESS;
 }
 
+status_t db_save_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 page_id)
+{
+    if (page_id == CORE_CTRL_PAGE_ID && DB_IS_CLUSTER(session) && dtc_failover_active() &&
+        DB_IS_PRIMARY(&session->kernel->db) && !dtc_failover_core_committed()) {
+        /* PHASE2 has staged the local role. The reformer publishes it explicitly. */
+        return OG_SUCCESS;
+    }
+    return db_save_ctrl_page_internal(session, ctrlfile, page_id, NULL);
+}
+
 status_t db_save_standby_node_ctrl_page(knl_session_t *session, ctrlfile_t *ctrlfile, uint32 node_id,
     const dtc_node_ctrl_t *node)
 {
     return db_save_ctrl_page_internal(session, ctrlfile, CTRL_LOG_SEGMENT + node_id, node);
 }
 
-status_t db_save_core_ctrl(knl_session_t *session)
+static status_t db_save_core_ctrl_internal(knl_session_t *session, bool32 failover_commit)
 {
     ctrlfile_t *ctrlfile = NULL;
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
@@ -662,6 +712,10 @@ status_t db_save_core_ctrl(knl_session_t *session)
     }
 
     cm_spin_lock(&db->ctrl_lock, NULL);
+    if (failover_commit && !dtc_failover_commit_allowed(session)) {
+        cm_spin_unlock(&db->ctrl_lock);
+        return OG_ERROR;
+    }
     db_store_core(db);
 
     for (i = 0; i < db->ctrlfiles.count; i++) {
@@ -675,7 +729,9 @@ status_t db_save_core_ctrl(knl_session_t *session)
             return OG_ERROR;
         }
 
-        if (db_save_ctrl_page(session, ctrlfile, CORE_CTRL_PAGE_ID) != OG_SUCCESS) {
+        status_t status = failover_commit ? db_save_ctrl_page_internal(session, ctrlfile, CORE_CTRL_PAGE_ID, NULL) :
+            db_save_ctrl_page(session, ctrlfile, CORE_CTRL_PAGE_ID);
+        if (status != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
             cm_spin_unlock(&db->ctrl_lock);
             return OG_ERROR;
@@ -684,6 +740,16 @@ status_t db_save_core_ctrl(knl_session_t *session)
 
     cm_spin_unlock(&db->ctrl_lock);
     return OG_SUCCESS;
+}
+
+status_t db_save_core_ctrl(knl_session_t *session)
+{
+    return db_save_core_ctrl_internal(session, OG_FALSE);
+}
+
+status_t db_save_failover_core_ctrl(knl_session_t *session)
+{
+    return db_save_core_ctrl_internal(session, OG_TRUE);
 }
 
 status_t db_save_node_ctrl(knl_session_t *session)
@@ -888,10 +954,13 @@ status_t db_save_arch_ctrl(knl_session_t *session, uint32 id, uint32 node_id, ui
     uint32 count = CTRL_MAX_BUF_SIZE / sizeof(arch_ctrl_t);
     uint32 pages_per_inst = (OG_MAX_ARCH_NUM - 1) / count + 1;
     uint32 page_id = db->ctrl.arch_segment + pages_per_inst * node_id + id / count;
+    bool32 shared_ctrl = dtc_use_shared_standby_ctrl(session);
 
     cm_spin_lock(&db->ctrl_lock, NULL);
-    arch_set_arch_start(session, start_asn, node_id);
-    arch_set_arch_end(session, end_asn, node_id);
+    if (!shared_ctrl) {
+        arch_set_arch_start(session, start_asn, node_id);
+        arch_set_arch_end(session, end_asn, node_id);
+    }
     db_store_core(db);
 
     for (uint32 i = 0; i < db->ctrlfiles.count; i++) {
@@ -913,7 +982,7 @@ status_t db_save_arch_ctrl(knl_session_t *session, uint32 id, uint32 node_id, ui
             return OG_ERROR;
         }
 
-        if (session->kernel->attr.clustered) {
+        if (session->kernel->attr.clustered && !shared_ctrl) {
             if (db_save_ctrl_page(session, ctrlfile, CTRL_LOG_SEGMENT + node_id) != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[DB] failed to write %s ", ctrlfile->name);
                 cm_spin_unlock(&db->ctrl_lock);
@@ -923,6 +992,9 @@ status_t db_save_arch_ctrl(knl_session_t *session, uint32 id, uint32 node_id, ui
         }
     }
     cm_spin_unlock(&db->ctrl_lock);
+    if (shared_ctrl) {
+        return dtc_save_standby_archive_range(session, node_id, start_asn, end_asn);
+    }
     return OG_SUCCESS;
 }
 

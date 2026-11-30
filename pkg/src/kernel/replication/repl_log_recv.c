@@ -52,19 +52,8 @@ uint32 g_lrcv_wblk_size = SIZE_M(1);
 
 static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
 
-static latch_t g_lrcv_failover_bind_latch;
-
 static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_req_t *req);
 
-static status_t lrcv_file_save(lrcv_context_t *receiver, redo_mb_snapshot_t *snapshot);
-static status_t lrcv_file_save_rewind(lrcv_context_t *receiver, redo_mb_snapshot_t *snapshot);
-static status_t lrcv_file_scan_tail(lrcv_context_t *receiver);
-static status_t lrcv_file_write_head(lrcv_context_t *receiver, log_file_t *file);
-static void lrcv_file_refresh_free(lrcv_context_t *receiver);
-static status_t lrcv_file_finish_reuse(lrcv_context_t *receiver, redo_mb_snapshot_t *snapshot);
-static status_t lrcv_file_takeover_existing(lrcv_context_t *receiver, redo_mb_snapshot_t *snapshot,
-    uint32 target, const log_point_t *source);
-static status_t lrcv_file_prepare(lrcv_context_t *lrcv);
 static void lrcv_takeover_stale_stream(lrcv_context_t *other, uint32 src_node_id);
 static void lrcv_recycle_file(lrcv_context_t *lrcv, log_point_t *point);
 static status_t lrcv_async_submit_filling(lrcv_context_t *lrcv);
@@ -5546,121 +5535,6 @@ static void lrcv_takeover_stale_stream(lrcv_context_t *other, uint32 src_node_id
                    src_node_id, other->thread.closed);
 }
 
-static bool32 lrcv_online_replay_entry(lrcv_context_t *lrcv, uint32 file_id, const redo_mb_file_t *range,
-    const log_point_t *cursor, const log_point_t *limit)
-{
-    const log_file_t *file = &lrcv->private_file_set->items[file_id];
-    uint32 block_size = file->ctrl->block_size;
-    uint32 header_size = CM_CALC_ALIGN(sizeof(log_batch_t), block_size);
-    aligned_buf_t *buf = &lrcv->recv_buf.read_buf;
-    uint64 bytes = (uint64)(limit->block_id - cursor->block_id) * block_size;
-    int64 offset = (int64)cursor->block_id * block_size;
-    if (header_size > bytes || header_size > buf->buf_size ||
-        cm_read_device(file->ctrl->type, lrcv->stream_handle[file_id], offset, buf->aligned_buf,
-            header_size) != OG_SUCCESS) {
-        return OG_FALSE;
-    }
-    log_batch_t *batch = (log_batch_t *)buf->aligned_buf;
-    uint32 space = batch->space_size;
-    if (space < header_size || space > bytes || space > buf->buf_size || space % block_size != 0 ||
-        (space > header_size && cm_read_device(file->ctrl->type, lrcv->stream_handle[file_id], offset,
-            buf->aligned_buf, space) != OG_SUCCESS)) {
-        return OG_FALSE;
-    }
-    const log_point_t *start = &batch->head.point;
-    log_point_t end;
-    return batch->space_size == space && LOG_POINT_FILE_EQUAL(*start, *cursor) &&
-        start->block_id == cursor->block_id && start->lfn == cursor->lfn + 1 &&
-        lrcv_verify_checksum_batch(lrcv->session, batch, space, block_size, &end, OG_TRUE) == OG_SUCCESS &&
-        end.lfn <= limit->lfn && lrcv_file_range_covers(range, start, &end);
-}
-
-static bool32 lrcv_online_replay_covered(lrcv_context_t *lrcv, const redo_mb_snapshot_t *snapshot,
-    const log_point_t *rcy, const log_point_t *flush)
-{
-    if (!(snapshot->flags & REDO_MB_CONTINUOUS) || snapshot->reuse.prepared ||
-        snapshot->file_hwm != lrcv->stream_logfile_hwm ||
-        redo_mb_point_compare(flush, &snapshot->continuous_end) != 0 ||
-        rcy->rst_id != flush->rst_id || rcy->asn == 0 || rcy->asn > flush->asn ||
-        flush->asn - rcy->asn >= snapshot->file_hwm) {
-        return OG_FALSE;
-    }
-
-    log_point_t cursor = *rcy;
-    for (;;) {
-        uint32 file_id = OG_INVALID_ID32;
-        for (uint32 i = 0; i < snapshot->file_hwm; i++) {
-            const redo_mb_file_t *range = &snapshot->files[i];
-            if (!(range->flags & REDO_MB_FILE_READY) || range->rst_id != cursor.rst_id ||
-                range->asn != cursor.asn) {
-                continue;
-            }
-            if (file_id != OG_INVALID_ID32) {
-                return OG_FALSE;
-            }
-            file_id = i;
-        }
-        if (file_id == OG_INVALID_ID32) {
-            return OG_FALSE;
-        }
-        const redo_mb_file_t *range = &snapshot->files[file_id];
-        const log_file_t *file = &lrcv->private_file_set->items[file_id];
-        uint32 block_size = file->ctrl->block_size;
-        if ((range->flags & REDO_MB_FILE_EMPTY) || block_size == 0 ||
-            lrcv->stream_handle[file_id] == OG_INVALID_HANDLE || !LOG_POINT_FILE_EQUAL(file->head, cursor)) {
-            return OG_FALSE;
-        }
-        if (cursor.asn != rcy->asn) {
-            cursor.block_id = CM_CALC_ALIGN(sizeof(log_file_head_t), block_size) / block_size;
-        }
-        log_point_t limit = cursor;
-        limit.block_id = range->committed_end;
-        limit.lfn = range->last_lfn;
-        if (cursor.asn == flush->asn) {
-            return lrcv_file_range_covers(range, &cursor, flush) &&
-                lrcv_online_replay_entry(lrcv, file_id, range, &cursor, flush);
-        }
-        if (!(range->flags & REDO_MB_FILE_SEALED) || range->last_lfn >= flush->lfn ||
-            cursor.block_id < range->valid_begin || cursor.block_id > range->committed_end) {
-            return OG_FALSE;
-        }
-        if (cursor.block_id == limit.block_id ? cursor.lfn != limit.lfn :
-            !lrcv_online_replay_entry(lrcv, file_id, range, &cursor, &limit)) {
-            return OG_FALSE;
-        }
-        cursor.asn++;
-        cursor.lfn = range->last_lfn;
-    }
-}
-
-static bool32 lrcv_local_replay_covered(lrcv_context_t *lrcv, const log_point_t *rcy, const log_point_t *flush)
-{
-    if (!(db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session)) || rcy->asn == 0 || rcy->lfn >= flush->lfn) {
-        return OG_FALSE;
-    }
-    if (redo_source_uses_recovery_lrp(lrcv->session)) {
-        if (lrcv->mailbox == NULL || lrcv->private_file_set == NULL) {
-            return OG_FALSE;
-        }
-        /* The bound receiver owns this source. Keep its published file
-         * layout fixed until all entry points have been checked. */
-        cm_latch_x(&lrcv->publish_latch, lrcv->session->id, NULL);
-        bool32 covered = lrcv->publish_revision == lrcv->published_revision &&
-            lrcv_online_replay_covered(lrcv, lrcv->mailbox, rcy, flush);
-        cm_unlatch(&lrcv->publish_latch, NULL);
-        if (!covered) {
-            cm_reset_error();
-        } else {
-            OG_LOG_RUN_INF("[Log Receiver] stream %u verified local online redo from RCY %llu to flush %llu",
-                lrcv->src_node_id, (unsigned long long)rcy->lfn, (unsigned long long)flush->lfn);
-        }
-        return covered;
-    }
-    arch_ctrl_t *arch_ctrl = arch_get_archived_log_info(lrcv->session, rcy->rst_id,
-        rcy->asn, ARCH_DEFAULT_DEST, lrcv->src_node_id);
-    return arch_ctrl != NULL && arch_ctrl->blocks > 0;
-}
-
 static lrcv_context_t *lrcv_bind_stream_locked(lrcv_context_t *lrcv, rep_query_status_req_t *req)
 {
     knl_instance_t *kernel = lrcv->session->kernel;
@@ -6085,6 +5959,8 @@ static lrcv_context_t *lrcv_bind_stream_locked(lrcv_context_t *lrcv, rep_query_s
     return lrcv;
 }
 
+static latch_t g_lrcv_failover_bind_latch;
+
 static lrcv_context_t *lrcv_bind_stream_internal(lrcv_context_t *lrcv, rep_query_status_req_t *req)
 {
     if (dtc_failover_active()) {
@@ -6119,6 +5995,121 @@ static lrcv_context_t *lrcv_bind_stream(lrcv_context_t *lrcv, rep_query_status_r
     lrcv_context_t *result = lrcv_bind_stream_internal(lrcv, req);
     cm_unlatch(&g_lrcv_failover_bind_latch, NULL);
     return result;
+}
+
+static bool32 lrcv_online_replay_entry(lrcv_context_t *lrcv, uint32 file_id, const redo_mb_file_t *range,
+    const log_point_t *cursor, const log_point_t *limit)
+{
+    const log_file_t *file = &lrcv->private_file_set->items[file_id];
+    uint32 block_size = file->ctrl->block_size;
+    uint32 header_size = CM_CALC_ALIGN(sizeof(log_batch_t), block_size);
+    aligned_buf_t *buf = &lrcv->recv_buf.read_buf;
+    uint64 bytes = (uint64)(limit->block_id - cursor->block_id) * block_size;
+    int64 offset = (int64)cursor->block_id * block_size;
+    if (header_size > bytes || header_size > buf->buf_size ||
+        cm_read_device(file->ctrl->type, lrcv->stream_handle[file_id], offset, buf->aligned_buf,
+            header_size) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    log_batch_t *batch = (log_batch_t *)buf->aligned_buf;
+    uint32 space = batch->space_size;
+    if (space < header_size || space > bytes || space > buf->buf_size || space % block_size != 0 ||
+        (space > header_size && cm_read_device(file->ctrl->type, lrcv->stream_handle[file_id], offset,
+            buf->aligned_buf, space) != OG_SUCCESS)) {
+        return OG_FALSE;
+    }
+    const log_point_t *start = &batch->head.point;
+    log_point_t end;
+    return batch->space_size == space && LOG_POINT_FILE_EQUAL(*start, *cursor) &&
+        start->block_id == cursor->block_id && start->lfn == cursor->lfn + 1 &&
+        lrcv_verify_checksum_batch(lrcv->session, batch, space, block_size, &end, OG_TRUE) == OG_SUCCESS &&
+        end.lfn <= limit->lfn && lrcv_file_range_covers(range, start, &end);
+}
+
+static bool32 lrcv_online_replay_covered(lrcv_context_t *lrcv, const redo_mb_snapshot_t *snapshot,
+    const log_point_t *rcy, const log_point_t *flush)
+{
+    if (!(snapshot->flags & REDO_MB_CONTINUOUS) || snapshot->reuse.prepared ||
+        snapshot->file_hwm != lrcv->stream_logfile_hwm ||
+        redo_mb_point_compare(flush, &snapshot->continuous_end) != 0 ||
+        rcy->rst_id != flush->rst_id || rcy->asn == 0 || rcy->asn > flush->asn ||
+        flush->asn - rcy->asn >= snapshot->file_hwm) {
+        return OG_FALSE;
+    }
+
+    log_point_t cursor = *rcy;
+    for (;;) {
+        uint32 file_id = OG_INVALID_ID32;
+        for (uint32 i = 0; i < snapshot->file_hwm; i++) {
+            const redo_mb_file_t *range = &snapshot->files[i];
+            if (!(range->flags & REDO_MB_FILE_READY) || range->rst_id != cursor.rst_id ||
+                range->asn != cursor.asn) {
+                continue;
+            }
+            if (file_id != OG_INVALID_ID32) {
+                return OG_FALSE;
+            }
+            file_id = i;
+        }
+        if (file_id == OG_INVALID_ID32) {
+            return OG_FALSE;
+        }
+        const redo_mb_file_t *range = &snapshot->files[file_id];
+        const log_file_t *file = &lrcv->private_file_set->items[file_id];
+        uint32 block_size = file->ctrl->block_size;
+        if ((range->flags & REDO_MB_FILE_EMPTY) || block_size == 0 ||
+            lrcv->stream_handle[file_id] == OG_INVALID_HANDLE || !LOG_POINT_FILE_EQUAL(file->head, cursor)) {
+            return OG_FALSE;
+        }
+        if (cursor.asn != rcy->asn) {
+            cursor.block_id = CM_CALC_ALIGN(sizeof(log_file_head_t), block_size) / block_size;
+        }
+        log_point_t limit = cursor;
+        limit.block_id = range->committed_end;
+        limit.lfn = range->last_lfn;
+        if (cursor.asn == flush->asn) {
+            return lrcv_file_range_covers(range, &cursor, flush) &&
+                lrcv_online_replay_entry(lrcv, file_id, range, &cursor, flush);
+        }
+        if (!(range->flags & REDO_MB_FILE_SEALED) || range->last_lfn >= flush->lfn ||
+            cursor.block_id < range->valid_begin || cursor.block_id > range->committed_end) {
+            return OG_FALSE;
+        }
+        if (cursor.block_id == limit.block_id ? cursor.lfn != limit.lfn :
+            !lrcv_online_replay_entry(lrcv, file_id, range, &cursor, &limit)) {
+            return OG_FALSE;
+        }
+        cursor.asn++;
+        cursor.lfn = range->last_lfn;
+    }
+}
+
+static bool32 lrcv_local_replay_covered(lrcv_context_t *lrcv, const log_point_t *rcy, const log_point_t *flush)
+{
+    if (!(db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session)) || rcy->asn == 0 || rcy->lfn >= flush->lfn) {
+        return OG_FALSE;
+    }
+    if (redo_source_uses_recovery_lrp(lrcv->session)) {
+        if (lrcv->mailbox == NULL || lrcv->private_file_set == NULL) {
+            return OG_FALSE;
+        }
+        /* The bound receiver owns this source. Keep its published file
+         * layout fixed until all entry points have been checked. */
+        cm_latch_x(&lrcv->publish_latch, lrcv->session->id, NULL);
+        bool32 covered = lrcv->publish_revision == lrcv->published_revision &&
+            lrcv_online_replay_covered(lrcv, lrcv->mailbox, rcy, flush);
+        cm_unlatch(&lrcv->publish_latch, NULL);
+        if (!covered) {
+            cm_reset_error();
+        } else {
+            OG_LOG_RUN_INF("[Log Receiver] stream %u verified local online redo from RCY %llu to flush %llu",
+                lrcv->src_node_id, (unsigned long long)rcy->lfn, (unsigned long long)flush->lfn);
+        }
+        return covered;
+    }
+    arch_ctrl_t *arch_ctrl = arch_get_archived_log_info(lrcv->session, rcy->rst_id,
+        rcy->asn, ARCH_DEFAULT_DEST, lrcv->src_node_id);
+    return arch_ctrl != NULL && arch_ctrl->blocks > 0;
 }
 
 static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_status_req_t *req)

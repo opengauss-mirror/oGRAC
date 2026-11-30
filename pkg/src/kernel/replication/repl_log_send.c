@@ -440,6 +440,29 @@ void lsnd_mark_reconnect(knl_session_t *session, bool32 resetid_changed, bool32 
     cm_unlatch(&ogx->latch, NULL);
 }
 
+void lsnd_schedule_rebalance(knl_session_t *session)
+{
+    if (session == NULL || session->kernel == NULL || !lsnd_cluster_route_enabled(session) ||
+        !DB_IS_OPEN(session)) {
+        return;
+    }
+
+    lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
+    cm_latch_s(&ogx->latch, session->id, OG_FALSE, NULL);
+    for (uint16 i = 0; i < ogx->standby_num; i++) {
+        lsnd_t *lsnd = ogx->lsnd[i];
+        if (lsnd == NULL || lsnd->is_disable) {
+            continue;
+        }
+
+        cm_spin_lock(&lsnd->lock, NULL);
+        lsnd->rebalance_pending = OG_TRUE;
+        lsnd->last_rebalance_check_time = 0;
+        cm_spin_unlock(&lsnd->lock);
+    }
+    cm_unlatch(&ogx->latch, NULL);
+}
+
 static bool32 lsnd_rcv_msg_is_valid(lsnd_t *lsnd, uint32 type)
 {
     switch (type) {
