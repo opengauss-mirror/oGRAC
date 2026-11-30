@@ -246,6 +246,9 @@ SQL> drop table bison_ddl_pctfree;
 Succeed.
 
 SQL> 
+SQL> create table bison_ddl_tab(id int, unique(id,id)); --error
+
+OG-00604, Duplicate column name ID
 SQL> create table bison_ddl_tab(id int, val int);
 
 Succeed.
@@ -1500,6 +1503,13 @@ SQL> drop table bison_ddl_issue269_basic;
 Succeed.
 
 SQL> 
+SQL> create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt), trim(trailing from txt)); --error
+
+OG-00604, Duplicate column name trim(trailing from txt)
+SQL> create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt));
+
+Succeed.
+
 SQL> drop trigger if exists bison_ddl_trig_stmt;
 
 Succeed.
