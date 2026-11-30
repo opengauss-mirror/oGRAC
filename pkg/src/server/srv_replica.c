@@ -30,6 +30,9 @@ typedef enum en_replica_type {
 static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
 {
     knl_instance_t *kernel = lrcv->session->kernel;
+    if (db_dual_cluster_enabled(lrcv->session)) {
+        dtc_switch_handshake_lost(lrcv);
+    }
     /*
      * Whether this connection was preempted has to be sampled before the
      * per-connection state is reset below.  A preempted context that managed to

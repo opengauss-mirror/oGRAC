@@ -226,6 +226,15 @@ typedef struct st_rep_route_probe_resp {
     bool32 is_ready;
 } rep_route_probe_resp_t;
 
+/* Failure routing can resume after remaster, before redo recovery completes.
+ * Keep the original prefix and report this separately from a stable view. */
+typedef struct st_rep_route_recovery_probe_resp {
+    rep_route_probe_resp_t route;
+    uint64 view_version;
+    bool32 recovery_ready;
+    bool32 full_restart;
+} rep_route_recovery_probe_resp_t;
+
 /* Versioned separately so the original failure-routing probe stays compatible
  * with peers that do not support online rebalancing. */
 typedef struct st_rep_route_rebalance_probe_resp {

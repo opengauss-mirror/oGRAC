@@ -3987,19 +3987,59 @@ status_t arch_set_dest(arch_context_t *arch_ctx, char *value, uint32 pos)
     return OG_SUCCESS;
 }
 
+/* Called with dest_lock held, before publishing a destination state change. */
+static status_t arch_check_protection_dest_state(knl_session_t *session, uint32 cur_pos,
+    arch_dest_state_t dest_status)
+{
+    knl_attr_t *attr = &session->kernel->attr;
+    arch_attr_t *dest = &attr->arch_attr[cur_pos];
+    if (!DB_IS_PRIMARY(&session->kernel->db) || !MODE_MAX_PROTECTION(&session->kernel->db) ||
+        dest_status == STATE_ENABLE || !dest->enable || dest->dest_mode != LOG_ARCH_DEST_SERVICE ||
+        !arch_dest_state_match_role(session, dest)) {
+        return OG_SUCCESS;
+    }
+
+    uint32 standby_count = 0;
+    uint32 sync_count = 0;
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        arch_attr_t *other = &attr->arch_attr[i];
+        if (i == cur_pos || !other->enable || other->dest_mode != LOG_ARCH_DEST_SERVICE ||
+            !arch_dest_state_match_role(session, other)) {
+            continue;
+        }
+        standby_count++;
+        if (other->net_mode == LOG_NET_TRANS_MODE_SYNC) {
+            sync_count++;
+        }
+    }
+
+    if (attr->quorum_any == 0 && sync_count == 0) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", cannot disable the last enabled SYNC destination in maximum protection mode");
+        return OG_ERROR;
+    }
+    if (attr->quorum_any > standby_count) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", cannot disable destination: maximum protection mode requires enough enabled standbys for QUORUM ANY");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 cur_pos, bool32 notify)
 {
     arch_context_t *arch_ctx = &session->kernel->arch_ctx;
     arch_proc_context_t *proc_ctx = &arch_ctx->arch_proc[cur_pos];
     knl_attr_t *attr = &session->kernel->attr;
+    arch_dest_state_t dest_status;
 
     cm_spin_lock(&arch_ctx->dest_lock, NULL);
     if (cm_strcmpi(value, "DEFER") == 0) {
-        proc_ctx->dest_status = STATE_DEFER;
+        dest_status = STATE_DEFER;
     } else if (cm_strcmpi(value, "ALTERNATE") == 0) {
-        proc_ctx->dest_status = STATE_ALTERNATE;
+        dest_status = STATE_ALTERNATE;
     } else if (cm_strcmpi(value, "ENABLE") == 0) {
-        proc_ctx->dest_status = STATE_ENABLE;
+        dest_status = STATE_ENABLE;
     } else {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "archive_dest_state_n");
         cm_spin_unlock(&arch_ctx->dest_lock);
@@ -4007,18 +4047,25 @@ status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 c
     }
 
     if (!notify) {
+        proc_ctx->dest_status = dest_status;
         cm_spin_unlock(&arch_ctx->dest_lock);
         return OG_SUCCESS;
     }
 
+    if (arch_check_protection_dest_state(session, cur_pos, dest_status) != OG_SUCCESS) {
+        cm_spin_unlock(&arch_ctx->dest_lock);
+        return OG_ERROR;
+    }
+
     bool32 enable_orig = attr->arch_attr[cur_pos].enable;
-    attr->arch_attr[cur_pos].enable = (bool32)(proc_ctx->dest_status == STATE_ENABLE);
+    attr->arch_attr[cur_pos].enable = (bool32)(dest_status == STATE_ENABLE);
     if (arch_check_dest_service(attr, &attr->arch_attr[cur_pos], cur_pos) != OG_SUCCESS) {
         attr->arch_attr[cur_pos].enable = enable_orig;
         cm_spin_unlock(&arch_ctx->dest_lock);
         return OG_ERROR;
     }
 
+    proc_ctx->dest_status = dest_status;
     arch_ctx->arch_dest_state_changed = OG_TRUE;
     OG_LOG_RUN_INF("ARCHIVE_DEST_STATE_%d is changed to %s", cur_pos + 1,
                    attr->arch_attr[cur_pos].enable ? "ENABLE" : "DISABLE");

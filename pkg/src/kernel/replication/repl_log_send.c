@@ -3025,7 +3025,8 @@ static bool32 lsnd_need_terminate(lsnd_t *lsnd)
 static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *active_stream_count,
                                          uint32 *standby_node_id, uint32 *cluster_epoch,
                                          uint64 *alive_bitmap, uint64 *view_version, bool32 rebalance_probe,
-                                         uint64 *source_stream_bitmap, log_point_t *contflush_point)
+                                         uint64 *source_stream_bitmap, log_point_t *contflush_point,
+                                         bool32 *full_restart)
 {
     knl_session_t *session = lsnd->session;
     arch_attr_t *candidate = &session->kernel->attr.arch_attr[dest_idx];
@@ -3039,9 +3040,9 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
     rep_msg_header_t *request_hdr = &request_msg.header;
     rep_route_probe_req_t *request = &request_msg.request;
     rep_msg_header_t response_hdr;
-    rep_route_probe_resp_t response;
+    rep_route_recovery_probe_resp_t response;
     rep_route_rebalance_probe_resp_t rebalance_response;
-    rep_route_probe_resp_t *route_response = rebalance_probe ? &rebalance_response.route : &response;
+    rep_route_probe_resp_t *route_response = rebalance_probe ? &rebalance_response.route : &response.route;
     uint32 timeout = 2000;
     int32 login_err = 0;
     int32 recv_size = 0;
@@ -3057,6 +3058,9 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
     *standby_node_id = OG_INVALID_ID32;
     *cluster_epoch = OG_INVALID_ID32;
     *alive_bitmap = 0;
+    if (full_restart != NULL) {
+        *full_restart = OG_FALSE;
+    }
     if (view_version != NULL) {
         *view_version = OG_INVALID_ID64;
     }
@@ -3128,7 +3132,8 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
         response_hdr.size < sizeof(rep_msg_header_t) ||
         (rebalance_probe && response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_rebalance_probe_resp_t) &&
          response_hdr.size != sizeof(rep_msg_header_t) + OFFSET_OF(rep_route_rebalance_probe_resp_t, view_version)) ||
-        (!rebalance_probe && response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_probe_resp_t))) {
+        (!rebalance_probe && response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_probe_resp_t) &&
+         response_hdr.size != sizeof(rep_msg_header_t) + sizeof(rep_route_recovery_probe_resp_t))) {
         OG_LOG_DEBUG_INF("[Log Sender] alternate standby %s returned an invalid route probe response", url);
         knl_disconnect(&pipe);
         cm_reset_error();
@@ -3147,7 +3152,13 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
 
     knl_disconnect(&pipe);
     cm_reset_error();
-    if (!route_response->is_ready || !route_response->view_stable || !route_response->is_physical_standby ||
+    bool32 recovery_ready = !rebalance_probe && response_size == sizeof(response) && response.recovery_ready &&
+        response.view_version != OG_INVALID_ID64;
+    if (full_restart != NULL) {
+        *full_restart = recovery_ready && response.full_restart;
+    }
+    if (!route_response->is_ready || (!route_response->view_stable && !recovery_ready) ||
+        !route_response->is_physical_standby ||
         route_response->standby_dbid != session->kernel->db.ctrl.core.dbid ||
         route_response->standby_node_id >= 64 ||
         (route_response->alive_bitmap & ((uint64)1 << route_response->standby_node_id)) == 0) {
@@ -3157,6 +3168,9 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
     *standby_node_id = route_response->standby_node_id;
     *cluster_epoch = route_response->cluster_epoch;
     *alive_bitmap = route_response->alive_bitmap;
+    if (view_version != NULL && recovery_ready) {
+        *view_version = response.view_version;
+    }
     if (view_version != NULL && rebalance_probe) {
         if (response_hdr.size >= sizeof(rep_msg_header_t) +
             OFFSET_OF(rep_route_rebalance_probe_resp_t, view_version) + sizeof(rebalance_response.view_version)) {
@@ -3194,7 +3208,7 @@ static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
     time_t now = cm_current_time();
 
     if (!DB_IS_PRIMARY(&kernel->db) || (now >= lsnd->last_route_probe_time &&
-        now - lsnd->last_route_probe_time < 2) || lsnd->peer_node_id >= 64) {
+        now - lsnd->last_route_probe_time < 2)) {
         return OG_FALSE;
     }
     lsnd->last_route_probe_time = now;
@@ -3217,15 +3231,17 @@ static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
         uint32 cluster_epoch = OG_INVALID_ID32;
         uint64 alive_bitmap = 0;
         uint64 view_version = OG_INVALID_ID64;
+        bool32 full_restart = OG_FALSE;
         if (!lsnd_probe_route_candidate(lsnd, i, &load, &standby_node_id, &cluster_epoch, &alive_bitmap,
-                                        &view_version, OG_FALSE, NULL, NULL)) {
+                                        &view_version, OG_FALSE, NULL, NULL, &full_restart)) {
             continue;
         }
         uint64 node_bit = ((uint64)1 << standby_node_id);
         if ((alive_bitmap & node_bit) == 0) {
             continue;
         }
-        if ((alive_bitmap & ((uint64)1 << lsnd->peer_node_id)) != 0) {
+        if ((lsnd->peer_node_id >= 64 && !full_restart) || (lsnd->peer_node_id < 64 &&
+            (alive_bitmap & ((uint64)1 << lsnd->peer_node_id)) != 0)) {
             continue; /* Do not move a stream away from a live owner without fencing it. */
         }
         if (!candidate_view_found) {
@@ -3447,7 +3463,7 @@ static bool32 lsnd_try_rebalance(lsnd_t *lsnd)
 
         if (!lsnd_probe_route_candidate(lsnd, i, &active_stream_count, &standby_node_id, &cluster_epoch,
                                         &alive_bitmap, &view_version, OG_TRUE,
-                                        &source_stream_bitmap, &contflush_point)) {
+                                        &source_stream_bitmap, &contflush_point, NULL)) {
             if (i == lsnd->active_dest_idx) {
                 /* The live route must be part of a complete ownership snapshot. */
                 return OG_FALSE;

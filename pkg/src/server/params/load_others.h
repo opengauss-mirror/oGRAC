@@ -35,6 +35,7 @@ status_t srv_load_params(void);
 status_t srv_load_agent_params(void);
 status_t srv_load_stat_params(void);
 status_t srv_load_arch_params(void);
+status_t srv_notify_archive_dest_state_pfile(void *se, void *item, char *value);
 status_t srv_load_lsnr_params(void);
 status_t srv_load_executor_params(void);
 status_t srv_load_file_convert_params(void);
