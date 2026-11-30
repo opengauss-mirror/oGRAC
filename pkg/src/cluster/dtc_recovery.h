@@ -604,9 +604,6 @@ typedef struct st_dtc_rcy_context {
     uint64 rbp_max_lsns[OG_MAX_INSTANCES];
     uint64 rbp_global_lrp_lsn;
     bool8 rbp_redo_fallback_used;
-    bool8 rbp_saved_max_lrp_valid;
-    uint16 rbp_fallback_reserved;
-    uint64 rbp_saved_max_lrp_lsn;
     dtc_rbp_lfn_point_map_t rbp_lfn_point_maps[OG_MAX_INSTANCES];
     rbp_partial_context_t rbp_partial_ctx;
     bool8 rbp_partial_jump_disabled[OG_MAX_INSTANCES];
