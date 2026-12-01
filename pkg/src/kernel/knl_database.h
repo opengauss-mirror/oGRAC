@@ -162,7 +162,7 @@ typedef enum en_sys_table_id {
 /* tenant$root id define */
 #define SYS_TENANTROOT_ID 0
 
-typedef void (*seg_exec_proc)(knl_session_t *session, knl_seg_desc_t *seg);
+typedef status_t (*seg_exec_proc)(knl_session_t *session, knl_seg_desc_t *seg);
 
 typedef struct st_seg_executor {
     seg_op_t type;

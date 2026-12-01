@@ -160,12 +160,12 @@ void lob_reset_svpt(knl_session_t *session, knl_savepoint_t *savepoint);
 
 status_t lob_create_segment(knl_session_t *session, lob_t *lob);
 status_t lob_create_part_segment(knl_session_t *session, lob_part_t *lob_part);
-void lob_drop_segment(knl_session_t *session, lob_t *lob);
-void lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part);
+status_t lob_drop_segment(knl_session_t *session, lob_t *lob);
+status_t lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part);
 void lob_truncate_segment(knl_session_t *session, knl_lob_desc_t *desc, bool32 reuse_storage);
 void lob_truncate_part_segment(knl_session_t *session, knl_lob_part_desc_t *desc, bool32 reuse_storage);
 status_t lob_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc);
-void lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc);
+status_t lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc);
 
 status_t lob_delete(knl_session_t *session, knl_cursor_t *cursor);
 status_t lob_update(knl_session_t *session, knl_cursor_t *cursor, heap_update_assist_t *ua);
@@ -186,10 +186,10 @@ void lob_undo_write_page(knl_session_t *session, undo_row_t *ud_row, undo_page_t
 status_t lob_write_2pc_buff(knl_session_t *session, binary_t *buf, uint32 max_size);
 status_t lob_create_2pc_items(knl_session_t *session, uint8 *buf, uint32 buf_size, lob_item_list_t *item_list);
 status_t lob_recycle_pages(knl_session_t *session, knl_cursor_t *cursor, lob_t *lob, lob_locator_t *locator);
-void lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void lob_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void lob_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t lob_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t lob_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
 status_t lob_reorganize_columns(knl_session_t *session, knl_cursor_t *cursor, heap_update_assist_t *ua,
                                 knl_update_info_t *lob_info, bool32 *changed);
 status_t lob_shrink_space(knl_session_t *session, knl_cursor_t *cursor, knl_column_t *column);

@@ -21,6 +21,7 @@
 #include "dtc_dc.h"
 #include "knl_temp.h"
 #include "knl_space_base.h"
+#include "dtc_gbp_drop.h"
  
 status_t lob_temp_alloc_page(knl_session_t *session, knl_cursor_t *cursor, lob_entity_t *lob_entity,
     lob_alloc_assist_t *lob_assist);
@@ -719,7 +720,7 @@ status_t lob_create_part_segment(knl_session_t *session, lob_part_t *lob_part)
     return OG_SUCCESS;
 }
 
-void lob_drop_segment(knl_session_t *session, lob_t *lob)
+status_t lob_drop_segment(knl_session_t *session, lob_t *lob)
 {
     lob_entity_t *lob_entity = &lob->lob_entity;
     space_t *space;
@@ -730,11 +731,11 @@ void lob_drop_segment(knl_session_t *session, lob_t *lob)
 
     space = SPACE_GET(session, lob->desc.space_id);
     if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
-        return;
+        return OG_SUCCESS;
     }
 
     if (IS_INVALID_PAGID(lob_entity->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     log_atomic_op_begin(session);
@@ -747,11 +748,29 @@ void lob_drop_segment(knl_session_t *session, lob_t *lob)
         // lob segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = LOB_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_LOB_HEAD || segment->org_scn != lob->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, (page_head_t *)CURR_PAGE(session));
     if (SPACE_IS_LOGGING(space)) {
@@ -764,18 +783,20 @@ void lob_drop_segment(knl_session_t *session, lob_t *lob)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     space_t *space = NULL;
     buf_ctrl_t *ctrl = NULL;
     page_head_t *head = NULL;
     lob_segment_t *segment = NULL;
     page_list_t extents;
+    page_id_t header_id;
 
     if (!db_valid_seg_tablespace(session, seg->space_id, seg->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, seg->space_id);
@@ -788,11 +809,27 @@ void lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
         // lob segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    header_id = ctrl->page_id;
+    buf_leave_page(session, OG_FALSE);
+    log_atomic_op_end(session);
+    if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    log_atomic_op_begin(session);
+    buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = LOB_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_LOB_HEAD || segment->org_scn != seg->org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, (page_head_t *)CURR_PAGE(session));
     if (SPACE_IS_LOGGING(space)) {
@@ -805,9 +842,10 @@ void lob_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part)
+status_t lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part)
 {
     lob_entity_t *lob_entity = &lob_part->lob_entity;
     space_t *space;
@@ -818,11 +856,11 @@ void lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part)
 
     space = SPACE_GET(session, lob_part->desc.space_id);
     if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
-        return;
+        return OG_SUCCESS;
     }
 
     if (IS_INVALID_PAGID(lob_entity->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     log_atomic_op_begin(session);
@@ -835,11 +873,29 @@ void lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part)
         // lob segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = LOB_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_LOB_HEAD || segment->org_scn != lob_part->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, (page_head_t *)CURR_PAGE(session));
     if (SPACE_IS_LOGGING(space)) {
@@ -852,18 +908,20 @@ void lob_drop_part_segment(knl_session_t *session, lob_part_t *lob_part)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     space_t *space = NULL;
     buf_ctrl_t *ctrl = NULL;
     page_head_t *head = NULL;
     lob_segment_t *segment = NULL;
     page_list_t extents;
+    page_id_t header_id;
 
     if (!db_valid_seg_tablespace(session, seg->space_id, seg->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, seg->space_id);
@@ -876,11 +934,27 @@ void lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
         // lob segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    header_id = ctrl->page_id;
+    buf_leave_page(session, OG_FALSE);
+    log_atomic_op_end(session);
+    if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    log_atomic_op_begin(session);
+    buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = LOB_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_LOB_HEAD || segment->org_scn != seg->org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, (page_head_t *)CURR_PAGE(session));
     if (SPACE_IS_LOGGING(space)) {
@@ -893,6 +967,7 @@ void lob_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
 static void lob_clean_sub_default_segments(knl_session_t *session, lob_t *lob, uint32 subpart_cnt, lob_part_t *lob_part)
@@ -978,14 +1053,15 @@ status_t lob_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc)
     return OG_SUCCESS;
 }
 
-void lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
+status_t lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
 {
     lob_segment_t *segment = NULL;
     page_list_t extents;
     page_head_t *head = NULL;
+    page_id_t header_id;
 
     if (!db_valid_seg_tablespace(session, desc->space_id, desc->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space_t *space = SPACE_GET(session, desc->space_id);
@@ -998,10 +1074,25 @@ void lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
         // lob segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     extents = segment->extents;
+    header_id = session->curr_page_ctrl->page_id;
+    buf_leave_page(session, OG_FALSE);
+    log_atomic_op_end(session);
+    if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    log_atomic_op_begin(session);
+    buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = LOB_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_LOB_HEAD || segment->seg_scn != desc->seg_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
         log_put(session, RD_SPC_FREE_PAGE, NULL, 0, LOG_ENTRY_FLAG_NONE);
@@ -1013,6 +1104,7 @@ void lob_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
     spc_free_extents(session, space, &extents);
     spc_drop_segment(session, space);
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
 void lob_truncate_segment(knl_session_t *session, knl_lob_desc_t *desc, bool32 reuse_storage)
@@ -1073,7 +1165,7 @@ void lob_truncate_segment(knl_session_t *session, knl_lob_desc_t *desc, bool32 r
     log_atomic_op_end(session);
 }
 
-void lob_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t lob_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_lob_desc_t desc;
 
@@ -1086,6 +1178,7 @@ void lob_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     desc.entry = seg->entry;
 
     lob_truncate_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 void lob_truncate_part_segment(knl_session_t *session, knl_lob_part_desc_t *desc, bool32 reuse_storage)
@@ -1146,7 +1239,7 @@ void lob_truncate_part_segment(knl_session_t *session, knl_lob_part_desc_t *desc
     log_atomic_op_end(session);
 }
 
-void lob_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t lob_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_lob_part_desc_t desc;
 
@@ -1159,6 +1252,7 @@ void lob_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *s
     desc.entry = seg->entry;
 
     lob_truncate_part_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 status_t lob_set_column_default(knl_session_t *session, knl_cursor_t *cursor, lob_locator_t *locator, void *data,

@@ -19,6 +19,7 @@
 #include "dtc_dls.h"
 #include "dtc_dc.h"
 #include "rc_reform.h"
+#include "dtc_gbp_drop.h"
 
 static inline void heap_insert_into_list(map_page_t *page, map_list_t *list, uint16 slot);
 static inline void heap_format_page(knl_session_t *session, heap_segment_t *segment, heap_page_t *page,
@@ -535,7 +536,7 @@ void heap_format_free_ufp(knl_session_t *session, heap_segment_t *segment)
     }
 }
 
-void heap_drop_segment(knl_session_t *session, table_t *table)
+status_t heap_drop_segment(knl_session_t *session, table_t *table)
 {
     heap_t *heap = &table->heap;
     space_t *space = NULL;
@@ -546,7 +547,7 @@ void heap_drop_segment(knl_session_t *session, table_t *table)
     buf_ctrl_t *ctrl = NULL;
 
     if (!db_valid_seg_tablespace(session, table->desc.space_id, heap->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, table->desc.space_id);
@@ -562,12 +563,33 @@ void heap_drop_segment(knl_session_t *session, table_t *table)
         // heap segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
     free_extents = segment->free_extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS ||
+            dtc_gbp_drop_extent_list(session, &free_extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = HEAP_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_HEAP_HEAD || segment->org_scn != table->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
     heap_format_free_ufp(session, segment);
 
     page_free(session, head);
@@ -588,9 +610,10 @@ void heap_drop_segment(knl_session_t *session, table_t *table)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void heap_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t heap_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     table_t table;
 
@@ -598,7 +621,7 @@ void heap_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     table.heap.entry = seg->entry;
     table.desc.org_scn = seg->org_scn;
 
-    heap_drop_segment(session, &table);
+    return heap_drop_segment(session, &table);
 }
 
 status_t heap_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc)
@@ -637,15 +660,16 @@ status_t heap_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc)
     return OG_SUCCESS;
 }
 
-void heap_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
+status_t heap_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
 {
     heap_segment_t *segment = NULL;
     page_list_t extents;
     page_list_t free_extents;
     page_head_t *head = NULL;
+    page_id_t header_id;
 
     if (!db_valid_seg_tablespace(session, desc->space_id, desc->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space_t *space = SPACE_GET(session, desc->space_id);
@@ -658,11 +682,29 @@ void heap_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
         // heap segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     extents = segment->extents;
     free_extents = segment->free_extents;
+    header_id = session->curr_page_ctrl->page_id;
+    buf_leave_page(session, OG_FALSE);
+    log_atomic_op_end(session);
+
+    if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS ||
+        dtc_gbp_drop_extent_list(session, &free_extents) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    log_atomic_op_begin(session);
+    buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = HEAP_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_HEAP_HEAD || segment->seg_scn != desc->seg_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
     heap_format_free_ufp(session, segment);
 
     page_free(session, head);
@@ -682,6 +724,7 @@ void heap_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
 void heap_truncate_segment(knl_session_t *session, knl_table_desc_t *desc, bool32 reuse_storage)
@@ -740,7 +783,7 @@ void heap_truncate_segment(knl_session_t *session, knl_table_desc_t *desc, bool3
     log_atomic_op_end(session);
 }
 
-void heap_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t heap_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_table_desc_t desc;
 
@@ -755,6 +798,7 @@ void heap_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     desc.serial_start = seg->serial;
 
     heap_truncate_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 static void heap_init_part_segment_inner(knl_session_t *session, knl_table_part_desc_t *desc,
@@ -909,7 +953,7 @@ void heap_truncate_part_segment(knl_session_t *session, knl_table_part_desc_t *d
     log_atomic_op_end(session);
 }
 
-void heap_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t heap_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_table_part_desc_t desc;
 
@@ -923,6 +967,7 @@ void heap_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *
     desc.pctfree = seg->pctfree;
 
     heap_truncate_part_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 status_t heap_create_part_segment(knl_session_t *session, table_part_t *table_part)
@@ -992,7 +1037,7 @@ status_t heap_create_part_segment(knl_session_t *session, table_part_t *table_pa
     return OG_SUCCESS;
 }
 
-void heap_drop_part_segment(knl_session_t *session, table_part_t *table_part)
+status_t heap_drop_part_segment(knl_session_t *session, table_part_t *table_part)
 {
     heap_t *heap = &table_part->heap;
     space_t *space = NULL;
@@ -1003,7 +1048,7 @@ void heap_drop_part_segment(knl_session_t *session, table_part_t *table_part)
     buf_ctrl_t *ctrl = NULL;
 
     if (!db_valid_seg_tablespace(session, table_part->desc.space_id, heap->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, table_part->desc.space_id);
@@ -1020,12 +1065,33 @@ void heap_drop_part_segment(knl_session_t *session, table_part_t *table_part)
         // heap segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
     free_extents = segment->free_extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS ||
+            dtc_gbp_drop_extent_list(session, &free_extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = HEAP_SEG_HEAD(session);
+    if (head->type != PAGE_TYPE_HEAP_HEAD || segment->org_scn != table_part->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
     heap_format_free_ufp(session, segment);
 
     page_free(session, head);
@@ -1045,9 +1111,10 @@ void heap_drop_part_segment(knl_session_t *session, table_part_t *table_part)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void heap_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t heap_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     table_part_t table_part;
 
@@ -1055,7 +1122,7 @@ void heap_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     table_part.heap.entry = seg->entry;
     table_part.desc.org_scn = seg->org_scn;
 
-    heap_drop_part_segment(session, &table_part);
+    return heap_drop_part_segment(session, &table_part);
 }
 
 /*

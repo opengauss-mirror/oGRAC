@@ -60,10 +60,10 @@ int32 heap_compare_map_path(map_path_t *left, map_path_t *right);
 status_t heap_seq_find_map(knl_session_t *session, knl_handle_t heap_handle, map_path_t *path,
                            uint32 mid_input, page_id_t *page_id, bool32 *degrade_mid);
 
-void heap_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void heap_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void heap_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void heap_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t heap_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t heap_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t heap_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t heap_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
 void heap_format_free_ufp(knl_session_t *session, heap_segment_t *segment);
 void heap_change_map(knl_session_t *session, heap_segment_t *segment, map_index_t *map, uint8 new_id, uint32 level);
 void heap_add_ufp(knl_session_t *session, heap_segment_t *segment,

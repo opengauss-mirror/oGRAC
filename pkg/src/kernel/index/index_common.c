@@ -23,6 +23,7 @@
 #include "dtc_dls.h"
 #include "dtc_context.h"
 #include "dc_tbl.h"
+#include "dtc_gbp_drop.h"
 
 void btree_area_init(knl_session_t *session)
 {
@@ -582,7 +583,7 @@ static void btree_init_part_segment(knl_session_t *session, knl_index_part_desc_
 }
 
 
-void btree_drop_segment(knl_session_t *session, index_t *index)
+status_t btree_drop_segment(knl_session_t *session, index_t *index)
 {
     space_t *space;
     btree_segment_t *segment = NULL;
@@ -592,11 +593,11 @@ void btree_drop_segment(knl_session_t *session, index_t *index)
 
     space = SPACE_GET(session, index->desc.space_id);
     if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
-        return;
+        return OG_SUCCESS;
     }
 
     if (IS_INVALID_PAGID(index->desc.entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     log_atomic_op_begin(session);
@@ -613,11 +614,29 @@ void btree_drop_segment(knl_session_t *session, index_t *index)
         // btree segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = BTREE_GET_SEGMENT(session);
+    if (head->type != PAGE_TYPE_BTREE_HEAD || segment->org_scn != index->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
@@ -632,18 +651,20 @@ void btree_drop_segment(knl_session_t *session, index_t *index)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     space_t *space = NULL;
     btree_segment_t *segment = NULL;
     page_list_t extents;
     page_head_t *head = NULL;
     buf_ctrl_t *ctrl = NULL;
+    page_id_t header_id;
 
     if (!db_valid_seg_tablespace(session, seg->space_id, seg->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, seg->space_id);
@@ -656,11 +677,27 @@ void btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
         // btree segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    header_id = ctrl->page_id;
+    buf_leave_page(session, OG_FALSE);
+    log_atomic_op_end(session);
+    if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    log_atomic_op_begin(session);
+    buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = BTREE_GET_SEGMENT(session);
+    if (head->type != PAGE_TYPE_BTREE_HEAD || segment->seg_scn != seg->seg_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
@@ -675,9 +712,10 @@ void btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void btree_drop_part_segment(knl_session_t *session, index_part_t *index_part)
+status_t btree_drop_part_segment(knl_session_t *session, index_part_t *index_part)
 {
     space_t *space;
     btree_segment_t *segment = NULL;
@@ -687,11 +725,11 @@ void btree_drop_part_segment(knl_session_t *session, index_part_t *index_part)
 
     space = SPACE_GET(session, index_part->desc.space_id);
     if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
-        return;
+        return OG_SUCCESS;
     }
 
     if (IS_INVALID_PAGID(index_part->desc.entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     log_atomic_op_begin(session);
@@ -708,11 +746,29 @@ void btree_drop_part_segment(knl_session_t *session, index_part_t *index_part)
         // btree segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = BTREE_GET_SEGMENT(session);
+    if (head->type != PAGE_TYPE_BTREE_HEAD || segment->org_scn != index_part->desc.org_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
@@ -727,9 +783,10 @@ void btree_drop_part_segment(knl_session_t *session, index_part_t *index_part)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
-void btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     space_t *space = NULL;
     btree_segment_t *segment = NULL;
@@ -738,7 +795,7 @@ void btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg
     buf_ctrl_t *ctrl = NULL;
 
     if (!db_valid_seg_tablespace(session, seg->space_id, seg->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space = SPACE_GET(session, seg->space_id);
@@ -751,11 +808,29 @@ void btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg
         // btree segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     ctrl = session->curr_page_ctrl;
     extents = segment->extents;
+    {
+        page_id_t header_id = ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = BTREE_GET_SEGMENT(session);
+    if (head->type != PAGE_TYPE_BTREE_HEAD || segment->seg_scn != seg->seg_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
+    ctrl = session->curr_page_ctrl;
 
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
@@ -770,6 +845,7 @@ void btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
 status_t btree_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc)
@@ -808,14 +884,14 @@ status_t btree_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc)
     return OG_SUCCESS;
 }
 
-void btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
+status_t btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
 {
     btree_segment_t *segment = NULL;
     page_list_t extents;
     page_head_t *head = NULL;
 
     if (!db_valid_seg_tablespace(session, desc->space_id, desc->entry)) {
-        return;
+        return OG_SUCCESS;
     }
 
     space_t *space = SPACE_GET(session, desc->space_id);
@@ -828,10 +904,27 @@ void btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
         // btree segment has been released
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
-        return;
+        return OG_SUCCESS;
     }
 
     extents = segment->extents;
+    {
+        page_id_t header_id = session->curr_page_ctrl->page_id;
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        if (dtc_gbp_drop_extent_list(session, &extents) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        log_atomic_op_begin(session);
+        buf_enter_page(session, header_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    }
+    head = (page_head_t *)CURR_PAGE(session);
+    segment = BTREE_GET_SEGMENT(session);
+    if (head->type != PAGE_TYPE_BTREE_HEAD || segment->seg_scn != desc->seg_scn) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_SUCCESS;
+    }
     page_free(session, head);
     if (SPACE_IS_LOGGING(space)) {
         log_put(session, RD_SPC_FREE_PAGE, NULL, 0, LOG_ENTRY_FLAG_NONE);
@@ -844,6 +937,7 @@ void btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc)
     spc_drop_segment(session, space);
 
     log_atomic_op_end(session);
+    return OG_SUCCESS;
 }
 
 void btree_truncate_segment(knl_session_t *session, knl_index_desc_t *desc, bool32 reuse_storage)
@@ -902,7 +996,7 @@ void btree_truncate_segment(knl_session_t *session, knl_index_desc_t *desc, bool
     log_atomic_op_end(session);
 }
 
-void btree_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t btree_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_index_desc_t desc;
 
@@ -917,6 +1011,7 @@ void btree_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     desc.initrans = seg->initrans;
 
     btree_truncate_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 void btree_truncate_part_segment(knl_session_t *session, knl_index_part_desc_t *desc, bool32 reuse_storage)
@@ -975,7 +1070,7 @@ void btree_truncate_part_segment(knl_session_t *session, knl_index_part_desc_t *
     log_atomic_op_end(session);
 }
 
-void btree_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
+status_t btree_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
 {
     knl_index_part_desc_t desc;
 
@@ -990,6 +1085,7 @@ void btree_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t 
     desc.initrans = seg->initrans;
 
     btree_truncate_part_segment(session, &desc, seg->reuse);
+    return OG_SUCCESS;
 }
 
 bool32 bt_recycle_leaf_reusable(knl_session_t *session, knl_scn_t rec_scn, knl_scn_t min_scn)

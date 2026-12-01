@@ -38,6 +38,7 @@
 #include "cm_ubs_mem.h"
 #include "dtc_remote_buffer.h"
 #include "dtc_shmem_scn.h"
+#include "dtc_gbp_drop.h"
 
 #define DTC_BUFFER_POOL_NUM (4)
 #define DTC_MSG_BUFFER_QUEUE_NUM (8)
@@ -414,6 +415,8 @@ static status_t dtc_register_proc(void)
                                              OG_TRUE, "cluster switch standby check"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_CANCEL, dtc_switch_process_cancel,
                                              OG_TRUE, "cluster switch cancel"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_GBP_DROP_PAGE, dtc_process_gbp_drop_page, OG_TRUE,
+                                             "gbp drop page"));
     for (uint32 i = 0; i < MES_CMD_CEIL; i++) {
         mes_set_msg_enqueue(i, g_processors[i].is_enqueue);
     }
