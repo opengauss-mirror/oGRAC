@@ -334,6 +334,15 @@ create table bison_t2 (a int auto_increment, b int references bison_t1(b) on del
     storage (initial 64K next 5K maxsize 1024K) auto_increment 5
     default charset 'UTF8' collate = 'UTF8_BIN' cache logging nocompress;
 
+create table bison_cons_opt (a int, b int,
+    constraint bison_rev_before unique(a) reverse using index pctfree 17,
+    constraint bison_rev_after unique(b) using index pctfree 17 reverse);
+select count(*) as reversed_indexes from my_indexes
+where table_name = 'BISON_CONS_OPT' and is_reversed = 'Y' and pct_free = 17;
+drop table bison_cons_opt;
+create table bison_dup_rev (a int, constraint bison_dr unique(a) reverse using index reverse);
+create table bison_dup_par (a int, constraint bison_dp unique(a) parallel 2 using index parallel 3);
+
 alter system set LOCAL_TEMPORARY_TABLE_ENABLED = true;
 drop table if exists bison_t2;
 create temporary table bison_t2 (a int, b int, primary key (b)) on commit preserve rows; --error

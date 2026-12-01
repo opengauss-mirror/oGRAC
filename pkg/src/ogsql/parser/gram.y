@@ -14446,6 +14446,9 @@ createidx_opt:
                     }
                     opt->type = CREATEIDX_OPT_PARALLEL;
                     opt->size = $2;
+                    opt->keyword.str = og_yyget_extra(yyscanner)->core_yy_extra.scanbuf + @1.offset;
+                    opt->keyword.len = sizeof("PARALLEL") - 1;
+                    opt->keyword.loc = @1.loc;
                     $$ = opt;
                 }
             | REVERSE
@@ -14456,6 +14459,9 @@ createidx_opt:
                         parser_abort_or_yyerror("alloc mem failed");
                     }
                     opt->type = CREATEIDX_OPT_REVERSE;
+                    opt->keyword.str = og_yyget_extra(yyscanner)->core_yy_extra.scanbuf + @1.offset;
+                    opt->keyword.len = sizeof("REVERSE") - 1;
+                    opt->keyword.loc = @1.loc;
                     $$ = opt;
                 }
             | NOLOGGING
