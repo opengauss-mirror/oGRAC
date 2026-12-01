@@ -792,29 +792,6 @@ knl_scn_t tx_inc_scn(knl_session_t *session, uint32 seg_id, txn_t *txn, knl_scn_
     return scn;
 }
 
-static void tx_end_publish(knl_session_t *session)
-{
-    knl_rm_t *rm = session->rm;
-    undo_set_t *undo_set;
-    tx_item_t *tx_item;
-
-    if (rm == NULL || rm->txn == NULL) {
-        return;
-    }
-
-    undo_set = UNDO_SET(session, XID_INST_ID(rm->xid));
-    tx_item = &undo_set->undos[rm->tx_id.seg_id].items[rm->tx_id.item_id];
-    if (session->kernel->attr.enable_gbp) {
-        cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
-        tx_item->in_progress = OG_FALSE;
-        dtc_txn_hot_publish_item_locked(session, tx_item, rm->txn, session->curr_lsn);
-        cm_spin_unlock(&tx_item->lock);
-    } else {
-        tx_item->in_progress = OG_FALSE;
-    }
-    dls_release_txn(session, rm);
-}
-
 static inline void tx_end_stat(knl_session_t *session, txn_t *txn, tx_item_t *item)
 {
     if (txn->status == (uint8)XACT_BEGIN) {
@@ -921,13 +898,16 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
         cm_spin_unlock(&area->seri_lock);
     }
 
-    /*
-     * Parallel commit keeps in_progress until log_commit so others cannot clean the ITL first.
-     * GBP still publishes the hot item when in_progress is cleared.
-     */
-    if (!ENABLE_PARA_LOG_FLUSH(session) || !is_commit) {
-        tx_end_publish(session);
+    if (session->kernel->attr.enable_gbp) {
+        cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
+        tx_item->in_progress = OG_FALSE;
+        dtc_txn_hot_publish_item_locked(session, tx_item, txn, session->curr_lsn);
+        cm_spin_unlock(&tx_item->lock);
+    } else {
+        tx_item->in_progress = OG_FALSE;
     }
+    // cm_release_cond(&rm->cond);
+    dls_release_txn(session, rm);
 }
 
 static inline void tx_release(knl_session_t *session)
@@ -991,9 +971,6 @@ void tx_commit(knl_session_t *session, knl_scn_t xa_scn)
 
     tx_end(session, OG_TRUE, xa_scn, has_logic);
     log_commit(session);
-    if (ENABLE_PARA_LOG_FLUSH(session)) {
-        tx_end_publish(session);
-    }
 
     if (has_logic) {
         SYNC_POINT_GLOBAL_START(OGRAC_DDL_BEFORE_SYNC_DDL_ABORT, NULL, 0);
