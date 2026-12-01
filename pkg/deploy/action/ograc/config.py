@@ -66,15 +66,59 @@ class TimeoutConfig:
         return None if int(seconds) == 0 else int(seconds)
 
 
+def _detect_cgroup_memory_base():
+    """Return usable cgroup memory hierarchy base path.
+
+    cgroup v2 unified hierarchy exposes controllers at /sys/fs/cgroup;
+    cgroup v1 mounts the memory controller under /sys/fs/cgroup/memory.
+    """
+    v2_root = "/sys/fs/cgroup"
+    v1_memory = "/sys/fs/cgroup/memory"
+
+    # Prefer v2 unified hierarchy when memory controller is available.
+    controllers_file = posixpath.join(v2_root, "cgroup.controllers")
+    if os.path.isfile(controllers_file):
+        try:
+            with open(controllers_file, "r", encoding="utf-8") as f:
+                if "memory" in f.read().split():
+                    return v2_root
+        except OSError:
+            pass
+        # v2 root exists but memory may be delegated; still use v2 root.
+        return v2_root
+
+    # Fall back to v1 memory controller mount.
+    if os.path.isfile(posixpath.join(v1_memory, "tasks")):
+        return v1_memory
+
+    return v1_memory
+
+
+def _is_valid_cgroup_memory_base(path):
+    """Return True if path is a usable cgroup memory base on this kernel."""
+    return (
+        os.path.isfile(posixpath.join(path, "cgroup.controllers"))  # cgroup v2 unified
+        or os.path.isfile(posixpath.join(path, "tasks"))            # cgroup v1 memory controller
+    )
+
+
 class InstanceConfig:
-    def __init__(self, user="ograc", cgroup_memory_base="/sys/fs/cgroup/memory",
+    def __init__(self, user="ograc", cgroup_memory_base=None,
                  ogracd_name="ogracd", memory_limit_mb=0):
         self.user = user
         self.name = user
 
-        self.cgroup_memory_base = cgroup_memory_base
+        detected_base = _detect_cgroup_memory_base()
+        if cgroup_memory_base and not _is_valid_cgroup_memory_base(cgroup_memory_base):
+            print(
+                f"WARNING: configured cgroup memory_base {cgroup_memory_base!r} "
+                f"is not valid on this system; using detected {detected_base!r}",
+                file=sys.stderr,
+            )
+            cgroup_memory_base = detected_base
+        self.cgroup_memory_base = cgroup_memory_base or detected_base
         self.ogracd_name = ogracd_name
-        self.cgroup_memory_path = posixpath.join(cgroup_memory_base, ogracd_name, user)
+        self.cgroup_memory_path = posixpath.join(self.cgroup_memory_base, ogracd_name, user)
         self.memory_limit_mb = int(memory_limit_mb)
 
 
@@ -189,7 +233,7 @@ class OgracConfig:
         inst_raw = raw.get("instance", {}).get("cgroup", {})
         instance = InstanceConfig(
             user=user,
-            cgroup_memory_base=inst_raw.get("memory_base", "/sys/fs/cgroup/memory"),
+            cgroup_memory_base=inst_raw.get("memory_base") or None,
             ogracd_name=inst_raw.get("ogracd_name", "ogracd"),
             memory_limit_mb=inst_raw.get("memory_limit_mb", 0),
         )

@@ -309,9 +309,31 @@ func_pkg_run_basic()
 
     if [ "${ENABLE_LLT_ASAN}" == "YES" ]; then
         if [[ ${OS_ARCH} =~ "x86_64" ]]; then
-            cp -d /usr/lib64/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            ASAN_LIB_DIR=""
+            for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib; do
+                if ls ${dir}/libasan.so* >/dev/null 2>&1; then
+                    ASAN_LIB_DIR=${dir}
+                    break
+                fi
+            done
+            if [ -n "${ASAN_LIB_DIR}" ]; then
+                cp -d ${ASAN_LIB_DIR}/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            else
+                echo "Warning: ASAN libraries not found in standard paths"
+            fi
         elif [[ ${OS_ARCH} =~ "aarch64" ]]; then
-            cp -d /usr/lib64/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            ASAN_LIB_DIR=""
+            for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib; do
+                if ls ${dir}/libasan.so* >/dev/null 2>&1; then
+                    ASAN_LIB_DIR=${dir}
+                    break
+                fi
+            done
+            if [ -n "${ASAN_LIB_DIR}" ]; then
+                cp -d ${ASAN_LIB_DIR}/libasan.so* ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/add-ons/
+            else
+                echo "Warning: ASAN libraries not found in standard paths"
+            fi
         else
             echo "OS_ARCH: ${OS_ARCH} is unknown."
         fi
@@ -551,7 +573,7 @@ func_download_3rdparty()
     cd ${DOWNLOAD_PATH}/build
 
     echo "start compile 3rdparty : "
-    sh compile_opensource_new.sh
+    bash compile_opensource_new.sh
 }
 
 ## download 3rd-party lib and platform lib
@@ -611,7 +633,7 @@ func_prepare_LLT_dependency()
 
     echo "start download 3rdparty : ${DOWNLOAD_PATH}"
     python ${OGRACDB_CI_PATH}/CMC/manifest_opensource_download.py manifest_opensource.xml ${DOWNLOAD_PATH}
-    sh download_opensource_cmc.sh
+    bash download_opensource_cmc.sh
     echo "start download 3rdparty lib: "
     artget pull -d ${OGRACDB_CI_PATH}/CMC/ogracKernel_opensource_dependency.xml -p "{'OS_Version':'${OS_Version}'}"  -user ${cmc_username} -pwd ${cmc_password}
 

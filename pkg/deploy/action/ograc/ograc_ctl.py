@@ -969,7 +969,13 @@ def _start_ogracd_process(dp, ogracd_configs):
 
     script = INSTALL_SCRIPT
     running_mode = dp.running_mode.lower()
-    cmd = f"sh {script} -P ogracd -M {start_mode} -T {running_mode} >> {log_file} 2>&1"
+    cmd = (
+        f'export OGDB_HOME="{install_path}"; '
+        f'export PATH="{install_path}/bin":$PATH; '
+        f'export LD_LIBRARY_PATH="{install_path}/lib":"{install_path}/add-ons":$LD_LIBRARY_PATH; '
+        f'export OGDB_DATA="{data_path}";'
+        f'bash {script} -P ogracd -M {start_mode} -T {running_mode} >> {log_file} 2>&1'
+    )
     LOG.info("Starting ogracd: mode=%s, running=%s", start_mode, running_mode)
 
     start_timeout = _cfg.timeout.get("start") or 7200

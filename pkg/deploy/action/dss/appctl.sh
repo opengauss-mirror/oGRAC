@@ -33,6 +33,10 @@ if ! eval "$(python3 "${CURRENT_PATH}/config.py" --shell-env)"; then
     exit 1
 fi
 
+# dssserver dynamically loads libdsslock.so (built by the main oGRAC build)
+# and its dependencies such as libogcommon.so.  Ensure they are on the loader path.
+export LD_LIBRARY_PATH="${OGRAC_HOME}/ograc/server/lib:${DSS_HOME}/lib:${LD_LIBRARY_PATH:-}"
+
 LOG_FILE="${DSS_LOG_DIR}/dss_deploy.log"
 
 # ---- 确保日志目录存在 ----
@@ -59,8 +63,8 @@ ACTION=$1
 shift
 
 # ---- 调度到 Python 部署编排器 ----
-python3 "${CURRENT_PATH}/dss_deploy.py" "${ACTION}" "$@" 2>&1 | tee -a "${LOG_FILE}"
-exit_code=${PIPESTATUS[0]}
+python3 "${CURRENT_PATH}/dss_deploy.py" "${ACTION}" "$@" > "${LOG_FILE}" 2>&1
+exit_code=$?
 
 if [ ${exit_code} -ne 0 ]; then
     echo "DSS ${ACTION} failed (exit code: ${exit_code}). Diagnostics emitted above. [Line:${LINENO}, File:${SCRIPT_NAME}]"

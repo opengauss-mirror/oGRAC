@@ -23,23 +23,53 @@ COMPATIBILITY_MODE="A"
 
 function prepare() {
   echo "Prepare env start."
-  yum install -y libaio-devel openssl openssl-devel \
-  ndctl-devel ncurses ncurses-devel libtirpc-devel \
-  expect ant bison iputils iproute wget\
-  libtirpc-devel make gcc gcc-c++ gdb gdb-gdbserver\
-  python3 python3-devel git net-tools cmake automake\
-  byacc libtool m4 tar xz --skip-broken || return 1
+
+  local os_id=""
+  local os_version_id=""
+  if [[ -f /etc/os-release ]]; then
+      # Values may be unquoted (Ubuntu: ID=ubuntu) or quoted (openEuler: ID="openEuler")
+      os_id=$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"' | head -1)
+      os_version_id=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"' | head -1)
+  fi
+
+  if [[ "${os_id}" == "ubuntu" || "${os_id}" == "debian" ]]; then
+      # Ubuntu/Debian: yum package names mapped to apt equivalents.
+      # apt has no direct equivalent of yum --skip-broken (one bad package aborts
+      # the whole install), so install per-package and continue on failure.
+      apt-get update
+      local apt_pkgs=(libaio-dev openssl libssl-dev
+      libndctl-dev libdaxctl-dev ncurses-base libncurses-dev libtirpc-dev
+      expect ant bison iputils-ping iproute2 wget
+      make gcc g++ gdb gdbserver
+      python3 python3-dev git net-tools cmake automake autoconf
+      byacc libtool m4 tar unzip
+      lz4 liblz4-dev patch xz-utils flex libnuma-dev unixodbc unixodbc-dev patchelf)
+      local failed_pkgs=()
+      for pkg in "${apt_pkgs[@]}"; do
+          apt-get install -y "${pkg}" || failed_pkgs+=("${pkg}")
+      done
+      if [ ${#failed_pkgs[@]} -ne 0 ]; then
+          echo "WARNING: the following packages failed to install, please check manually: ${failed_pkgs[*]}"
+      fi
+      # Ubuntu 24.04 t64 迁移把 libaio 库名改成了 libaio.so.1t64，
+      # 代码里写死 dlopen("libaio.so.1")，补一个软链保持兼容（幂等）。
+      if [ -f /usr/lib/x86_64-linux-gnu/libaio.so.1t64 ] && [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then
+          ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+          ldconfig
+      fi
+  else
+      yum install -y libaio-devel openssl openssl-devel \
+      ndctl-devel ncurses ncurses-devel libtirpc-devel \
+      expect ant bison iputils iproute wget\
+      libtirpc-devel make gcc gcc-c++ gdb gdb-gdbserver\
+      python3 python3-devel git net-tools cmake automake\
+      byacc libtool m4 tar xz --skip-broken || return 1
+  fi
 
   bash "${CURRENT_PATH}/prepare_bison.sh" || return 1
 
   # On openEuler 24.03 install third-party libraries directly from OS repositories.
   # On other OS versions they are built from source by compile_opensource_new.sh.
-  local os_id=""
-  local os_version_id=""
-  if [[ -f /etc/os-release ]]; then
-      os_id=$(grep -w ^ID /etc/os-release | cut -d '"' -f 2)
-      os_version_id=$(grep -w VERSION_ID /etc/os-release | cut -d '"' -f 2)
-  fi
   if [[ "${os_id}" == "openEuler" && "${os_version_id}" == "24.03" ]]; then
       echo "openEuler 24.03 detected: install third-party libraries from OS repos (protobuf-all from source)"
       # These packages are required by compile_opensource_new.sh on 2403.
@@ -57,7 +87,8 @@ function prepare() {
 
 function oGRAC_patch() {
     escaped_variable=$(echo "${WORK_DIR}" | sed 's/\//\\\//g')
-    sed -i "s/\/home\/regress\/ogracKernel/${escaped_variable}\/ograc/g" ${WORK_DIR}/ograc/pkg/install/install.py
+    escaped_code_path=$(echo "${CODE_PATH}" | sed 's/\//\\\//g')
+    sed -i "s/\/home\/regress\/ogracKernel/${escaped_code_path}/g" ${CODE_PATH}/pkg/install/install.py
     sed -i "s/\/home\/regress/${escaped_variable}/g" ${CODE_PATH}/pkg/install/Common.py
     sed -i "s/\/home\/regress/${escaped_variable}/g" ${CODE_PATH}/pkg/install/funclib.py
     sed -i "s/192.168.86.1/127.0.0.1/g" ${CODE_PATH}/pkg/install/funclib.py
@@ -72,11 +103,12 @@ function compile() {
     oGRAC_patch
     export local_build=true
     cd ${CODE_PATH}/build || exit 1
-    sh Makefile.sh package-${BUILD_TYPE} ${BUILD_ARGS}
+    bash Makefile.sh package-${BUILD_TYPE} ${BUILD_ARGS}
     if [[ $? -ne 0  ]]; then
         echo "build_ograc failed."
         exit 1
     fi
+    echo "build_ograc success. (build_type=${BUILD_TYPE})"
 }
 
 function compile_incrementally() {
@@ -88,14 +120,14 @@ function compile_incrementally() {
 
     echo "Starting incremental compile..."
     cd ${CODE_PATH}/build || exit 1
-    if ! sh Makefile.sh check-incremental-debug; then
-        echo "Please run 'sh local_install.sh compile -b debug' first to do a full debug build."
+    if ! bash Makefile.sh check-incremental-debug; then
+        echo "Please run 'bash local_install.sh compile -b debug' first to do a full debug build."
         exit 1
     fi
 
     oGRAC_patch
     export local_build=true
-    if ! sh Makefile.sh incremental-package-debug; then
+    if ! bash Makefile.sh incremental-package-debug; then
         echo "Incremental compile or package failed."
         exit 1
     fi
@@ -144,7 +176,7 @@ function install() {
 }
 
 function usage() {
-    echo 'Usage: sh local_install.sh compile [OPTION]'
+    echo 'Usage: bash local_install.sh compile [OPTION]'
     echo 'Options:'
     echo '  -b, --build_type=<type>       Build type, default is release.'
     echo '  --incremental                 Incremental compile, supported for debug builds only.'
@@ -194,7 +226,7 @@ function parse_params()
 }
 
 function help() {
-    echo 'Usage: sh local_install.sh [OPTION]'
+    echo 'Usage: bash local_install.sh [OPTION]'
     echo 'Options:'
     echo '  prepare                       Prepare compile and install dependencies.'
     echo '  compile [--incremental]       Compile oGRAC; --incremental reuses a debug build cache.'

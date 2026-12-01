@@ -91,7 +91,7 @@ fi
 # step2 停止守护进程
 logAndEchoInfo "begin to stop ograc_daemon. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 if [ -f /opt/ograc/common/script/ograc_service.sh ]; then
-    sh /opt/ograc/common/script/ograc_service.sh stop
+    bash /opt/ograc/common/script/ograc_service.sh stop
     if [ $? -eq 0 ]; then
         logAndEchoInfo "stop ograc_daemon success. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     else
@@ -112,7 +112,7 @@ logAndEchoInfo "Begin to stop. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 for lib_name in "${STOP_ORDER[@]}"
 do
     logAndEchoInfo "stop ${lib_name} . [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh stop >> ${OM_DEPLOY_LOG_FILE} 2>&1
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh stop >> ${OM_DEPLOY_LOG_FILE} 2>&1
     if [ $? -ne 0 ]; then
         logAndEchoError "stop ${lib_name} failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         logAndEchoError "For details, see the /opt/ograc/log/${lib_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"

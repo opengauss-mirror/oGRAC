@@ -96,7 +96,7 @@ function do_deploy()
     fi
 
     set +e
-    su -s /bin/bash - ${ograc_user} -c "cd ${CURRENT_PATH} && sh ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall} >> ${LOG_FILE}"
+    su -s /bin/bash - ${ograc_user} -c "cd ${CURRENT_PATH} && bash ${CURRENT_PATH}/${script_name_param} ${uninstall_type} ${force_uninstall} >> ${LOG_FILE}"
     ret=$?
     set -e
     if [ $ret -ne 0 ]; then
@@ -541,7 +541,7 @@ function update_cms_gcc_file() {
         if [[ "${node_id}" == "0" ]];then
             rm -rf /mnt/dbdata/remote/share_"${storage_share_fs}"/gcc_home > /dev/null 2>&1
         fi
-        su -s /bin/bash - ${ograc_user} -c "sh ${CURRENT_PATH}/start_cms.sh -P install_cms"
+        su -s /bin/bash - ${ograc_user} -c "bash ${CURRENT_PATH}/start_cms.sh -P install_cms"
     fi
 }
 

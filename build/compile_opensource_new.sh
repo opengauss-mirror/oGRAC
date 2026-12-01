@@ -10,6 +10,8 @@
 # See the Mulan PSL v2 for more details.
 set -e
 
+source "$(dirname $(readlink -f $0))"/fix_third_party_gcc.sh
+
 declare BEP
 
 export WORKSPACE=$(dirname $(dirname $(pwd)))
@@ -179,7 +181,13 @@ else
     # zstd (build from openGauss-third_party zstd component)
     rm -rf ${OPEN_SOURCE}/openGauss-third_party/output/kernel/dependency/zstd || true
     cd ${OPEN_SOURCE}/openGauss-third_party/dependency/zstd
-    sh build.sh
+    # Ubuntu/Debian: cmake GNUInstallDirs installs libs to install_comm/lib instead
+    # of lib64; make the external build.sh's final mv tolerant of a missing lib64.
+    # (RHEL系 lib64 存在时行为与原来完全一致)
+    if grep -q 'install_comm/lib64/libzstd' build.sh; then
+        sed -i 's|^mv .*install_comm/lib64/libzstd\* .*install_comm/lib/$|if [ -d ../../../../install_comm/lib64 ]; then mv ../../../../install_comm/lib64/libzstd* ../../../../install_comm/lib/; fi|' build.sh
+    fi
+    bash build.sh
     mkdir -p ${OPEN_SOURCE}/Zstandard/include
     mkdir -p ${LIBRARY}/Zstandard/lib
     cp ${OPEN_SOURCE}/openGauss-third_party/output/kernel/dependency/zstd/include/zstd.h ${OPEN_SOURCE}/Zstandard/include
@@ -328,7 +336,18 @@ fi
 rm -rf ${PLATFORM}/Huawei_Secure_C
 cp -r ${OPEN_SOURCE}/openGauss-third_party/platform/Huawei_Secure_C ${PLATFORM}
 cd ${PLATFORM}/Huawei_Secure_C
-sh build.sh -m all
+# Honor the CC/CXX wrappers set by build_ograc.sh; some Secure_C Makefiles
+# hardcode "gcc" and bypass the wrapper, causing cc1 to miss libisl.so.15.
+SECUREC_MAKEFILE="${PLATFORM}/Huawei_Secure_C/Huawei_Secure_C_V100R001C01SPC010B002/src/MakefileCustom"
+if [[ -f "${SECUREC_MAKEFILE}" ]]; then
+    sed -i 's/^[[:space:]]*CC[[:space:]]*=.*/CC ?= gcc/' "${SECUREC_MAKEFILE}"
+fi
+# Patch build.sh so that any direct make invocation also inherits CC from the environment.
+BUILD_SH="${PLATFORM}/Huawei_Secure_C/build.sh"
+if [[ -f "${BUILD_SH}" ]]; then
+    sed -i 's/make -f MakefileCustom/make -f MakefileCustom CC="${CC:-gcc}"/g' "${BUILD_SH}"
+fi
+bash build.sh -m all
 # assume build.sh produces HuaweiSecureC with lib/ and include/ directories (as before)
 mkdir -p ${PLATFORM}/huawei_security/include
 mkdir -p ${LIBRARY}/huawei_security/lib

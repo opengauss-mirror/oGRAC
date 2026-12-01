@@ -90,11 +90,21 @@ function build_console_rpm()
     fi
 
     echo "Begin to build rpm to ${RPM_TOP_DIR}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
+    if ! command -v rpmbuild >/dev/null 2>&1; then
+        echo "rpmbuild not found. Please install it first (RHEL/openEuler: yum install rpm-build; Ubuntu/Debian: apt install rpm). [Line:${LINENO}, File:${SCRIPT_NAME}]"
+        return 1
+    fi
     cd ${RPM_TOP_DIR}/SPECS
 
+    # Ubuntu/Debian 等非 rpm 系系统构建时关闭自动依赖探测（其 rpmdb 为空，
+    # 自动探测的依赖装到这类系统会误报 Failed dependencies）。
+    local no_autoreqprov=""
+    if grep -qE '^ID=(ubuntu|debian)' /etc/os-release 2>/dev/null; then
+        no_autoreqprov="--define '_disable_autoreqprov 1'"
+    fi
 
-    echo "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' -bb ${MODULE_NAME}.spec"
-    eval "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' -bb ${MODULE_NAME}.spec"
+    echo "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' ${no_autoreqprov} -bb ${MODULE_NAME}.spec"
+    eval "rpmbuild --define '_topdir ${RPM_TOP_DIR}' --define '_build_id_links none' ${no_autoreqprov} -bb ${MODULE_NAME}.spec"
     if [ $? -ne 0 ]; then
         echo "Failed to build rpm package to ${RPM_TOP_DIR}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         return 1

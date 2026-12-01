@@ -55,7 +55,7 @@ class OgracUpgrade:
         if not os.path.exists(appctl):
             LOG.warning("Module %s appctl.sh not found", module)
             return 0
-        cmd = f"sh {appctl} {action}"
+        cmd = f"bash {appctl} {action}"
         if extra_args:
             cmd += " " + " ".join(str(a) for a in extra_args)
         ret, stdout, stderr = exec_popen(cmd, timeout=self.cfg.timeout(action) or 3600)
@@ -175,7 +175,7 @@ class OgracUpgrade:
         safe_remove(check_point_flag)
 
         ret, _, stderr = run_as_user(
-            f"sh {check_point_file} 127.0.0.1", self.ograc_user,
+            f"bash {check_point_file} 127.0.0.1", self.ograc_user,
             timeout=self.cfg.timeout("default"))
         if ret != 0:
             LOG.error("check_point failed: %s", stderr)

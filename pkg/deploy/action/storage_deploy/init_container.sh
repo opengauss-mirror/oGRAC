@@ -31,7 +31,7 @@ source ${CURRENT_PATH}/log4sh.sh
 function check_dbstor_usr_passwd() {
     logAndEchoInfo "check username and password of dbstor and check filesystem. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     chown -hR ${ograc_user}:${ograc_group} /opt/ograc/image/oGRAC-RUN-LINUX-64bit/cfg
-    su -s /bin/bash - "${ograc_user}" -c "sh ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
+    su -s /bin/bash - "${ograc_user}" -c "bash ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
     install_result=$?
     if [ ${install_result} -ne 0 ]; then
         logAndEchoError "check username and password of dbstor or check filesystem failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"

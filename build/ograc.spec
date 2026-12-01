@@ -11,6 +11,9 @@
 Name:ograc
 Version:1.0.0
 Release:00
+%if 0%{?_disable_autoreqprov}
+AutoReqProv:no
+%endif
 License:#None
 Group:Applications/Productivity
 Source:ograc.tar.gz

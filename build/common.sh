@@ -80,6 +80,7 @@ KYLIN_VERSION_PATH=/etc/kylin-release
 NEOKYLIN_VERSION_PATH=/etc/neokylin-release
 EULER_VERSION_PATH=/etc/euleros-release
 OPENEULER_VERSION_PATH=/etc/openEuler-release
+UBUNTU_VERSION_PATH=/etc/os-release
 
 if [[ -f "${SUSE_VERSION_PATH}" ]]; then
     OS_MAJOR_VERSION=$(cat ${SUSE_VERSION_PATH} | grep VERSION |cut -d ' ' -f 3)
@@ -146,6 +147,10 @@ elif [[ -f "${OPENEULER_VERSION_PATH}" ]]; then
     elif [[ -n $(cat ${OPENEULER_VERSION_PATH} | grep -w '24.03') ]]; then
         OS_SUFFIX="OPENEULER2403"
         OS_DISTRO_NAME="openEuler24.03"
+    fi
+elif [[ -f "${UBUNTU_VERSION_PATH}" ]]; then
+    if [[ -n $(cat ${UBUNTU_VERSION_PATH} | grep -w 'Ubuntu') ]]; then
+        OS_SUFFIX="LINUX"
     fi
 else
     echo "Unsupported OS System"

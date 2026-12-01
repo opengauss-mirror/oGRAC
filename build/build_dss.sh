@@ -14,6 +14,7 @@ set -e
 ENV_TYPE=$(uname -m)
 CURRENT_PATH=$(dirname $(readlink -f $0))
 OGDB_CODE_PATH=$(readlink -f "${CURRENT_PATH}/..")
+source "${CURRENT_PATH}"/fix_third_party_gcc.sh
 BUILD_TYPE=$1
 THIRD_PARTY_PATH=$2
 CHECK_ONLY=$3
@@ -210,12 +211,25 @@ function find_third_party_path() {
         return 0
     fi
 
+    # 非 openEuler 系统也按架构匹配 binarylibs，避免 x86_64 机器误选 arm 包
+    # （arm 版 gcc 无法在 x86_64 上执行，会在 CBB 配置阶段报奇怪的编译器错误）。
+    local arch_suffix=$(get_binarylibs_arch_suffix)
+    local wrong_arch_dirs=""
     for third_path in "${search_dir}"/openGauss-third_party_binarylibs*; do
         if [[ -d "${third_path}" ]];then
-            export THIRD_PATH="${third_path}"
-            return 0
+            if [[ "${third_path}" == *_"${arch_suffix}" ]];then
+                export THIRD_PATH="${third_path}"
+                return 0
+            fi
+            wrong_arch_dirs="${wrong_arch_dirs} ${third_path}"
         fi
     done
+
+    if [[ -n "${wrong_arch_dirs}" ]];then
+        echo "Error: found third-party binarylibs but none matches current arch '${arch_suffix}':${wrong_arch_dirs}"
+        echo "Please download/extract the ${arch_suffix} package (openGauss-third_party_binarylibs_*_${arch_suffix})."
+        exit 1
+    fi
 
     for third_pkg in "${search_dir}"/openGauss-third_party_binarylibs*.tar.gz; do
         if [[ -f "${third_pkg}" ]];then
@@ -287,12 +301,32 @@ function clean_dss_build_outputs() {
     echo "Clean DSS package output success"
 }
 
+function apply_cbb_patches() {
+    local patch_dir="${OGDB_CODE_PATH}/build/patches"
+    if [[ ! -d "${patch_dir}" ]];then
+        return
+    fi
+    cd "${OGDB_CODE_PATH}/CBB"
+    for patch in "${patch_dir}"/*.patch; do
+        if [[ -f "${patch}" ]];then
+            echo "Applying patch: ${patch}"
+            # If the patch is already applied, skip it instead of prompting for -R.
+            if git apply --reverse --check "${patch}" >/dev/null 2>&1; then
+                echo "Patch ${patch} already applied, skipping."
+            elif git apply --check "${patch}" >/dev/null 2>&1; then
+                git apply "${patch}" || patch -p1 < "${patch}"
+            else
+                echo "Warning: patch ${patch} cannot be applied, skipping."
+            fi
+        fi
+    done
+    cd "${OGDB_CODE_PATH}"
+}
+
 function build_package() {
     if [[ x"${THIRD_PATH}" == x"" ]];then
         check_third_party_path
     fi
-    export CC=${THIRD_PATH}/buildtools/gcc10.3/gcc/bin/gcc
-    export cc=${THIRD_PATH}/buildtools/gcc10.3/gcc/bin/gcc
     export GCCFOLDER=${THIRD_PATH}/buildtools/gcc10.3
     export LD_LIBRARY_PATH=$GCCFOLDER/gcc/lib64:$GCCFOLDER/isl/lib:$GCCFOLDER/mpc/lib/:$GCCFOLDER/mpfr/lib/:$GCCFOLDER/gmp/lib/:$LD_LIBRARY_PATH
     local os_version=$(get_open_euler_version 2>/dev/null || true)
@@ -305,8 +339,32 @@ function build_package() {
         if [[ -f /usr/lib64/libstdc++.so.6 ]]; then
             export LD_PRELOAD=/usr/lib64/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}
         fi
+    elif ! is_open_euler; then
+        # 非 openEuler（如 Ubuntu）：系统 cmake 等工具链接的是系统新版 libstdc++，
+        # 与 gcc10.3 binarylibs 自带的旧 libstdc++ 冲突（报 GLIBCXX_3.4.xx not found）。
+        # 让系统 libstdc++ 优先（新版向后兼容，gcc10.3 自身运行不受影响）。
+        local sys_libdir=""
+        for d in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib; do
+            if [[ -f "${d}/libstdc++.so.6" ]]; then
+                sys_libdir="${d}"
+                break
+            fi
+        done
+        if [[ -n "${sys_libdir}" ]]; then
+            export LD_LIBRARY_PATH=${sys_libdir}:$LD_LIBRARY_PATH
+            export LD_PRELOAD=${sys_libdir}/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}
+        fi
     fi
     export PATH=${THIRD_PATH}/buildtools/gcc10.3/gcc/bin:${PATH}
+    # Ubuntu/Debian place C runtime startup files (crt1.o, crti.o) under /usr/lib/x86_64-linux-gnu
+    if [ -d /usr/lib/x86_64-linux-gnu ]; then
+        export LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}
+    fi
+    # Ubuntu/Debian use multiarch include path for glibc bits headers
+    if [ -d /usr/include/x86_64-linux-gnu ]; then
+        export C_INCLUDE_PATH=/usr/include/x86_64-linux-gnu:${C_INCLUDE_PATH:-}
+        export CPLUS_INCLUDE_PATH=/usr/include/x86_64-linux-gnu:${CPLUS_INCLUDE_PATH:-}
+    fi
     echo "Start to compile CBB."
     local cbb_cmake_file="${OGDB_CODE_PATH}/CBB/CMakeLists.txt"
     local cbb_cmake_backup
@@ -315,13 +373,32 @@ function build_package() {
     (
         trap 'cp -p "${cbb_cmake_backup}" "${cbb_cmake_file}"; rm -f "${cbb_cmake_backup}"' EXIT
         sed -i "s/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" OFF)/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" ON)/g" "${cbb_cmake_file}"
+        # Ubuntu gcc 默认开启 -Wformat-security，与 -Werror 叠加会导致编译失败；
+        # gcc13+ 新增的 -Wenum-int-mismatch 同理（该选项仅对 C 有效，需用生成器
+        # 表达式限定 C 语言，否则 C++ 文件编译会报 "not valid for C++"）；
+        # gcc12+ 内建 __FILE_NAME__ 宏，重定义会报 -Wbuiltin-macro-redefined。
+        # RHEL/openEuler 的 gcc 默认不产生这些告警，无影响。
+        sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)" "${cbb_cmake_file}"
         cd "${OGDB_CODE_PATH}/CBB"
-        sh build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
     )
     echo "Start to compile DSS."
     (
+        # Ubuntu gcc 默认开启 -Wformat-security、gcc13+ 新增 -Wenum-int-mismatch，
+        # 与 -Werror 叠加会导致编译失败（后者仅对 C 有效，需限定 C 语言，否则
+        # C++ 编译报 "not valid for C++"）。
+        # DSS 为独立仓，此处构建期打补丁并在退出时还原，不改动 DSS 源码仓内容。
+        local dss_cmake_file="${OGDB_CODE_PATH}/DSS/CMakeLists.txt"
+        local dss_cmake_backup
+        dss_cmake_backup=$(mktemp)
+        cp -p "${dss_cmake_file}" "${dss_cmake_backup}"
+        trap 'cp -p "${dss_cmake_backup}" "${dss_cmake_file}"; rm -f "${dss_cmake_backup}"' EXIT
+        # Ubuntu 的 ld 默认 --as-needed：lz4 排在引用它的 libcbb.a 之前会被判定
+        # "暂不需要"而丢弃，导致 LZ4F_* undefined reference；追加 --no-as-needed
+        # 与 RHEL/openEuler 的 ld 默认行为对齐（oe 上本就不需要，无影响）。
+        sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)\nset(CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-as-needed\")\nset(CMAKE_SHARED_LINKER_FLAGS \"\${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-as-needed\")" "${dss_cmake_file}"
         cd "${OGDB_CODE_PATH}/DSS/build/linux/opengauss"
-        sh build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
     )
     echo "Start to copy bin/lib source."
     mkdir -p "${OGDB_CODE_PATH}"/dss/{lib,bin}
@@ -413,7 +490,7 @@ function get_build_info() {
 
 function cache_error() {
     echo "Error: $1"
-    echo "Please run 'sh build_ograc.sh debug --with-dss' first to do a full two-node debug build."
+    echo "Please run 'bash build_ograc.sh debug --with-dss' first to do a full two-node debug build."
     exit 1
 }
 
@@ -490,6 +567,7 @@ fi
 check_third_party_path
 if [[ ${CHECK_ONLY} == "--check-only" ]];then
     echo "third-party binarylibs check success: $(get_display_path "${THIRD_PATH}")"
+    echo "THIRD_PATH=${THIRD_PATH}"
     exit 0
 fi
 if [[ ${BUILD_TYPE} == "Debug" ]];then
@@ -497,6 +575,7 @@ if [[ ${BUILD_TYPE} == "Debug" ]];then
 fi
 clean_dss_build_outputs
 download_source
+apply_cbb_patches
 build_package
 write_dss_build_info
 cd -

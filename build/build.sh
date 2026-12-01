@@ -18,4 +18,4 @@ ldconfig
 cp -r ${BEPKIT_HOME}/bep_env.conf  /home/
 source ${BEPKIT_HOME}/bep_env.sh -s /home/bep_env.conf
 
-sh Makefile.sh package-release
+bash Makefile.sh package-release

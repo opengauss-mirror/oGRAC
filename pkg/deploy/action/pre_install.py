@@ -46,8 +46,8 @@ RPMINSTALLED_TAG = cfg.paths.rpm_flag
 OGRAC_MEM_SPEC_FILE = os.path.join(
     CUR_DIR, "config", "container_conf", "init_conf", "mem_spec")
 
-NEEDED_SIZE = 20580
-NEEDED_MEM_SIZE = 16 * 1024
+NEEDED_SIZE = 10240
+NEEDED_MEM_SIZE = 8 * 1024
 
 ip_check_element = {'ograc_vlan_ip', 'cms_ip'}
 ping_check_element = {

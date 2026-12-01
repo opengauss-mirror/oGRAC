@@ -344,10 +344,12 @@ class DssCtl:
     def wait_dss_instance_started(self):
         """Poll log until DSS starts."""
         LOG.info("Waiting for dss_instance to start...")
-        timeout = 60
+        # On slow storage or busy systems dssserver startup can take more than
+        # the original 60s.  Poll more frequently and wait up to 900s.
+        timeout = 900
         while timeout > 0:
-            time.sleep(5)
-            timeout -= 5
+            time.sleep(3)
+            timeout -= 3
             if not os.path.exists(self.run_log):
                 continue
             with open(self.run_log, 'r', errors='ignore') as f:
@@ -465,13 +467,41 @@ class DssCtl:
             return
         self.reghl_dss_disk()
         self.begin_time = str(datetime.datetime.now()).split(".")[0]
-        cmd = f"source ~/.bashrc && nohup dssserver -D {self.dss_home} &"
-        subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.wait_dss_instance_started()
-        if self.check_status():
-            LOG.info("dss server started")
-        else:
-            raise RuntimeError("Failed to start dss server")
+        # dssserver dynamically loads libdsslock.so (built by the main oGRAC build)
+        # and its dependencies such as libogcommon.so.  Ensure both ograc/server/lib
+        # and DSS_HOME/lib are on the loader path; do not rely solely on ~/.bashrc.
+        lib_path = f"{self.paths.ograc_home}/ograc/server/lib:{self.dss_home}/lib"
+        cmd = (
+            f"export LD_LIBRARY_PATH='{lib_path}:${{LD_LIBRARY_PATH:-}}' && "
+            f"nohup dssserver -D {self.dss_home} &"
+        )
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{lib_path}:{env.get('LD_LIBRARY_PATH', '')}"
+        subprocess.Popen(
+            cmd,
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            self.wait_dss_instance_started()
+            if self.check_status():
+                LOG.info("dss server started")
+            else:
+                raise RuntimeError("Failed to start dss server")
+        except Exception as e:
+            dssctl_log = os.path.join(self.dss_log_dir, "dssctl_start_error.log")
+            with open(dssctl_log, "w") as f:
+                f.write(f"Start command: {cmd}\n")
+                f.write(f"Error: {str(e)}\n\n")
+                f.write("Recent dssinstance.rlog:\n")
+                if os.path.exists(self.run_log):
+                    with open(self.run_log, "r", errors="ignore") as log:
+                        lines = log.readlines()
+                        f.writelines(lines[-50:])
+            LOG.error(f"dssserver start failed, diagnostic log: {dssctl_log}")
+            raise
 
     def stop(self, *args):
         LOG.info("===== stop dss server =====")

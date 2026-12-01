@@ -67,14 +67,15 @@ if os.path.isfile(f):
     print(json.load(open(f)).get('deploy_mode', ''))
 " 2>/dev/null)
 
-if [[ "${deploy_mode}" == "dbstor" ]] || [[ "${deploy_mode}" == "combined" ]]; then
+# POSIX 写法（[=] 而非 [[==]]），兼容 Ubuntu 的 dash（sh）与 bash
+if [ "${deploy_mode}" = "dbstor" ] || [ "${deploy_mode}" = "combined" ]; then
     case "${ACTION}" in
         pre_install|install|start|stop|check_status|uninstall)
             log_info "deploy_mode=${deploy_mode}, keeping daemon lifecycle on new flow"
             ;;
         *)
             log_info "deploy_mode=${deploy_mode}, routing non-daemon action to storage_deploy flow"
-            exec sh "${STORAGE_DEPLOY}/appctl.sh" "${ACTION}" "$@"
+            exec bash "${STORAGE_DEPLOY}/appctl.sh" "${ACTION}" "$@"
             ;;
     esac
 fi
