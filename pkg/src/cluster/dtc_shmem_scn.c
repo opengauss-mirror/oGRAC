@@ -17,6 +17,7 @@
 #include "cm_memory.h"
 #include "knl_context.h"
 #include "srv_instance.h"
+#include <string.h>
 #ifndef WIN32
 #include <errno.h>
 #include <pthread.h>
@@ -110,6 +111,13 @@ CM_STATIC_ASSERT(DRC_SHMEM_SCN_SIZE == SHMEM_SCN_SIZE);
 CM_STATIC_ASSERT(sizeof(shmem_scn_file_slot_t) == SHMEM_SCN_FILE_SLOT_SIZE);
 CM_STATIC_ASSERT(SHMEM_SCN_NAME_LEN == MAX_REGION_NAME_DESC_LENGTH);
 CM_STATIC_ASSERT(SHMEM_SCN_NAME_LEN == MAX_SHM_NAME_LENGTH);
+/*
+ * Mirror of ubs_mem_provider_t in /usr/local/ubs_mem/include/ubs_mem.h
+ * (and pkg cm_ubs_mem_def.h). Layout: host_name[64] + socket_id/numa_id/port_id
+ * (3 * uint32) = 76. Keep in sync with the UB SDK used by build; same assert
+ * exists in dtc_remote_buffer.c for the GBP allocate path.
+ */
+CM_STATIC_ASSERT(sizeof(ubs_mem_provider_t) == 76);
 
 static bool32 shmem_scn_enabled(void)
 {
@@ -705,9 +713,41 @@ static void shmem_scn_unmap_node(uint32 node_id)
     mgr->map_success[node_id] = OG_FALSE;
 }
 
+/*
+ * Provider pool (PR 537 / UBSE migration): same host/socket/numa/port defaults as
+ * dtc_remote_buffer GBP allocate — skip ubsmem_lookup_regions / create_region.
+ */
+static status_t shmem_scn_fill_ub_provider(ubs_mem_provider_t *provider)
+{
+    const char *host;
+    size_t host_len;
+
+    if (provider == NULL) {
+        return OG_ERROR;
+    }
+
+    host = cm_sys_host_name();
+    if (host == NULL || host[0] == '\0') {
+        OG_LOG_RUN_ERR("[SHMEM-SCN] get local host name failed, cannot allocate provider pool");
+        return OG_ERROR;
+    }
+
+    MEMS_RETURN_IFERR(memset_s(provider, sizeof(*provider), 0, sizeof(*provider)));
+    host_len = strlen(host);
+    if (host_len >= sizeof(provider->host_name)) {
+        host_len = sizeof(provider->host_name) - 1;
+    }
+    MEMS_RETURN_IFERR(memcpy_s(provider->host_name, sizeof(provider->host_name), host, host_len));
+    provider->socket_id = 1;
+    provider->numa_id = UINT32_MAX;
+    provider->port_id = UINT32_MAX;
+    return OG_SUCCESS;
+}
+
 static status_t shmem_scn_create_dedicated_local(void)
 {
     shmem_scn_mgr_t *mgr = shmem_scn_mgr();
+    ubs_mem_provider_t provider;
     uint32 self_id;
     int ret;
 
@@ -726,40 +766,18 @@ static status_t shmem_scn_create_dedicated_local(void)
         return OG_ERROR;
     }
 
-    {
-        ubsmem_region_attributes_t region_attr;
-        char *host_name = cm_sys_host_name();
-        ubsmem_regions_t regions;
-        int i;
-
-        ret = ubsmem_lookup_regions(&regions);
-        if (ret != UBSM_OK) {
-            OG_LOG_RUN_ERR("[SHMEM-SCN] lookup_regions failed, ret=%d", ret);
-            return OG_ERROR;
-        }
-        if (regions.num <= 0) {
-            OG_LOG_RUN_ERR("[SHMEM-SCN] no UB region topology available");
-            return OG_ERROR;
-        }
-        region_attr = regions.region[0];
-        for (i = 0; i < region_attr.host_num; i++) {
-            region_attr.hosts[i].affinity =
-                (host_name != NULL && strcmp(region_attr.hosts[i].host_name, host_name) == 0);
-        }
-        ret = ubsmem_create_region(mgr->local_region_name, 0, &region_attr);
-        if (ret != UBSM_OK && ret != UBSM_ERR_ALREADY_EXIST) {
-            OG_LOG_RUN_ERR("[SHMEM-SCN] create region %s failed, ret=%d", mgr->local_region_name, ret);
-            return OG_ERROR;
-        }
+    /* Provider pool: skip ubsmem_create_region / lookup_regions (PR 537). */
+    if (shmem_scn_fill_ub_provider(&provider) != OG_SUCCESS) {
+        return OG_ERROR;
     }
 
-    ret = ubsmem_shmem_allocate(mgr->local_region_name, mgr->local_shm_name, mgr->shm_size, 0600,
+    ret = ubsmem_shmem_allocate_with_provider(&provider, mgr->local_shm_name, mgr->shm_size, 0600,
         SHMEM_SCN_ALLOC_FLAGS);
     if (ret == UBSM_ERR_ALREADY_EXIST) {
         OG_LOG_RUN_WAR("[SHMEM-SCN] shm %s already exist, ret: %d", mgr->local_shm_name, ret);
     } else if (ret != UBSM_OK) {
-        OG_LOG_RUN_ERR("[SHMEM-SCN] allocate shm %s failed, ret: %d, region=%s, size=%llu", mgr->local_shm_name, ret,
-            mgr->local_region_name, mgr->shm_size);
+        OG_LOG_RUN_ERR("[SHMEM-SCN] allocate shm %s with provider failed, ret: %d, host=%s, size=%llu",
+            mgr->local_shm_name, ret, provider.host_name, mgr->shm_size);
         return OG_ERROR;
     }
 
@@ -773,8 +791,8 @@ static status_t shmem_scn_create_dedicated_local(void)
         MEMS_RETURN_IFERR(memset_s(mgr->map_addr[self_id], SHMEM_SCN_SIZE, 0, SHMEM_SCN_SIZE));
     }
 
-    OG_LOG_RUN_INF("[SHMEM-SCN] dedicated local shm ready, region=%s, shm=%s, size=%llu, addr=%p",
-        mgr->local_region_name, mgr->local_shm_name, mgr->shm_size, mgr->map_addr[self_id]);
+    OG_LOG_RUN_INF("[SHMEM-SCN] dedicated local shm ready, shm=%s, host=%s, size=%llu, addr=%p",
+        mgr->local_shm_name, provider.host_name, mgr->shm_size, mgr->map_addr[self_id]);
     return OG_SUCCESS;
 }
 
@@ -1606,7 +1624,6 @@ void shmem_scn_cleanup(void)
 {
     shmem_scn_mgr_t *mgr;
     uint32 i;
-    int ret;
 
     shmem_scn_stop_persist();
     mes_set_scn_fallback_notify_cb(NULL);
@@ -1624,20 +1641,11 @@ void shmem_scn_cleanup(void)
         shmem_scn_unmap_node(i);
     }
 
+    /* Provider pool: deallocate shm only, skip ubsmem_destroy_region (PR 537). */
     shmem_scn_deallocate_local();
-#ifndef WIN32
-    if (shmem_scn_use_dedicated_ub() && mgr->local_region_name[0] != '\0') {
-        ret = ubsmem_destroy_region(mgr->local_region_name);
-        if (ret != UBSM_OK) {
-            OG_LOG_RUN_ERR("[SHMEM-SCN] destroy region %s failed, ret=%d", mgr->local_region_name, ret);
-        }
-        mgr->local_region_name[0] = '\0';
-    }
-#else
-    (void)ret;
-#endif
     mgr->local_created = OG_FALSE;
     mgr->local_shm_name[0] = '\0';
+    mgr->local_region_name[0] = '\0';
 }
 
 status_t shmem_scn_sync_to_ub(void)
