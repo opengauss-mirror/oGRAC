@@ -16,6 +16,7 @@
 #include "load_server.h"
 #include "load_kernel.h"
 #include "load_others.h"
+#include "srv_param.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -705,6 +706,65 @@ static status_t srv_load_arch_single_dest(arch_attr_t *arch_attr, int slot, char
 
     OG_RETURN_IFERR(srv_arch_params_valid_check(arch_attr));
 
+    return OG_SUCCESS;
+}
+
+static char *srv_arch_pfile_value(config_t *config, uint32 param_id)
+{
+    config_item_t *item = &config->items[param_id];
+    return item->is_default ? item->default_value : item->pfile_value;
+}
+
+status_t srv_notify_archive_dest_state_pfile(void *se, void *item, char *value)
+{
+    knl_session_t *session = (knl_session_t *)se;
+    config_item_t *state_item = (config_item_t *)item;
+    config_t *config = session->kernel->attr.config;
+    uint32 slot = state_item->id - PARAM_LOG_ARCHIVE_DEST_STATE_1;
+    uint32 standby_count = 0;
+    uint32 sync_count = 0;
+    uint32 quorum_any;
+
+    if (!cm_str_equal_ins(value, "ENABLE") && !cm_str_equal_ins(value, "DEFER") &&
+        !cm_str_equal_ins(value, "ALTERNATE")) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "archive_dest_state_n");
+        return OG_ERROR;
+    }
+    if (!DB_IS_PRIMARY(&session->kernel->db) || !MODE_MAX_PROTECTION(&session->kernel->db)) {
+        return OG_SUCCESS;
+    }
+
+    /* Validate the next startup's configuration, including earlier PFILE-only changes.
+     * Do not call arch_set_dest_state: a PFILE change must not alter live senders. */
+    OG_RETURN_IFERR(cm_str2uint32(srv_arch_pfile_value(config, PARAM_QUORUM_ANY), &quorum_any));
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        char *state = i == slot ? value : srv_arch_pfile_value(config, PARAM_LOG_ARCHIVE_DEST_STATE_1 + i);
+        if (!cm_str_equal_ins(state, "ENABLE")) {
+            continue;
+        }
+        arch_attr_t dest;
+        OG_RETURN_IFERR(srv_load_arch_single_dest(&dest, i,
+            srv_arch_pfile_value(config, PARAM_LOG_ARCHIVE_DEST_1 + i)));
+        if (!dest.used || dest.dest_mode != LOG_ARCH_DEST_SERVICE ||
+            dest.role_valid == VALID_FOR_STANDBY_ROLE) {
+            continue;
+        }
+        standby_count++;
+        /* Match srv_set_single_default_arch: a primary destination defaults to SYNC. */
+        if (dest.net_mode == LOG_NET_TRANS_MODE_SYNC || dest.net_mode == LOG_NET_TRANS_MODE_DEFAULT) {
+            sync_count++;
+        }
+    }
+    if (quorum_any == 0 && sync_count == 0) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", PFILE must retain an enabled SYNC destination in maximum protection mode");
+        return OG_ERROR;
+    }
+    if (quorum_any > standby_count) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", PFILE must retain enough enabled standbys for QUORUM ANY in maximum protection mode");
+        return OG_ERROR;
+    }
     return OG_SUCCESS;
 }
 

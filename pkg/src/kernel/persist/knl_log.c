@@ -606,6 +606,15 @@ status_t log_flush_to_disk(knl_session_t *session, log_context_t *ogx, log_batch
     if (file->ctrl->type == DEV_TYPE_ULOG) {
         ret = cm_dbs_ulog_write(file->handle, batch->head.point.lsn, batch, batch->space_size, &free_size);
     } else {
+        if (db_dual_cluster_enabled(session)) {
+            uint64 head_size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+            if (file->head.write_pos < head_size || file->head.write_pos % file->ctrl->block_size != 0) {
+                OG_LOG_RUN_ERR("[LOG] invalid redo write position %llu, head size %llu, file %s",
+                               file->head.write_pos, head_size, file->ctrl->name);
+                OG_THROW_ERROR(ERR_INVALID_OPERATION, "redo write position overlaps file head or is unaligned");
+                return OG_ERROR;
+            }
+        }
         ret = cm_write_device(file->ctrl->type, file->handle, file->head.write_pos, batch, space_size);
     }
     if (ret != OG_SUCCESS) {
@@ -1038,6 +1047,15 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
     }
 
     log_file_t *file = &ogx->files[ogx->curr_file];
+
+    if (db_dual_cluster_enabled(session) && file->ctrl->type != DEV_TYPE_ULOG &&
+        (file->head.write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size) ||
+         file->head.write_pos % file->ctrl->block_size != 0)) {
+        CM_ABORT_REASONABLE(0, "[LOG] ABORT INFO: invalid redo write position %llu for file %s",
+                            file->head.write_pos, file->ctrl->name);
+        cm_spin_unlock(&ogx->flush_lock);
+        return OG_ERROR;
+    }
 
     batch->head.magic_num = LOG_MAGIC_NUMBER;
     /* Only dual-cluster drain readers require atomic publication outside flush_lock. */
@@ -2116,6 +2134,11 @@ void log_reset_file(knl_session_t *session, log_point_t *point)
     log_file_t *file = &ogx->files[file_id];
 
     file->head.write_pos = (uint64)point->block_id * file->ctrl->block_size;
+    if (db_dual_cluster_enabled(session) && file->ctrl->type != DEV_TYPE_ULOG && point->block_id == 0) {
+        /* Recovery may stop at the next file's block-zero sentinel before
+         * finding a valid batch. The writer must start after the file head. */
+        file->head.write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+    }
     ogx->free_size += log_file_freesize(file);
     log_unlatch_file(session, file_id);
 }

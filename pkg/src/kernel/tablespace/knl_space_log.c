@@ -948,8 +948,8 @@ static void rd_spc_extend_datafile_internal(knl_session_t *session, rd_extend_da
     }
 
     knl_attr_t *attr = &(session->kernel->attr);
-    // if a node crashed after write redo log, but before sync_ddl, the reformer's df->ctrl->size may be staled,
-    // thus, before extend the physical datafile, get its real size first to prevent re-extend
+    // The control size may be stale during recovery. cm_extend_device appends at the actual EOF,
+    // so use the actual size both to check whether extension is needed and to calculate the remaining gap.
     int64 offset = cm_device_size(df->ctrl->type, *handle);
     if (offset == -1) {
         OG_THROW_ERROR(ERR_SEEK_FILE, 0, SEEK_END, errno);
@@ -957,7 +957,7 @@ static void rd_spc_extend_datafile_internal(knl_session_t *session, rd_extend_da
     }
     if (offset < redo->size) {
         if (cm_extend_device(df->ctrl->type, *handle, attr->xpurpose_buf, OG_XPURPOSE_BUFFER_SIZE,
-                                redo->size - df->ctrl->size, attr->build_datafile_prealloc) != OG_SUCCESS) {
+                                redo->size - offset, attr->build_datafile_prealloc) != OG_SUCCESS) {
             CM_ABORT(0, "[REDO] ABORT INFO: failed to extend datafile %s, error code is %d", df->ctrl->name,
                         errno);
         }

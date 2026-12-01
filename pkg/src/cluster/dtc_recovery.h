@@ -526,6 +526,7 @@ typedef struct st_dtc_rcy_context {
     /* Startup stopped at the globally ordered cut covered by every local
      * contiguous mailbox prefix while at least one source lacks a certificate. */
     volatile bool32 startup_safe_cut_reached;
+    /* Persisted per-source minima, completed through globally ordered replay. */
     bool32 standby_recovery_lrp_targets;
     bool8 is_end_restore_recover;
     uint32 node_count;

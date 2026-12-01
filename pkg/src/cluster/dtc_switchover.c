@@ -581,6 +581,8 @@ typedef struct st_dtc_switch_task {
     thread_t thread;
     knl_session_t *session;
     lrcv_context_t *handshake;
+    knl_session_t *handshake_session;
+    bool32 handshake_lost;
     bool32 started;
     bool32 closing;
     bool32 attached;
@@ -2088,6 +2090,19 @@ bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch)
     return matches;
 }
 
+/* Called before connection cleanup/reuse. Losing transport is not a demote rejection. */
+void dtc_switch_handshake_lost(lrcv_context_t *lrcv)
+{
+    cm_spin_lock(&g_dtc_switch.lock, NULL);
+    if (g_dtc_switch_task.session != NULL && !g_dtc_switch_task.done &&
+        g_dtc_switch_task.handshake == lrcv && g_dtc_switch_task.handshake_session == lrcv->session &&
+        g_dtc_switch.state == DTC_SWITCH_DEMOTE_WAIT &&
+        g_dtc_switch.resp_state == REP_STATE_NORMAL && !g_dtc_switch.finals_pending) {
+        g_dtc_switch_task.handshake_lost = OG_TRUE;
+    }
+    cm_spin_unlock(&g_dtc_switch.lock);
+}
+
 bool32 dtc_switch_get_cancel(lrcv_context_t *lrcv, rep_cluster_switch_cancel_t *cancel)
 {
     cm_spin_lock(&g_dtc_switch.lock, NULL);
@@ -2252,9 +2267,43 @@ static status_t dtc_switch_common_check(knl_session_t *session)
         return OG_ERROR;
     }
     if (!dtc_switch_try_begin()) {
-        OG_THROW_ERROR(ERR_INVALID_SWITCH_REQUEST, "another cluster switch is in progress");
+        OG_THROW_ERROR(ERR_INVALID_SWITCH_REQUEST,
+            "another cluster switch is active or its demote outcome requires recovery");
         return OG_ERROR;
     }
+    return OG_SUCCESS;
+}
+
+static status_t dtc_switch_wait_primary_demote(knl_session_t *session)
+{
+    while (__atomic_load_n(&g_dtc_switch.resp_state, __ATOMIC_ACQUIRE) == REP_STATE_NORMAL) {
+        if (dtc_switch_task_stopping(session)) {
+            dtc_switch_reset();
+            return OG_ERROR;
+        }
+        (void)dtc_switch_complete_finals(session);
+        cm_spin_lock(&g_dtc_switch.lock, NULL);
+        /* Serialize with approval: an accepted approval must finish FINAL, not be cancelled. */
+        /* A healthy handshake may wait for redo catch-up without a business deadline. */
+        bool32 uncertain = g_dtc_switch.resp_state == REP_STATE_NORMAL && !g_dtc_switch.finals_pending &&
+            g_dtc_switch_task.handshake_lost;
+        uint64 request_id = g_dtc_switch.request_id;
+        uint32 epoch = g_dtc_switch.epoch;
+        if (uncertain) {
+            g_dtc_switch.state = DTC_SWITCH_RECOVERY_REQUIRED;
+        }
+        cm_spin_unlock(&g_dtc_switch.lock);
+        if (uncertain) {
+            OG_LOG_RUN_ERR("[CLUSTER SWITCHOVER] request %llu epoch=%u outcome unknown after handshake loss; "
+                           "request retained, verify primary demote decision before recovery",
+                           (unsigned long long)request_id, epoch);
+            OG_THROW_ERROR(ERR_INVALID_SWITCH_REQUEST,
+                "primary demote outcome unknown; request retained for recovery, do not retry or force promote");
+            return OG_ERROR;
+        }
+        cm_sleep(DTC_SWITCH_POLL_INTERVAL);
+    }
+
     return OG_SUCCESS;
 }
 
@@ -2294,6 +2343,7 @@ static status_t dtc_switch_run(knl_session_t *session)
     }
     g_dtc_switch.state = DTC_SWITCH_DEMOTE_WAIT;
     g_dtc_switch_task.handshake = lrcv;
+    g_dtc_switch_task.handshake_session = lrcv->session;
     cm_spin_unlock(&g_dtc_switch.lock);
     lrcv->state = REP_STATE_CLUSTER_DEMOTE_REQUEST;
     cm_spin_unlock(&lrcv->lock);
@@ -2302,17 +2352,10 @@ static status_t dtc_switch_run(knl_session_t *session)
 
     /*
      * Once dispatched, the primary may commit demote at any time. A killed
-     * SQL command only detaches. The worker retains this context until the
-     * primary rejects cancellation or completes the demote handshake.
+     * SQL command only detaches. Normal redo catch-up has no business deadline;
+     * a lost handshake leaves the request reserved for recovery rather than assuming demote failed.
      */
-    while (__atomic_load_n(&g_dtc_switch.resp_state, __ATOMIC_ACQUIRE) == REP_STATE_NORMAL) {
-        if (dtc_switch_task_stopping(session)) {
-            dtc_switch_reset();
-            return OG_ERROR;
-        }
-        (void)dtc_switch_complete_finals(session);
-        cm_sleep(DTC_SWITCH_POLL_INTERVAL);
-    }
+    OG_RETURN_IFERR(dtc_switch_wait_primary_demote(session));
 
     rep_state_t response = __atomic_load_n(&g_dtc_switch.resp_state, __ATOMIC_ACQUIRE);
     if (response != REP_STATE_PROMOTE_APPROVE) {
@@ -2403,6 +2446,8 @@ static status_t dtc_switch_start_task(knl_session_t *command)
     cm_spin_lock(&g_dtc_switch.lock, NULL);
     g_dtc_switch_task.session = session;
     g_dtc_switch_task.handshake = NULL;
+    g_dtc_switch_task.handshake_session = NULL;
+    g_dtc_switch_task.handshake_lost = OG_FALSE;
     g_dtc_switch_task.attached = OG_TRUE;
     g_dtc_switch_task.done = OG_FALSE;
     g_dtc_switch_task.cancel_requested = command->killed;

@@ -55,6 +55,7 @@ static status_t lrcv_flush_log(lrcv_context_t *lrcv, log_point_t *log_point, voi
 static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv);
 static status_t lrcv_flush_pending_acks(lrcv_context_t *lrcv);
 static void lrcv_needrepair(lrcv_context_t *lrcv);
+static bool32 lrcv_recovery_route_ready(knl_session_t *session, cluster_view_t *view, bool32 *full_restart);
 
 static inline void lrcv_disconnect(lrcv_context_t *lrcv)
 {
@@ -6434,6 +6435,7 @@ static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_s
         DB_IS_PHYSICAL_STANDBY(db) && !req->is_standby && req->version >= ST_VERSION_4;
     if (lrcv->peer_supports_route) {
         rc_get_cluster_view(&view, OG_FALSE);
+        (void)lrcv_recovery_route_ready(lrcv->session, &view, NULL);
         resp->standby_node_id = kernel->id;
         resp->standby_view_stable = view.is_stable;
         resp->standby_alive_bitmap = view.bitmap;
@@ -6658,6 +6660,49 @@ static status_t lrcv_process_abr_req(lrcv_context_t *lrcv, rep_abr_req_t *abr_re
     return status;
 }
 
+static bool32 lrcv_recovery_route_ready(knl_session_t *session, cluster_view_t *view, bool32 *full_restart)
+{
+    knl_instance_t *kernel = session->kernel;
+    if (full_restart != NULL) {
+        *full_restart = OG_FALSE;
+    }
+    if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) ||
+        !DB_IS_PHYSICAL_STANDBY(&kernel->db)) {
+        return OG_FALSE;
+    }
+    /* Before CMS initialization, the zero view is unknown. Advertising it as
+     * stable makes a sender reject the connection before files become ready. */
+    if (view->version == 0 && view->bitmap == 0) {
+        view->is_stable = OG_FALSE;
+    }
+    if (DB_CLUSTER_NO_CMS || view->is_stable || kernel->db.status < DB_STATUS_MOUNT ||
+        !__atomic_load_n(&kernel->redo_source_ctx.files_ready, __ATOMIC_ACQUIRE)) {
+        return OG_FALSE;
+    }
+
+    const reform_info_t *info = &g_rc_ctx->info;
+    const drc_part_mngr_t *parts = &g_drc_res_ctx.part_mngr;
+    if (view->version != info->next_version) {
+        return OG_FALSE;
+    }
+    if (rc_is_full_restart() && rc_is_master() && g_rc_ctx->status == REFORM_MOUNTING &&
+        parts->inited && g_drc_res_ctx.instance_num == 1 && kernel->id < 64) {
+        /* drc_start_one_master installed exclusive ownership before MOUNTING.
+         * The first node must receive every source before other nodes can join. */
+        view->bitmap = (uint64)1 << kernel->id;
+        if (full_restart != NULL) {
+            *full_restart = OG_TRUE;
+        }
+        return OG_TRUE;
+    }
+    return kernel->db.status == DB_STATUS_OPEN && g_rc_ctx->status == REFORM_RECOVERING &&
+        parts->remaster_status == REMASTER_DONE &&
+        parts->remaster_mngr.reform_info.trigger_version == info->trigger_version &&
+        info->reform_list[REFORM_LIST_ABORT].inst_id_count != 0 &&
+        info->reform_list[REFORM_LIST_JOIN].inst_id_count == 0 &&
+        info->reform_list[REFORM_LIST_LEAVE].inst_id_count == 0;
+}
+
 static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
 {
     lrcv_context_t *lrcv = *lrcv_ptr;
@@ -6752,6 +6797,7 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
             rep_msg_header_t *resp_hdr = (rep_msg_header_t *)lrcv->send_buf.read_buf.aligned_buf;
             bool32 rebalance_probe = (lrcv->header.type == REP_ROUTE_REBALANCE_PROBE_REQ);
             rep_route_probe_resp_t *resp = NULL;
+            rep_route_recovery_probe_resp_t *recovery_resp = NULL;
             rep_route_rebalance_probe_resp_t *rebalance_resp = NULL;
             uint64 *source_stream_bitmap = NULL;
             uint64 *view_version = NULL;
@@ -6765,7 +6811,10 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
                 source_stream_bitmap = &rebalance_resp->source_stream_bitmap;
                 view_version = &rebalance_resp->view_version;
             } else {
-                resp = (rep_route_probe_resp_t *)(lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+                recovery_resp = (rep_route_recovery_probe_resp_t *)
+                    (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+                knl_securec_check(memset_sp(recovery_resp, sizeof(*recovery_resp), 0, sizeof(*recovery_resp)));
+                resp = &recovery_resp->route;
             }
             rep_route_probe_req_t *req = (rep_route_probe_req_t *)extend_buf;
             knl_instance_t *kernel = lrcv->session->kernel;
@@ -6775,6 +6824,15 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
             errno_t err = memset_sp(resp, sizeof(*resp), 0, sizeof(*resp));
             knl_securec_check(err);
             rc_get_cluster_view(&view, OG_FALSE);
+            /* An aborted owner has already been fenced when remaster finishes.
+             * Recovery may need its replacement RFS to publish a newer drain
+             * certificate. Waiting for REFORM_DONE here creates a cycle. */
+            bool32 recovery_ready = !rebalance_probe && lrcv_recovery_route_ready(lrcv->session, &view,
+                &recovery_resp->full_restart);
+            if (recovery_resp != NULL) {
+                recovery_resp->view_version = view.version;
+                recovery_resp->recovery_ready = recovery_ready;
+            }
             resp->standby_dbid = kernel->db.ctrl.core.dbid;
             resp->standby_node_id = kernel->id;
             resp->cluster_epoch = kernel->db.ctrl.core.cluster_epoch;
@@ -6787,7 +6845,7 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
             }
 
             if (db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session) && resp->is_physical_standby &&
-                kernel->db.status == DB_STATUS_OPEN && view.is_stable &&
+                ((kernel->db.status == DB_STATUS_OPEN && view.is_stable) || recovery_ready) &&
                 (!rebalance_probe || (!DB_CLUSTER_NO_CMS && g_rc_ctx->status == REFORM_DONE)) &&
                 !dtc_failover_active() && !dtc_switch_in_progress() &&
                 req->src_node_id < kernel->db.ctrl.core.node_count &&
@@ -6818,7 +6876,8 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
             }
 
             resp_hdr->size = sizeof(rep_msg_header_t) + (rebalance_probe ?
-                sizeof(rep_route_rebalance_probe_resp_t) : sizeof(rep_route_probe_resp_t));
+                sizeof(rep_route_rebalance_probe_resp_t) :
+                (recovery_ready ? sizeof(rep_route_recovery_probe_resp_t) : sizeof(rep_route_probe_resp_t)));
             resp_hdr->type = rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_RESP : REP_ROUTE_PROBE_RESP;
             if (cs_write_stream(lrcv->pipe, (char *)resp_hdr, resp_hdr->size,
                                 (int32)cm_atomic_get((atomic_t *)&kernel->attr.repl_pkg_size)) != OG_SUCCESS) {

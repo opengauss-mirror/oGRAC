@@ -3212,12 +3212,6 @@ bool32 dtc_rcy_uses_standby_recovery_lrp(knl_session_t *session)
         !DB_IS_MAXFIX(session) && !DB_IS_RAFT_ENABLED(session->kernel);
 }
 
-static bool32 dtc_rcy_at_standby_recovery_lrp(dtc_rcy_context_t *dtc_rcy, uint32 idx)
-{
-    return dtc_rcy->standby_recovery_lrp_targets &&
-        dtc_rcy->rcy_log_points[idx].rcy_point.lfn >= dtc_rcy_cycle_target(dtc_rcy, idx)->lfn;
-}
-
 /* Refresh cadence is a replay policy, not a lease on the producer's data.
  * Finite certificates remain true across ordinary reconnects in this runtime.
  * Runtime resets are performed only after stopping the old replay lifecycle. */
@@ -7720,6 +7714,7 @@ static bool32 dtc_rcy_can_wait_in_async_round(knl_session_t *session)
 static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t **batch_out, uint32 *curr_node_idx)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    bool32 standby_recovery = dtc_rcy_standby_file_source(session) && dtc_rcy->standby_recovery_lrp_targets;
     log_batch_t *batch = NULL;
     bool32 batch_loaded = OG_FALSE;
     dtc_rcy_node_t *rcy_node = NULL;
@@ -7735,14 +7730,14 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
     bool32 retry_rbp_tail = OG_FALSE;
     bool32 retry_fetch = OG_TRUE;
     uint32 admit_mailbox_retries = 0;
-    date_t wait_begin = dtc_rcy->standby_recovery_lrp_targets ? cm_monotonic_now() : 0;
+    date_t wait_begin = standby_recovery ? cm_monotonic_now() : 0;
     *batch_out = NULL;
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
         return dtc_rcy_fetch_para_group(session, batch_out, curr_node_idx);
     }
 
-    if ((dtc_rcy->standby_recovery_lrp_targets || dtc_rcy_standby_reform_baseline(session, dtc_rcy)) &&
+    if ((standby_recovery || dtc_rcy_standby_reform_baseline(session, dtc_rcy)) &&
         dtc_standby_rcy_end(session)) {
         return (dtc_rcy->failed || dtc_rcy->canceled || session->canceled || session->killed) ?
             OG_ERROR : OG_SUCCESS;
@@ -7803,7 +7798,7 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
             bool32 all_buffers_ready = OG_TRUE;
             for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
                 rcy_node = &dtc_rcy->rcy_nodes[i];
-                if (dtc_rcy_at_standby_recovery_lrp(dtc_rcy, i) || rcy_node->recover_done ||
+                if (rcy_node->recover_done ||
                     rcy_node->read_buf_ready[rcy_node->read_buf_read_index]) {
                     continue;
                 }
@@ -7815,17 +7810,16 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
                  * back (otherwise an idle standby spins here forever at full
                  * CPU until the next redo arrives).
                  */
-                if (!dtc_rcy->standby_recovery_lrp_targets &&
-                    rcy_node->read_size[rcy_node->read_buf_read_index] == 0) {
+                if (rcy_node->read_size[rcy_node->read_buf_read_index] == 0) {
                     continue;
                 }
                 all_buffers_ready = OG_FALSE;
                 break;
             }
             if (!all_buffers_ready) {
-                if (dtc_rcy->standby_recovery_lrp_targets &&
+                if (standby_recovery &&
                     cm_monotonic_now() - wait_begin >= OG_DTC_RCY_NODE_READ_BUF_TIMEOUT * MICROSECS_PER_MILLISEC) {
-                    OG_LOG_RUN_ERR("[DTC RCY] timed out reading redo below the persisted recovery LRP");
+                    OG_LOG_RUN_ERR("[DTC RCY] timed out reading redo below the recovery minimum");
                     return OG_ERROR;
                 }
                 OG_LOG_DEBUG_INF("[DTC RCY] standby apply waits for all source node read buffers");
@@ -7845,13 +7839,10 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
             dtc_standby_reset_recovery_stat(session);
             rcy_node = &dtc_rcy->rcy_nodes[i];
             rcy_log_point = &dtc_rcy->rcy_log_points[i];
-            if (dtc_rcy_at_standby_recovery_lrp(dtc_rcy, i)) {
-                DTC_RCY_FETCH_DIAG_ACCUM(node_scan_us, node_scan_begin);
-                continue;
-            }
             if (rcy_node->recover_done) {
-                if (dtc_rcy->standby_recovery_lrp_targets) {
-                    OG_LOG_RUN_ERR("[DTC RCY] source %u ended below its persisted recovery LRP", rcy_node->node_id);
+                if (standby_recovery &&
+                    rcy_log_point->rcy_point.lfn < dtc_rcy_cycle_target(dtc_rcy, i)->lfn) {
+                    OG_LOG_RUN_ERR("[DTC RCY] source %u ended below its recovery minimum", rcy_node->node_id);
                     return OG_ERROR;
                 }
                 OG_LOG_DEBUG_INF("[DTC RCY] dtc fetch log recover done node_id = %u", rcy_node->node_id);
@@ -8044,12 +8035,12 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
                 }
             }
 
-            if (dtc_rcy->standby_recovery_lrp_targets &&
+            if (standby_recovery &&
                 batch->head.point.lfn == dtc_rcy_cycle_target(dtc_rcy, i)->lfn) {
                 log_point_t end = dtc_rcy_make_batch_end_point(batch, rcy_node->blk_size);
                 const log_point_t *target = dtc_rcy_cycle_target(dtc_rcy, i);
                 if (redo_mb_point_compare(&end, target) != 0 || end.lsn != target->lsn) {
-                    OG_LOG_RUN_ERR("[DTC RCY] source %u redo endpoint differs from the persisted recovery LRP",
+                    OG_LOG_RUN_ERR("[DTC RCY] source %u redo endpoint differs from the persisted recovery minimum",
                                    rcy_node->node_id);
                     return OG_ERROR;
                 }
@@ -8109,10 +8100,9 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
                 break;
             }
 
-            /* Fixed targets were admitted in global order before being persisted.
-             * Every unfinished reader has a batch before we select the minimum LSN. */
-            if (!dtc_rcy->standby_recovery_lrp_targets &&
-                dtc_rcy_standby_replay(session) && !cm_dbs_is_enable_dbs()) {
+            /* Recovery uses the same source frontier gate as steady replay.
+             * Reaching one source's minimum never removes it from ordering. */
+            if (dtc_rcy_standby_replay(session) && !cm_dbs_is_enable_dbs()) {
                 /*
                  * Drain-certificate LSN barrier.  A batch from node i may be
                  * replayed only after every OTHER source node has received
@@ -8231,6 +8221,15 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
              */
             cm_sleep(10);
             retry_fetch = OG_TRUE;
+        }
+        if (!batch_loaded && standby_recovery && !dtc_standby_rcy_end(session)) {
+            if (cm_monotonic_now() - wait_begin >=
+                (int64)OG_DTC_RCY_NODE_READ_BUF_TIMEOUT * MICROSECS_PER_MILLISEC) {
+                OG_LOG_RUN_ERR("[DTC RCY] timed out waiting for ordered redo to cover recovery minima");
+                return OG_ERROR;
+            }
+            retry_fetch = OG_TRUE;
+            cm_sleep(10);
         }
         if (!batch_loaded) {
             continue;
@@ -11084,8 +11083,7 @@ void dtc_rcy_read_node_log_proc(thread_t *thread)
         if (dtc_rcy->failed || session->canceled) {
             break;
         }
-        if (dtc_rcy->cycle_target_reached || (dtc_rcy->standby_recovery_lrp_targets &&
-            dtc_rcy->rcy_log_points[node_idx].rcy_write_point.lfn >= dtc_rcy_cycle_target(dtc_rcy, node_idx)->lfn)) {
+        if (dtc_rcy->cycle_target_reached) {
             /* The recovery thread sealed this cycle's immutable cut.  Redo
              * received afterwards stays in the stream file for the next
              * cycle; do not publish another in-memory read slot here. */
@@ -11218,6 +11216,12 @@ static inline void dtc_rcy_next_phase(knl_session_t *session)
     dtc_rcy->startup_safe_cut_reached = OG_FALSE;
 
     for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
+        if (dtc_rcy_standby_file_source(session) && dtc_rcy->standby_recovery_lrp_targets) {
+            /* Analysis selected a single globally ordered endpoint vector.
+             * Replay must cover this same vector, including dependencies read
+             * beyond an individual source's persisted minimum. */
+            dtc_rcy->rcy_stat.rcy_log_points[i].lrp_point = dtc_rcy->rcy_log_points[i].rcy_point;
+        }
         dtc_rcy->rcy_log_points[i].rcy_point = dtc_rcy->rcy_log_points[i].rcy_point_saved;
         dtc_rcy->rcy_log_points[i].rcy_write_point = dtc_rcy->rcy_log_points[i].rcy_point_saved;
         dtc_rcy->rcy_nodes[i].recover_done = OG_FALSE;
@@ -13214,6 +13218,11 @@ static status_t dtc_rcy_analyze_ctx_create(knl_session_t *session)
     return OG_SUCCESS;
 }
 
+/* Persisted LRPs are minimum recovery requirements. Sources must keep feeding
+ * the ordinary globally ordered fetch loop after reaching their own minimum:
+ * an earlier batch in another source can lie beyond that source's saved LRP.
+ * The fetch loop seals all sources together after every minimum is reached.
+ * Certificates remain an admission condition, not an initialization dependency. */
 static status_t dtc_rcy_select_standby_recovery_targets(knl_session_t *session, dtc_rcy_context_t *dtc_rcy)
 {
     if (!dtc_rcy_uses_standby_recovery_lrp(session) ||
@@ -13224,35 +13233,22 @@ static status_t dtc_rcy_select_standby_recovery_targets(knl_session_t *session, 
     if (!cold_start && !dtc_rcy_standby_reform_baseline(session, dtc_rcy)) {
         return OG_SUCCESS;
     }
-    OG_RETURN_IFERR(dtc_rcy_refresh_frontiers(session, OG_TRUE));
-    dtc_rcy_frontier_ctx_t *frontier = &dtc_rcy->frontier_ctx;
-    cm_spin_lock(&frontier->lock, NULL);
     for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
-        uint32 node_id = dtc_rcy->rcy_nodes[i].node_id;
-        const dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, node_id);
-        const log_point_t *target = &ctrl->lrp_point;
-        const redo_frontier_t *source = &frontier->snapshot.sources[node_id];
-        bool32 needs_redo = target->lfn > ctrl->rcy_point.lfn;
-        if (target->asn == OG_INVALID_ASN || (needs_redo &&
-            (!dtc_rcy_frontier_loaded(session, frontier) || !source->present ||
-             redo_mb_point_compare(&source->receive_end, target) < 0 || source->receive_end.lfn < target->lfn))) {
-            cm_spin_unlock(&frontier->lock);
-            OG_LOG_RUN_ERR("[DTC RCY] source %u is missing durable redo below its recovery LRP", node_id);
-            OG_THROW_ERROR(ERR_INVALID_RCV_END_POINT, ctrl->rcy_point.asn, ctrl->rcy_point.block_id,
-                           target->asn, target->block_id);
+        const dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, dtc_rcy->rcy_nodes[i].node_id);
+        if (ctrl->lrp_point.asn == OG_INVALID_ASN || ctrl->rcy_point.asn == OG_INVALID_ASN) {
+            OG_LOG_RUN_ERR("[DTC RCY] invalid persisted recovery minimum for source %u",
+                           dtc_rcy->rcy_nodes[i].node_id);
             return OG_ERROR;
         }
-        dtc_rcy->rcy_stat.rcy_log_points[i].lrp_point = needs_redo ? *target : ctrl->rcy_point;
+        dtc_rcy->rcy_stat.rcy_log_points[i].lrp_point =
+            ctrl->lrp_point.lfn > ctrl->rcy_point.lfn ? ctrl->lrp_point : ctrl->rcy_point;
+        OG_LOG_RUN_INF("[DTC RCY] source %u recovery minimum RCY=%llu LRP=%llu",
+                       dtc_rcy->rcy_nodes[i].node_id, (uint64)ctrl->rcy_point.lfn,
+                       (uint64)dtc_rcy_cycle_target(dtc_rcy, i)->lfn);
     }
-    cm_spin_unlock(&frontier->lock);
     dtc_rcy->standby_recovery_lrp_targets = OG_TRUE;
-    for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
-        OG_LOG_RUN_INF("[DTC RCY] source %u recovery RCY=%llu LRP=%llu", dtc_rcy->rcy_nodes[i].node_id,
-                       (uint64)dtc_rcy->rcy_log_points[i].rcy_point.lfn, (uint64)dtc_rcy_cycle_target(dtc_rcy, i)->lfn);
-    }
     return OG_SUCCESS;
 }
-
 static status_t dtc_recovery_init(knl_session_t *session, instance_list_t *recover_list, bool32 full_recovery)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;

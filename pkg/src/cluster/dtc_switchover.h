@@ -58,6 +58,7 @@ typedef enum en_dtc_switch_state {
     DTC_SWITCH_PROMOTE,
     DTC_SWITCH_DONE,
     DTC_SWITCH_ABORT,
+    DTC_SWITCH_RECOVERY_REQUIRED,
 } dtc_switch_state_t;
 
 typedef struct st_dtc_switch_ctrl {
@@ -159,6 +160,7 @@ void dtc_switch_fill_resp(rep_cluster_switch_resp_t *resp);
 status_t dtc_switch_set_resp(knl_session_t *session, rep_state_t state, uint64 demoted_nodes);
 bool32 dtc_switch_response_matches(uint64 request_id, uint32 epoch);
 struct st_lrcv_context;
+void dtc_switch_handshake_lost(struct st_lrcv_context *lrcv);
 bool32 dtc_switch_get_cancel(struct st_lrcv_context *lrcv, rep_cluster_switch_cancel_t *cancel);
 
 /* MES handlers (registered in dtc_context.c) */
