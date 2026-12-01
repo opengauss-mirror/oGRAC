@@ -284,6 +284,8 @@ func_pkg_run_basic()
 
     cd ${OGRACDB_BIN}
     cp ogsql ogracd ogencrypt ogbackup ogbox ogrst dbstor cms rbps rbps_ctl rbps_contrl.sh ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/bin/
+    cp "${OGRACDB_HOME}/deploy/action/dual_cluster/dual_ctl" \
+        "${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/bin/" || return 1
     cp -d ${ZSTD_LIB_PATH}/../bin/zstd ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/bin/
     cd ${OGRACDB_HOME}
     cp ${OGRACDB_INSTALL}/installdb.sh  ${OGRACDB_BIN}/${RUN_PACK_DIR_NAME}/bin/
