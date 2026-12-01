@@ -10913,7 +10913,7 @@ alter_index_action:
                     alter_idx_act->type = ALINDEX_TYPE_MODIFY_PART;
                     alter_idx_act->mod_idxpart.part_name.str = $3;
                     alter_idx_act->mod_idxpart.part_name.len = strlen($3);
-                    alter_idx_act->mod_idxpart.initrans = 0;
+                    alter_idx_act->mod_idxpart.type = MODIFY_IDXPART_UNUSABLE;
                     $$ = alter_idx_act;
                 }
             | MODIFY_P PARTITION ColId COALESCE
@@ -10926,19 +10926,26 @@ alter_index_action:
                     alter_idx_act->type = ALINDEX_TYPE_MODIFY_PART;
                     alter_idx_act->mod_idxpart.part_name.str = $3;
                     alter_idx_act->mod_idxpart.part_name.len = strlen($3);
-                    alter_idx_act->mod_idxpart.initrans = (uint32)(-1);
+                    alter_idx_act->mod_idxpart.type = MODIFY_IDXPART_COALESCE;
                     $$ = alter_idx_act;
                 }
             | MODIFY_P PARTITION ColId INITRANS ICONST
                 {
                     alter_index_action_t *alter_idx_act = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if ($5 < 1 || $5 > OG_MAX_TRANS) {
+                        const char *keyword = og_yyget_extra(yyscanner)->core_yy_extra.scanbuf + @4.offset;
+                        OG_SRC_THROW_ERROR_EX(@4.loc, ERR_SQL_SYNTAX_ERROR, "%.*s must between 1 and %d ",
+                            (int)(sizeof("INITRANS") - 1), keyword, OG_MAX_TRANS);
+                        YYABORT;
+                    }
                     if (sql_alloc_mem(stmt->context, sizeof(alter_index_action_t), (void **)&alter_idx_act) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed ");
                     }
                     alter_idx_act->type = ALINDEX_TYPE_MODIFY_PART;
                     alter_idx_act->mod_idxpart.part_name.str = $3;
                     alter_idx_act->mod_idxpart.part_name.len = strlen($3);
+                    alter_idx_act->mod_idxpart.type = MODIFY_IDXPART_INITRANS;
                     alter_idx_act->mod_idxpart.initrans = $5;
                     $$ = alter_idx_act;
                 }
@@ -10952,7 +10959,7 @@ alter_index_action:
                     alter_idx_act->type = ALINDEX_TYPE_MODIFY_SUBPART;
                     alter_idx_act->mod_idxpart.part_name.str = $3;
                     alter_idx_act->mod_idxpart.part_name.len = strlen($3);
-                    alter_idx_act->mod_idxpart.initrans = 0;
+                    alter_idx_act->mod_idxpart.type = MODIFY_IDXSUBPART_UNUSABLE;
                     $$ = alter_idx_act;
                 }
             | MODIFY_P SUBPARTITION ColId COALESCE
@@ -10965,7 +10972,7 @@ alter_index_action:
                     alter_idx_act->type = ALINDEX_TYPE_MODIFY_SUBPART;
                     alter_idx_act->mod_idxpart.part_name.str = $3;
                     alter_idx_act->mod_idxpart.part_name.len = strlen($3);
-                    alter_idx_act->mod_idxpart.initrans = (uint32)(-1);
+                    alter_idx_act->mod_idxpart.type = MODIFY_IDXSUBPART_COALESCE;
                     $$ = alter_idx_act;
                 }
 
@@ -20241,30 +20248,8 @@ static status_t process_alter_index_action(sql_stmt_t *stmt, alter_index_action_
                 break;
 
             case ALINDEX_TYPE_MODIFY_PART:
-                def->mod_idxpart.part_name = alter_idx_act->mod_idxpart.part_name;
-
-                if (alter_idx_act->mod_idxpart.initrans == (uint32)(-1)) {
-                    def->mod_idxpart.type = MODIFY_IDXPART_COALESCE;
-                } else if (alter_idx_act->mod_idxpart.initrans > 0) {
-                    if (alter_idx_act->mod_idxpart.initrans > OG_MAX_TRANS) {
-                        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "initrans must between 1 and %d", OG_MAX_TRANS);
-                        return OG_ERROR;
-                    }
-                    def->mod_idxpart.type = MODIFY_IDXPART_INITRANS;
-                    def->mod_idxpart.initrans = alter_idx_act->mod_idxpart.initrans;
-                } else {
-                    def->mod_idxpart.type = MODIFY_IDXPART_UNUSABLE;
-                }
-                break;
-
             case ALINDEX_TYPE_MODIFY_SUBPART:
-                def->mod_idxpart.part_name = alter_idx_act->mod_idxpart.part_name;
-
-                if (alter_idx_act->mod_idxpart.initrans == (uint32)(-1)) {
-                    def->mod_idxpart.type = MODIFY_IDXSUBPART_COALESCE;
-                } else {
-                    def->mod_idxpart.type = MODIFY_IDXSUBPART_UNUSABLE;
-                }
+                def->mod_idxpart = alter_idx_act->mod_idxpart;
                 break;
 
             default:
