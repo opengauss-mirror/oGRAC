@@ -23,6 +23,7 @@
 #include "cm_config.h"
 #include "ogbackup_common.h"
 #include "cm_encrypt.h"
+#include "ogbackup_log.h"
 
 #define CANTAIN_BACKUP_TOOL_NAME "ogsql"
 #define OGSQL_LOGIN_USER "SYS"

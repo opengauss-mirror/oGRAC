@@ -752,6 +752,24 @@ static bool32 dtc_lock_in_rcy_space_set(uint16 uid)
     return OG_FALSE;
 }
 
+/* Previous recovery leaves RECOVERY_FINISH and then frees buckets without the next
+ * partial restart having rebuilt the set. in_progress becomes true before that rebuild,
+ * so a page or lock read must wait instead of indexing the freed set. */
+static bool32 dtc_rcy_set_published(void)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    rcy_set_t *rcy_set = &dtc_rcy->rcy_set;
+
+    CM_MFENCE;
+    if (dtc_rcy->recovery_status <= RECOVERY_ANALYSIS) {
+        return OG_FALSE;
+    }
+    if (rcy_set->buckets == NULL || rcy_set->bucket_num == 0) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
 bool32 dtc_dcs_readable(knl_session_t *session, page_id_t page_id)
 {
     drc_part_mngr_t *part_mngr = (&g_drc_res_ctx.part_mngr);
@@ -768,8 +786,7 @@ bool32 dtc_dcs_readable(knl_session_t *session, page_id_t page_id)
         return readable;
     }
 
-    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    if (dtc_rcy->recovery_status <= RECOVERY_ANALYSIS) {
+    if (!dtc_rcy_set_published()) {
         return OG_FALSE;
     }
 
@@ -830,8 +847,7 @@ bool32 dtc_dls_readable(knl_session_t *session, drid_t *lock_id)
         return readable;
     }
 
-    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
-    if (dtc_rcy->recovery_status <= RECOVERY_ANALYSIS) {
+    if (!dtc_rcy_set_published()) {
         return OG_FALSE;
     }
 

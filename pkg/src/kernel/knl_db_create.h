@@ -26,6 +26,7 @@
 #define __KNL_DB_CREATE_H__
 
 #include "cm_defs.h"
+#include "cm_spinlock.h"
 #include "knl_session.h"
 
 #ifdef __cplusplus
@@ -33,7 +34,7 @@ extern "C" {
 #endif
 
 status_t dbc_create_database(knl_handle_t session, knl_database_def_t *def, bool32 clustered);
-status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 node_id);
+status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 node_id, spinlock_t *head_lock);
 
 #ifdef __cplusplus
 }

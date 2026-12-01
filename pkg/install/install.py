@@ -1360,9 +1360,6 @@ class Installer:
         with open(sql_file, "r") as file:
             sql_content = file.read()
 
-        if para == "TRUE":
-            sql_content = re.sub(r"\barchivelog\b", "noarchivelog", sql_content, count=1, flags=re.IGNORECASE)
-            log("ENABLE_PARA_LOG_FLUSH=TRUE, create database with noarchivelog", True)
         pattern = r"logfile (\(.*\n{0,}.*\))"
         undopattern = r"undo tablespace datafile (.*size [0-9].*G autoextend on next [0-9].*M.*)"
         replace_content = re.findall(pattern, sql_content)

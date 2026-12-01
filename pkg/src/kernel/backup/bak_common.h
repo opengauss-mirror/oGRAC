@@ -530,6 +530,37 @@ typedef struct st_bak_file {
 
 /* bak_file_t.reserved disk-format flags */
 #define BAK_FILE_FLAG_PLAIN_LOG_HEAD 0x00000001U
+/* unused[0..3] holds the NUMA/WAL group id. Serial pieces leave this clear. */
+#define BAK_FILE_FLAG_PARA_GROUP 0x00000002U
+
+/*
+ * ogbackup links the restore sources without bak_common.c. Keep these accessors
+ * inline so the offline tool and the kernel share one definition.
+ */
+static inline void bak_file_set_para_group(bak_file_t *file, uint32 group_id)
+{
+    if (file == NULL) {
+        return;
+    }
+    file->reserved |= BAK_FILE_FLAG_PARA_GROUP;
+    (void)memcpy_s(file->unused, sizeof(file->unused), &group_id, sizeof(uint32));
+}
+
+static inline bool32 bak_file_is_para_group(const bak_file_t *file)
+{
+    return (file != NULL && (file->reserved & BAK_FILE_FLAG_PARA_GROUP) != 0) ? OG_TRUE : OG_FALSE;
+}
+
+static inline uint32 bak_file_para_group(const bak_file_t *file)
+{
+    uint32 group_id = 0;
+
+    if (!bak_file_is_para_group(file)) {
+        return 0;
+    }
+    (void)memcpy_s(&group_id, sizeof(group_id), file->unused, sizeof(uint32));
+    return group_id;
+}
 
 typedef struct st_bak_stat {
     atomic_t reads;

@@ -423,7 +423,16 @@ void log_close(knl_session_t *session)
     }
 }
 
-void log_flush_head(knl_session_t *session, log_file_t *file)
+/* Set only by the redo-build threads. Other flushes while the database is still
+ * CREATING, including system-table redo, keep the original abort. */
+static __thread bool32 g_log_flush_return_error = OG_FALSE;
+
+void log_set_flush_head_return_error(bool32 enable)
+{
+    g_log_flush_return_error = enable;
+}
+
+status_t log_flush_head(knl_session_t *session, log_file_t *file)
 {
     char *log_head_buf = session->kernel->attr.lgwr_head_buf;
 
@@ -445,21 +454,26 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
     if (log_head_buf == NULL) {
         OG_LOG_RUN_ERR("[LOG] log head buffer is not initialized, file %s",
                        (file->ctrl != NULL) ? file->ctrl->name : "unknown");
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: log head buffer is null when flush redo head.");
-        return;
+        return OG_ERROR;
     }
 
     if (file->ctrl->type == DEV_TYPE_ULOG) {
         OG_LOG_RUN_INF("NO need flush head for ulog %s.", file->ctrl->name);
-        return;
+        return OG_SUCCESS;
     }
-    
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_stamp_wpos_bound(session, file);
+    }
     /* File identity is persistent metadata, independent of transport mode. */
     log_head_set_file_id(&file->head, file->ctrl->file_id);
     log_calc_head_checksum(session, &file->head);
     if (DB_IS_RAFT_ENABLED(session->kernel)) {
         raft_log_flush_async_head(&session->kernel->raft_ctx, file);
-        return;
+        return OG_SUCCESS;
     }
 
     /* since rebuild ctrlfiles was supported, the log file ctrl info was backup in the first block of log file. in
@@ -472,11 +486,14 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
      */
     int32 head_size = size;
     if (cm_read_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[LOG] failed to read %s", file->ctrl->name);
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
         if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || DB_IS_PRIMARY(&session->kernel->db) ||
             cm_dbs_is_enable_dbs() || ENABLE_PARA_LOG_FLUSH(session)) {
-            OG_LOG_RUN_ERR("[LOG] failed to read %s", file->ctrl->name);
             CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s failed.", file->ctrl->name);
-            return;
+            return OG_ERROR;
         }
         OG_LOG_RUN_WAR("[LOG] failed to read %s head, write head only", file->ctrl->name);
         head_size = (int32)sizeof(log_file_head_t);
@@ -487,19 +504,27 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
 
     if (cm_write_device(file->ctrl->type, file->handle, 0, log_head_buf, head_size) != OG_SUCCESS) {
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
                  (unsigned long)head_size);
     }
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_note_head_flushed(session, file);
         if (para_log_fredosync(file->ctrl->type, file->handle) != OG_SUCCESS) {
             OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
+            if (g_log_flush_return_error) {
+                return OG_ERROR;
+            }
             CM_ABORT(0, "[LOG] ABORT INFO: fdatasync redo file head %s failed.", file->ctrl->name);
         }
     }
 
     OG_LOG_DEBUG_INF("Flush log[%u] head with asn %u status %d", file->ctrl->file_id, file->head.asn,
                      file->ctrl->status);
+    return OG_SUCCESS;
 }
 
 status_t log_switch_file(knl_session_t *session)
@@ -1173,6 +1198,18 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
     return OG_SUCCESS;
 }
 
+status_t log_flush_for_page(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return para_log_flush_page_redo(session, ctrl);
+    }
+    /* Serial redo is one prefix: flushed_lfn >= lastest_lfn means this page's redo is durable. */
+    if (OGRAC_NEED_FLUSH_LOG(session, ctrl)) {
+        return log_flush(session, NULL, NULL, NULL, NULL);
+    }
+    return OG_SUCCESS;
+}
+
 void log_proc(thread_t *thread)
 {
     knl_session_t *session = (knl_session_t *)thread->argument;
@@ -1739,6 +1776,9 @@ static void log_write(knl_session_t *session)
     log_context_t *ogx = &session->kernel->redo_ctx;
 
     if (SECUREC_UNLIKELY(DB_NOT_READY(session))) {
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            para_log_abort_page_redo(session);
+        }
         return;
     }
     knl_panic_log((!DB_IS_READONLY(session) || DB_IS_MAXFIX(session) || !DB_IS_PRIMARY(&session->kernel->db)), "current DB is readonly.");
@@ -1749,7 +1789,13 @@ static void log_write(knl_session_t *session)
     uint32 log_size = (!rm->need_copy_logic_log) ? ori_group_size : (ori_group_size + rm->logic_log_size);
 
     if (log_size <= sizeof(log_group_t)) {
-        if (session->changed_count > 0) {
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            /* No WAL group. Still bump LSN when pages changed, same as serial. */
+            if (session->changed_count > 0) {
+                session->curr_lsn = (uint64)DB_INC_LSN(session);
+            }
+            para_log_abort_page_redo(session);
+        } else if (session->changed_count > 0) {
             /*
              * lsn is used to check if the page changed in btree split. for nologging table,
              * if page changed, there is no log recording, lsn should increase though.
@@ -2240,6 +2286,13 @@ void log_atomic_op_begin(knl_session_t *session)
 
     knl_end_session_wait(session, wait_event);
 
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        session->para_page_dep_n = 0;
+        /* A drop belongs to the previous op. This op has not published a page redo yet. */
+        if (para_log_page_redo_phase(session) == PARA_PAGE_REDO_DROP) {
+            para_log_set_page_redo_phase(session, PARA_PAGE_REDO_IDLE);
+        }
+    }
     knl_panic_log(session->page_stack.depth == 0, "page_stack's depth is abnormal, panic info: page_stack depth %u",
                   session->page_stack.depth);
     knl_panic_log(session->dirty_count == 0, "the dirty_count is abnormal, panic info: dirty_count %u",

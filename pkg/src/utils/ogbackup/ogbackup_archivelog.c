@@ -13,6 +13,7 @@
 #include "ogbackup_archivelog.h"
 #include "ogbackup_info.h"
 #include "ogbackup_common.h"
+#include "ogbackup_log.h"
 
 const struct option ogbak_archivelog_options[] = {
     {OGBAK_LONG_OPTION_ARCHIVELOG, no_argument, NULL, OGBAK_PARSE_OPTION_COMMON},

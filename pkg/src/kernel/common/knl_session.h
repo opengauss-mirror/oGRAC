@@ -504,6 +504,16 @@ typedef struct st_knl_session {
     uint32 changed_count;
     struct st_buf_ctrl *dirty_pages[KNL_MAX_ATOMIC_PAGES];
     struct st_buf_ctrl *changed_pages[KNL_MAX_ATOMIC_PAGES];  // all dirty pages affected by atomic operation
+    /* Snapped para_redo_pub of each changed page, taken before this group is copied. */
+    uint32 para_page_dep_n;
+    uint64 para_page_dep_prev[KNL_MAX_ATOMIC_PAGES];
+    /*
+     * Atomic page-redo phase of this op: idle, copying, or dropped.
+     * DROP means failover restored this op's PENDING. The redo is still copied and
+     * the page still takes the normal log_set_page_lsn path. bind must not publish
+     * READY over the restored word.
+     */
+    uint8 para_page_redo_phase;
 
     uint8 rbp_queue_index; // which rbp queue to push rbp_dirty_pages, only rbp bg session's rbp_queue_index > 0
     uint32 raft_check_log_size;

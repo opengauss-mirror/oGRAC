@@ -1203,11 +1203,9 @@ status_t static inline dcs_owner_transfer_page(knl_session_t *session, uint8 own
             return OG_ERROR;
         }
         knl_begin_session_wait(session, DCS_TRANSFER_PAGE_FLUSHLOG, OG_TRUE);
-        if (OGRAC_NEED_FLUSH_LOG(session, ctrl)) {
-            if (log_flush(session, NULL, NULL, NULL, NULL) != OG_SUCCESS) {
-                CM_ABORT(0, "[DTC DCS][%u-%u]: ABORT INFO: flush redo log failed", page_req->page_id.file,
-                         page_req->page_id.page);
-            }
+        if (log_flush_for_page(session, ctrl) != OG_SUCCESS) {
+            CM_ABORT(0, "[DTC DCS][%u-%u]: ABORT INFO: flush redo log failed", page_req->page_id.file,
+                     page_req->page_id.page);
         }
         knl_end_session_wait(session, DCS_TRANSFER_PAGE_FLUSHLOG);
     }

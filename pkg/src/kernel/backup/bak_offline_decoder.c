@@ -21,6 +21,7 @@
 #include "cm_file.h"
 #include "knl_compress.h"
 #include "openssl/evp.h"
+#include "ogbackup_log.h"
 
 #define BAK_OFFLINE_DECODER_READ_SIZE SIZE_K(64)
 #define BAK_OFFLINE_DECODER_WRITE_SIZE SIZE_K(128)

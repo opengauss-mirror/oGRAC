@@ -15,6 +15,7 @@
 #include "bak_format_reader.h"
 #include "cm_checksum.h"
 #include "cm_file.h"
+#include "ogbackup_log.h"
 
 static status_t bak_offline_copy_str(char *dst, uint32 dst_size, const char *src)
 {

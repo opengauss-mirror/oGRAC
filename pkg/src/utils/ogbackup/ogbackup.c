@@ -13,6 +13,8 @@
 #include "ogbackup.h"
 #include "ogbackup_factory.h"
 #include "ogbackup_common.h"
+#define OGBAK_LOG_NO_ALIAS
+#include "ogbackup_log.h"
 
 #ifdef WIN32
 const char *oGRACd_get_dbversion()
@@ -133,14 +135,7 @@ static inline ogbak_topic_t ogbak_parse_topic(char** argv, int32 argc)
 
 EXTER_ATTACK status_t ogbak_process_args(int32 argc, char** argv)
 {
-    if (argc > OGBACKUP_MAX_PARAMETER_CNT) {
-        printf("The current number of ogbackup parameters exceeds %u\n", OGBACKUP_MAX_PARAMETER_CNT);
-        return OG_ERROR;
-    }
     ogbak_topic_t topic = ogbak_parse_topic(argv, argc);
-    if (topic == OGBAK_INVALID) {
-        return OG_ERROR;
-    }
     if (topic == OGBAK_HELP) {
         ogbackup_show_help();
         return OG_SUCCESS;
@@ -149,21 +144,29 @@ EXTER_ATTACK status_t ogbak_process_args(int32 argc, char** argv)
         ogbackup_show_version();
         return OG_SUCCESS;
     }
+    ogbak_log_init(argc, argv);
+    if (argc > OGBACKUP_MAX_PARAMETER_CNT) {
+        (void)ogbak_route_printf("The current number of ogbackup parameters exceeds %u\n", OGBACKUP_MAX_PARAMETER_CNT);
+        return OG_ERROR;
+    }
+    if (topic == OGBAK_INVALID) {
+        return OG_ERROR;
+    }
     ogbak_cmd_t* ogbak_cmd = ogbak_factory_generate_cmd(topic);
     if (ogbak_cmd == NULL) {
-        printf("[ogbackup]failed to generate ogbak_cmd!\n");
+        (void)ogbak_route_printf("[ogbackup]failed to generate ogbak_cmd!\n");
         return OG_ERROR;
     }
     ogbak_param_t empty_ogbak_param = {0};
     ogbak_cmd->ogbak_param = &empty_ogbak_param;
     if (ogbak_cmd->parse_args(argc, argv, ogbak_cmd->ogbak_param) != OG_SUCCESS) {
-        printf("cmd %s parse args error!\n", ogbak_cmd->cmd_name);
+        (void)ogbak_route_printf("cmd %s parse args error!\n", ogbak_cmd->cmd_name);
         free_input_params(ogbak_cmd->ogbak_param);
         free(ogbak_cmd);
         return OG_ERROR;
     }
     if (ogbak_cmd->do_exec(ogbak_cmd->ogbak_param) != OG_SUCCESS) {
-        printf("cmd %s execute error!\n", ogbak_cmd->cmd_name);
+        (void)ogbak_route_printf("cmd %s execute error!\n", ogbak_cmd->cmd_name);
         free(ogbak_cmd);
         return OG_ERROR;
     }

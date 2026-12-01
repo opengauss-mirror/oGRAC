@@ -24,6 +24,7 @@
 #include "unistd.h"
 #include "cm_file.h"
 #include "ogbackup_backup.h"
+#include "ogbackup_log.h"
 
 #define OGBAK_BACKUP_RETRY_MAX_NUM 2
 #define OGBAK_BACKUP_CECHK_ONLINE_TIME 5

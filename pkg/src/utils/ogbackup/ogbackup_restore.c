@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -31,6 +32,7 @@
 #include "ogbackup_scheme_d.h"
 #include "cm_file.h"
 #include "bak_common.h"
+#include "ogbackup_log.h"
 
 #define OGBAK_RESTORE_MAX_BACKUPS 1024
 #define OGBAK_RESTORE_MAX_FILES 8192
@@ -129,6 +131,27 @@ static status_t ogbak_restore_resolve_original_archive_target(const char *archiv
             }
             format[value.len] = '\0';
         }
+    }
+    /*
+     * An empty ARCHIVE_DEST_1 uses the same default as the kernel: $OGDB_DATA/archive_log.
+     * Accept it only when that directory exists and can be written.
+     */
+    if (dest[0] == '\0' && expect_dss != OG_TRUE) {
+        char fallback[OG_FILE_NAME_BUFFER_SIZE] = {0};
+        struct stat st;
+        if (snprintf_s(fallback, sizeof(fallback), sizeof(fallback) - 1, "%s/archive_log", data_home) == -1) {
+            return OG_ERROR;
+        }
+        if (stat(fallback, &st) != 0 || S_ISDIR(st.st_mode) == 0 ||
+            access(fallback, R_OK | W_OK | X_OK) != 0) {
+            printf("[ogbackup]ARCHIVE_DEST_1 is empty and default archive directory is unavailable: %s\n",
+                fallback);
+            return OG_ERROR;
+        }
+        if (strcpy_s(dest, sizeof(dest), fallback) != EOK) {
+            return OG_ERROR;
+        }
+        printf("[ogbackup]ARCHIVE_DEST_1 is empty, use default archive directory: %s\n", dest);
     }
     if ((expect_dss == OG_TRUE && (dest[0] != '+' || dest[1] == '\0')) ||
         (expect_dss != OG_TRUE && dest[0] != '/')) {
@@ -335,8 +358,13 @@ static status_t ogbak_restore_generate_bak_file_name(const char *backupset_dir, 
                 file->inst_id, file->id);
             break;
         case BACKUP_ARCH_FILE:
-            ret = snprintf_s(path, path_size, path_size - 1, "%s/arch_%u_%u_0.bak", backupset_dir,
-                file->inst_id, file->id);
+            if (bak_file_is_para_group(file) == OG_TRUE) {
+                ret = snprintf_s(path, path_size, path_size - 1, "%s/arch_%u_g%u_%u_0.bak", backupset_dir,
+                    file->inst_id, bak_file_para_group(file), file->id);
+            } else {
+                ret = snprintf_s(path, path_size, path_size - 1, "%s/arch_%u_%u_0.bak", backupset_dir,
+                    file->inst_id, file->id);
+            }
             break;
         case BACKUP_HEAD_FILE:
             ret = snprintf_s(path, path_size, path_size - 1, "%s/backupset", backupset_dir);
@@ -943,6 +971,8 @@ static status_t ogbak_restore_append_arch_from_file(ogbak_offline_manifest_t *ma
     arch->end_asn = file->id;
     arch->start_lsn = file->start_lsn;
     arch->end_lsn = file->end_lsn;
+    arch->para_group = bak_file_is_para_group(file);
+    arch->group_id = arch->para_group == OG_TRUE ? bak_file_para_group(file) : 0;
     return OG_SUCCESS;
 }
 
@@ -988,6 +1018,10 @@ static status_t ogbak_restore_append_file_from_catalog(ogbak_offline_manifest_t 
     file->sec_id = bak_file->sec_id;
     file->sec_start = bak_file->sec_start;
     file->sec_end = bak_file->sec_end;
+    file->start_lsn = bak_file->start_lsn;
+    file->end_lsn = bak_file->end_lsn;
+    file->para_group = bak_file_is_para_group(bak_file);
+    file->para_group_id = file->para_group == OG_TRUE ? bak_file_para_group(bak_file) : 0;
     file->format_flags = bak_file->reserved;
     manifest->file_count++;
     return ogbak_restore_append_arch_from_file(manifest, catalog->head.attr.tag, bak_file);
@@ -1448,6 +1482,11 @@ static status_t ogbak_restore_validate_and_sort_pieces(ogbak_offline_plan_t *pla
             if (left->type == OGBAK_RESTORE_FILE_ARCHIVE && left->rst_id != right->rst_id) {
                 duplicate = OG_FALSE;
             }
+            if (left->type == OGBAK_RESTORE_FILE_ARCHIVE &&
+                (left->para_group == OG_TRUE || right->para_group == OG_TRUE) &&
+                left->para_group_id != right->para_group_id) {
+                duplicate = OG_FALSE;
+            }
             if (duplicate == OG_TRUE && (left->from_backupset == OG_TRUE || right->from_backupset == OG_TRUE ||
                 left->parallel_stream == OG_TRUE || right->parallel_stream == OG_TRUE)) {
                 printf("[ogbackup]duplicate backup piece: backup=%s type=%s file=%u node=%u section=%u\n",
@@ -1592,6 +1631,9 @@ static int ogbak_restore_arch_compare(const void *left, const void *right)
     if (a->rst_id != b->rst_id) {
         return (a->rst_id < b->rst_id) ? -1 : 1;
     }
+    if (a->group_id != b->group_id) {
+        return (a->group_id < b->group_id) ? -1 : 1;
+    }
     if (a->start_asn != b->start_asn) {
         return (a->start_asn < b->start_asn) ? -1 : 1;
     }
@@ -1600,18 +1642,59 @@ static int ogbak_restore_arch_compare(const void *left, const void *right)
 
 static status_t ogbak_restore_check_arch_continuity(ogbak_offline_manifest_t *manifest, ogbak_offline_plan_t *plan)
 {
-    ogbak_offline_arch_range_t **ranges = (ogbak_offline_arch_range_t **)malloc(
-        sizeof(ogbak_offline_arch_range_t *) * manifest->arch_count);
-    if (ranges == NULL) {
+    uint32 cap = manifest->arch_count + manifest->file_count;
+    ogbak_offline_arch_range_t **ranges;
+    ogbak_offline_arch_range_t *log_ranges;
+    uint32 range_count = 0;
+    uint32 log_range_count = 0;
+
+    if (cap == 0) {
+        cap = 1;
+    }
+    ranges = (ogbak_offline_arch_range_t **)malloc(sizeof(ogbak_offline_arch_range_t *) * cap);
+    log_ranges = (ogbak_offline_arch_range_t *)calloc(cap, sizeof(ogbak_offline_arch_range_t));
+    if (ranges == NULL || log_ranges == NULL) {
+        CM_FREE_PTR(ranges);
+        CM_FREE_PTR(log_ranges);
         return OG_ERROR;
     }
-    uint32 range_count = 0;
     for (uint32 i = 0; i < manifest->arch_count; i++) {
         if (ogbak_restore_chain_has_backup(plan, manifest->archs[i].backup_id)) {
             ranges[range_count++] = &manifest->archs[i];
         }
     }
+    /*
+     * Online redo of one group is not an archive piece. Its ASN is sec_id.
+     * A missing ASN between two archives is still a hole when that ASN is not
+     * in the copied online file. LSN gaps inside one group are normal: the
+     * LSN is global and other groups write between this group's files.
+     */
+    for (uint32 i = 0; i < manifest->file_count; i++) {
+        ogbak_offline_file_t *file = &manifest->files[i];
+        ogbak_offline_arch_range_t *slot;
+
+        if (file->para_group != OG_TRUE || file->type != OGBAK_RESTORE_FILE_LOG || file->sec_id == 0 ||
+            ogbak_restore_chain_has_backup(plan, file->backup_id) != OG_TRUE) {
+            continue;
+        }
+        slot = &log_ranges[log_range_count++];
+        if (ogbak_restore_copy_str(slot->backup_id, OG_NAME_BUFFER_SIZE, file->backup_id) != OG_SUCCESS) {
+            CM_FREE_PTR(log_ranges);
+            CM_FREE_PTR(ranges);
+            return OG_ERROR;
+        }
+        slot->node_id = file->node_id;
+        slot->rst_id = file->rst_id;
+        slot->start_asn = file->sec_id;
+        slot->end_asn = file->sec_id;
+        slot->start_lsn = file->start_lsn;
+        slot->end_lsn = file->end_lsn;
+        slot->group_id = file->para_group_id;
+        slot->para_group = OG_TRUE;
+        ranges[range_count++] = slot;
+    }
     if (range_count == 0) {
+        CM_FREE_PTR(log_ranges);
         CM_FREE_PTR(ranges);
         if (manifest->archive_required == OG_TRUE) {
             printf("[ogbackup]offline restore requires archive/redo ranges, but none are present in the selected chain\n");
@@ -1626,13 +1709,27 @@ static status_t ogbak_restore_check_arch_continuity(ogbak_offline_manifest_t *ma
     ogbak_offline_arch_range_t *prev = ranges[0];
     for (uint32 i = 1; i < range_count; i++) {
         ogbak_offline_arch_range_t *cur = ranges[i];
-        if (cur->node_id != prev->node_id || cur->rst_id != prev->rst_id) {
+        if (cur->node_id != prev->node_id || cur->rst_id != prev->rst_id || cur->group_id != prev->group_id) {
             prev = cur;
+            continue;
+        }
+        if (cur->para_group == OG_TRUE || prev->para_group == OG_TRUE) {
+            if (prev->end_asn != OG_INVALID_ID32 && cur->start_asn > prev->end_asn + 1) {
+                printf("[ogbackup]archive/redo gap detected: node %u group %u rst %u ASN %u is followed by %u\n",
+                    prev->node_id, prev->group_id, prev->rst_id, prev->end_asn, cur->start_asn);
+                CM_FREE_PTR(log_ranges);
+                CM_FREE_PTR(ranges);
+                return OG_ERROR;
+            }
+            if (cur->end_asn > prev->end_asn) {
+                prev = cur;
+            }
             continue;
         }
         if (prev->end_asn != OG_INVALID_ID32 && cur->start_asn > prev->end_asn + 1) {
             printf("[ogbackup]archive/redo gap detected: node %u rst %u ASN %u is followed by %u\n",
                 prev->node_id, prev->rst_id, prev->end_asn, cur->start_asn);
+            CM_FREE_PTR(log_ranges);
             CM_FREE_PTR(ranges);
             return OG_ERROR;
         }
@@ -1641,6 +1738,7 @@ static status_t ogbak_restore_check_arch_continuity(ogbak_offline_manifest_t *ma
         }
     }
     plan->need_recovery = OG_TRUE;
+    CM_FREE_PTR(log_ranges);
     CM_FREE_PTR(ranges);
     return OG_SUCCESS;
 }
@@ -1822,6 +1920,11 @@ static bool32 ogbak_restore_same_mapping_item(bak_offline_ctrl_path_map_item_t *
     if (type == BAK_OFFLINE_CTRL_PATH_ARCHIVE && item->rst_id != file->rst_id) {
         return OG_FALSE;
     }
+    if (type == BAK_OFFLINE_CTRL_PATH_ARCHIVE &&
+        (item->arch_para_group != file->para_group ||
+        (file->para_group == OG_TRUE && item->arch_group_id != file->para_group_id))) {
+        return OG_FALSE;
+    }
     return OG_TRUE;
 }
 
@@ -1908,9 +2011,11 @@ static status_t ogbak_restore_append_mapping_item(ogbak_param_t *param, ogbak_of
             return OG_ERROR;
         }
         item->source_size = archive_source == NULL ? file->size : decoded_archive_size;
-        printf("[ogbackup][ctrl-debug] backup catalog archive file=%s id/asn=%u rst=%u node=%u "
+        item->arch_para_group = file->para_group;
+        item->arch_group_id = file->para_group == OG_TRUE ? file->para_group_id : 0;
+        printf("[ogbackup][ctrl-debug] backup catalog archive file=%s id/asn=%u rst=%u node=%u group=%u "
                "size=%llu target=%s\n",
-            item->source_path, item->file_id, item->rst_id, item->node_id, item->source_size,
+            item->source_path, item->file_id, item->rst_id, item->node_id, item->arch_group_id, item->source_size,
             item->target_path);
     }
     return OG_SUCCESS;
@@ -2006,6 +2111,11 @@ static status_t ogbak_restore_apply_original_targets_from_map(ogbak_offline_plan
             bak_offline_ctrl_path_map_item_t *item = &map->items[j];
             if (item->type != expected_type || item->file_id != file->file_id || item->node_id != file->node_id ||
                 (expected_type == BAK_OFFLINE_CTRL_PATH_ARCHIVE && item->rst_id != file->rst_id)) {
+                continue;
+            }
+            if (expected_type == BAK_OFFLINE_CTRL_PATH_ARCHIVE &&
+                (item->arch_para_group != file->para_group ||
+                (file->para_group == OG_TRUE && item->arch_group_id != file->para_group_id))) {
                 continue;
             }
             device_type_t expected_device = map->storage_mode == BAK_OFFLINE_RESTORE_STORAGE_DSS ?
@@ -3335,6 +3445,184 @@ typedef struct st_ogbak_deferred_ctrl {
  * available to the execution helper without widening the unit-test hook ABI. */
 static ogbak_deferred_ctrl_t *g_ogbak_preflight_deferred_ctrl = NULL;
 
+static bool32 ogbak_restore_plan_has_log(ogbak_offline_plan_t *plan, uint32 file_id, uint32 node_id)
+{
+    for (uint32 i = 0; i < plan->file_count; i++) {
+        ogbak_offline_file_t *file = plan->files[i];
+
+        if (file->from_backupset == OG_TRUE && file->type == OGBAK_RESTORE_FILE_LOG &&
+            file->file_id == file_id && file->node_id == node_id) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+static status_t ogbak_restore_require_para_redo_payload(ogbak_offline_plan_t *plan, bak_offline_ctrl_path_map_t *map)
+{
+    bool32 saw_parallel = OG_FALSE;
+    bool32 any_log = OG_FALSE;
+
+    if (plan == NULL || map == NULL || map->items == NULL) {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i < plan->file_count; i++) {
+        if (plan->files[i]->from_backupset == OG_TRUE && plan->files[i]->type == OGBAK_RESTORE_FILE_LOG) {
+            any_log = OG_TRUE;
+            break;
+        }
+    }
+    for (uint32 i = 0; i < map->item_count; i++) {
+        bak_offline_ctrl_path_map_item_t *item = &map->items[i];
+
+        if (item->type != BAK_OFFLINE_CTRL_PATH_LOGFILE || strcmp(item->log_asn_reason, "parallel-redo") != 0) {
+            continue;
+        }
+        saw_parallel = OG_TRUE;
+        if (item->log_status != (uint32)LOG_FILE_CURRENT && item->log_status != (uint32)LOG_FILE_ACTIVE) {
+            continue;
+        }
+        if (ogbak_restore_plan_has_log(plan, item->file_id, item->node_id) != OG_TRUE) {
+            printf("[ogbackup]parallel backup is missing the redo payload for node=%u file=%u status=%u. "
+                   "Back up again after each NUMA group is switched and its online redo is copied.\n",
+                item->node_id, item->file_id, item->log_status);
+            return OG_ERROR;
+        }
+    }
+    if (saw_parallel == OG_TRUE && any_log != OG_TRUE) {
+        printf("[ogbackup]parallel backup has no online redo payload. "
+               "Back up again after each NUMA group is switched and its online redo is copied.\n");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+/*
+ * The copied redo ends at write_pos. Recovery still reads the CURRENT file out to the
+ * control size, so the tail must come back as zeros. DSS fallocate can hand back an old
+ * extent, and a short read there fails startup, so the tail is written explicitly.
+ * zero_from is the payload just copied; bytes before it stay in place.
+ */
+static status_t ogbak_restore_zero_dss_tail(const char *dst_path, int64 zero_from, uint64 target_size)
+{
+    int32 handle = OG_INVALID_HANDLE;
+    aligned_buf_t zbuf;
+    int64 remain;
+    int64 offset;
+    status_t status = OG_SUCCESS;
+
+    if (zero_from < 0 || target_size > (uint64)LLONG_MAX || (uint64)zero_from >= target_size) {
+        return OG_SUCCESS;
+    }
+    printf("[ogbackup][phase] extend redo %s from %lld to %llu\n", dst_path, zero_from, target_size);
+    if (bak_offline_open_or_create_device(dst_path, DEV_TYPE_RAW, O_BINARY | O_SYNC | O_RDWR, &handle) !=
+        OG_SUCCESS) {
+        printf("[ogbackup]extend restored DSS redo %s failed to open\n", dst_path);
+        return OG_ERROR;
+    }
+    if (memset_s(&zbuf, sizeof(zbuf), 0, sizeof(zbuf)) != EOK ||
+        cm_aligned_malloc((int64)SIZE_M(1), "dss redo extend", &zbuf) != OG_SUCCESS) {
+        cm_close_device(DEV_TYPE_RAW, &handle);
+        printf("[ogbackup]extend restored DSS redo %s failed to allocate zero buffer\n", dst_path);
+        return OG_ERROR;
+    }
+    if (memset_s(zbuf.aligned_buf, (size_t)zbuf.buf_size, 0, (size_t)zbuf.buf_size) != EOK) {
+        cm_aligned_free(&zbuf);
+        cm_close_device(DEV_TYPE_RAW, &handle);
+        return OG_ERROR;
+    }
+    offset = zero_from;
+    remain = (int64)target_size - zero_from;
+    while (remain > 0) {
+        int32 chunk = (remain > zbuf.buf_size) ? (int32)zbuf.buf_size : (int32)remain;
+
+        if (cm_write_device(DEV_TYPE_RAW, handle, offset, zbuf.aligned_buf, chunk) != OG_SUCCESS) {
+            printf("[ogbackup]extend restored DSS redo %s failed at offset %lld size %d\n",
+                dst_path, offset, chunk);
+            status = OG_ERROR;
+            break;
+        }
+        offset += chunk;
+        remain -= chunk;
+    }
+    if (status == OG_SUCCESS && cm_fsync_device(DEV_TYPE_RAW, handle) != OG_SUCCESS) {
+        printf("[ogbackup]extend restored DSS redo %s failed to sync\n", dst_path);
+        status = OG_ERROR;
+    }
+    cm_aligned_free(&zbuf);
+    cm_close_device(DEV_TYPE_RAW, &handle);
+    if (status == OG_SUCCESS) {
+        printf("[ogbackup]extend restored DSS redo %s from %lld to %llu\n", dst_path, zero_from, target_size);
+    }
+    return status;
+}
+
+static status_t ogbak_restore_extend_para_redo(ogbak_offline_file_t *file, const char *dst_path, bool32 dss,
+    uint64 payload_size)
+{
+    bak_offline_ctrl_path_map_t *map;
+    int32 fd;
+    int64 reported;
+    int64 zero_from;
+
+    if (file == NULL || dst_path == NULL || g_ogbak_preflight_deferred_ctrl == NULL ||
+        g_ogbak_preflight_deferred_ctrl->has_path_map != OG_TRUE) {
+        return OG_SUCCESS;
+    }
+    map = &g_ogbak_preflight_deferred_ctrl->path_map;
+    for (uint32 i = 0; i < map->item_count; i++) {
+        bak_offline_ctrl_path_map_item_t *item = &map->items[i];
+
+        if (item->type != BAK_OFFLINE_CTRL_PATH_LOGFILE || item->file_id != file->file_id ||
+            item->node_id != file->node_id || strcmp(item->log_asn_reason, "parallel-redo") != 0 ||
+            item->target_size == 0) {
+            continue;
+        }
+        if (dss == OG_TRUE) {
+            int32 handle = OG_INVALID_HANDLE;
+
+            if (payload_size > (uint64)LLONG_MAX) {
+                printf("[ogbackup]extend restored DSS redo %s payload %llu is too large\n", dst_path, payload_size);
+                return OG_ERROR;
+            }
+            reported = -1;
+            if (bak_offline_open_or_create_device(dst_path, DEV_TYPE_RAW, O_BINARY | O_SYNC | O_RDWR, &handle) ==
+                OG_SUCCESS) {
+                reported = cm_device_size(DEV_TYPE_RAW, handle);
+                cm_close_device(DEV_TYPE_RAW, &handle);
+            }
+            /*
+             * Start at the copied payload. A larger reported size is the old device length
+             * and still has to be cleared. A smaller reported size must not move the start
+             * backward into the payload.
+             */
+            if (payload_size > 0) {
+                zero_from = (int64)payload_size;
+            } else if (reported >= 0) {
+                zero_from = reported;
+            } else {
+                printf("[ogbackup]extend restored DSS redo %s failed to read device size\n", dst_path);
+                return OG_ERROR;
+            }
+            return ogbak_restore_zero_dss_tail(dst_path, zero_from, item->target_size);
+        }
+        fd = (int32)open(dst_path, O_RDWR | O_BINARY);
+        if (fd < 0) {
+            printf("[ogbackup]extend restored redo %s failed, error %d (%s)\n", dst_path, errno, strerror(errno));
+            return OG_ERROR;
+        }
+        if (ftruncate(fd, (off_t)item->target_size) != 0 || fsync(fd) != 0) {
+            printf("[ogbackup]extend restored redo %s to %llu failed, error %d (%s)\n",
+                dst_path, item->target_size, errno, strerror(errno));
+            (void)close(fd);
+            return OG_ERROR;
+        }
+        (void)close(fd);
+        return OG_SUCCESS;
+    }
+    return OG_SUCCESS;
+}
+
 static void ogbak_restore_release_deferred_ctrl(ogbak_deferred_ctrl_t *ctrl)
 {
     if (ctrl == NULL) {
@@ -3413,6 +3701,13 @@ static status_t ogbak_restore_stage_deferred_ctrl(ogbak_param_t *param, ogbak_of
         ogbak_restore_validate_original_write_plan(plan, &ctrl->path_map) != OG_SUCCESS) {
         ogbak_restore_set_failure(failure_reason, failure_reason_size,
             "restore write plan conflicts with final control metadata\n");
+        ogbak_restore_release_deferred_ctrl(ctrl);
+        return OG_ERROR;
+    }
+    if (ctrl->has_path_map == OG_TRUE &&
+        ogbak_restore_require_para_redo_payload(plan, &ctrl->path_map) != OG_SUCCESS) {
+        ogbak_restore_set_failure(failure_reason, failure_reason_size,
+            "parallel redo payload is missing from the backup set\n");
         ogbak_restore_release_deferred_ctrl(ctrl);
         return OG_ERROR;
     }
@@ -3539,6 +3834,7 @@ static status_t ogbak_restore_probe_local_inplace_plan(ogbak_deferred_ctrl_t *ct
 static status_t ogbak_restore_commit_deferred_ctrl(ogbak_deferred_ctrl_t *ctrl,
     char *failure_reason, uint32 failure_reason_size)
 {
+    printf("[ogbackup][phase] commit control files\n");
     ctrl->opts.dry_run = OG_FALSE;
     ctrl->opts.control_commit_only = OG_TRUE;
     if (bak_offline_restore_ctrlfile(ctrl->decoded_path, &ctrl->opts, &ctrl->result) != OG_SUCCESS) {
@@ -3579,6 +3875,7 @@ static status_t ogbak_restore_execute_files(ogbak_param_t *param, ogbak_offline_
     if (param->is_dry_run == OG_TRUE) {
         return OG_SUCCESS;
     }
+    printf("[ogbackup][phase] prepare datafiles and redo files from the control image\n");
     if (has_deferred_ctrl == OG_TRUE &&
         ogbak_restore_prepare_deferred_targets(deferred_ctrl, failure_reason,
         failure_reason_size) != OG_SUCCESS) {
@@ -3602,9 +3899,15 @@ static status_t ogbak_restore_execute_files(ogbak_param_t *param, ogbak_offline_
                 plan->files[i]->src, plan->files[i]->target);
             OGBAK_DEFERRED_EXEC_FAIL();
         }
-        if ((ogbak_restore_storage_dss(param) == OG_TRUE || param->is_in_place == OG_TRUE) &&
-            plan->files[i]->type != OGBAK_RESTORE_FILE_CONTROL) {
-            if (strcpy_s(dst_path, sizeof(dst_path), plan->files[i]->target) != EOK) {
+        if (((ogbak_restore_storage_dss(param) == OG_TRUE || param->is_in_place == OG_TRUE) &&
+            plan->files[i]->type != OGBAK_RESTORE_FILE_CONTROL) ||
+            plan->files[i]->target[0] == '/') {
+            /*
+             * Path-map auto rewrites file->target to the absolute destination before execution.
+             * Those paths are already under --target-dir and must not be joined again.
+             */
+            if (strcpy_s(dst_path, sizeof(dst_path), plan->files[i]->target) != EOK ||
+                bak_offline_check_no_symlink(dst_path, OG_TRUE) != OG_SUCCESS) {
                 OGBAK_DEFERRED_EXEC_FAIL();
             }
         } else if (ogbak_restore_resolve_target(param->target_dir.str, plan->files[i]->target,
@@ -3615,6 +3918,8 @@ static status_t ogbak_restore_execute_files(ogbak_param_t *param, ogbak_offline_
             OGBAK_DEFERRED_EXEC_FAIL();
         }
         if (plan->files[i]->from_backupset == OG_TRUE && plan->files[i]->type == OGBAK_RESTORE_FILE_DATA) {
+            printf("[ogbackup][phase] restore datafile target=%s source=%s size=%llu\n",
+                dst_path, plan->files[i]->src, plan->files[i]->size);
             bak_offline_page_apply_opts_t opts = {0};
             char decoded_data_path[OG_MAX_FILE_PATH_LENGH] = {0};
             uint64 decoded_payload_size = plan->files[i]->size;
@@ -3657,6 +3962,9 @@ static status_t ogbak_restore_execute_files(ogbak_param_t *param, ogbak_offline_
         if (plan->files[i]->from_backupset == OG_TRUE &&
             (plan->files[i]->type == OGBAK_RESTORE_FILE_LOG ||
             plan->files[i]->type == OGBAK_RESTORE_FILE_ARCHIVE)) {
+            printf("[ogbackup][phase] restore %s target=%s source=%s size=%llu\n",
+                plan->files[i]->type == OGBAK_RESTORE_FILE_LOG ? "redo" : "archive",
+                dst_path, plan->files[i]->src, plan->files[i]->size);
             if (ogbak_restore_decode_payload_to_temp(param, plan, plan->files[i], src_path,
                 decoded_stream_path, sizeof(decoded_stream_path), &decoded_stream_size) != OG_SUCCESS) {
                 ogbak_restore_set_failure(failure_reason, failure_reason_size,
@@ -3669,6 +3977,13 @@ static status_t ogbak_restore_execute_files(ogbak_param_t *param, ogbak_offline_
             ogbak_restore_storage_dss(param) == OG_TRUE ? DEV_TYPE_RAW : DEV_TYPE_FILE);
         if (decoded_stream_path[0] != '\0') {
             (void)remove(decoded_stream_path);
+        }
+        if (stream_status == OG_SUCCESS && plan->files[i]->type == OGBAK_RESTORE_FILE_LOG &&
+            ogbak_restore_extend_para_redo(plan->files[i], dst_path, ogbak_restore_storage_dss(param),
+                decoded_stream_size) != OG_SUCCESS) {
+            ogbak_restore_set_failure(failure_reason, failure_reason_size,
+                "extend restored parallel redo to the control size failed, target=%s\n", dst_path);
+            OGBAK_DEFERRED_EXEC_FAIL();
         }
         if (stream_status != OG_SUCCESS) {
             const char *last_dss_error = ogbak_restore_storage_dss(param) == OG_TRUE ?
@@ -4142,8 +4457,6 @@ static status_t ogbak_restore_check_dss_inplace_processes(ogbak_param_t *param,
     }
     struct dirent *entry = NULL;
     uint32 dssserver_count = 0;
-    uint32 controlled_dssserver_count = 0;
-    const char *dss_home = getenv("DSS_HOME");
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
             continue;
@@ -4152,19 +4465,6 @@ static status_t ogbak_restore_check_dss_inplace_processes(ogbak_param_t *param,
         if (ogbak_restore_read_proc_comm(entry->d_name, comm, sizeof(comm)) == OG_TRUE &&
             strcmp(comm, "dssserver") == 0) {
             dssserver_count++;
-            char cmdline[OGBAK_RESTORE_PROC_CMDLINE_SIZE] = {0};
-            char parsed_home[OG_MAX_FILE_PATH_LENGH] = {0};
-            char proc_path[OG_MAX_FILE_PATH_LENGH] = {0};
-            struct stat proc_stat;
-            if (ogbak_restore_storage_dss(param) == OG_TRUE && dss_home != NULL && dss_home[0] != '\0' &&
-                ogbak_restore_read_proc_cmdline(entry->d_name, cmdline, sizeof(cmdline)) == OG_TRUE &&
-                ogbak_scheme_d_parse_dssserver_cmdline(cmdline, dss_home, parsed_home,
-                sizeof(parsed_home)) == OG_SUCCESS &&
-                snprintf_s(proc_path, sizeof(proc_path), sizeof(proc_path) - 1,
-                "/proc/%s", entry->d_name) != -1 && stat(proc_path, &proc_stat) == 0 &&
-                proc_stat.st_uid == geteuid()) {
-                controlled_dssserver_count++;
-            }
             continue;
         }
         ogbak_restore_blocked_process_t blocked = {0};
@@ -4184,12 +4484,17 @@ static status_t ogbak_restore_check_dss_inplace_processes(ogbak_param_t *param,
             expected_dssserver_count, ogbak_restore_storage_mode_name(param), dssserver_count);
         return OG_ERROR;
     }
-    if (ogbak_restore_storage_dss(param) == OG_TRUE && controlled_dssserver_count != 1) {
-        printf("[ogbackup]DSS in-place restore requires one current-user dssserver -D DSS_HOME -M; "
-               "found controlled=%u total=%u DSS_HOME=%s\n",
-            controlled_dssserver_count, dssserver_count,
-            dss_home == NULL || dss_home[0] == '\0' ? "<unset>" : dss_home);
-        return OG_ERROR;
+    if (ogbak_restore_storage_dss(param) == OG_TRUE) {
+        const char *dss_home = getenv("DSS_HOME");
+        char detail[OG_MAX_CONFIG_LINE_SIZE] = {0};
+        if (ogbak_dss_confirm_maintain_mode(dss_home, detail, sizeof(detail)) != OG_SUCCESS) {
+            printf("[ogbackup]DSS in-place restore requires dsscmd getstatus to show an open server with "
+                   "DSS_MAINTAIN is TRUE; %s DSS_HOME=%s\n",
+                detail[0] == '\0' ? "<no detail>" : detail,
+                dss_home == NULL || dss_home[0] == '\0' ? "<unset>" : dss_home);
+            return OG_ERROR;
+        }
+        printf("[ogbackup]DSS in-place maintenance confirmed by dsscmd getstatus: %s\n", detail);
     }
     printf("[ogbackup]in-place process preflight complete: ogracd=0 cms_server=0 dssserver=%u storage=%s\n",
         dssserver_count, ogbak_restore_storage_mode_name(param));

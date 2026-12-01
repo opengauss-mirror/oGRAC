@@ -177,7 +177,8 @@ typedef enum st_arch_data_type {
     ARCH_DATA_TYPE_FILE = 0,
     ARCH_DATA_TYPE_DBSTOR = 1,
     ARCH_DATA_TYPE_DBSTOR_STANDBY = 2,
-    ARCH_DATA_TYPE_END = 2,
+    ARCH_DATA_TYPE_PARA = 3,
+    ARCH_DATA_TYPE_END = 3,
 } arch_data_type_t;
 
 typedef struct st_arch_proc_context {

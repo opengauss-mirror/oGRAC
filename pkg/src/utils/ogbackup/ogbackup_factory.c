@@ -17,6 +17,7 @@
 #include "ogbackup_query.h"
 #include "ogbackup_purge_logs.h"
 #include "ogbackup_restore.h"
+#include "ogbackup_log.h"
 
 const char* g_ogbak_cmd_name[] = {
     [OGBAK_INVALID] = "invalid",

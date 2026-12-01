@@ -15,6 +15,7 @@
 #include "dml_executor.h"
 #include "knl_database.h"
 #include "dtc_database.h"
+#include "knl_parallel_log.h"
 #include "dtc_drc.h"
 #include "cm_log.h"
 #include "knl_interface.h"
@@ -345,6 +346,19 @@ static knl_column_t g_rcy_throughput_columns[] = {
     {7, "SAMPLE_TIME",           0, 0, OG_TYPE_DATE,    sizeof(date_t), 0, 0, OG_FALSE, 0, {0}},
 };
 
+static knl_column_t g_para_log_writer_columns[] = {
+    {0, "GROUP_ID",       0, 0, OG_TYPE_INTEGER, sizeof(uint32),            0, 0, OG_FALSE, 0, {0}},
+    {1, "FILE_NAME",      0, 0, OG_TYPE_VARCHAR, OG_FILE_NAME_BUFFER_SIZE,  0, 0, OG_FALSE, 0, {0}},
+    {2, "ASN",            0, 0, OG_TYPE_INTEGER, sizeof(uint32),            0, 0, OG_FALSE, 0, {0}},
+    {3, "FLUSHED_POS",    0, 0, OG_TYPE_BIGINT,  sizeof(uint64),            0, 0, OG_FALSE, 0, {0}},
+    {4, "FIRST_LSN",      0, 0, OG_TYPE_BIGINT,  sizeof(uint64),            0, 0, OG_FALSE, 0, {0}},
+    {5, "FLUSHED_LSN",    0, 0, OG_TYPE_BIGINT,  sizeof(uint64),            0, 0, OG_FALSE, 0, {0}},
+    {6, "RCY_LSN",        0, 0, OG_TYPE_BIGINT,  sizeof(uint64),            0, 0, OG_FALSE, 0, {0}},
+    {7, "PENDING_BYTES",  0, 0, OG_TYPE_BIGINT,  sizeof(uint64),            0, 0, OG_FALSE, 0, {0}},
+    {8, "DFX",            0, 0, OG_TYPE_INTEGER, sizeof(uint32),            0, 0, OG_FALSE, 0, {0}},
+    {9, "SAMPLED",        0, 0, OG_TYPE_INTEGER, sizeof(uint32),            0, 0, OG_FALSE, 0, {0}},
+};
+
 #define SYNCPOINT_STAT_COLS (sizeof(g_syncpoint_stat_columns) / sizeof(knl_column_t))
 #define SYSSTAT_COLS (sizeof(g_sysstat_columns) / sizeof(knl_column_t))
 #define IO_STAT_RECORD_COLS (sizeof(g_io_stat_record_columns) / sizeof(knl_column_t))
@@ -366,6 +380,7 @@ static knl_column_t g_rcy_throughput_columns[] = {
 #define PARAL_REPALY_STAT_COLS (sizeof(g_paral_replay_stat_columns) / sizeof(knl_column_t))
 #define REDO_STAT_COLS (sizeof(g_redo_stat_columns) / sizeof(knl_column_t))
 #define RCY_THROUGHPUT_COLS (sizeof(g_rcy_throughput_columns) / sizeof(knl_column_t))
+#define PARA_LOG_WRITER_COLS (sizeof(g_para_log_writer_columns) / sizeof(knl_column_t))
 
 static stat_item_t g_sysstat_items[] = {
     { STAT_TYPE_SQL,       "sql executions" },
@@ -3001,6 +3016,53 @@ static status_t vw_rcy_throughput_fetch(knl_handle_t session, knl_cursor_t *curs
     return OG_SUCCESS;
 }
 
+static status_t vw_para_log_writer_fetch(knl_handle_t session, knl_cursor_t *cursor)
+{
+    knl_session_t *se = (knl_session_t *)session;
+    para_log_writer_flush_t stat;
+    row_assist_t ra;
+    uint32 groups;
+    uint32 id;
+
+    if (!ENABLE_PARA_LOG_FLUSH(se)) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+
+    groups = SYS_NUMA_GROUP_COUNT;
+    if (groups > KNL_PARA_LOG_MAX_GROUPS) {
+        groups = KNL_PARA_LOG_MAX_GROUPS;
+    }
+
+    id = (uint32)cursor->rowid.vmid;
+    while (id < groups) {
+        if (!para_log_writer_flush_stat(se, id, &stat)) {
+            id++;
+            continue;
+        }
+
+        row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, PARA_LOG_WRITER_COLS);
+        (void)row_put_uint32(&ra, stat.group_id);
+        (void)row_put_str(&ra, stat.file_name);
+        (void)row_put_uint32(&ra, stat.asn);
+        (void)row_put_int64(&ra, (int64)stat.flushed_pos);
+        (void)row_put_int64(&ra, (int64)stat.first_lsn);
+        (void)row_put_int64(&ra, (int64)stat.last_lsn);
+        (void)row_put_int64(&ra, (int64)stat.rcy_lsn);
+        (void)row_put_int64(&ra, (int64)stat.pending_bytes);
+        (void)row_put_uint32(&ra, (uint32)stat.dfx_on);
+        (void)row_put_uint32(&ra, (uint32)stat.pending_sampled);
+
+        cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);
+        cursor->rowid.vmid = (uint64)id + 1;
+        return OG_SUCCESS;
+    }
+
+    cursor->rowid.vmid = id;
+    cursor->eof = OG_TRUE;
+    return OG_SUCCESS;
+}
+
 // one node view
 VW_DECL dv_memstat = { "SYS", "DV_MEM_STATS", MEMSTAT_COLS, g_memstat_columns, vw_memstat_open, vw_memstat_fetch };
 VW_DECL dv_sysstat = { "SYS", "DV_SYS_STATS", SYSSTAT_COLS, g_sysstat_columns, vw_sysstat_open, vw_sysstat_fetch };
@@ -3056,6 +3118,10 @@ VW_DECL dv_redo_stat = {
 };
 VW_DECL dv_rcy_throughput = {
     "SYS", "DV_RCY_THROUGHPUT", RCY_THROUGHPUT_COLS, g_rcy_throughput_columns, vw_common_open, vw_rcy_throughput_fetch
+};
+VW_DECL dv_para_log_writer = {
+    "SYS", "DV_PARA_LOG_WRITER", PARA_LOG_WRITER_COLS, g_para_log_writer_columns, vw_common_open,
+    vw_para_log_writer_fetch
 };
 // multi node view
 VW_DECL dv_latch = { "SYS", "DV_LATCHS", LATCH_COLS, g_latch_columns, vw_latch_open, vw_latch_fetch };
@@ -3121,6 +3187,9 @@ dynview_desc_t *vw_describe_stat(uint32 id)
 
         case DYN_VIEW_RCY_THROUGHPUT:
             return &dv_rcy_throughput;
+
+        case DYN_VIEW_PARA_LOG_WRITER:
+            return &dv_para_log_writer;
 
         default:
             return NULL;

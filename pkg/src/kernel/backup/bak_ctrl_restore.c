@@ -26,6 +26,7 @@
 #include "knl_page.h"
 #include "knl_db_ctrl.h"
 #include "knl_log_persistent.h"
+#include "ogbackup_log.h"
 
 #define BAK_OFFLINE_SPACE_FLAG_ONLINE 0x0001
 #define BAK_OFFLINE_DATAFILE_FLAG_ONLINE 0x01
@@ -1415,6 +1416,19 @@ static status_t bak_offline_ctrl_match_logfile(bak_offline_ctrl_layout_t *layout
     item->lrp_block_id = node_ctrl->lrp_point.block_id;
     item->lrp_lfn = (uint64)node_ctrl->lrp_point.lfn;
     item->lrp_lsn = node_ctrl->lrp_point.lsn;
+    if (core->para_log_mode == PARA_LOG_DB_MODE_PARA) {
+        /*
+         * Each group's redo file has its own ASN. The recovery point's ASN field stays 0,
+         * so it cannot name one header for every file. The backup copies each group's online
+         * redo after one switch, and restore writes those bytes back.
+         */
+        item->generated_log_head_asn = OG_INVALID_ASN;
+        if (bak_offline_ctrl_set_log_asn_reason(item, "parallel-redo") != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        item->ctrl_page_id = page_id;
+        return OG_SUCCESS;
+    }
     if (bak_offline_ctrl_select_log_head_asn(item) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -1531,6 +1545,14 @@ static status_t bak_offline_ctrl_match_archive(bak_offline_ctrl_layout_t *layout
             layout->arch_segment, item->node_id);
         if (ctrl->recid == 0 || ctrl->name[0] == '\0' || ctrl->asn != item->file_id) {
             continue;
+        }
+        if (item->arch_para_group == OG_TRUE) {
+            uint32 stored_group = 0;
+
+            (void)memcpy_s(&stored_group, sizeof(stored_group), ctrl->reserve, sizeof(uint32));
+            if (stored_group != item->arch_group_id) {
+                continue;
+            }
         }
         /*
          * bak_file_t.id records the archive ASN.  db_get_arch_ctrl() is indexed by
@@ -1707,6 +1729,9 @@ static status_t bak_offline_ctrl_register_archive(bak_offline_ctrl_layout_t *lay
     ctrl->real_size = item->arch_real_size;
     ctrl->start_lsn = item->arch_start_lsn;
     ctrl->end_lsn = item->arch_end_lsn;
+    if (item->arch_para_group == OG_TRUE) {
+        (void)memcpy_s(ctrl->reserve, sizeof(ctrl->reserve), &item->arch_group_id, sizeof(uint32));
+    }
     if (bak_offline_ctrl_write_name(ctrl->name, sizeof(ctrl->name), item->target_path) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -1718,9 +1743,10 @@ static status_t bak_offline_ctrl_register_archive(bak_offline_ctrl_layout_t *lay
     uint32 next_end = (item->arch_locator + 1) % OG_MAX_ARCH_NUM;
     node_ctrl->archived_end = next_end;
     changed[item->node_ctrl_page_id] = OG_TRUE;
-    printf("[ogbackup][ctrl-debug] archive control item registered: asn=%u rst=%u node=%u "
+    printf("[ogbackup][ctrl-debug] archive control item registered: asn=%u rst=%u node=%u group=%u "
            "locator=%u arch_page=%u node_page=%u target=%s archived_start=%u archived_end=%u\n",
-        item->file_id, item->rst_id, item->node_id, item->arch_locator, item->ctrl_page_id,
+        item->file_id, item->rst_id, item->node_id, item->arch_para_group == OG_TRUE ? item->arch_group_id : 0,
+        item->arch_locator, item->ctrl_page_id,
         item->node_ctrl_page_id, item->target_path, node_ctrl->archived_start, node_ctrl->archived_end);
     return OG_SUCCESS;
 }
@@ -2077,6 +2103,8 @@ static status_t bak_offline_ctrl_create_logfiles(bak_offline_ctrl_path_map_t *ma
         if (item->type != BAK_OFFLINE_CTRL_PATH_LOGFILE || item->generated_from_control != OG_TRUE) {
             continue;
         }
+        printf("[ogbackup][phase] prepare redo file=%u node=%u target=%s size=%llu\n",
+            item->file_id, item->node_id, item->target_path, item->target_size);
         if (bak_offline_build_log_head_file(map, item) != OG_SUCCESS) {
             printf("[ogbackup]create mapped redo/log file failed: file=%u node=%u target=%s\n",
                 item->file_id, item->node_id, item->target_path);
@@ -2111,6 +2139,8 @@ static status_t bak_offline_ctrl_create_datafiles(bak_offline_ctrl_path_map_t *m
                 item->file_id, item->target_size, item->target_path);
             return OG_ERROR;
         }
+        printf("[ogbackup][phase] prepare datafile file=%u target=%s size=%llu\n",
+            item->file_id, item->target_path, item->target_size);
         if (map->storage_mode == BAK_OFFLINE_RESTORE_STORAGE_DSS) {
             if (cm_device_type(item->target_path) != DEV_TYPE_RAW) {
                 printf("[ogbackup]mapped DSS datafile target is not a DSS path: file=%u target=%s\n",

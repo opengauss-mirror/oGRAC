@@ -18,6 +18,7 @@
 #include "bak_storage_adapter.h"
 #include "cm_file.h"
 #include "knl_page.h"
+#include "ogbackup_log.h"
 
 #define BAK_OFFLINE_DEFAULT_PAGE_SIZE SIZE_K(8)
 #define BAK_OFFLINE_PAGE_UNIT_SIZE SIZE_K(4)

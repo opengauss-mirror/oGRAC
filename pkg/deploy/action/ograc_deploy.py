@@ -47,7 +47,8 @@ _SECTOR_BYTES = 512
 PRE_INSTALL_ORDER = ["ograc", "cms", "dss"]
 INSTALL_ORDER = ["cms", "dss", "ograc", "og_om", "ograc_exporter"]
 START_ORDER = ["cms", "dss", "ograc", "og_om", "ograc_exporter"]
-STOP_ORDER = ["cms", "dss", "ograc", "og_om", "ograc_exporter"]
+# Reverse of START_ORDER: ograc must shut down while dss and cms are still up.
+STOP_ORDER = ["ograc_exporter", "og_om", "ograc", "dss", "cms"]
 UNINSTALL_ORDER = ["og_om", "ograc_exporter", "ograc", "dss", "cms"]
 BACKUP_ORDER = ["ograc", "dss", "cms", "og_om"]
 RESTORE_ORDER = ["og_om", "cms", "dss", "ograc"]

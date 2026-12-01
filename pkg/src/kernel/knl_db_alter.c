@@ -13,6 +13,7 @@
 
 #include "cm_common_module.h"
 #include "knl_database.h"
+#include "knl_para_archive.h"
 #include "knl_context.h"
 #include "knl_ctlg.h"
 #include "cm_file.h"
@@ -922,8 +923,7 @@ status_t db_alter_archivelog(knl_session_t *session, archive_mode_t archive_mode
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     database_t *db = &kernel->db;
 
-    if (archive_mode == ARCHIVE_LOG_ON && ENABLE_PARA_LOG_FLUSH(session)) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "archivelog with parallel log flush");
+    if (para_log_check_archive_allowed(session, archive_mode == ARCHIVE_LOG_ON) != OG_SUCCESS) {
         return OG_ERROR;
     }
 

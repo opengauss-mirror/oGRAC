@@ -21,6 +21,7 @@
 #include "knl_database.h"
 #include "knl_session.h"
 #include "repl_log_recv.h"
+#include "knl_parallel_log.h"
 #include "cm_device.h"
 
 static int32 cmp_page_id(const void *pa, const void *pb)
@@ -958,6 +959,34 @@ void dcs_process_ckpt_request(void *sess, mes_message_t * msg)
     return;
 }
 
+static status_t dtc_cal_para_redo_size(knl_session_t *session, rc_redo_stat_list_t *redo_stat_list)
+{
+    /* Caller holds redo_stat->lock. Baselines stay with this stat row, not with log points. */
+    static uint64 prev_flushed = 0;
+    static uint64 prev_pending = 0;
+    uint64 flushed = para_log_stat_flushed_bytes(session);
+    uint64 pending = para_log_stat_pending_bytes(session);
+    uint64 gen_bytes = (flushed >= prev_flushed) ? (flushed - prev_flushed) : 0;
+    int64 backlog = (int64)pending - (int64)prev_pending;
+    int64 recy_bytes = (int64)gen_bytes - backlog;
+
+    if (recy_bytes < 0) {
+        recy_bytes = 0;
+    }
+
+    /*
+     * Parallel log points keep asn and block_id at 0, so the serial file-span formula is 0.
+     * Recovery is the on-disk bytes still after rcy_point. Generate is new flush since the
+     * previous sample. Recycle is the part of that flush the checkpoint has since covered.
+     */
+    redo_stat_list->redo_recovery_size = pending / SIZE_M(1);
+    redo_stat_list->redo_generate_size = gen_bytes / SIZE_M(1);
+    redo_stat_list->redo_recycle_size = (uint64)recy_bytes / SIZE_M(1);
+    prev_flushed = flushed;
+    prev_pending = pending;
+    return OG_SUCCESS;
+}
+
 status_t dtc_cal_redo_size(knl_session_t *session, log_point_t pre_lrp_point, log_point_t pre_rcy_point,
                            rc_redo_stat_list_t *redo_stat_list)
 {
@@ -968,6 +997,10 @@ status_t dtc_cal_redo_size(knl_session_t *session, log_point_t pre_lrp_point, lo
     uint64 io_generate_log_size = 0;
     uint64 recycle_log_size = 0;
     uint32 rcy_log_size = 0;
+
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return dtc_cal_para_redo_size(session, redo_stat_list);
+    }
 
     if (cm_dbs_is_enable_dbs() == OG_TRUE) {
         if (cm_device_get_used_cap(log_file->ctrl->type, log_file->handle, node_ctrl->rcy_point.lsn, &rcy_log_size) !=
