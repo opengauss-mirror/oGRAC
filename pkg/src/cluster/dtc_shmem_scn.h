@@ -16,7 +16,8 @@
  *
  * dtc_shmem_scn.h
  *
- * SCN slot: in GBP remote SGA when _ENABLE_UBSMEM; dedicated UB shm when
+ * SCN slot: in GBP remote SGA when _ENABLE_UBSMEM; dedicated UB shm
+ * (ubsmem_shmem_allocate_with_provider, no create_region) when
  * !_ENABLE_UBSMEM + _ENABLE_SCN_UBSMEM. Each slot is 64-byte aligned.
  *
  * IDENTIFICATION
@@ -51,9 +52,9 @@ typedef struct st_shmem_scn_mgr {
     uint32 owner_id;                   /* self node id after local bind */
     char *map_addr[OG_MAX_INSTANCES];  /* per-node SCN slot / dedicated shm maps */
     bool32 map_success[OG_MAX_INSTANCES];
-    uint64 shm_size;                   /* dedicated UB region size (128M-aligned) */
-    bool32 local_created;              /* dedicated local region/shm allocated */
-    char local_region_name[SHMEM_SCN_NAME_LEN];
+    uint64 shm_size;                   /* dedicated UB shm size (128M-aligned) */
+    bool32 local_created;              /* dedicated local shm allocated */
+    char local_region_name[SHMEM_SCN_NAME_LEN]; /* naming only; provider pool skips create_region */
     char local_shm_name[SHMEM_SCN_NAME_LEN];
 } shmem_scn_mgr_t;
 
