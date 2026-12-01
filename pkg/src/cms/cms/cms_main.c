@@ -18,6 +18,7 @@
 #include "cms_instance.h"
 #include "cms_cmd_imp.h"
 #include "cms_cmd_upgrade.h"
+#include "cms_cmd_vip.h"
 #include "cm_timer.h"
 #include "cm_file.h"
 #include "cms_param.h"
@@ -150,6 +151,32 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
     {{"res",  "-stop", "*[RESOURCE NAME]"}, cms_res_stop_cmd, "stop a resource"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]"}, cms_res_stop_with_node, "stop a resource in a specified node"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]", "-f"}, cms_res_stop_with_node_force, "stop a resource in a specified node by force"},
+    /* Oracle-like VIP / SCAN management (srvctl status/config/start/stop/relocate) */
+    {{"vip", "-status"}, cms_vip_status_cmd, "display all node VIP status"},
+    {{"vip", "-status", "*[VIP NAME]"}, cms_vip_status_one_cmd, "display one node VIP status"},
+    {{"vip", "-config"}, cms_vip_config_cmd, "display all node VIP configuration"},
+    {{"vip", "-config", "*[VIP NAME]"}, cms_vip_config_one_cmd, "display one node VIP configuration"},
+    {{"vip", "-start", "*[VIP NAME]"}, cms_vip_start_cmd, "start a node VIP (cluster placement)"},
+    {{"vip", "-stop", "*[VIP NAME]"}, cms_vip_stop_cmd, "stop a node VIP on all nodes"},
+    {{"vip", "-check"}, cms_vip_check_cmd, "check VIP/SCAN conf consistency, DNS, listener, deps, NIC"},
+    {{"vip", "-sync"}, cms_vip_sync_cmd, "heal local conf and sync VIP/SCAN conf to peer nodes"},
+    {{"vip", "-dns"}, cms_vip_dns_cmd, "verify SCAN_NAME DNS A records vs SCAN_VIP_MAP"},
+    {{"vip", "-listener"}, cms_vip_listener_cmd, "write/verify LOCAL/REMOTE/SCAN listener.conf"},
+    {{"vip", "-deps"}, cms_vip_deps_cmd, "check VIP -> SCAN -> DB start/stop dependency"},
+    {{"vip", "-metrics"}, cms_vip_metrics_cmd, "show VIP/SCAN failover metrics"},
+    {{"vip", "-lsnr"}, cms_vip_lsnr_cmd, "show fixed Oracle-like LSNR policy (Node VIP home-only; SCAN never)"},
+    {{"scan", "-status"}, cms_scan_status_cmd, "display all SCAN VIP status"},
+    {{"scan", "-status", "*[SCANVIP NAME]"}, cms_scan_status_one_cmd, "display one SCAN VIP status"},
+    {{"scan", "-config"}, cms_scan_config_cmd, "display all SCAN VIP configuration"},
+    {{"scan", "-config", "*[SCANVIP NAME]"}, cms_scan_config_one_cmd, "display one SCAN VIP configuration"},
+    {{"scan", "-start", "*[SCANVIP NAME]"}, cms_scan_start_cmd, "start a SCAN VIP (cluster placement)"},
+    {{"scan", "-stop", "*[SCANVIP NAME]"}, cms_scan_stop_cmd, "stop a SCAN VIP on all nodes"},
+    {{"scan", "-check"}, cms_scan_check_cmd, "check SCAN/VIP conf consistency"},
+    {{"scan", "-sync"}, cms_scan_sync_cmd, "heal and sync SCAN/VIP conf to peers"},
+    {{"scan", "-dns"}, cms_scan_dns_cmd, "verify SCAN_NAME DNS A records vs SCAN_VIP_MAP"},
+    {{"scan", "-listener", "-status"}, cms_scan_listener_status_cmd, "SCAN listener bind/pause status"},
+    {{"scan", "-listener", "-start"}, cms_scan_listener_start_cmd, "resume SCAN listener binds"},
+    {{"scan", "-listener", "-stop"}, cms_scan_listener_stop_cmd, "pause SCAN listener binds"},
     {{"stat"}, cms_stat_cluster, "display the cluster's status"},
     {{"stat", "-res"}, cms_stat_res, "display the all resource's status"},
     {{"stat", "-res", "*[RESOURCE NAME]"}, cms_stat_res, "display the resource's status"},

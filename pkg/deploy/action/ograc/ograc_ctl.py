@@ -32,6 +32,9 @@ PKG_DIR = os.path.abspath(os.path.join(CUR_DIR, "../.."))
 
 if CUR_DIR not in sys.path:
     sys.path.insert(0, CUR_DIR)
+# append: keep ograc/ ahead of action/ so local config/log_config are preferred
+if PKG_ACTION_DIR not in sys.path:
+    sys.path.append(PKG_ACTION_DIR)
 
 from config import get_config, get_value
 from log_config import get_logger
@@ -616,6 +619,20 @@ def _build_ogracd_configs(dp):
     is_uc = dp.mes_type in ("UC", "UC_RDMA")
     is_file_mode = dp.deploy_mode == "file"
     node_addr = dp.cms_ip.split(";")[dp.node_id] if dp.cms_ip else "127.0.0.1"
+    lsnr_addr = f"127.0.0.1,{node_addr}"
+    remote_listener = ""
+    try:
+        from ograc_common.vip_utils import get_vip_for_node, validate_scan_params
+        _vip = get_vip_for_node(_cfg.deploy.raw_params, dp.node_id)
+        if _vip:
+            lsnr_addr = f"{lsnr_addr},{_vip}"
+        _scan = validate_scan_params(_cfg.deploy.raw_params)
+        if _scan:
+            remote_listener = ",".join(
+                f"{vip}:{_scan['scan_port']}" for vip in _scan["scan_vips"]
+            )
+    except Exception as _vip_exc:
+        LOG.warning("skip VIP/SCAN in LSNR_ADDR/REMOTE_LISTENER: %s", _vip_exc)
 
     c = {
         "CHECKPOINT_IO_CAPACITY": 4096,
@@ -701,8 +718,9 @@ def _build_ogracd_configs(dp):
         "_OPTIM_SUBQUERY_REWRITE": "TRUE",
         "LOG_HOME": log_dir,
         "INTERCONNECT_ADDR": dp.cms_ip,
-        "LSNR_ADDR": f"127.0.0.1,{node_addr}",
+        "LSNR_ADDR": lsnr_addr,
         "LSNR_PORT": str(dp.ograc_port),
+        "REMOTE_LISTENER": remote_listener,
         "MES_SSL_SWITCH": str(dp.mes_ssl_switch).upper(),
         "ARCHIVE_DEST_1": dp.archive_location,
         "MAX_ARCH_FILES_SIZE": dp.max_arch_files_size,

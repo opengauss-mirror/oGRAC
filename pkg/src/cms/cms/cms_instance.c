@@ -32,6 +32,7 @@
 #include "cms_log.h"
 #include "cm_dbstor.h"
 #include "cms_disk_usage.h"
+#include "cms_scan_listener.h"
 
 static cms_instance_t g_cms_instance = {.is_server = OG_FALSE, .is_dbstor_cli_init = OG_FALSE};
 
@@ -580,9 +581,13 @@ status_t cms_startup(void)
     CMS_LOG_INF("[cms srv init] cms startup mes succ");
     OG_RETURN_IFERR(cms_create_threads());
     CMS_LOG_INF("[cms srv init] cms create threads succ");
+    OG_RETURN_IFERR(cms_scan_listener_init());
+    OG_RETURN_IFERR(cms_scan_listener_start());
+    CMS_LOG_INF("[cms srv init] cms SCAN listener init/start done");
     OG_RETURN_IFERR(cms_update_version());
     CMS_LOG_INF("[cms srv init] cms update version succ");
     OG_RETURN_IFERR(cms_server_loop());
+    cms_scan_listener_stop();
     OG_RETURN_IFERR(cms_close_threads());
     return OG_SUCCESS;
 }

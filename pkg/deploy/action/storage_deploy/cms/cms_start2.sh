@@ -80,6 +80,58 @@ start_cms() {
 		log "=========== start dss ${NODE_ID} ================"
 		cms res -start dss -node ${NODE_ID}
 	fi
+	# Register this node's home VIP only (and scanvip* on node0), then start.
+	if [ -x "${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh" ] || [ -x "${CMS_INSTALL_PATH}/bin/vip_contrl.sh" ]; then
+		if ! cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^vip${NODE_ID}$"; then
+			log "=========== add vip${NODE_ID} (home ${NODE_ID}) ================"
+			cms res -add "vip${NODE_ID}" -type vip \
+				-attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+		else
+			cms res -edit "vip${NODE_ID}" \
+				-attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+		fi
+	fi
+	if [ "${NODE_ID}" -eq 0 ] && [ -x "${CMS_INSTALL_PATH}/bin/scanvip_contrl.sh" ]; then
+		for ((si = 0; si < 3; si++)); do
+			if [ -x "${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh" ]; then
+				if ! cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^scanvip${si}$"; then
+					log "=========== add scanvip${si} ================"
+					cms res -add "scanvip${si}" -type scanvip \
+						-attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+				else
+					cms res -edit "scanvip${si}" \
+						-attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+				fi
+			fi
+		done
+	fi
+	cms_if_vip=`cms res -list | awk '{print $1}' | grep -ix "vip${NODE_ID}" | wc -l`
+	if [ $cms_if_vip -ne 0 ]; then
+		vip_count=$(grep -E '^VIP_MAP=' "${CMS_HOME}/cfg/vip.conf" 2>/dev/null | head -1 | tr ',' '\n' | wc -l)
+		if [ "${vip_count}" -eq 0 ]; then
+			vip_count=2
+		fi
+		for ((peer = 0; peer < vip_count; peer++)); do
+			if [ "${peer}" -eq "${NODE_ID}" ]; then
+				continue
+			fi
+			log "=========== stop vip${NODE_ID} on peer ${peer} ================"
+			cms res -stop "vip${NODE_ID}" -node "${peer}" || true
+		done
+		log "=========== start vip${NODE_ID} on home ${NODE_ID} ================"
+		cms res -start "vip${NODE_ID}" -node "${NODE_ID}"
+	fi
+	# SCAN VIP: only node0 triggers placement start
+	if [ "${NODE_ID}" -eq 0 ] && [ -f "${CMS_HOME}/cfg/scan.conf" ]; then
+		for sv in $(cms res -list | awk '{print $1}' | grep -i '^scanvip' || true); do
+			log "=========== start $sv ==============="
+			cms res -start "$sv" || true
+		done
+	fi
+	if [ -x "${CMS_INSTALL_PATH}/bin/vip_failoverd.sh" ] && [ -f "${CMS_HOME}/cfg/vip.conf" ]; then
+		log "=========== start vip_failoverd ================"
+		CMS_HOME="${CMS_HOME}" "${CMS_INSTALL_PATH}/bin/vip_failoverd.sh" start || true
+	fi
 	log "=========== start ograc ${NODE_ID} ================"
 	cms res -start db -node ${NODE_ID}
 }
@@ -114,6 +166,9 @@ then
 	
 elif [ "${parm}" = "-stop" ]
 then
+	if [ -n "${CMS_HOME:-}" ] && [ -x "${CMS_HOME}/service/bin/vip_failoverd.sh" ]; then
+		CMS_HOME="${CMS_HOME}" "${CMS_HOME}/service/bin/vip_failoverd.sh" stop || true
+	fi
 	cms_count=`ps -u ${dbuser} | grep cms|grep -v grep |wc -l`
 	if [ "$cms_count" -eq "0" ]
 	then

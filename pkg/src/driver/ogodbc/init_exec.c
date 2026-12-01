@@ -1287,6 +1287,40 @@ static status_t create_connection(connection_class *conn, ConnInfo *info)
     return OG_ERROR;
 }
 
+static bool32 ogodbc_parse_onoff(const char *v)
+{
+    if (v == NULL || v[0] == '\0') {
+        return OG_TRUE;
+    }
+    if (cm_strcmpi(v, "0") == 0 || cm_strcmpi(v, "off") == 0 || cm_strcmpi(v, "false") == 0 ||
+        cm_strcmpi(v, "no") == 0) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+static void ogodbc_apply_scan_attrs(connection_class *conn, ConnInfo *info)
+{
+    uint32 v;
+
+    if (info->scan_enable_redirect[0] != '\0') {
+        v = ogodbc_parse_onoff(info->scan_enable_redirect) ? 1 : 0;
+        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_ENABLE_REDIRECT, &v, sizeof(v));
+    }
+    if (info->scan_load_balance[0] != '\0') {
+        v = ogodbc_parse_onoff(info->scan_load_balance) ? 1 : 0;
+        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_LOAD_BALANCE, &v, sizeof(v));
+    }
+    if (info->scan_failover[0] != '\0') {
+        v = ogodbc_parse_onoff(info->scan_failover) ? 1 : 0;
+        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_FAILOVER, &v, sizeof(v));
+    }
+    if (info->scan_retry_count[0] != '\0') {
+        v = (uint32)atoi(info->scan_retry_count);
+        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_RETRY_COUNT, &v, sizeof(v));
+    }
+}
+
 SQLRETURN og_db_connect(connection_class *conn, ConnInfo *info)
 {
     uint32 asc_len = AES256_SIZE / 2;
@@ -1310,6 +1344,9 @@ SQLRETURN og_db_connect(connection_class *conn, ConnInfo *info)
             return SQL_ERROR;
         }
     }
+
+    /* Client SCAN policy via DSN/conn attrs (enableScanRedirect default off). */
+    ogodbc_apply_scan_attrs(conn, info);
 
     if (init_ssl_info(conn, info) != OG_SUCCESS) {
         return SQL_ERROR;
@@ -1369,6 +1406,13 @@ SQLRETURN init_odbc_dsn(connection_class *conn, ConnInfo *info)
     sqlGetPrivateProfileString(INIT_DSN, PASSWORD, "", info->password, sizeof(info->password), ODBC_INI);
     sqlGetPrivateProfileString(INIT_DSN, PORT, "", info->port, sizeof(info->port), ODBC_INI);
     sqlGetPrivateProfileString(INIT_DSN, AUTO_BALANCE, "", info->auto_balance, sizeof(info->auto_balance), ODBC_INI);
+    sqlGetPrivateProfileString(INIT_DSN, SCAN_ENABLE_REDIRECT, "", info->scan_enable_redirect,
+                               sizeof(info->scan_enable_redirect), ODBC_INI);
+    sqlGetPrivateProfileString(INIT_DSN, SCAN_LOAD_BALANCE, "", info->scan_load_balance,
+                               sizeof(info->scan_load_balance), ODBC_INI);
+    sqlGetPrivateProfileString(INIT_DSN, SCAN_FAILOVER, "", info->scan_failover, sizeof(info->scan_failover), ODBC_INI);
+    sqlGetPrivateProfileString(INIT_DSN, SCAN_RETRY_COUNT, "", info->scan_retry_count,
+                               sizeof(info->scan_retry_count), ODBC_INI);
     sqlGetPrivateProfileString(INIT_DSN, LOGDIR, "", info->logdir, sizeof(info->logdir), ODBC_INI);
     sqlGetPrivateProfileString(INIT_DSN, CHARSET, "", info->charset, sizeof(info->charset), ODBC_INI);
     sqlGetPrivateProfileString(INIT_DSN, SSL_CA, "", info->ssl_ca, sizeof(info->ssl_ca), ODBC_INI);

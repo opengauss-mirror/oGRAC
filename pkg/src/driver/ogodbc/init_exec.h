@@ -40,6 +40,11 @@
 #define PASSWORD   "Password"    /* password */
 #define PORT   "Port"    /* port */
 #define AUTO_BALANCE       "Autobalance"   /* load balancing mode */
+/* Client SCAN redirect (Oracle Net–like; maps to ogconn attrs) */
+#define SCAN_ENABLE_REDIRECT "enableScanRedirect"
+#define SCAN_LOAD_BALANCE    "scanLoadBalance"
+#define SCAN_FAILOVER        "scanFailover"
+#define SCAN_RETRY_COUNT     "scanRetryCount"
 #define CHARSET   "Charset"    /* character set */
 #define TENANTNAME   "Tenantname"    /* tenantname */
 #define LOGDIR   "logdir"    /* log directory */
@@ -186,6 +191,10 @@ typedef struct {
     char          port[LARGE_PARAM_LEN];
     char          server[LARGE_PARAM_LEN];
     char          auto_balance[MAX_NUMBER_LEN];
+    char          scan_enable_redirect[MAX_NUMBER_LEN];
+    char          scan_load_balance[MAX_NUMBER_LEN];
+    char          scan_failover[MAX_NUMBER_LEN];
+    char          scan_retry_count[MAX_NUMBER_LEN];
     char          logdir[LARGE_PARAM_LEN];
     char          drivername[LARGE_PARAM_LEN];
     char          username[LARGE_PARAM_LEN];

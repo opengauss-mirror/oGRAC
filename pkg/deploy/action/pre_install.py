@@ -112,6 +112,28 @@ class ConfigChecker:
         return bool(value) and len(value) <= 64
 
     @staticmethod
+    def scan_name(value):
+        """Optional SCAN DNS name; empty OK. Format mirrors DNS hostname/FQDN."""
+        if value is None:
+            return True
+        name = str(value).strip()
+        if not name:
+            return True
+        try:
+            from ograc_common.vip_utils import VipConfigError, validate_scan_name
+            validate_scan_name(name)
+            return True
+        except ImportError:
+            # Fallback aligned with cluster_name length when helper unavailable.
+            if len(name) > 253:
+                LOG.error("scan_name cannot be more than 253 in length")
+                return False
+            return True
+        except Exception as exc:
+            LOG.error("%s", exc)
+            return False
+
+    @staticmethod
     def mes_type(value):
         return value in {"UC", "TCP", "UC_RDMA"}
 
@@ -259,8 +281,14 @@ class CheckInstallConfig(CheckBase):
             'share_logic_ip', 'archive_logic_ip', 'metadata_logic_ip',
             'SYS_PASSWORD', 'kernel_parameters',
             'ENABLE_PARA_LOG_FLUSH',
+            'node_vip', 'vip_netmask', 'vip_nic',
+            'scan_name', 'scan_vip', 'scan_port',
         }
-        self.optional_template_keys = {'ENABLE_PARA_LOG_FLUSH'}
+        self.optional_template_keys = {
+            'ENABLE_PARA_LOG_FLUSH',
+            'node_vip', 'vip_netmask', 'vip_nic',
+            'scan_name', 'scan_vip', 'scan_port',
+        }
         self.required_keys = self.required_keys - self.optional_template_keys
         self.mes_type_key = {'ca_path', 'crt_path', 'key_path'}
         self.allowed_keys = set(self.required_keys) | self.lifecycle_keys | self.compatibility_keys | self.optional_template_keys
@@ -382,6 +410,34 @@ class CheckInstallConfig(CheckBase):
             validate_config_params_file(self.config_path, logger=LOG)
         except ConfigParamValidationError:
             return False
+        return True
+
+    def check_vip_not_in_use(self, install_config):
+        """VIP/SCAN fields must be consistent; VIP addresses must be free."""
+        try:
+            from ograc_common.vip_utils import (
+                validate_vip_params, validate_scan_params, VipConfigError,
+            )
+        except ImportError:
+            return True
+        try:
+            info = validate_vip_params(install_config)
+            validate_scan_params(install_config, info)
+        except VipConfigError as exc:
+            LOG.error("VIP/SCAN config invalid: %s", exc)
+            return False
+        if info is None:
+            return True
+        if str(install_config.get("ograc_in_container", "0")) != "0":
+            LOG.info("skip VIP ping check in container")
+            return True
+        cmd = "timeout 2 ping -c 1 -W 1 %s >/dev/null 2>&1; echo $?"
+        for vip in info["node_vips"]:
+            out, _, _ = self.execute_cmd(cmd % vip)
+            # ping success (0) means address already in use
+            if str(out).strip() in ("0",):
+                LOG.error("node_vip %s appears reachable; choose a free address", vip)
+                return False
         return True
 
     def check_install_config_param(self, key, value):
@@ -595,6 +651,9 @@ class CheckInstallConfig(CheckBase):
 
         # Step 1: required parameter check (before defaults are filled)
         if not self.check_config_structure():
+            return False
+
+        if not self.check_vip_not_in_use(install_config_params):
             return False
 
         # Step 4: validate and init deploy policy (after unknown param check)

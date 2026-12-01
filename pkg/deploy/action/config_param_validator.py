@@ -59,11 +59,19 @@ def _load_json(path, logger=None):
     return data
 
 
+# Present in templates for documentation but not mandatory for existing clusters.
+_OPTIONAL_TEMPLATE_KEYS = {
+    "node_vip", "vip_netmask", "vip_nic",
+    "scan_name", "scan_vip", "scan_port",
+    "install_type", "uninstall_type", "ENABLE_PARA_LOG_FLUSH",
+}
+
+
 def _template_required_keys(template_path, logger=None):
     if template_path is None:
         return set(DEFAULT_REQUIRED_KEYS)
     template = _load_json(template_path, logger)
-    return set(template.keys())
+    return set(template.keys()) - _OPTIONAL_TEMPLATE_KEYS
 
 
 def validate_config_params_file(config_path, template_path=None, logger=None):
@@ -87,6 +95,9 @@ def validate_config_params_file(config_path, template_path=None, logger=None):
         "share_logic_ip", "archive_logic_ip", "metadata_logic_ip",
         "SYS_PASSWORD", "kernel_parameters",
         "ENABLE_PARA_LOG_FLUSH",
+        # node VIP / SCAN: enabled when node_vip / scan_vip non-empty
+        "node_vip", "vip_netmask", "vip_nic",
+        "scan_name", "scan_vip", "scan_port",
     }
     mes_type_keys = {"ca_path", "crt_path", "key_path"}
 
@@ -101,6 +112,34 @@ def validate_config_params_file(config_path, template_path=None, logger=None):
         raise ConfigParamValidationError(
             f"{config_path} has unknown params: {', '.join(sorted(unknown))}"
         )
+
+    # VIP/SCAN semantic checks (optional features; SCAN requires VIP)
+    try:
+        from ograc_common.vip_utils import (
+            VipConfigError, validate_vip_params, validate_scan_params,
+        )
+    except ImportError:
+        _vip_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ograc_common")
+        if _vip_dir not in sys.path:
+            sys.path.insert(0, os.path.dirname(_vip_dir))
+        try:
+            from ograc_common.vip_utils import (
+                VipConfigError, validate_vip_params, validate_scan_params,
+            )
+        except ImportError:
+            validate_vip_params = None
+            validate_scan_params = None
+            VipConfigError = Exception
+    if validate_vip_params is not None:
+        try:
+            vip_info = validate_vip_params(install_config)
+            if validate_scan_params is not None:
+                validate_scan_params(install_config, vip_info)
+        except VipConfigError as vip_err:
+            _log_error(logger, "VIP/SCAN config invalid: %s", str(vip_err))
+            raise ConfigParamValidationError(
+                f"VIP/SCAN config invalid: {vip_err}"
+            ) from vip_err
 
     module_config = install_config.get("module_config")
     if module_config is None:

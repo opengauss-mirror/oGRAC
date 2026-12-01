@@ -46,9 +46,10 @@ _SECTOR_BYTES = 512
 
 PRE_INSTALL_ORDER = ["ograc", "cms", "dss"]
 INSTALL_ORDER = ["cms", "dss", "ograc", "og_om", "ograc_exporter"]
-START_ORDER = ["cms", "dss", "ograc", "og_om", "ograc_exporter"]
-# Reverse of START_ORDER: ograc must shut down while dss and cms are still up.
-STOP_ORDER = ["ograc_exporter", "og_om", "ograc", "dss", "cms"]
+# vip must bind before ograc: LSNR_ADDR includes node VIP
+START_ORDER = ["cms", "dss", "vip", "ograc", "og_om", "ograc_exporter"]
+# Exporter/OM first; ograc then vip while cms still up for cms res -stop.
+STOP_ORDER = ["ograc_exporter", "og_om", "ograc", "vip", "dss", "cms"]
 UNINSTALL_ORDER = ["og_om", "ograc_exporter", "ograc", "dss", "cms"]
 BACKUP_ORDER = ["ograc", "dss", "cms", "og_om"]
 RESTORE_ORDER = ["og_om", "cms", "dss", "ograc"]
@@ -680,13 +681,441 @@ class OgracDeploy:
         except OSError as err:
             LOG.warning("Failed to write %s: %s", path, err)
 
+    def _vip_res_name(self):
+        """This node's Node VIP CMS resource (type=vip, home_node=node_id)."""
+        return f"vip{self.node_id}"
+
+    def _vip_enabled(self):
+        try:
+            from ograc_common.vip_utils import validate_vip_params
+            return validate_vip_params(self.deploy.raw_params) is not None
+        except Exception:
+            return False
+
+    def _scan_enabled(self):
+        try:
+            from ograc_common.vip_utils import validate_scan_params
+            return validate_scan_params(self.deploy.raw_params) is not None
+        except Exception:
+            return False
+
+    def _cms_res_list(self):
+        """Return (ok, stdout) for cms res -list. ok=False when CMS/list unavailable."""
+        cached = getattr(self, "_cms_res_list_cache", None)
+        if cached is not None:
+            return cached
+        ret, out, err = run_as_user(
+            "source ~/.bashrc 2>/dev/null; cms res -list 2>/dev/null",
+            self.ograc_user,
+            timeout=60,
+        )
+        if ret != 0:
+            LOG.warning("cms res -list failed (rc=%s): %s", ret, (err or out or "").strip())
+            cached = (False, "")
+        else:
+            cached = (True, out or "")
+        self._cms_res_list_cache = cached
+        return cached
+
+    def _cms_res_list_text(self):
+        """Return cms res -list stdout (avoid shell $N expansion bugs in run_as_user)."""
+        _ok, text = self._cms_res_list()
+        return text
+
+    def _cms_has_res(self, res_name):
+        name = str(res_name).lower()
+        for line in self._cms_res_list_text().splitlines():
+            cols = line.split()
+            if cols and cols[0].lower() == name:
+                return True
+        return False
+
+    def _cms_has_vip_res(self):
+        return self._cms_has_res(self._vip_res_name())
+
+    def _vip_contrl_script(self):
+        vip_name = self._vip_res_name()
+        script = os.path.join(
+            self.paths.cms_home, "service", "bin", f"{vip_name}_contrl.sh"
+        )
+        if os.path.isfile(script):
+            return script
+        fallback = os.path.join(self.paths.cms_home, "service", "bin", "vip_contrl.sh")
+        if os.path.isfile(fallback):
+            return fallback
+        return ""
+
+    def _ensure_vip_registered(self):
+        """Register only this node's vipN (and scanvip* on node0) after CMS is up.
+
+        Peer vip resources are NOT pre-added — avoids install-time failover of
+        vip1 onto node0 while node1 is still offline.
+        """
+        LOG.info(
+            "Ensuring local VIP cms resources on node %s (vip%s%s)",
+            self.node_id,
+            self.node_id,
+            " + scanvip*" if int(self.node_id) == 0 else "",
+        )
+        cms_dir = os.path.join(CUR_DIR, "cms")
+        if cms_dir not in sys.path:
+            sys.path.append(cms_dir)
+        try:
+            from cms_startup import CmsStartup
+        except ImportError as exc:
+            LOG.error("cannot import CmsStartup to register VIP: %s", exc)
+            return 1
+
+        try:
+            startup = CmsStartup()
+            vip_info = startup._vip_params()
+            if vip_info is None:
+                LOG.error("node_vip set but VIP params invalid/unavailable")
+                return 1
+            bin_dir = startup._prepare_vip_files(vip_info)
+            scan_info = startup._scan_params(vip_info)
+            if scan_info is not None:
+                startup._prepare_scan_files(vip_info, scan_info)
+        except Exception as exc:
+            LOG.error("prepare VIP files failed: %s", exc)
+            return 1
+
+        nid = int(self.node_id)
+        name = f"vip{nid}"
+        bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
+        vip_script = os.path.join(bin_dir, f"{name}_contrl.sh")
+        vip_attrs = (
+            f"script={vip_script},home_node={nid},"
+            f"start_timeout=30000,stop_timeout=30000,"
+            f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
+        )
+        if self._cms_has_res(name):
+            ret, out, err = run_as_user(
+                "source ~/.bashrc 2>/dev/null; "
+                f"cms res -edit {name} -attr '{vip_attrs}'",
+                self.ograc_user,
+                timeout=60,
+            )
+            if ret != 0:
+                details = "\n".join(
+                    part for part in ((out or "").strip(), (err or "").strip()) if part
+                )
+                LOG.warning("cms res -edit %s failed: %s", name, details)
+            else:
+                LOG.info("ensured cms resource %s script/RESTART_TIMES", name)
+        else:
+            ret, out, err = run_as_user(
+                "source ~/.bashrc 2>/dev/null; "
+                f"cms res -add {name} -type vip -attr '{vip_attrs}'",
+                self.ograc_user,
+                timeout=60,
+            )
+            if ret != 0:
+                details = "\n".join(
+                    part for part in ((out or "").strip(), (err or "").strip()) if part
+                )
+                LOG.error("cms res -add %s failed: %s", name, details)
+                return 1
+            LOG.info("added cms resource %s (home_node=%s, script mode) on node start", name, nid)
+
+        if nid == 0 and scan_info is not None:
+            for i in range(len(scan_info["scan_vips"])):
+                sname = f"scanvip{i}"
+                sv_script = os.path.join(bin_dir, f"{sname}_contrl.sh")
+                sv_attrs = (
+                    f"script={sv_script},start_timeout=30000,stop_timeout=30000,"
+                    f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
+                )
+                if self._cms_has_res(sname):
+                    ret, out, err = run_as_user(
+                        "source ~/.bashrc 2>/dev/null; "
+                        f"cms res -edit {sname} -attr '{sv_attrs}'",
+                        self.ograc_user,
+                        timeout=60,
+                    )
+                    if ret != 0:
+                        details = "\n".join(
+                            part for part in ((out or "").strip(), (err or "").strip()) if part
+                        )
+                        LOG.warning("cms res -edit %s failed: %s", sname, details)
+                    continue
+                ret, out, err = run_as_user(
+                    "source ~/.bashrc 2>/dev/null; "
+                    f"cms res -add {sname} -type scanvip -attr '{sv_attrs}'",
+                    self.ograc_user,
+                    timeout=60,
+                )
+                if ret != 0:
+                    details = "\n".join(
+                        part for part in ((out or "").strip(), (err or "").strip()) if part
+                    )
+                    LOG.error("cms res -add %s failed: %s", sname, details)
+                    return 1
+                LOG.info("added cms resource %s (script mode) on node0 start", sname)
+
+        # res -add/-edit may have changed GCC; drop cached list before verify.
+        self._cms_res_list_cache = None
+        if not self._cms_has_vip_res():
+            LOG.error("VIP resource %s still missing after register", self._vip_res_name())
+            return 1
+        return 0
+
+    def _bind_vip_via_script(self):
+        """Fallback: bind VIP via control script without cms res -start."""
+        vip_name = self._vip_res_name()
+        script = self._vip_contrl_script()
+        if not script:
+            LOG.error("VIP control script not found under %s/service/bin", self.paths.cms_home)
+            return 1
+        LOG.warning(
+            "starting %s via %s (CMS resource path unavailable)", vip_name, script
+        )
+        ret, out, err = run_as_user(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"RES_KEY={vip_name} sh {script} -start {self.node_id}",
+            self.ograc_user,
+            timeout=60,
+        )
+        text = "\n".join(
+            part for part in ((out or "").strip(), (err or "").strip()) if part
+        )
+        if ret != 0 or "RES_FAILED" in text or "RES_SUCCESS" not in text:
+            LOG.error("VIP script start failed: %s", text)
+            return 1
+        LOG.info("VIP script start success for %s", vip_name)
+        return 0
+
+    def _start_node_vip(self):
+        """Bind this node's Node VIP before ograc listens (LSNR_ADDR may include VIP)."""
+        self._cms_res_list_cache = None
+        vip_name = self._vip_res_name()
+        enabled = self._vip_enabled()
+        has_res = self._cms_has_vip_res()
+        if not enabled and not has_res:
+            LOG.info("VIP not configured, skip %s", vip_name)
+            return 0
+
+        if enabled and not has_res:
+            if self._ensure_vip_registered() != 0:
+                # Genuine register failure: bind local Node VIP only so DB can listen.
+                # Do not continue into SCAN start — resources may be incomplete.
+                LOG.warning("CMS VIP register failed, try direct script bind")
+                return self._bind_vip_via_script()
+            has_res = True
+
+        if not has_res:
+            LOG.error(
+                "node_vip is set but CMS resource %s not found; "
+                "cannot bind VIP before database listen",
+                vip_name,
+            )
+            return 1
+
+        LOG.info("Starting %s on node %s (before ograc)", vip_name, self.node_id)
+        ret, out, err = run_as_user(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"cms res -start {vip_name} -node {self.node_id}",
+            self.ograc_user,
+            timeout=120,
+        )
+        if ret != 0:
+            details = "\n".join(
+                part for part in ((out or "").strip(), (err or "").strip()) if part
+            )
+            LOG.error("cms res -start %s failed: %s; try direct script bind", vip_name, details)
+            if self._bind_vip_via_script() != 0:
+                return 1
+        else:
+            LOG.info("Start %s success", vip_name)
+
+        # SCAN VIP: node0 places them after local vip0 is up (only on normal CMS path)
+        if self.node_id == 0:
+            self._cms_res_list_cache = None
+            for line in self._cms_res_list_text().splitlines():
+                cols = line.split()
+                if not cols or not cols[0].lower().startswith("scanvip"):
+                    continue
+                sname = cols[0]
+                LOG.info("Starting %s (cluster placement from node0)", sname)
+                ret, out, err = run_as_user(
+                    f"source ~/.bashrc 2>/dev/null; cms res -start {sname}",
+                    self.ograc_user,
+                    timeout=120,
+                )
+                if ret != 0:
+                    LOG.warning(
+                        "cms res -start %s rc=%s: %s %s",
+                        sname,
+                        ret,
+                        (out or "").strip(),
+                        (err or "").strip(),
+                    )
+                # If CMS thought resource already ONLINE (stale check), force script bind.
+                bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
+                wrapper = os.path.join(bin_dir, f"{sname}_contrl.sh")
+                common = os.path.join(bin_dir, "scanvip_contrl.sh")
+                script = wrapper if os.path.isfile(wrapper) else common
+                if os.path.isfile(script):
+                    run_as_user(
+                        f"source ~/.bashrc 2>/dev/null; "
+                        f"RES_KEY={sname} sh {shlex.quote(script)} -start {self.node_id}",
+                        self.ograc_user,
+                        timeout=60,
+                    )
+
+        # Start failoverd only after local vipN exists (not during bare cms start).
+        script = os.path.join(self.paths.cms_home, "service", "bin", "vip_failoverd.sh")
+        if os.path.isfile(script):
+            run_as_user(
+                f"source ~/.bashrc 2>/dev/null; "
+                f"CMS_HOME={shlex.quote(self.paths.cms_home)} sh {shlex.quote(script)} start",
+                self.ograc_user,
+                timeout=30,
+            )
+        return 0
+
+    def _stop_vip_failoverd(self):
+        """Stop vip_failoverd so it will not re-bind VIP during cluster stop."""
+        script = os.path.join(self.paths.cms_home, "service", "bin", "vip_failoverd.sh")
+        if not os.path.isfile(script):
+            return
+        run_as_user(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"CMS_HOME={shlex.quote(self.paths.cms_home)} sh {shlex.quote(script)} stop",
+            self.ograc_user,
+            timeout=30,
+        )
+
+    def _list_scanvip_res_names(self):
+        """SCAN VIP CMS resource names from res -list; wrapper fallback only if SCAN configured."""
+        names = []
+        ok, text = self._cms_res_list()
+        for line in text.splitlines():
+            cols = line.split()
+            if cols and cols[0].lower().startswith("scanvip"):
+                names.append(cols[0])
+        if names:
+            return sorted(set(names), key=lambda n: n.lower())
+        # CMS up but empty: do not invent stop targets from leftover wrappers.
+        if ok or not self._scan_enabled():
+            return []
+        # CMS down + scan_vip configured: fall back to wrappers for local unbind.
+        try:
+            from ograc_common.vip_utils import validate_scan_params
+            scan_info = validate_scan_params(self.deploy.raw_params) or {}
+            count = len(scan_info.get("scan_vips") or [])
+        except Exception:
+            count = 0
+        bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
+        for i in range(count):
+            wrapper = os.path.join(bin_dir, f"scanvip{i}_contrl.sh")
+            if os.path.isfile(wrapper):
+                names.append(f"scanvip{i}")
+        return names
+
+    @staticmethod
+    def _cms_res_absent(detail):
+        text = (detail or "").lower()
+        return "does not exist" in text or "not exist" in text or "not found" in text
+
+    def _stop_one_vip_res(self, res_name, script_hint=""):
+        """Stop one vip*/scanvip* via cms, then control-script fallback (unbind local IP)."""
+        LOG.info("Stopping %s on node %s", res_name, self.node_id)
+        ret, out, err = run_as_user(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"cms res -stop {res_name} -node {self.node_id}",
+            self.ograc_user,
+            timeout=120,
+        )
+        if ret == 0:
+            LOG.info("Stop %s success", res_name)
+            return 0
+        detail = " ".join(
+            part for part in ((out or "").strip(), (err or "").strip()) if part
+        )
+        # Already gone in GCC: treat as success, still try script to clear local IP.
+        if self._cms_res_absent(detail):
+            LOG.info("%s already absent in cms, try local unbind if needed", res_name)
+        else:
+            LOG.warning(
+                "cms res -stop %s failed (cms may be down), try control script: %s",
+                res_name,
+                detail,
+            )
+
+        bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
+        script = script_hint
+        if not script:
+            wrapper = os.path.join(bin_dir, f"{res_name}_contrl.sh")
+            if os.path.isfile(wrapper):
+                script = wrapper
+            elif res_name.lower().startswith("scanvip"):
+                common = os.path.join(bin_dir, "scanvip_contrl.sh")
+                if os.path.isfile(common):
+                    script = common
+            else:
+                common = os.path.join(bin_dir, "vip_contrl.sh")
+                if os.path.isfile(common):
+                    script = common
+        if not script:
+            if self._cms_res_absent(detail):
+                LOG.info("Stop %s success (resource absent)", res_name)
+            else:
+                LOG.warning("control script not found, skip stop %s", res_name)
+            return 0
+
+        ret, out, err = run_as_user(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"RES_KEY={res_name} sh {shlex.quote(script)} -stop {self.node_id}",
+            self.ograc_user,
+            timeout=60,
+        )
+        if ret != 0:
+            details = "\n".join(
+                part for part in ((out or "").strip(), (err or "").strip()) if part
+            )
+            # Best-effort on clean/stop: IP may already be gone.
+            LOG.warning("Stop %s via script rc=%s: %s", res_name, ret, details)
+            return 0
+        LOG.info("Stop %s success", res_name)
+        return 0
+
+    def _stop_node_vip(self):
+        """Unbind Node VIP + SCAN VIP while CMS still up; script fallback if cms down."""
+        self._stop_vip_failoverd()
+        # Fresh list each stop; avoid stale cache across start/stop cycles.
+        self._cms_res_list_cache = None
+
+        vip_name = self._vip_res_name()
+        scan_names = self._list_scanvip_res_names()
+        cms_ok, _ = self._cms_res_list()
+        # Prefer config/CMS resource. Orphan wrappers alone must not drive stop when
+        # CMS is up and VIP was never configured (avoids noisy "resource does not exist").
+        has_node_vip = self._vip_enabled() or self._cms_has_vip_res()
+        if not has_node_vip and not cms_ok and bool(self._vip_contrl_script()):
+            has_node_vip = True
+        if not has_node_vip and not scan_names:
+            LOG.info("VIP/SCAN not configured, skip stop")
+            return 0
+
+        # SCAN VIP first (often on node0); each node unbinds local residual via script fallback.
+        for scan_name in scan_names:
+            self._stop_one_vip_res(scan_name)
+
+        if has_node_vip:
+            self._stop_one_vip_res(vip_name, script_hint=self._vip_contrl_script() or "")
+        return 0
+
     def start(self, start_mode=""):
         LOG.info("Begin start")
         self._init_limits_config()
 
         for module in START_ORDER:
             LOG.info("Starting %s", module)
-            ret = self._call_module(module, "start", start_mode)
+            if module == "vip":
+                ret = self._start_node_vip()
+            else:
+                ret = self._call_module(module, "start", start_mode)
             if ret != 0:
                 LOG.error("Start %s failed", module)
                 return 1
@@ -709,14 +1138,23 @@ class OgracDeploy:
         self._stop_daemon()
         self._kill_user_processes("cms_start2.sh -start")
 
+        # Continue on module failure so VIP/SCAN unbind still runs if ograc stop fails.
+        stop_failed = False
         for module in STOP_ORDER:
             LOG.info("Stopping %s", module)
-            ret = self._call_module(module, "stop")
+            if module == "vip":
+                ret = self._stop_node_vip()
+            else:
+                ret = self._call_module(module, "stop")
             if ret != 0:
                 LOG.error("Stop %s failed", module)
-                return 1
+                stop_failed = True
+                continue
             LOG.info("Stop %s success", module)
 
+        if stop_failed:
+            LOG.error("stop completed with module failures")
+            return 1
         LOG.info("stop completed successfully")
         return 0
 

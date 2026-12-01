@@ -1055,13 +1055,42 @@ static status_t cms_tool_get_gcc_info(cms_tool_msg_res_get_gcc_t* res)
     return OG_SUCCESS;
 }
 
+static bool32 cms_cmd_msg_res_is_vip(const cms_msg_res_t *res)
+{
+    if (res == NULL) {
+        return OG_FALSE;
+    }
+    if (res->type[0] != '\0' &&
+        (cm_strcmpi(res->type, CMS_RES_TYPE_VIP) == 0 || cm_strcmpi(res->type, CMS_RES_TYPE_SCANVIP) == 0)) {
+        return OG_TRUE;
+    }
+    if (cm_strcmpni(res->name, "scanvip", 7) == 0) {
+        return OG_TRUE;
+    }
+    return (cm_strcmpni(res->name, "vip", 3) == 0);
+}
+
+static void cms_print_stat_header(void)
+{
+    printf("%-9s%-10s%-8s%-12s%-14s%-12s%-13s%-14s%-9s%-11s%-11s%-24s%-24s%s\n",
+           "NODE_ID", "NAME", "STAT", "PRE_STAT", "TARGET_STAT", "WORK_STAT", "SESSION_ID", "INSTANCE_ID",
+           "ROLE", "HOME_NODE", "RUN_NODE", "LAST_CHECK", "HB_TIME", "STAT_CHANGE");
+}
+
+static void cms_print_node_str(uint32 node_id, char *buf, uint32 buf_size)
+{
+    if (node_id == CMS_RES_INVALID_NODE_ID) {
+        (void)snprintf_s(buf, buf_size, buf_size - 1, "-");
+    } else {
+        (void)snprintf_s(buf, buf_size, buf_size - 1, "%u", node_id);
+    }
+}
+
 static status_t cms_stat_from_server()
 {
     cms_tool_msg_res_get_gcc_t res_gcc = {0};
     OG_RETURN_IFERR(cms_tool_get_gcc_info(&res_gcc));
-    printf("%-9s%-10s%-8s%-12s%-14s%-12s%-13s%-14s%-9s%-24s%-24s%s\n",
-           "NODE_ID", "NAME", "STAT", "PRE_STAT", "TARGET_STAT", "WORK_STAT", "SESSION_ID", "INSTANCE_ID",
-           "ROLE", "LAST_CHECK", "HB_TIME", "STAT_CHANGE");
+    cms_print_stat_header();
     uint8 master_node_id = -1;
     for (uint32 i = 0; i < res_gcc.res_count; i++) {
         const cms_msg_res_t* res = &res_gcc.res_list[i];
@@ -1071,6 +1100,29 @@ static status_t cms_stat_from_server()
         cms_tool_res_stat_list_t res_list;
         OG_RETURN_IFERR(cms_tool_get_res_stat_list(res->res_id, &res_list));
         master_node_id = res_list.master_inst_id;
+
+        if (cms_cmd_msg_res_is_vip(res)) {
+            uint32 show_node = (res->run_node != CMS_RES_INVALID_NODE_ID) ? res->run_node : res->home_node;
+            if (show_node >= res_list.inst_count) {
+                show_node = 0;
+            }
+            cms_msg_res_stat_t* res_stat = &res_list.stat_list[show_node];
+            char last_check[32];
+            char stat_change[32];
+            char hb_time[32];
+            char home_str[16];
+            char run_str[16];
+            cms_date2str(res_stat->last_check, last_check, sizeof(last_check));
+            cms_date2str(res_stat->last_stat_change, stat_change, sizeof(stat_change));
+            cms_date2str(res_stat->hb_time, hb_time, sizeof(hb_time));
+            cms_print_node_str(res->home_node, home_str, sizeof(home_str));
+            cms_print_node_str(res->run_node, run_str, sizeof(run_str));
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+                   show_node, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
+                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, res_stat->session_id,
+                   res_stat->inst_id, "", home_str, run_str, last_check, hb_time, stat_change);
+            continue;
+        }
 
         for (uint32 node_id = 0; node_id < res_list.inst_count; node_id++) {
             cms_msg_res_stat_t* res_stat = &res_list.stat_list[node_id];
@@ -1085,11 +1137,11 @@ static status_t cms_stat_from_server()
             cms_date2str(res_stat->last_check, last_check, sizeof(last_check));
             cms_date2str(res_stat->last_stat_change, stat_change, sizeof(stat_change));
             cms_date2str(res_stat->hb_time, hb_time, sizeof(hb_time));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
                    node_id, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
                    cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, res_stat->session_id,
                    res_stat->inst_id, master_node_id == node_id ? "REFORMER" : "",
-                   last_check, hb_time, stat_change);
+                   "-", "-", last_check, hb_time, stat_change);
         }
     }
     return OG_SUCCESS;
@@ -1112,8 +1164,7 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
     }
     OG_RETURN_IFERR(cms_instance_init());
 
-    printf("%-9s%-10s%-8s%-12s%-14s%-12s%-13s%-14s%-9s%-24s%-24s%s\n", "NODE_ID", "NAME", "STAT", "PRE_STAT",
-           "TARGET_STAT", "WORK_STAT", "SESSION_ID", "INSTANCE_ID", "ROLE", "LAST_CHECK", "HB_TIME", "STAT_CHANGE");
+    cms_print_stat_header();
     const cms_gcc_t* gcc = cms_get_read_gcc();
     for (uint32 res_id = 0; res_id < CMS_MAX_RESOURCE_COUNT; res_id++) {
         const cms_res_t* res = &gcc->res[res_id];
@@ -1126,6 +1177,33 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
 
         uint8 master_node_id = -1;
         (void)cms_get_res_master(res_id, &master_node_id);
+
+        if (cms_res_is_float_ip_res(res)) {
+            uint32 show_node = (res->run_node != CMS_RES_INVALID_NODE_ID) ? res->run_node : res->home_node;
+            if (show_node >= gcc->head.node_count) {
+                show_node = 0;
+            }
+            if (get_res_stat(show_node, res_id, &res_stat) != OG_SUCCESS) {
+                cms_release_gcc(&gcc);
+                printf("get resource stat failed.");
+                return OG_ERROR;
+            }
+            char last_check[32];
+            char stat_change[32];
+            char hb_time[32];
+            char home_str[16];
+            char run_str[16];
+            cms_date2str(res_stat.last_check, last_check, sizeof(last_check));
+            cms_date2str(res_stat.last_stat_change, stat_change, sizeof(stat_change));
+            cms_date2str(res_stat.hb_time, hb_time, sizeof(hb_time));
+            cms_print_node_str(res->home_node, home_str, sizeof(home_str));
+            cms_print_node_str(res->run_node, run_str, sizeof(run_str));
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+                   show_node, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
+                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, res_stat.session_id, res_stat.inst_id,
+                   "", home_str, run_str, last_check, hb_time, stat_change);
+            continue;
+        }
 
         for (uint32 node_id = 0; node_id < gcc->head.node_count; node_id++) {
             const cms_node_def_t* node_def = &gcc->node_def[node_id];
@@ -1149,10 +1227,10 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
             cms_date2str(res_stat.last_check, last_check, sizeof(last_check));
             cms_date2str(res_stat.last_stat_change, stat_change, sizeof(stat_change));
             cms_date2str(res_stat.hb_time, hb_time, sizeof(hb_time));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
                    node_id, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
                    cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, res_stat.session_id, res_stat.inst_id,
-                   master_node_id == node_id ? "REFORMER" : "", last_check, hb_time, stat_change);
+                   master_node_id == node_id ? "REFORMER" : "", "-", "-", last_check, hb_time, stat_change);
         }
     }
 
@@ -1881,8 +1959,14 @@ int32 cms_res_start_with_node(int32 argc, char* argv[])
             printf("get resource stat failed.\n");
             return OG_ERROR;
         }
-        
-        if (res_stat.cur_stat == CMS_RES_ONLINE) {
+
+        /*
+         * Float-IP: peer detect may leave a stale ONLINE+JOINED slot on the
+         * target while the address is bound elsewhere. Skip client short-circuit
+         * and always send start; server ensure_exclusive + local IP check make
+         * the operation idempotent.
+         */
+        if (!cms_res_is_float_ip_res(&res) && res_stat.cur_stat == CMS_RES_ONLINE) {
             if (res_stat.work_stat == RC_JOINING) {
                 printf("resource is being started.\n");
                 return OG_SUCCESS;

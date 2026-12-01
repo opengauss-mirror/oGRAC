@@ -901,53 +901,92 @@ bool32 cm_check_user(white_context_t *ogx, const char *ip_str, const char *user,
     return OG_FALSE;
 }
 
-status_t cm_domain_to_ip(const char *hostname, char *hostip)
+status_t cm_domain_to_ips(const char *hostname, char ips[][CM_MAX_IP_LEN], uint32 max_cnt, uint32 *out_cnt)
 {
-    if (hostname == NULL || hostip == NULL) {
-        OG_LOG_RUN_ERR("domain to ip failed, intput param invalid.");
-        return OG_ERROR;
-    }
-    
     int status;
     struct addrinfo hints;
-    struct addrinfo *res;
+    struct addrinfo *res = NULL;
     char ipstr[INET6_ADDRSTRLEN];
+    uint32 i;
+
+    if (hostname == NULL || hostname[0] == '\0' || ips == NULL || out_cnt == NULL || max_cnt == 0) {
+        OG_LOG_RUN_ERR("domain to ips failed, input param invalid.");
+        return OG_ERROR;
+    }
+    *out_cnt = 0;
+
+    /* Literal IP: single entry, no DNS. */
+    if (cm_check_ip_valid(hostname)) {
+        MEMS_RETURN_IFERR(strncpy_s(ips[0], CM_MAX_IP_LEN, hostname, strlen(hostname)));
+        *out_cnt = 1;
+        return OG_SUCCESS;
+    }
+
     MEMS_RETURN_IFERR(memset_s(&hints, sizeof(struct addrinfo), 0, sizeof(struct addrinfo)));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
     status = getaddrinfo(hostname, NULL, &hints, &res);
     if (status != 0) {
-        OG_LOG_RUN_ERR("mes get ip failed, getaddrinfo %s", gai_strerror(status));
+        OG_LOG_RUN_ERR("domain to ips failed, getaddrinfo %s: %s", hostname, gai_strerror(status));
         return OG_ERROR;
     }
 
-    status_t lookupstatus = OG_ERROR;
-
-    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+    for (struct addrinfo *p = res; p != NULL && *out_cnt < max_cnt; p = p->ai_next) {
         void *addr;
         const char *ipver;
+        bool32 dup = OG_FALSE;
+
         if (p->ai_family == AF_INET) {
-            struct sockaddr_in *ipv4 = (struct sockaddr_in*)p->ai_addr;
+            struct sockaddr_in *ipv4 = (struct sockaddr_in *)p->ai_addr;
             addr = &(ipv4->sin_addr);
             ipver = "IPv4";
-        } else {
-            struct sockaddr_in6 *ipv6 = (struct sockaddr_in6*)p->ai_addr;
+        } else if (p->ai_family == AF_INET6) {
+            struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *)p->ai_addr;
             addr = &(ipv6->sin6_addr);
             ipver = "IPv6";
+        } else {
+            continue;
         }
-        inet_ntop(p->ai_family, addr, ipstr, sizeof(ipstr));
-
-        errno_t ret = strncpy_s(hostip, CM_MAX_IP_LEN, ipstr, strlen(ipstr));
-        MEMS_RETURN_IFERR(ret);
-        lookupstatus = OG_SUCCESS;
-        OG_LOG_RUN_INF("domain to ip, ipver %s, ip %s to %s", ipver, hostname, ipstr);
-        break;
+        if (inet_ntop(p->ai_family, addr, ipstr, sizeof(ipstr)) == NULL) {
+            continue;
+        }
+        for (i = 0; i < *out_cnt; i++) {
+            if (cm_strcmpi(ips[i], ipstr) == 0) {
+                dup = OG_TRUE;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (strncpy_s(ips[*out_cnt], CM_MAX_IP_LEN, ipstr, strlen(ipstr)) != EOK) {
+            freeaddrinfo(res);
+            return OG_ERROR;
+        }
+        OG_LOG_RUN_INF("domain to ips, ipver %s, %s -> %s", ipver, hostname, ipstr);
+        (*out_cnt)++;
     }
     freeaddrinfo(res);
-    if (lookupstatus != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("domain to ip, ip not found for %s", ipstr);
+    if (*out_cnt == 0) {
+        OG_LOG_RUN_ERR("domain to ips, no address for %s", hostname);
         return OG_ERROR;
     }
-    return lookupstatus;
+    return OG_SUCCESS;
+}
+
+status_t cm_domain_to_ip(const char *hostname, char *hostip)
+{
+    char ips[1][CM_MAX_IP_LEN];
+    uint32 cnt = 0;
+
+    if (hostname == NULL || hostip == NULL) {
+        OG_LOG_RUN_ERR("domain to ip failed, intput param invalid.");
+        return OG_ERROR;
+    }
+    /* Preserve prior behavior: DNS hostname only (caller already skipped literals). */
+    if (cm_domain_to_ips(hostname, ips, 1, &cnt) != OG_SUCCESS || cnt == 0) {
+        return OG_ERROR;
+    }
+    return (strncpy_s(hostip, CM_MAX_IP_LEN, ips[0], strlen(ips[0])) == EOK) ? OG_SUCCESS : OG_ERROR;
 }

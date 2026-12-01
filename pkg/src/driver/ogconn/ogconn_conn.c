@@ -14,6 +14,8 @@
 #include "ogconn_stmt.h"
 #include "ogconn_fetch.h"
 #include "ogconn_common.h"
+#include "cm_ip.h"
+#include "cm_utils.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +48,12 @@ static inline void clt_load_default_options(clt_options_t *options)
     // Enable SSL by default
     options->ssl_mode = OGCONN_SSL_PREFERRED;
     options->client_flag = CS_FLAG_CLIENT_SSL;
+
+    /* SCAN policy unset → built-in defaults (enable off; no env / no cache) */
+    options->scan_enable_redirect = -1;
+    options->scan_load_balance = -1;
+    options->scan_failover = -1;
+    options->scan_retry_count = -1;
 }
 
 status_t ogconn_alloc_conn(ogconn_conn_t *pconn)
@@ -893,6 +901,337 @@ static void ogconn_try_fetch_url_tenant(const char *str, text_t *url, text_t *te
     (void)cm_fetch_rtext(tenant, '/', 0, url);
 }
 
+/*
+ * Oracle-like SCAN redirect probe (gated by enableScanRedirect, default off):
+ *   connect host:port -> send "GET <service>\n" -> if "REDIRECT ip port", rewrite URL.
+ * No REDIRECT result cache; each enabled connect probes live.
+ */
+#define OGCONN_SCAN_PROBE_TIMEOUT_MS 2000
+
+/* Align Oracle LOAD_BALANCE: DNS/hosts often return sticky order; shuffle before probe. */
+static void ogconn_shuffle_scan_ips(char ips[][CM_MAX_IP_LEN], uint32 cnt)
+{
+    uint32 i;
+    char tmp[CM_MAX_IP_LEN];
+
+    if (cnt <= 1) {
+        return;
+    }
+    for (i = cnt - 1; i > 0; i--) {
+        uint32 j = cm_random(i + 1);
+        if (j >= cnt) {
+            j = 0;
+        }
+        if (j == i) {
+            continue;
+        }
+        if (strcpy_s(tmp, sizeof(tmp), ips[i]) != EOK) {
+            continue;
+        }
+        if (strcpy_s(ips[i], CM_MAX_IP_LEN, ips[j]) != EOK) {
+            continue;
+        }
+        (void)strcpy_s(ips[j], CM_MAX_IP_LEN, tmp);
+    }
+}
+
+/* Oracle-like toggles: ON/TRUE/1 enable; OFF/FALSE/0 disable. */
+static bool32 ogconn_parse_onoff(const char *v, bool32 default_on)
+{
+    if (v == NULL || v[0] == '\0') {
+        return default_on;
+    }
+    if (cm_strcmpi(v, "0") == 0 || cm_strcmpi(v, "off") == 0 || cm_strcmpi(v, "false") == 0 ||
+        cm_strcmpi(v, "no") == 0) {
+        return OG_FALSE;
+    }
+    if (cm_strcmpi(v, "1") == 0 || cm_strcmpi(v, "on") == 0 || cm_strcmpi(v, "true") == 0 ||
+        cm_strcmpi(v, "yes") == 0) {
+        return OG_TRUE;
+    }
+    return default_on;
+}
+
+/* Master switch; default off → non-SCAN connects skip GET/REDIRECT (align JDBC). */
+static bool32 ogconn_scan_enable(const clt_options_t *opt)
+{
+    if (opt != NULL && opt->scan_enable_redirect >= 0) {
+        return opt->scan_enable_redirect ? OG_TRUE : OG_FALSE;
+    }
+    return OG_FALSE;
+}
+
+static bool32 ogconn_scan_lb(const clt_options_t *opt)
+{
+    if (opt != NULL && opt->scan_load_balance >= 0) {
+        return opt->scan_load_balance ? OG_TRUE : OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+static bool32 ogconn_scan_fo(const clt_options_t *opt)
+{
+    if (opt != NULL && opt->scan_failover >= 0) {
+        return opt->scan_failover ? OG_TRUE : OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+static uint32 ogconn_scan_retry(const clt_options_t *opt)
+{
+    if (opt != NULL && opt->scan_retry_count >= 0) {
+        uint32 n = (uint32)opt->scan_retry_count;
+        return n > 16 ? 16 : n;
+    }
+    return 0;
+}
+
+/*
+ * Apply ?enableScanRedirect=on&scanLoadBalance=on&scanFailover=on&scanRetryCount=0
+ * from URL into conn options (only keys present). Strip query from url_buf.
+ */
+static void ogconn_apply_scan_url_query(clt_options_t *opt, char *url_buf)
+{
+    char *q;
+    char *tok;
+    char *save = NULL;
+
+    if (opt == NULL || url_buf == NULL) {
+        return;
+    }
+    q = strchr(url_buf, '?');
+    if (q == NULL) {
+        return;
+    }
+    *q = '\0';
+    q++;
+    tok = strtok_s(q, "&", &save);
+    while (tok != NULL) {
+        char *eq = strchr(tok, '=');
+        char key[64];
+        char *val;
+        if (eq == NULL || eq == tok) {
+            tok = strtok_s(NULL, "&", &save);
+            continue;
+        }
+        if ((size_t)(eq - tok) >= sizeof(key)) {
+            tok = strtok_s(NULL, "&", &save);
+            continue;
+        }
+        if (memcpy_s(key, sizeof(key), tok, (size_t)(eq - tok)) != EOK) {
+            tok = strtok_s(NULL, "&", &save);
+            continue;
+        }
+        key[eq - tok] = '\0';
+        val = eq + 1;
+        if (cm_strcmpi(key, "enableScanRedirect") == 0) {
+            opt->scan_enable_redirect = ogconn_parse_onoff(val, OG_FALSE) ? 1 : 0;
+        } else if (cm_strcmpi(key, "scanLoadBalance") == 0 || cm_strcmpi(key, "load_balance") == 0) {
+            opt->scan_load_balance = ogconn_parse_onoff(val, OG_TRUE) ? 1 : 0;
+        } else if (cm_strcmpi(key, "scanFailover") == 0 || cm_strcmpi(key, "failover") == 0) {
+            opt->scan_failover = ogconn_parse_onoff(val, OG_TRUE) ? 1 : 0;
+        } else if (cm_strcmpi(key, "scanRetryCount") == 0 || cm_strcmpi(key, "retry_count") == 0) {
+            int n = atoi(val);
+            if (n < 0) {
+                n = 0;
+            }
+            if (n > 16) {
+                n = 16;
+            }
+            opt->scan_retry_count = (int16)n;
+        }
+        tok = strtok_s(NULL, "&", &save);
+    }
+}
+
+static bool32 ogconn_parse_host_port(const char *endpoint, char *host, uint32 host_size, uint16 *port)
+{
+    text_t text_url;
+    text_t host_part;
+    text_t port_part;
+    uint32 port_u = 0;
+
+    if (endpoint == NULL || endpoint[0] == '\0' || host == NULL || port == NULL) {
+        return OG_FALSE;
+    }
+    if (endpoint[0] == '/') {
+        return OG_FALSE;
+    }
+    cm_str2text((char *)endpoint, &text_url);
+    if (!cm_split_rtext(&text_url, ':', '\0', &host_part, &port_part) || host_part.len == 0 || port_part.len == 0) {
+        return OG_FALSE;
+    }
+    if (cm_text2str(&host_part, host, host_size) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    if (cm_text2uint32(&port_part, &port_u) != OG_SUCCESS || port_u == 0 || port_u > 65535) {
+        return OG_FALSE;
+    }
+    *port = (uint16)port_u;
+    return OG_TRUE;
+}
+
+static bool32 ogconn_scan_probe_redirect(const char *host, uint16 port, const char *service,
+    char *out_url, uint32 out_url_size)
+{
+    tcp_link_t link;
+    socket_attr_t sock_attr;
+    char req[128];
+    char resp[256];
+    int32 recv_size = 0;
+    bool32 ready = OG_FALSE;
+    char redir_host[CM_MAX_IP_LEN];
+    uint32 redir_port = 0;
+    /* SCAN registry service name is fixed to ogdb. */
+    const char *svc = "ogdb";
+    int n;
+    (void)service;
+
+    if (memset_s(&link, sizeof(link), 0, sizeof(link)) != EOK ||
+        memset_s(&sock_attr, sizeof(sock_attr), 0, sizeof(sock_attr)) != EOK ||
+        memset_s(resp, sizeof(resp), 0, sizeof(resp)) != EOK ||
+        memset_s(redir_host, sizeof(redir_host), 0, sizeof(redir_host)) != EOK) {
+        return OG_FALSE;
+    }
+    link.sock = CS_INVALID_SOCKET;
+    link.closed = OG_TRUE;
+    sock_attr.connect_timeout = OGCONN_SCAN_PROBE_TIMEOUT_MS;
+    sock_attr.l_onoff = 1;
+    sock_attr.l_linger = 0;
+
+    if (cs_tcp_connect(host, port, &link, NULL, &sock_attr) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    /* shorten healthy-path RTT: disable Nagle on short GET/REDIRECT exchange */
+    cs_set_io_mode(link.sock, OG_FALSE, OG_TRUE);
+    n = sprintf_s(req, sizeof(req), "GET %s\n", svc);
+    if (n <= 0) {
+        cs_tcp_disconnect(&link);
+        return OG_FALSE;
+    }
+    if (cs_tcp_send_timed(&link, req, (uint32)n, OGCONN_SCAN_PROBE_TIMEOUT_MS) != OG_SUCCESS) {
+        cs_tcp_disconnect(&link);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    if (cs_tcp_wait(&link, CS_WAIT_FOR_READ, OGCONN_SCAN_PROBE_TIMEOUT_MS, &ready) != OG_SUCCESS || !ready) {
+        cs_tcp_disconnect(&link);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    if (cs_tcp_recv(&link, resp, (uint32)(sizeof(resp) - 1), &recv_size, NULL) != OG_SUCCESS || recv_size <= 0) {
+        cs_tcp_disconnect(&link);
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    cs_tcp_disconnect(&link);
+    resp[recv_size] = '\0';
+
+    if (cm_strcmpni(resp, "REDIRECT ", 9) != 0) {
+        return OG_FALSE;
+    }
+    if (sscanf_s(resp + 9, "%63s %u", redir_host, (unsigned int)sizeof(redir_host), &redir_port) < 2) {
+        return OG_FALSE;
+    }
+    if (redir_host[0] == '\0' || redir_port == 0 || redir_port > 65535) {
+        return OG_FALSE;
+    }
+    if (sprintf_s(out_url, out_url_size, "%s:%u", redir_host, redir_port) < 0) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 url_buf_size, const char *tenant)
+{
+    char tmp[CM_UNIX_DOMAIN_PATH_LEN + OG_STR_RESERVED_LEN];
+    char *tok;
+    char *save = NULL;
+    char host[OG_HOST_NAME_BUFFER_SIZE];
+    char ips[CM_MAX_DNS_ADDRS][CM_MAX_IP_LEN];
+    uint32 ip_cnt = 0;
+    uint32 i;
+    uint16 port = 0;
+    char resolved[CM_UNIX_DOMAIN_PATH_LEN + OG_STR_RESERVED_LEN];
+    const clt_options_t *opt = (conn != NULL) ? &conn->options : NULL;
+    /* SCAN GET service is fixed; tenant/DB name is unrelated to SCAN registry. */
+    const char *service = "ogdb";
+    (void)tenant;
+
+    if (url_buf == NULL || url_buf[0] == '\0') {
+        return;
+    }
+    /* URL query (?enableScanRedirect=...&scanLoadBalance=...) for this connect. */
+    if (conn != NULL) {
+        ogconn_apply_scan_url_query(&conn->options, url_buf);
+        opt = &conn->options;
+    }
+    /* Default off: non-SCAN / legacy connects skip probe (same as JDBC). */
+    if (!ogconn_scan_enable(opt)) {
+        return;
+    }
+    if (strcpy_s(tmp, sizeof(tmp), url_buf) != EOK) {
+        return;
+    }
+    /*
+     * Oracle-like SCAN name: DNS/hosts may return 1~N SCAN VIPs; try each until REDIRECT.
+     * Literal VIP / comma list still works; non-SCAN endpoints keep original URL.
+     */
+    tok = strtok_s(tmp, ",", &save);
+    while (tok != NULL) {
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (ogconn_parse_host_port(tok, host, sizeof(host), &port)) {
+            ip_cnt = 0;
+            if (cm_domain_to_ips(host, ips, CM_MAX_DNS_ADDRS, &ip_cnt) != OG_SUCCESS || ip_cnt == 0) {
+                cm_reset_error();
+                ip_cnt = 1;
+                if (strcpy_s(ips[0], CM_MAX_IP_LEN, host) != EOK) {
+                    tok = strtok_s(NULL, ",", &save);
+                    continue;
+                }
+            }
+            {
+                bool32 load_balance = ogconn_scan_lb(opt);
+                bool32 failover = ogconn_scan_fo(opt);
+                uint32 retry_count = ogconn_scan_retry(opt);
+                uint32 pass;
+                uint32 use_cnt = ip_cnt;
+
+                if (load_balance) {
+                    ogconn_shuffle_scan_ips(ips, ip_cnt);
+                }
+                if (!failover && use_cnt > 1) {
+                    use_cnt = 1;
+                }
+                for (pass = 0; pass <= retry_count; pass++) {
+                    if (pass > 0 && load_balance && ip_cnt > 1) {
+                        ogconn_shuffle_scan_ips(ips, ip_cnt);
+                        if (!failover) {
+                            use_cnt = 1;
+                        } else {
+                            use_cnt = ip_cnt;
+                        }
+                    }
+                    for (i = 0; i < use_cnt; i++) {
+                        if (ogconn_scan_probe_redirect(ips[i], port, service, resolved, sizeof(resolved))) {
+                            (void)strcpy_s(url_buf, url_buf_size, resolved);
+                            return;
+                        }
+                        cm_reset_error();
+                        if (!failover) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        tok = strtok_s(NULL, ",", &save);
+    }
+}
+
 status_t ogconn_connect_inner(ogconn_conn_t pconn, const char *url, const char *user, const char *password, uint32
     version)
 {
@@ -916,6 +1255,10 @@ status_t ogconn_connect_inner(ogconn_conn_t pconn, const char *url, const char *
     }
     OG_RETURN_IFERR(cm_text2str(&cls_url, url_buf, CM_UNIX_DOMAIN_PATH_LEN + OG_STR_RESERVED_LEN));
     cm_text2str_with_upper(&tenant, tenant_buf, OG_TENANT_BUFFER_SIZE);
+
+    /* Oracle-like: SCAN URL -> REDIRECT to Node VIP before DB handshake */
+    ogconn_try_resolve_scan_url(conn, url_buf, (uint32)sizeof(url_buf), tenant_buf);
+    cm_str2text(url_buf, &cls_url);
 
     OG_RETURN_IFERR(clt_lock_conn(conn));
     // cluster url: ip:port,ip:port,ip:port...
@@ -1180,6 +1523,24 @@ status_t clt_set_conn_attr(clt_conn_t *conn, int32 attr, const void *data, uint3
             conn->options.l_linger = attr_value;
             conn->pipe.l_linger = attr_value;
             break;
+
+        case OGCONN_ATTR_SCAN_ENABLE_REDIRECT:
+            conn->options.scan_enable_redirect = (*(const uint32 *)data) ? 1 : 0;
+            break;
+        case OGCONN_ATTR_SCAN_LOAD_BALANCE:
+            conn->options.scan_load_balance = (*(const uint32 *)data) ? 1 : 0;
+            break;
+        case OGCONN_ATTR_SCAN_FAILOVER:
+            conn->options.scan_failover = (*(const uint32 *)data) ? 1 : 0;
+            break;
+        case OGCONN_ATTR_SCAN_RETRY_COUNT: {
+            uint32 v = *(const uint32 *)data;
+            if (v > 16) {
+                v = 16;
+            }
+            conn->options.scan_retry_count = (int16)v;
+            break;
+        }
 
         case OGCONN_ATTR_AUTOTRACE:
             attr_value = *(int32 *)data;
@@ -1573,6 +1934,30 @@ static status_t clt_get_conn_attr(clt_conn_t *conn, int32 attr, void *data, uint
             *(int32 *)data = conn->options.l_linger;
             if (attr_len != NULL) {
                 *attr_len = sizeof(int32);
+            }
+            break;
+        case OGCONN_ATTR_SCAN_ENABLE_REDIRECT:
+            *(uint32 *)data = ogconn_scan_enable(&conn->options) ? 1 : 0;
+            if (attr_len != NULL) {
+                *attr_len = sizeof(uint32);
+            }
+            break;
+        case OGCONN_ATTR_SCAN_LOAD_BALANCE:
+            *(uint32 *)data = ogconn_scan_lb(&conn->options) ? 1 : 0;
+            if (attr_len != NULL) {
+                *attr_len = sizeof(uint32);
+            }
+            break;
+        case OGCONN_ATTR_SCAN_FAILOVER:
+            *(uint32 *)data = ogconn_scan_fo(&conn->options) ? 1 : 0;
+            if (attr_len != NULL) {
+                *attr_len = sizeof(uint32);
+            }
+            break;
+        case OGCONN_ATTR_SCAN_RETRY_COUNT:
+            *(uint32 *)data = ogconn_scan_retry(&conn->options);
+            if (attr_len != NULL) {
+                *attr_len = sizeof(uint32);
             }
             break;
         case OGCONN_ATTR_AUTOTRACE:

@@ -76,7 +76,7 @@ UnitConversionInfo = collections.namedtuple('UnitConversionInfo', ['tmp_gb', 'tm
 class ConfigChecker:
     """
     对oGRAC安装的配置文件中内容进行校验的反射类
-    * 方法名：与配置文件中的key一致
+    * 方法名：与配置文件中的key一�?
     """
 
     @staticmethod
@@ -158,6 +158,27 @@ class ConfigChecker:
             LOG.error('cluster name cannot be more than 64 or less than 1 in length')
             return False
         return True
+
+    @staticmethod
+    def scan_name(value):
+        """Optional SCAN DNS name; empty OK. Format mirrors DNS hostname/FQDN."""
+        if value is None:
+            return True
+        name = str(value).strip()
+        if not name:
+            return True
+        try:
+            from ograc_common.vip_utils import VipConfigError, validate_scan_name
+            validate_scan_name(name)
+            return True
+        except ImportError:
+            if len(name) > 253:
+                LOG.error('scan_name cannot be more than 253 in length')
+                return False
+            return True
+        except Exception as exc:
+            LOG.error('%s', exc)
+            return False
 
     @staticmethod
     def mes_type(value):
@@ -396,6 +417,8 @@ class CheckInstallConfig(CheckBase):
             'ograc_vlan_ip', 'storage_vlan_ip', 'storage_dbstor_page_fs',
             'kerberos_key', 'vstore_id', 'dbstor_fs_vstore_id',
             'ENABLE_PARA_LOG_FLUSH',
+            'node_vip', 'vip_netmask', 'vip_nic',
+            'scan_name', 'scan_vip', 'scan_port',
         }
 
         self.config_params = {}
@@ -461,7 +484,7 @@ class CheckInstallConfig(CheckBase):
     @staticmethod
     def check_storage_ograc_vlan_ip_scale(install_config_params):
         """
-        检查storage_vlan_ip 与 ograc_vlan_ip对个数是否符合要求
+        检查storage_vlan_ip �?ograc_vlan_ip对个数是否符合要�?
         exp:
             storage_vlan_ip: item1|item2|item3
             ograc_vlan_ip: item3|item4|item5
@@ -498,7 +521,7 @@ class CheckInstallConfig(CheckBase):
     def check_install_config_params(self, install_config):
         install_config_keys = install_config.keys()
         not_in_either = install_config_keys ^ self.config_key
-        # 如果 config_key中存在的关键字install_config.json中没有，报错。
+        # 如果 config_key中存在的关键字install_config.json中没有，报错�?
         for element in not_in_either:
             # 去nas忽略部分参数
             dbstor_ignore_params = {"storage_metadata_fs", "share_logic_ip", "archive_logic_ip", "metadata_logic_ip",
@@ -543,6 +566,41 @@ class CheckInstallConfig(CheckBase):
             return False
         return True
 
+    def check_vip_config(self, install_config):
+        """Validate VIP/SCAN fields; ensure VIP addresses are free when enabled."""
+        try:
+            from ograc_common.vip_utils import (
+                validate_vip_params, validate_scan_params, VipConfigError,
+            )
+        except ImportError:
+            _vip_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ograc_common")
+            if _vip_dir not in sys.path:
+                sys.path.insert(0, os.path.dirname(_vip_dir))
+            try:
+                from ograc_common.vip_utils import (
+                    validate_vip_params, validate_scan_params, VipConfigError,
+                )
+            except ImportError:
+                return True
+        try:
+            info = validate_vip_params(install_config)
+            validate_scan_params(install_config, info)
+        except VipConfigError as exc:
+            LOG.error("VIP/SCAN config invalid: %s", exc)
+            return False
+        if info is None:
+            return True
+        if str(install_config.get("ograc_in_container", "0")) != "0":
+            LOG.info("skip VIP ping check in container")
+            return True
+        cmd = "timeout 2 ping -c 1 -W 1 %s >/dev/null 2>&1; echo $?"
+        for vip in info["node_vips"]:
+            out, _, _ = self.execute_cmd(cmd % vip)
+            if str(out).strip() == "0":
+                LOG.error("node_vip %s appears reachable; choose a free address", vip)
+                return False
+        return True
+
     def check_install_config_param(self, key, value):
         if hasattr(self.value_checker, key):
             target_checker = getattr(self.value_checker, key)
@@ -555,7 +613,7 @@ class CheckInstallConfig(CheckBase):
                 if not self.check_ipv4(single_ip) and not self.check_ipv6(single_ip):
                     return False
 
-        # 适配域名部署方式检查当前域名是否能ping通
+        # 适配域名部署方式检查当前域名是否能ping�?
         if key in ping_check_element:
             ip_list = re.split(r"[;,|]", value)
             for node_ip in ip_list:
@@ -709,6 +767,9 @@ class CheckInstallConfig(CheckBase):
         if not self.check_module_config(install_config_params):
             return False
 
+        if not self.check_vip_config(install_config_params):
+            return False
+
         # Step 4: fill auxiliary defaults after required checks pass
         if install_config_params.get("dss_vg_list") == "" or install_config_params.get("gcc_home") == "":
             LOG.info("dss_vg_list or gcc_home is not set, user is not specify vg, will use default vg")
@@ -728,7 +789,7 @@ class CheckInstallConfig(CheckBase):
             if install_config_params['deploy_mode'] == "dbstor":
                 ping_check_element.remove("share_logic_ip")
                 install_config_params['share_logic_ip'] = "127.0.0.1"
-                # 去nas防止报错，后续版本删除
+                # 去nas防止报错，后续版本删�?
                 install_config_params['archive_logic_ip'] = "127.0.0.1"
                 install_config_params['metadata_logic_ip'] = "127.0.0.1"
         else:
@@ -736,7 +797,7 @@ class CheckInstallConfig(CheckBase):
             self.config_params['mes_type'] = "TCP"
             self.config_key.update(self.file_config_key)
 
-        # 不开启归档时不检查归档连通性
+        # 不开启归档时不检查归档连通�?
         if install_config_params.get("storage_archive_fs") == "":
             ping_check_element.remove("archive_logic_ip")
 
@@ -857,17 +918,17 @@ class CheckInstallConfig(CheckBase):
         # 如果配置方案为空或者默认走原安装流程，直接返回
         if deploy_policy_key == "" or deploy_policy_key == "default":
             LOG.info("deploy policy is default")
-            # 如果未配置套餐参数，初始化套餐参数
+            # 如果未配置套餐参数，初始化套餐参�?
             install_config_params["deploy_policy"] = "default"
             return True
         LOG.info("deploy policy is %s" % deploy_policy_key)       
-        # 如果配置方案未配置则返回失败，安装结束
+        # 如果配置方案未配置则返回失败，安装结�?
         deploy_policy_value = deploy_policy_json.get(deploy_policy_key, {})
         if deploy_policy_value == {}:
             LOG.error("can not find the deploy policy(%s)" % deploy_policy_key)
             return False
             
-        # 将方案中的参数写入配置文件
+        # 将方案中的参数写入配置文�?
         LOG.info("The package type is %s" % ograc_config_json.get("M_RUNING_MODE"))
         tmp_config = deploy_policy_value.get("config", {})
 
@@ -889,7 +950,7 @@ class PreInstall:
     @staticmethod
     def run_sga_buffer_check():
         """
-        sga_buffer_check用于内存，包括容器套餐检查
+        sga_buffer_check用于内存，包括容器套餐检�?
         """
         check_config = CheckInstallConfig()
         res = check_config.sga_buffer_check()

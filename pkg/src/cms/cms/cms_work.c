@@ -100,14 +100,225 @@ void cms_proc_msg_res_hb(cms_packet_head_t *msg)
     g_cms_inst->time_gap = 0;
 }
 
+static bool32 cms_vip_node_is_online(uint32 node_id)
+{
+    bool32 online = OG_FALSE;
+
+    if (node_id >= CMS_MAX_NODE_COUNT || cms_node_is_invalid(node_id)) {
+        return OG_FALSE;
+    }
+    if (cms_server_stat(node_id, &online) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    return online;
+}
+
+/* Prefer home when online; otherwise smallest online survivor (Oracle-like placement). */
+static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
+{
+    uint32 node_count;
+    uint32 i;
+
+    if (res == NULL || target_node == NULL) {
+        return OG_FALSE;
+    }
+
+    if (cms_vip_node_is_online(res->home_node)) {
+        *target_node = res->home_node;
+        CMS_LOG_INF("VIP start placement: home_node %u online, res %s", res->home_node, res->name);
+        return OG_TRUE;
+    }
+
+    /* home down: prefer previous run_node if still online (e.g. drifted copy still up). */
+    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(res->run_node)) {
+        *target_node = res->run_node;
+        CMS_LOG_INF("VIP start placement: home %u offline, use run_node %u, res %s",
+            res->home_node, res->run_node, res->name);
+        return OG_TRUE;
+    }
+
+    node_count = cms_get_gcc_node_count();
+    for (i = 0; i < node_count; i++) {
+        if (!cms_vip_node_is_online(i)) {
+            continue;
+        }
+        *target_node = i;
+        CMS_LOG_INF("VIP start placement: home %u offline, pick survivor %u, res %s",
+            res->home_node, i, res->name);
+        return OG_TRUE;
+    }
+
+    CMS_LOG_ERR("VIP start placement: no online node for res %s (home=%u)", res->name, res->home_node);
+    return OG_FALSE;
+}
+
+/* SCAN VIP: no home; keep run_node if online else least-loaded online node. */
+static bool32 cms_scanvip_pick_start_node(const cms_res_t *res, uint32 *target_node)
+{
+    uint32 node_count;
+    uint32 i;
+    uint32 counts[CMS_MAX_NODE_COUNT] = {0};
+    uint32 best = CMS_RES_INVALID_NODE_ID;
+    uint32 best_cnt = 0xFFFFFFFF;
+
+    if (res == NULL || target_node == NULL) {
+        return OG_FALSE;
+    }
+    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(res->run_node)) {
+        *target_node = res->run_node;
+        CMS_LOG_INF("SCANVIP start placement: keep run_node %u, res %s", res->run_node, res->name);
+        return OG_TRUE;
+    }
+
+    node_count = cms_get_gcc_node_count();
+    for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
+        cms_res_t other;
+        if (cms_get_res_by_id(i, &other) != OG_SUCCESS) {
+            continue;
+        }
+        if (!cms_res_is_scanvip_res(&other)) {
+            continue;
+        }
+        if (other.run_node < CMS_MAX_NODE_COUNT) {
+            counts[other.run_node]++;
+        }
+    }
+    for (i = 0; i < node_count; i++) {
+        if (!cms_vip_node_is_online(i)) {
+            continue;
+        }
+        if (counts[i] < best_cnt) {
+            best_cnt = counts[i];
+            best = i;
+        }
+    }
+    if (best == CMS_RES_INVALID_NODE_ID) {
+        CMS_LOG_ERR("SCANVIP start placement: no online node for res %s", res->name);
+        return OG_FALSE;
+    }
+    *target_node = best;
+    CMS_LOG_INF("SCANVIP start placement: pick node %u (load=%u), res %s", best, best_cnt, res->name);
+    return OG_TRUE;
+}
+
+/*
+ * Best-effort: stop float-IP on all nodes except keep_node so only one holder remains.
+ * Replaces shell ensure_exclusive / stop_peers.
+ */
+static void cms_vip_ensure_exclusive(const char *name, uint32 keep_node)
+{
+    uint32 node_count;
+    uint32 i;
+    cms_msg_req_stop_res_t req = {0};
+    errno_t err;
+
+    if (name == NULL) {
+        return;
+    }
+    node_count = cms_get_gcc_node_count();
+    req.head.msg_type = CMS_MSG_REQ_STOP_RES;
+    req.head.msg_version = CMS_MSG_VERSION;
+    req.head.src_node = g_cms_param->node_id;
+    req.head.msg_size = sizeof(cms_msg_req_stop_res_t);
+    req.head.msg_seq = cm_now();
+    req.scope = CMS_MSG_SCOPE_NODE;
+    err = strcpy_s(req.name, CMS_NAME_BUFFER_SIZE, name);
+    if (err != EOK) {
+        return;
+    }
+
+    CMS_LOG_INF("VIP ensure exclusive %s keep_node=%u", name, keep_node);
+    for (i = 0; i < node_count; i++) {
+        char err_info[CMS_INFO_BUFFER_SIZE] = {0};
+        if (cms_node_is_invalid(i) || i == keep_node) {
+            continue;
+        }
+        req.target_node = (uint16)i;
+        req.head.dest_node = (uint16)i;
+        if (i == g_cms_param->node_id) {
+            uint32 res_id = CMS_MAX_RESOURCE_COUNT;
+            if (cms_get_res_id_by_name(name, &res_id) == OG_SUCCESS) {
+                (void)cms_res_stop(res_id, OG_TRUE);
+            }
+            continue;
+        }
+        /* best-effort peer stop; ignore failures (peer offline / already absent) */
+        if (cms_msg_stop_res_send_to_other((uint16)i, &req.head, CMS_CMD_STOP_RES_TMOUT_MS) != OG_SUCCESS) {
+            CMS_LOG_WAR("VIP peer-stop %s on node %u failed (ignored)", name, i);
+            (void)err_info;
+        }
+    }
+}
+
+/*
+ * Float IP cluster start/stop target:
+ * - Node VIP start: home if online, else run_node if online, else smallest survivor
+ * - SCANVIP start: run_node if online, else least-loaded online
+ * - stop: run_node if set, else home (Node VIP) / fail if unset (SCANVIP)
+ */
+static bool32 cms_vip_cluster_target_node(const char *name, bool32 for_start, uint32 *target_node)
+{
+    cms_res_t res;
+
+    if (name == NULL || target_node == NULL) {
+        return OG_FALSE;
+    }
+    if (cms_get_res_by_name(name, &res) != OG_SUCCESS || !cms_res_is_float_ip_res(&res)) {
+        return OG_FALSE;
+    }
+    if (for_start) {
+        if (cms_res_is_scanvip_res(&res)) {
+            return cms_scanvip_pick_start_node(&res, target_node);
+        }
+        return cms_vip_pick_start_node(&res, target_node);
+    }
+
+    if (res.run_node != CMS_RES_INVALID_NODE_ID) {
+        *target_node = res.run_node;
+    } else if (cms_res_is_scanvip_res(&res)) {
+        return OG_FALSE;
+    } else {
+        *target_node = res.home_node;
+    }
+    if (*target_node >= CMS_MAX_NODE_COUNT || cms_node_is_invalid(*target_node)) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
 status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 err_info_len)
 {
     status_t ret = OG_SUCCESS;
     uint32 node_count = cms_get_gcc_node_count();
     cms_msg_req_start_res_t* req = (cms_msg_req_start_res_t*)src_msg;
+    uint32 vip_target = 0;
 
     CMS_LOG_INF("begin start all db res");
     req->scope = CMS_MSG_SCOPE_NODE;
+
+    /* Node VIP: place like Oracle — home preferred, else online survivor. */
+    {
+        cms_res_t vip_res;
+        if (cms_get_res_by_name(req->name, &vip_res) == OG_SUCCESS && cms_res_is_float_ip_res(&vip_res)) {
+            if (!cms_vip_cluster_target_node(req->name, OG_TRUE, &vip_target)) {
+                errno_t err = strcpy_s(err_info, err_info_len, "no online node to start VIP/SCANVIP");
+                if (SECUREC_UNLIKELY(err != EOK)) {
+                    OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
+                }
+                return OG_ERROR;
+            }
+            CMS_LOG_INF("float-IP cluster start on node %u, res %s", vip_target, req->name);
+            req->target_node = (uint16)vip_target;
+            ret = cms_start_res_node(src_msg, err_info, err_info_len);
+            if (ret != OG_SUCCESS) {
+                CMS_LOG_ERR("start VIP res failed, node id %u, res name %s", vip_target, req->name);
+                return ret;
+            }
+            CMS_LOG_INF("start VIP res succ on node %u", vip_target);
+            return OG_SUCCESS;
+        }
+    }
+
     for (uint32 i = 0; i < node_count; i++) {
         if (cms_node_is_invalid(i)) {
             CMS_LOG_INF("skip invalid node, node id %u", i);
@@ -397,6 +608,11 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
         cms_securec_check(err);
         return OG_ERROR;
     }
+    /* Node-scoped VIP start: clear peers before bind (cluster path already does this). */
+    if (cms_res_is_float_ip_res(&res)) {
+        uint32 keep = (req->target_node != OG_MAX_UINT16) ? (uint32)req->target_node : g_cms_param->node_id;
+        cms_vip_ensure_exclusive(req->name, keep);
+    }
     if (req->target_node != OG_MAX_UINT16 && g_cms_param->node_id != req->target_node) {
         ret = cms_start_res_remote(msg, res_id, err_info);
         if (ret != OG_SUCCESS) {
@@ -444,6 +660,27 @@ status_t cms_stop_all_res(cms_packet_head_t* msg, char* err_info, uint32 err_inf
 
     CMS_LOG_INF("begin stop all db res");
     req->scope = CMS_MSG_SCOPE_NODE;
+
+    /* Float-IP: sweep all nodes (clear residual dual-bind), best-effort on peers. */
+    {
+        cms_res_t vip_res;
+        if (cms_get_res_by_name(req->name, &vip_res) == OG_SUCCESS && cms_res_is_float_ip_res(&vip_res)) {
+            CMS_LOG_INF("VIP cluster stop: sweep all nodes, res %s", req->name);
+            for (uint32 i = 0; i < node_count; i++) {
+                if (cms_node_is_invalid(i)) {
+                    continue;
+                }
+                req->target_node = (uint16)i;
+                ret = cms_stop_res_node(msg, err_info, err_info_len);
+                if (ret != OG_SUCCESS) {
+                    CMS_LOG_WAR("stop VIP on node %u failed (ignored), res %s", i, req->name);
+                }
+            }
+            CMS_LOG_INF("stop VIP res sweep done, res %s", req->name);
+            return OG_SUCCESS;
+        }
+    }
+
     for (uint32 i = 0; i < node_count; i++) {
         if (cms_node_is_invalid(i)) {
             CMS_LOG_INF("skip invalid node, node id %u", i);
@@ -681,7 +918,22 @@ static status_t cms_stop_res_local(uint32 res_id, char* err_info)
 {
     errno_t err = EOK;
     status_t ret = OG_SUCCESS;
+    status_t res_status = OG_SUCCESS;
+    cms_res_t res;
     CMS_LOG_INF("begin cms stop res local.");
+
+    /* VIP absent on this node: treat stop as success (idempotent; avoid failing peer nodes). */
+    if (cms_get_res_by_id(res_id, &res) == OG_SUCCESS && cms_res_is_float_ip_res(&res)) {
+        ret = cms_res_check(res_id, &res_status);
+        if (ret == OG_SUCCESS && res_status == OG_ERROR) {
+            CMS_LOG_INF("float-IP not present on local node, skip stop, res_id=%u name=%s", res_id, res.name);
+            if (err_info != NULL) {
+                err_info[0] = '\0';
+            }
+            return OG_SUCCESS;
+        }
+    }
+
     ret = cms_check_res_status(res_id, err_info);
     if (ret != OG_SUCCESS) {
         return OG_ERROR;
@@ -4058,6 +4310,8 @@ static status_t cms_proc_msg_res_list_res_copy(const cms_gcc_t* gcc, const cms_r
     res->hb_timeout = src->hb_timeout;
     res->restart_times = src->restart_times;
     res->restart_interval = src->restart_interval;
+    res->home_node = src->home_node;
+    res->run_node = src->run_node;
     return OG_SUCCESS;
 }
 

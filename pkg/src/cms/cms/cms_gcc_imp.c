@@ -13,6 +13,8 @@
 #include "cms_defs.h"
 #include "cm_file.h"
 #include "cms_gcc.h"
+#include "cms_interface.h"
+#include "cm_text.h"
 #include "cm_malloc.h"
 #include "cm_disk.h"
 #include "cm_ip.h"
@@ -637,7 +639,9 @@ static status_t cms_import_res_attrs(cms_gcc_t *gcc, cms_res_t *res)
             return OG_ERROR;
         }
         if (gcc->res[res_id].magic == CMS_GCC_RES_MAGIC && res->grp_id == gcc->res[res_id].grp_id &&
-            cm_compare_str(gcc->res[res_id].type, res->type) == 0) {
+            cm_compare_str(gcc->res[res_id].type, res->type) == 0 &&
+            cm_strcmpi(res->type, CMS_RES_TYPE_VIP) != 0 &&
+            cm_strcmpi(res->type, CMS_RES_TYPE_SCANVIP) != 0) {
             OG_THROW_ERROR(ERR_CMS_SAME_RESOURCE_TYPE, gcc->resgrp[res->grp_id].name);
             return OG_ERROR;
         }
@@ -666,6 +670,8 @@ static status_t cms_import_res_attrs(cms_gcc_t *gcc, cms_res_t *res)
     gcc_res->hb_timeout = (res->hb_timeout == 0) ? CMS_RES_HB_TIMEOUT : res->hb_timeout;
     gcc_res->check_interval = (res->check_interval == 0) ? CMS_RES_CHECK_INTERVAL : res->check_interval;
     gcc_res->restart_times = res->restart_times;
+    gcc_res->home_node = res->home_node;
+    gcc_res->run_node = res->run_node;
 
     return OG_SUCCESS;
 }
@@ -734,6 +740,10 @@ static inline status_t cms_import_parse_res_attr(cms_res_t *res, text_t *attr_he
         }
         ret = strncpy_sp(res->script, attr_text->len + 1, attr_text->str, attr_text->len);
         MEMS_RETURN_IFERR(ret);
+    } else if (cm_compare_text_str(attr_head, "HOME_NODE") == 0) {
+        OG_RETURN_IFERR(cms_text2uint32(attr_text, &res->home_node));
+    } else if (cm_compare_text_str(attr_head, "RUN_NODE") == 0) {
+        OG_RETURN_IFERR(cms_text2uint32(attr_text, &res->run_node));
     } else {
         OG_THROW_ERROR_EX(ERR_CMS_GCC_IMPORT, "'%s' is an invalid attribute name", T2S(attr_head));
         return OG_ERROR;

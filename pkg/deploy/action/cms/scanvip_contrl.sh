@@ -1,0 +1,230 @@
+#!/bin/bash
+# oGRAC SCAN VIP control script for CMS resource type=scanvip (scanvip0/1/2)
+# DEPRECATED: CMS now implements SCANVIP start/stop/check in C (cms_vip.c).
+# CMS resource control script (DSS/DB-style). Register with:
+#   cms res -add scanvipN -type scanvip -attr "script=.../scanvipN_contrl.sh,...,RESTART_TIMES=3"
+# Empty script= still falls back to built-in C bind in cms_vip.c.
+# Usage: scanvip_contrl.sh -start|-stop|-stop_force|-check node_id
+# RES_KEY (scanvip0/...) set by wrapper. Success iff stdout contains RES_SUCCESS.
+#
+# Oracle-like singleton: on -start, stop this RES_KEY on peer CMS nodes first.
+
+source ~/.bashrc 2>/dev/null || true
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+CMS_SERVICE_DIR=$(dirname "${SCRIPT_DIR}")
+CMS_HOME_DIR=${CMS_HOME:-$(dirname "${CMS_SERVICE_DIR}")}
+# Install layout: $CMS_HOME/service/bin/cms (not $CMS_HOME/bin/cms).
+if [ -x "${SCRIPT_DIR}/cms" ]; then
+    CMS_BIN="${SCRIPT_DIR}/cms"
+elif [ -x "${CMS_HOME_DIR}/service/bin/cms" ]; then
+    CMS_BIN="${CMS_HOME_DIR}/service/bin/cms"
+else
+    CMS_BIN="${CMS_HOME_DIR}/bin/cms"
+fi
+
+# Always use cluster-wide scan.conf; resolve VIP from SCAN_VIP_MAP by RES_KEY.
+SCAN_CONF="${CMS_HOME_DIR}/cfg/scan.conf"
+
+fail() {
+    echo "$1" >&2
+    echo "RES_FAILED"
+    exit 1
+}
+
+load_conf() {
+    if [ ! -f "${SCAN_CONF}" ]; then
+        fail "SCAN conf not found: ${SCAN_CONF}"
+    fi
+    # Wrapper/CMS exports RES_KEY=scanvipN; scan.conf also has RES_KEY= (often scanvip0).
+    # Preserve caller key so sourcing the shared conf cannot collapse all SCAN VIPs to .14.
+    local saved_res_key="${RES_KEY:-}"
+    # shellcheck disable=SC1090
+    source "${SCAN_CONF}"
+    if [ -n "${saved_res_key}" ]; then
+        RES_KEY="${saved_res_key}"
+    fi
+    if [ -n "${RES_KEY}" ] && [ -n "${SCAN_VIP_MAP}" ]; then
+        local idx="${RES_KEY#scanvip}"
+        if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+            local entry
+            entry=$(echo "${SCAN_VIP_MAP}" | tr ',' '\n' | grep "^${idx}:" | head -n1)
+            if [ -n "${entry}" ]; then
+                VIP="${entry#*:}"
+            fi
+        fi
+    fi
+    VIP="${VIP:-${SCAN_VIP}}"
+    if [ -z "${VIP}" ] || [ -z "${NIC}" ] || [ -z "${NETMASK}" ]; then
+        fail "VIP/NIC/NETMASK incomplete in ${SCAN_CONF}"
+    fi
+}
+
+ip_cmd() {
+    if command -v ip >/dev/null 2>&1; then
+        if [ "$(id -u)" -eq 0 ]; then
+            ip "$@"
+        else
+            sudo -n ip "$@"
+        fi
+    else
+        echo "ip command not found" >&2
+        return 1
+    fi
+}
+
+arping_cmd() {
+    if command -v arping >/dev/null 2>&1; then
+        if [ "$(id -u)" -eq 0 ]; then
+            arping "$@"
+        else
+            sudo -n arping "$@" 2>/dev/null || true
+        fi
+    fi
+}
+
+vip_present() {
+    ip_cmd -o addr show dev "${NIC}" 2>/dev/null | grep -q " ${VIP}/"
+}
+
+# Peer CMS node ids: prefer vip.conf VIP_MAP, else cms node -list, else NODE_ID in scan.conf.
+list_cluster_nodes() {
+    local ids="" map_line
+    if [ -f "${CMS_HOME_DIR}/cfg/vip.conf" ]; then
+        map_line=$(grep -E '^VIP_MAP=' "${CMS_HOME_DIR}/cfg/vip.conf" 2>/dev/null | head -n1 | cut -d= -f2-)
+        if [ -n "${map_line}" ]; then
+            ids=$(echo "${map_line}" | tr ',' '\n' | while IFS= read -r line; do
+                line=$(echo "${line}" | tr -d ' ')
+                [ -z "${line}" ] && continue
+                echo "${line%%:*}"
+            done)
+        fi
+    fi
+    if [ -z "${ids}" ] && [ -x "${CMS_BIN}" ]; then
+        ids=$("${CMS_BIN}" node -list 2>/dev/null | awk '{
+            for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; break }
+        }')
+    fi
+    if [ -z "${ids}" ] && [ -n "${NODE_ID}" ]; then
+        ids="${NODE_ID}"
+    fi
+    echo "${ids}" | tr ' ' '\n' | awk 'NF && !seen[$0]++'
+}
+
+local_node_id() {
+    if [ -n "${NODE_ID_ARG}" ] && [[ "${NODE_ID_ARG}" =~ ^[0-9]+$ ]]; then
+        echo "${NODE_ID_ARG}"
+    else
+        echo "${NODE_ID}"
+    fi
+}
+
+stop_peers() {
+    local self_node peer keep_self="$1"
+    if [ -z "${RES_KEY}" ] || [ ! -x "${CMS_BIN}" ]; then
+        return 0
+    fi
+    if [ "${VIP_SKIP_PEER_STOP}" = "1" ]; then
+        return 0
+    fi
+    self_node="$(local_node_id)"
+    echo "SCAN VIP peer-stop ${RES_KEY} (local=${self_node}, keep_self=${keep_self})" >&2
+    for peer in $(list_cluster_nodes); do
+        if [ "${keep_self}" = "1" ] && [ -n "${self_node}" ] && [ "${peer}" = "${self_node}" ]; then
+            continue
+        fi
+        timeout 15 env VIP_SKIP_PEER_STOP=1 "${CMS_BIN}" res -stop "${RES_KEY}" -node "${peer}" \
+            >/dev/null 2>&1 || true
+    done
+}
+
+ensure_exclusive() {
+    stop_peers 1
+}
+
+cms_run_node_of_res() {
+    local name="$1"
+    [ -x "${CMS_BIN}" ] || return 0
+    # ROLE column may be empty -> HOME/RUN shift; take field just before LAST_CHECK date.
+    "${CMS_BIN}" stat 2>/dev/null | awk -v name="${name}" '
+        tolower($2) == tolower(name) {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) {
+                    if (i >= 2) print $(i - 1)
+                    exit
+                }
+            }
+        }
+    '
+}
+
+do_check() {
+    load_conf
+    local self run
+    # Fast path first — avoid cms-stat under short CHECK_TIMEOUT.
+    if vip_present; then
+        echo "RES_SUCCESS"
+        exit 0
+    fi
+    self="$(local_node_id)"
+    # Non-home without IP: not responsible; never false-offline the real holder.
+    if [ -n "${HOME_NODE}" ] && [ -n "${self}" ] && [ "${self}" != "${HOME_NODE}" ]; then
+        echo "RES_SUCCESS"
+        exit 0
+    fi
+    run="$(cms_run_node_of_res "${RES_KEY}")"
+    # Held elsewhere (drift): SUCCESS so CMS does not bounce the peer bind.
+    if [ -n "${run}" ] && [ "${run}" != "-" ] && [ "${run}" != "${self}" ]; then
+        echo "RES_SUCCESS"
+        exit 0
+    fi
+    # RUN_NODE empty/- or local: IP must be present (do not soft-SUCCESS — that
+    # left scanvip ONLINE in cms while .14/.15/.19 were never bound).
+    fail "SCAN VIP ${VIP} not present on ${NIC}"
+}
+
+do_start() {
+    load_conf
+    ensure_exclusive
+    if vip_present; then
+        arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
+        echo "RES_SUCCESS"
+        exit 0
+    fi
+    if ! ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}"; then
+        fail "failed to add ${VIP}/${NETMASK} on ${NIC}"
+    fi
+    arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
+    if ! vip_present; then
+        fail "SCAN VIP ${VIP} not visible on ${NIC} after addr add"
+    fi
+    echo "RES_SUCCESS"
+    exit 0
+}
+
+do_stop() {
+    load_conf
+    # Only unbind locally. Do not cms-stop peers here: a stop on a non-holder
+    # (e.g. node1 cleanup) used to tear down the real holder on node0 via stop_peers.
+    # Exclusive placement is enforced on -start (ensure_exclusive).
+    if vip_present; then
+        if ! ip_cmd addr del "${VIP}/${NETMASK}" dev "${NIC}"; then
+            fail "failed to del ${VIP}/${NETMASK} on ${NIC}"
+        fi
+    fi
+    echo "RES_SUCCESS"
+    exit 0
+}
+
+PARM=$1
+NODE_ID_ARG=$2
+
+case "${PARM}" in
+    -start) do_start ;;
+    -stop|-stop_force) do_stop ;;
+    -check) do_check ;;
+    *)
+        echo "Usage: $0 -start|-stop|-stop_force|-check node_id" >&2
+        fail "unknown action: ${PARM}"
+        ;;
+esac
