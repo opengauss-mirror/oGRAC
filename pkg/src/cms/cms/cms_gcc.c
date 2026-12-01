@@ -1086,6 +1086,13 @@ static status_t cms_save_res_attrs(text_t* key, text_t* value, cms_res_t* res)
     } else if (cm_text_str_equal_ins(key, "RESTART_INTERVAL")) {
         OG_RETURN_IFERR(cms_text2uint32(value, &num_value));
         res->restart_interval = num_value;
+    } else if (cm_text_str_equal_ins(key, "HOME_NODE")) {
+        OG_RETURN_IFERR(cms_text2uint32(value, &num_value));
+        if (num_value >= CMS_MAX_NODE_COUNT) {
+            OG_THROW_ERROR(ERR_CMS_INVALID_RES_ATTRS);
+            return OG_ERROR;
+        }
+        res->home_node = num_value;
     } else {
         OG_THROW_ERROR(ERR_CMS_INVALID_RES_ATTRS);
         return OG_ERROR;
@@ -1145,19 +1152,24 @@ const cms_res_t* cms_find_res(const cms_gcc_t* gcc, const char* name)
 
 static const cms_res_t* cms_find_res_type(const cms_gcc_t* gcc, const char* res_type)
 {
-    const cms_res_t* res = NULL;
+    /* Do not log inside the loop: every non-matching slot used to spam
+     * "res type [DSS] is not found" before finding the real DSS entry. */
     for (uint32 res_id = 0; res_id < CMS_MAX_RESOURCE_COUNT; res_id++) {
         if (gcc->res[res_id].magic == CMS_GCC_RES_MAGIC &&
-           cm_strcmpi(gcc->res[res_id].type, res_type) == 0) {
-            res = &gcc->res[res_id];
-            return res;
+            cm_strcmpi(gcc->res[res_id].type, res_type) == 0) {
+            return &gcc->res[res_id];
         }
-        CMS_LOG_WAR("res type [%s] is not found", res_type);
     }
-    CMS_LOG_WAR("res type [%s] is not found", res_type);
-    return res;
+    return NULL;
 }
 
+
+/* Node VIP / SCAN VIP: multiple instances of same type allowed in one group. */
+static bool32 cms_res_type_allow_multi(const char *res_type)
+{
+    return (res_type != NULL &&
+        (cm_strcmpi(res_type, CMS_RES_TYPE_VIP) == 0 || cm_strcmpi(res_type, CMS_RES_TYPE_SCANVIP) == 0));
+}
 
 static bool8 cms_check_resgrp_has_type(const cms_gcc_t* gcc, const char* grp_name, const char* type)
 {
@@ -1196,6 +1208,8 @@ static inline status_t cms_gcc_set_res(cms_res_t* res, uint32 res_id, const char
         res->restart_times = CMS_RES_RESTART_TIMES;
     #endif
     res->restart_interval = CMS_RES_RESTART_INTERVAL;
+    res->home_node = 0;
+    res->run_node = CMS_RES_INVALID_NODE_ID;
 
     ret = memset_sp(res->script, CMS_FILE_NAME_BUFFER_SIZE, 0, CMS_FILE_NAME_BUFFER_SIZE);
     MEMS_RETURN_IFERR(ret);
@@ -1281,7 +1295,7 @@ static inline status_t cms_check_res_and_resgrp(cms_gcc_t *gcc, const char* grp,
         OG_THROW_ERROR(ERR_CMS_OBJECT_EXISTS, "the resource");
         return OG_ERROR;
     }
-    if (cms_check_resgrp_has_type(gcc, grp, res_type) == OG_TRUE) {
+    if (!cms_res_type_allow_multi(res_type) && cms_check_resgrp_has_type(gcc, grp, res_type) == OG_TRUE) {
         OG_THROW_ERROR(ERR_CMS_SAME_RESOURCE_TYPE, grp);
         return OG_ERROR;
     }
@@ -1454,6 +1468,47 @@ status_t cms_edit_res(const char* name, const char* attrs)
         return OG_ERROR;
     }
 
+    CM_FREE_PTR(new_gcc);
+    return OG_SUCCESS;
+}
+
+status_t cms_set_res_run_node(uint32 res_id, uint32 run_node)
+{
+    cms_gcc_t *new_gcc = NULL;
+    errno_t ret;
+
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return OG_ERROR;
+    }
+
+    OG_RETURN_IFERR(cms_load_gcc());
+    new_gcc = (cms_gcc_t *)cm_malloc_align(CMS_BLOCK_SIZE, sizeof(cms_gcc_t));
+    if (new_gcc == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, sizeof(cms_gcc_t), "set res run_node");
+        return OG_ERROR;
+    }
+
+    const cms_gcc_t *gcc = cms_get_read_gcc();
+    ret = memcpy_sp(new_gcc, sizeof(cms_gcc_t), gcc, sizeof(cms_gcc_t));
+    cms_release_gcc(&gcc);
+    if (ret != EOK) {
+        CM_FREE_PTR(new_gcc);
+        OG_THROW_ERROR(ERR_SYSTEM_CALL, ret);
+        return OG_ERROR;
+    }
+
+    if (new_gcc->res[res_id].magic != CMS_GCC_RES_MAGIC) {
+        CM_FREE_PTR(new_gcc);
+        return OG_ERROR;
+    }
+
+    new_gcc->res[res_id].run_node = run_node;
+    new_gcc->head.magic = CMS_GCC_HEAD_MAGIC;
+    new_gcc->head.data_ver++;
+    if (cms_gcc_write_disk(new_gcc) != OG_SUCCESS) {
+        CM_FREE_PTR(new_gcc);
+        return OG_ERROR;
+    }
     CM_FREE_PTR(new_gcc);
     return OG_SUCCESS;
 }
@@ -1762,7 +1817,8 @@ status_t cms_get_res_id_by_type(const char* res_type, uint32 *res_id)
 
     if (res == NULL) {
         cms_release_gcc(&gcc);
-        CMS_LOG_ERR("resource type is not found in gcc.");
+        CMS_LOG_ERR("resource type [%s] is not found in gcc.",
+            (res_type != NULL && res_type[0] != '\0') ? res_type : "(null)");
         return OG_ERROR;
     }
     *res_id = res->res_id;

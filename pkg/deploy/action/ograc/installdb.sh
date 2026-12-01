@@ -47,9 +47,12 @@ function wait_for_success() {
     sleep 1
     i=$((i + 1))
     if [ $i -eq ${attempts} ]; then
-      break
+      echo
+      return 1
     fi
   done
+  echo
+  return 0
 }
 
 function log() {
@@ -68,12 +71,15 @@ function wait_node1_online() {
   }
 
   function is_db1_online_by_query() {
-    ${OGDB_HOME}/bin/ogsql / as sysdba -q -c "SELECT NAME, STATUS, OPEN_STATUS FROM DV_DATABASE"
+    # Bound ogsql so a dead instance cannot hang install forever.
+    timeout 5 ${OGDB_HOME}/bin/ogsql / as sysdba -q -c \
+      "SELECT NAME, STATUS, OPEN_STATUS FROM DV_DATABASE" >/dev/null 2>&1
   }
   log "query db1 by cms, please wait..."
-  wait_for_success 1800 is_db1_online_by_cms
+  wait_for_success 1800 is_db1_online_by_cms || return 1
   log "query db1 by ogsql, please wait..."
-  wait_for_success 1800 is_db1_online_by_query
+  wait_for_success 1800 is_db1_online_by_query || return 1
+  return 0
 }
 
 function wait_node0_online() {
@@ -92,6 +98,33 @@ function dss_reghl() {
   if [ ${rc} != 0 ]; then
     log "WARNING: dsscmd reghl returned ${rc}, may already be registered"
   fi
+}
+
+# Home Node VIP must be on NIC before ogracd binds LSNR_ADDR (may list VIP).
+function ensure_home_vip_before_listen() {
+  local cms_home bin script
+  cms_home="${CMS_HOME:-}"
+  if [ -z "${cms_home}" ] && [ -n "${OGDB_HOME}" ]; then
+    cms_home="$(dirname "$(dirname "${OGDB_HOME}")")/cms"
+  fi
+  bin="${cms_home}/service/bin"
+  script="${bin}/vip${NODE_ID}_contrl.sh"
+  if [ ! -x "${script}" ]; then
+    script="${bin}/vip_contrl.sh"
+  fi
+  if [ ! -x "${script}" ]; then
+    log "skip VIP ensure: control script not found under ${bin}"
+    return 0
+  fi
+  log "ensure home VIP vip${NODE_ID} before ogracd listen"
+  set +e
+  RES_KEY="vip${NODE_ID}" "${script}" -check "${NODE_ID}" >/dev/null 2>&1
+  if [ $? -ne 0 ]; then
+    log "VIP check failed, re-start vip${NODE_ID}"
+    RES_KEY="vip${NODE_ID}" "${script}" -start "${NODE_ID}" >/dev/null 2>&1
+    cms res -start "vip${NODE_ID}" -node "${NODE_ID}" >/dev/null 2>&1 || true
+  fi
+  set -e
 }
 
 function start_ogracd() {
@@ -117,6 +150,9 @@ function start_ogracd() {
     wait_node0_online || err "timeout waiting for node0"
     sleep 60
   fi
+
+  # LSNR_ADDR may include home VIP; re-bind if check storms unbound it during wait.
+  ensure_home_vip_before_listen
 
   log "Start ogracd with mode=${START_MODE}, OGDB_HOME=${OGDB_HOME}, RUN_MODE=${RUN_MODE}"
   if [ ${deploy_mode} == "dss" ]; then

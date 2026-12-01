@@ -1302,6 +1302,16 @@ config_item_t g_parameters[] = {
       sql_notify_als_peer_flush_lsn_timeout_ms, NULL, NULL },
     { "ENABLE_DUAL_CLUSTER", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
       PARAM_ENABLE_DUAL_CLUSTER, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, NULL, NULL, NULL },
+    /* Oracle-like REMOTE_LISTENER: SCAN VIP:port list for CMS SCAN redirect registration */
+    { "REMOTE_LISTENER", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_REMOTE_LISTENER, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    /* SCAN redirect landing IP: derived from CMS vip.conf VIP_MAP[INSTANCE_ID] (no LOCAL_LISTENER). */
+    /* SCAN registry service name is fixed to ogdb (not configurable). */
+    /* SHORT|LONG|THROUGHPUT|SERVICE_TIME — load metric for REG */
+    /* Oracle default CLB_GOAL=LONG (session count); SHORT=resp_ms; THROUGHPUT=tps */
+    { "SCAN_LOAD_MODE", OG_TRUE, ATTR_NONE, "LONG", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_SCAN_LOAD_MODE, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    /* SCAN_REG_INTERVAL_MS removed: REG heartbeat fixed at 1000ms in srv_scan_register.c */
 };
 
 void srv_get_config_info(config_item_t **params, uint32 *count)

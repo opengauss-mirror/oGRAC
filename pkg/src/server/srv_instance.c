@@ -37,6 +37,7 @@
 #include "ogsql_serial.h"
 #include "ogsql_cond.h"
 #include "srv_emerg.h"
+#include "srv_scan_register.h"
 #include "ogsql_dependency.h"
 #include "ogsql_update.h"
 #include "ddl_executor.h"
@@ -2281,6 +2282,9 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
         OG_LOG_RUN_ERR("failed to start lsnr");
         return OG_ERROR;
     }
+    if (srv_scan_register_start() != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("SCAN register start failed (non-fatal)");
+    }
     // avoid to rewriting privilege file, when same socket listen conflict. init sysdba must after start lsnr
     if (srv_sysdba_privilege() != OG_SUCCESS) {
         return OG_ERROR;
@@ -2365,6 +2369,7 @@ void srv_instance_destroy(void)
     g_instance->shutdown_ctx.phase = SHUTDOWN_PHASE_INPROGRESS;
     g_instance->shutdown_ctx.session = NULL;
     g_instance->shutdown_ctx.mode = SHUTDOWN_MODE_ABORT;
+    srv_scan_register_stop();
 
     if (OG_SUCCESS != srv_wait_agents_done()) {
         OG_LOG_RUN_INF("kill canceled, all listener resumed");

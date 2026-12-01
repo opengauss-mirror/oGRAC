@@ -57,6 +57,9 @@ typedef union un_cms_res_t {
         uint32          check_interval;
         int32           restart_times;
         uint32          restart_interval;
+        /* VIP only: affinity home node, and node currently holding the VIP */
+        uint32          home_node;
+        uint32          run_node;
         char            name[CMS_NAME_BUFFER_SIZE];
         char            type[CMS_NAME_BUFFER_SIZE];
         char            script[CMS_FILE_NAME_BUFFER_SIZE];
@@ -166,6 +169,7 @@ status_t cms_add_resgrp(const char* name);
 status_t cms_del_resgrp(const char* name);
 status_t cms_add_res(const char* name, const char* res_type, const char* grp, const char* attrs);
 status_t cms_edit_res(const char* name, const char* attrs);
+status_t cms_set_res_run_node(uint32 res_id, uint32 run_node);
 status_t cms_del_res(const char* name);
 status_t cms_del_resgrp_force(const char* name);
 

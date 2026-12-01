@@ -173,6 +173,8 @@ function set_cms() {
     if [ -x "${rbps_script}" ] && ! ${CMS_INSTALL_PATH}/bin/cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^rbps$"; then
       ${CMS_INSTALL_PATH}/bin/cms res -add rbps -type rbps -attr "script=${rbps_script}"
     fi
+    # Node/SCAN VIP: conf/scripts prepared by cms_startup; cms res -add deferred to
+    # each node's start (vipN on that node; scanvip* on node0) — see cms_start2.sh.
     if [[ ${DEPLOY_MODE} == "dbstor" || ${DEPLOY_MODE} == "combined" ]] && [[ ! -f /opt/ograc/youmai_demo ]]; then
       ${CMS_INSTALL_PATH}/bin/cms gccmark -create
     fi
@@ -221,6 +223,7 @@ function start_cms() {
   set -e
 
   ${CMS_INSTALL_PATH}/bin/cms stat -server
+  # vip_failoverd starts after local vipN is registered (cms_start2 / deploy vip step)
   log "=========== finished start cms ${NODE_ID} ================"
 }
 

@@ -41,6 +41,8 @@ extern "C"
 #define CMS_RES_TYPE_DB             "DB"
 #define CMS_RES_TYPE_DSS             "DSS"
 #define CMS_RES_TYPE_RBPS            "RBPS"
+#define CMS_RES_TYPE_VIP             "VIP"
+#define CMS_RES_TYPE_SCANVIP         "SCANVIP"
 #define CMS_MAX_RES_SLOT_COUNT      8
 #define CMS_CLI_HB_INTERVAL         (MICROSECS_PER_SECOND * 2)
 #define CMS_CLI_UDS_SEND_TMOUT      1000

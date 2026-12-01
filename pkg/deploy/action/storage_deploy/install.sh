@@ -187,8 +187,9 @@ function config_sudo() {
     fi
     echo "${ograc_sudo}" >> /etc/sudoers
 
-    deploy_user_sudo="${deploy_user} ALL=(root) NOPASSWD:/usr/sbin/setcap"
-    cat /etc/sudoers | grep "${deploy_user_sudo} ALL"
+    # setcap + node VIP bind (ip/arping); keep paths absolute
+    deploy_user_sudo="${deploy_user} ALL=(root) NOPASSWD:/usr/sbin/setcap,/sbin/ip,/usr/sbin/ip,/usr/sbin/arping,/bin/ip"
+    cat /etc/sudoers | grep "${deploy_user} ALL"
     if [[ -n $? ]];then
         sed -i "/^${deploy_user}*/d" /etc/sudoers
     fi

@@ -47,6 +47,7 @@ static void ogsql_show_usage(void)
 
     ogsql_printf("Usage 3: ogsql [ <logon> [<options>] [<start>] ] \n\n");
     ogsql_printf("  <logon> allows [ user [ /password ] @{host:port}[,...] [ /tenant ] ] [as sysdba] and [ / as { sysdba | clsmgr } [ host:port ] ]\n");
+    ogsql_printf("    host may be Node VIP, SCAN VIP, or SCAN name (DNS/hosts; multi-VIP tried then redirect to Node VIP).\n");
     ogsql_printf("    user: Name of the user for logging in.\n");
     ogsql_printf("    password: Password of the login user. Enter interactive mode if no password provided.\n"
                 "              It is recommended for the reason of security to input password interactively.\n");

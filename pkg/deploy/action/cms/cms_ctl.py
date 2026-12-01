@@ -802,6 +802,38 @@ class CmsCtl:
         self.set_cms_conf()
         LOGGER.info("===== stop cms done =====")
 
+    def _uninstall_vip(self):
+        """Best-effort: stop local VIP, del res on node0, remove addresses."""
+        bin_dir = os.path.join(self.install_path, "bin")
+        vip_script = os.path.join(bin_dir, "vip_contrl.sh")
+        if not os.path.isfile(vip_script):
+            return
+        LOGGER.info("cleaning VIP resources...")
+        cms_bin = os.path.join(bin_dir, "cms")
+        wrapper = os.path.join(bin_dir, f"vip{self.node_id}_contrl.sh")
+        if os.path.isfile(wrapper):
+            exec_popen(f"bash {wrapper} -stop {self.node_id}")
+        else:
+            exec_popen(f"RES_KEY=vip{self.node_id} bash {vip_script} -stop {self.node_id}")
+        if self.node_id == 0:
+            ret, stdout, _ = exec_popen(
+                f"source ~/.bashrc 2>/dev/null; {cms_bin} res -list"
+            )
+            if ret == 0:
+                for line in stdout.splitlines():
+                    cols = line.split()
+                    if cols and cols[0].lower().startswith("vip"):
+                        exec_popen(
+                            f"source ~/.bashrc 2>/dev/null; "
+                            f"{cms_bin} res -del {cols[0]}"
+                        )
+        conf = os.path.join(self.cms_home, "cfg", "vip.conf")
+        if os.path.exists(conf):
+            try:
+                os.remove(conf)
+            except OSError:
+                pass
+
     def uninstall(self):
         """Uninstall CMS."""
         LOGGER.info("===== begin uninstall cms =====")
@@ -812,6 +844,11 @@ class CmsCtl:
                 self.gcc_home = os.getenv("GCC_HOME", "")
             else:
                 self.gcc_home = self.paths.gcc_home_path("file", self.storage_share_fs)
+
+        try:
+            self._uninstall_vip()
+        except Exception as exc:
+            LOGGER.warning("VIP uninstall cleanup: %s", exc)
 
         if self.node_id == 0:
             self._uninstall_gcc(ograc_in_container)

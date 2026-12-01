@@ -29,7 +29,7 @@
 #include "cm_defs.h"
 #include "cm_ip.h"
 
-#define CMS_MAX_MSG_SIZE                SIZE_K(9)
+#define CMS_MAX_MSG_SIZE                SIZE_K(16)
 #define CMS_MAX_RES_DATA_BUFFER         SIZE_K(8)
 #define CMS_MAX_INFO_SIZE               64
 #define CMS_UDS_PATH                    "oGRAC.ogd.cms.uds"

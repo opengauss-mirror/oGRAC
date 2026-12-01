@@ -41,6 +41,40 @@ from utils import exec_popen, run_cmd, CommandError, ensure_file
 
 LOGGER = get_logger()
 
+# vip_utils lives in sibling ograc_common
+_ACTION_DIR = os.path.dirname(CUR_DIR)
+if _ACTION_DIR not in sys.path:
+    sys.path.insert(0, _ACTION_DIR)
+try:
+    from ograc_common.vip_utils import (
+        generate_scanvip_wrappers,
+        generate_vip_wrappers,
+        install_scanvip_control_script,
+        install_vip_control_script,
+        parse_bool,
+        resolve_nic_for_node,
+        split_list,
+        validate_scan_params,
+        validate_vip_params,
+        write_scan_conf,
+        write_vip_conf,
+        VipConfigError,
+    )
+except ImportError:
+    validate_vip_params = None
+    validate_scan_params = None
+    write_vip_conf = None
+    write_scan_conf = None
+    generate_vip_wrappers = None
+    generate_scanvip_wrappers = None
+    install_vip_control_script = None
+    install_scanvip_control_script = None
+    resolve_nic_for_node = None
+    parse_bool = None
+    split_list = None
+    VipConfigError = Exception  # noqa: N816
+    LOGGER.warning("vip_utils not available; VIP feature disabled")
+
 
 
 class ClusterConfig:
@@ -129,9 +163,17 @@ class CmsStartup:
         self.node_ips = self.cluster.get_array("NODE_IP")
         self.cms_ports = self.cluster.get_array("CMS_PORT")
         self.gcc_home = self.cluster.get("GCC_HOME", "")
+        # When imported via ograc_deploy, sys.modules['config'] may be action/config.py
+        # (PathConfig without cms_log_dir). Fall back to $OGRAC_HOME/log/cms.
+        cms_log_dir = getattr(self.paths, "cms_log_dir", None)
+        if not cms_log_dir:
+            ograc_home = getattr(self.paths, "ograc_home", None) or os.path.dirname(
+                self.cms_home.rstrip(os.sep)
+            )
+            cms_log_dir = os.path.join(ograc_home, "log", "cms")
         self.status_log = self.cluster.get(
             "STATUS_LOG",
-            os.path.join(self.paths.cms_log_dir, "CmsStatus.log"),
+            os.path.join(cms_log_dir, "CmsStatus.log"),
         )
         self.use_gss = self.cluster.get("USE_GSS", "False")
 
@@ -179,6 +221,299 @@ class CmsStartup:
             LOGGER.info("rbps cms resource already exists")
             return
         self._cms_cmd(f'res -add rbps -type rbps -attr "script={rbps_script}"')
+
+    def _vip_params(self):
+        if validate_vip_params is None:
+            return None
+        try:
+            return validate_vip_params(self._cfg.deploy.raw_params)
+        except VipConfigError as exc:
+            LOGGER.error("VIP config invalid: %s", exc)
+            raise
+
+    def _prepare_vip_files(self, vip_info):
+        """Write vip.conf and vip*_contrl.sh under CMS home (script-mode like DSS/DB)."""
+        bin_dir = os.path.join(self.cms_install_path, "bin")
+        cfg_dir = os.path.join(self.cms_home, "cfg")
+        os.makedirs(bin_dir, exist_ok=True)
+        os.makedirs(cfg_dir, exist_ok=True)
+
+        src_script = os.path.join(CUR_DIR, "vip_contrl.sh")
+        if os.path.isfile(src_script) and install_vip_control_script is not None:
+            try:
+                common = install_vip_control_script(src_script, bin_dir)
+                if generate_vip_wrappers is not None:
+                    generate_vip_wrappers(bin_dir, len(vip_info["node_vips"]), common)
+            except Exception as exc:
+                LOGGER.warning("vip_contrl install skipped: %s", exc)
+
+        # VIP failover daemon (public_path_ok drift) — still uses cms res -start/-stop
+        # + P0/P1 conf tool (check/sync/dns/listener/deps)
+        # vip_fault_verify.py is optional QA only — keep in source tree, do not install to bin
+        for name in ("vip_failover.py", "vip_failoverd.sh", "vip_conf_tool.py"):
+            src_fo = os.path.join(CUR_DIR, name)
+            if not os.path.isfile(src_fo):
+                continue
+            dst_fo = os.path.join(bin_dir, name)
+            with open(src_fo, "r", encoding="utf-8") as sfp:
+                data = sfp.read()
+            with open(dst_fo, "w", encoding="utf-8") as dfp:
+                dfp.write(data)
+            os.chmod(dst_fo, 0o700)
+        # vip_conf_ops lives under ograc_common — copy next to tool for runtime import
+        ops_src = os.path.join(os.path.dirname(CUR_DIR), "ograc_common", "vip_conf_ops.py")
+        if not os.path.isfile(ops_src):
+            ops_src = os.path.join(CUR_DIR, "vip_conf_ops.py")
+        if os.path.isfile(ops_src):
+            dst_ops = os.path.join(bin_dir, "vip_conf_ops.py")
+            with open(ops_src, "r", encoding="utf-8") as sfp:
+                data = sfp.read()
+            with open(dst_ops, "w", encoding="utf-8") as dfp:
+                dfp.write(data)
+            os.chmod(dst_ops, 0o700)
+
+        node_id = self.node_id
+        if node_id < 0 or node_id >= len(vip_info["cms_ips"]):
+            raise VipConfigError(f"node_id {node_id} out of range for cms_ip")
+        cms_ip = vip_info["cms_ips"][node_id]
+        nic = resolve_nic_for_node(cms_ip, vip_info["vip_nic"])
+        conf_kw = dict(
+            node_vips=vip_info["node_vips"],
+            netmask=vip_info["vip_netmask"],
+            nic=nic,
+        )
+        # Cluster-wide vip.conf only (CMS resolves vipN from VIP_MAP).
+        write_vip_conf(
+            os.path.join(cfg_dir, "vip.conf"),
+            node_id,
+            node_id,
+            **conf_kw,
+        )
+        # Drop legacy per-resource vipN.conf if present from older installs.
+        for i in range(len(vip_info["node_vips"])):
+            legacy = os.path.join(cfg_dir, f"vip{i}.conf")
+            if os.path.isfile(legacy):
+                try:
+                    os.remove(legacy)
+                except OSError:
+                    pass
+        tool = os.path.join(bin_dir, "vip_conf_tool.py")
+        if os.path.isfile(tool):
+            ret, out, err = exec_popen(
+                f"python3 -u {tool} heal --cms-home {self.cms_home}; "
+                f"python3 -u {tool} listener --cms-home {self.cms_home}"
+            )
+            if ret != 0:
+                LOGGER.warning("vip_conf_tool heal/listener: %s", err or out)
+        LOGGER.info("VIP conf/scripts prepared under %s", self.cms_home)
+        return bin_dir
+
+    def _scan_params(self, vip_info):
+        if validate_scan_params is None:
+            return None
+        try:
+            return validate_scan_params(self._cfg.deploy.raw_params, vip_info)
+        except VipConfigError as exc:
+            LOGGER.error("SCAN config invalid: %s", exc)
+            raise
+
+    def _prepare_scan_files(self, vip_info, scan_info):
+        bin_dir = os.path.join(self.cms_install_path, "bin")
+        cfg_dir = os.path.join(self.cms_home, "cfg")
+        os.makedirs(bin_dir, exist_ok=True)
+        os.makedirs(cfg_dir, exist_ok=True)
+        src_script = os.path.join(CUR_DIR, "scanvip_contrl.sh")
+        if os.path.isfile(src_script) and install_scanvip_control_script is not None:
+            try:
+                common = install_scanvip_control_script(src_script, bin_dir)
+                if generate_scanvip_wrappers is not None:
+                    generate_scanvip_wrappers(bin_dir, len(scan_info["scan_vips"]), common)
+            except Exception as exc:
+                LOGGER.warning("scanvip_contrl install skipped: %s", exc)
+        # Instance REG is in ogracd (srv_scan_register.c); no Python register helper.
+        node_id = self.node_id
+        cms_ip = vip_info["cms_ips"][node_id]
+        nic = resolve_nic_for_node(cms_ip, scan_info["vip_nic"] or vip_info["vip_nic"])
+        # Cluster-wide scan.conf only (CMS resolves scanvipN from SCAN_VIP_MAP).
+        write_scan_conf(
+            os.path.join(cfg_dir, "scan.conf"),
+            node_id,
+            0,
+            scan_info["scan_vips"],
+            scan_info["vip_netmask"],
+            nic,
+            scan_info["scan_port"],
+            scan_info.get("scan_name", ""),
+        )
+        for i in range(len(scan_info["scan_vips"])):
+            legacy = os.path.join(cfg_dir, f"scanvip{i}.conf")
+            if os.path.isfile(legacy):
+                try:
+                    os.remove(legacy)
+                except OSError:
+                    pass
+        LOGGER.info("SCAN conf/scripts prepared under %s", self.cms_home)
+        return bin_dir
+
+    def _start_vip_failoverd(self):
+        """Start VIP failover daemon if Node VIP conf/scripts installed."""
+        script = os.path.join(self.cms_install_path, "bin", "vip_failoverd.sh")
+        conf = os.path.join(self.cms_home, "cfg", "vip.conf")
+        if not os.path.isfile(script) or not os.path.isfile(conf):
+            return
+        LOGGER.info("starting vip_failoverd on node %s", self.node_id)
+        ret, out, err = exec_popen(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"CMS_HOME={self.cms_home} {script} start"
+        )
+        if ret != 0:
+            LOGGER.warning("vip_failoverd start failed ret=%s err=%s", ret, err or out)
+
+    def _stop_vip_failoverd(self):
+        script = os.path.join(self.cms_install_path, "bin", "vip_failoverd.sh")
+        if not os.path.isfile(script):
+            return
+        ret, _, _ = exec_popen(
+            f"source ~/.bashrc 2>/dev/null; "
+            f"CMS_HOME={self.cms_home} {script} stop"
+        )
+        if ret != 0:
+            LOGGER.warning("vip_failoverd stop returned %s", ret)
+
+    def _prepare_vip_assets(self):
+        """Install-time: write conf/scripts only. Do NOT cms res -add yet.
+
+        Oracle-like: add/start vipN only when that node starts, so vip_failoverd
+        cannot relocate vip1 onto node0 while node1 is still installing.
+        """
+        vip_info = self._vip_params()
+        # SCAN depends on node VIP; reject scan_vip without node_vip
+        # even when VIP assets are skipped.
+        scan_info = self._scan_params(vip_info)
+        if vip_info is None:
+            LOGGER.info("node_vip empty or unset, skip VIP assets")
+            return None
+        bin_dir = self._prepare_vip_files(vip_info)
+        if scan_info is not None:
+            self._prepare_scan_files(vip_info, scan_info)
+        LOGGER.info(
+            "VIP/SCAN files prepared on node %s (cms res -add deferred to node start)",
+            self.node_id,
+        )
+        return bin_dir
+
+    def _register_local_vip_res(self):
+        """After this node starts CMS: add vip{node_id}; node0 also adds scanvip*.
+
+        Returns bin_dir or None when VIP disabled.
+        """
+        vip_info = self._vip_params()
+        if vip_info is None:
+            return None
+        bin_dir = self._prepare_vip_files(vip_info)
+        scan_info = self._scan_params(vip_info)
+        if scan_info is not None:
+            self._prepare_scan_files(vip_info, scan_info)
+
+        # Only this node's home VIP — never pre-register peer vipN.
+        if self.node_id < 0 or self.node_id >= len(vip_info["node_vips"]):
+            LOGGER.warning("node_id %s out of VIP_MAP range, skip res -add", self.node_id)
+            return bin_dir
+        name = f"vip{self.node_id}"
+        vip_script = os.path.join(self.cms_install_path, "bin", f"{name}_contrl.sh")
+        vip_attrs = (
+            f'script={vip_script},home_node={self.node_id},'
+            f'start_timeout=30000,stop_timeout=30000,'
+            f'check_timeout=10000,check_interval=5000,RESTART_TIMES=3'
+        )
+        if self._cms_res_exists(name):
+            LOGGER.info("cms resource %s already exists, ensure script/RESTART_TIMES", name)
+            self._cms_cmd(f'res -edit {name} -attr "{vip_attrs}"')
+        else:
+            # DSS/DB-style: script + RESTART_TIMES (CMS auto-restart when check fails).
+            self._cms_cmd(f'res -add {name} -type vip -attr "{vip_attrs}"')
+            LOGGER.info(
+                "added cms resource %s (home_node=%s, script mode) after node start",
+                name,
+                self.node_id,
+            )
+
+        # SCAN VIP: register once from node0 (cluster placement), not per peer VIP.
+        if self.node_id == 0 and scan_info is not None:
+            for i in range(len(scan_info["scan_vips"])):
+                sname = f"scanvip{i}"
+                sv_script = os.path.join(self.cms_install_path, "bin", f"{sname}_contrl.sh")
+                sv_attrs = (
+                    f'script={sv_script},start_timeout=30000,stop_timeout=30000,'
+                    f'check_timeout=10000,check_interval=5000,RESTART_TIMES=3'
+                )
+                if self._cms_res_exists(sname):
+                    LOGGER.info("cms resource %s already exists, ensure script/RESTART_TIMES", sname)
+                    self._cms_cmd(f'res -edit {sname} -attr "{sv_attrs}"')
+                    continue
+                self._cms_cmd(f'res -add {sname} -type scanvip -attr "{sv_attrs}"')
+                LOGGER.info("added cms resource %s (type=scanvip, script mode) on node0 start", sname)
+        return bin_dir
+
+    def _scanvip_is_online(self, name):
+        """True if cms stat shows this scanvip ONLINE with TARGET ONLINE on any node."""
+        ret, out, _ = exec_popen(
+            "source ~/.bashrc 2>/dev/null; cms stat 2>/dev/null | "
+            f"awk -v n={name} 'NR==1 {{next}} $2==n && $3==\"ONLINE\" && $5==\"ONLINE\" {{found=1}} "
+            "END {if (found) exit 0; exit 1}'"
+        )
+        return ret == 0
+
+    def _ensure_scanvips_started(self):
+        """Start registered scanvip* that are still OFFLINE after install/start.
+
+        Always pin start to the local node (`-node {node_id}`). During node0 install,
+        peers are often not up yet; starting without -node may schedule onto node1 and
+        then get stopped (TARGET left OFFLINE). Failoverd least-load rebalances later.
+        """
+        names = []
+        vip_info = self._vip_params()
+        scan_info = self._scan_params(vip_info) if vip_info else None
+        if scan_info is not None:
+            names = [f"scanvip{i}" for i in range(len(scan_info["scan_vips"]))]
+        if not names:
+            ret_s, out_s, _ = exec_popen(
+                "source ~/.bashrc 2>/dev/null; cms res -list | "
+                "awk 'NR>1 {print $1}' | grep -i '^scanvip' || true"
+            )
+            names = [ln.strip() for ln in (out_s or "").splitlines() if ln.strip()]
+        if not names:
+            LOGGER.info("no scanvip resources to start")
+            return
+        for name in names:
+            if not self._cms_res_exists(name):
+                LOGGER.info("cms resource %s not registered yet, skip start", name)
+                continue
+            if self._scanvip_is_online(name):
+                LOGGER.info("%s already ONLINE, skip", name)
+                continue
+            for attempt in (1, 2):
+                LOGGER.info(
+                    "starting %s on local node %s (attempt %s)",
+                    name,
+                    self.node_id,
+                    attempt,
+                )
+                ret_sv, out_sv, err_sv = exec_popen(
+                    f"source ~/.bashrc 2>/dev/null; "
+                    f"cms res -start {name} -node {self.node_id}"
+                )
+                if ret_sv == 0 and self._scanvip_is_online(name):
+                    break
+                LOGGER.warning(
+                    "start %s on node %s returned %s: %s %s",
+                    name,
+                    self.node_id,
+                    ret_sv,
+                    out_sv,
+                    err_sv,
+                )
+                time.sleep(2)
 
     def _wait_for_success(self, attempts, check_fn, label=""):
         """Wait for check_fn to return True, up to `attempts` seconds."""
@@ -273,8 +608,18 @@ class CmsStartup:
                 f'res -add db -type db -attr "script={self.cms_install_path}/bin/cluster.sh"'
             )
             self._add_rbps_res()
+            try:
+                self._prepare_vip_assets()
+            except Exception as exc:
+                LOGGER.warning("prepare VIP files on node %s: %s", self.node_id, exc)
+        else:
+            # non-node0: conf/scripts only; vipN res -add happens on this node's start
+            try:
+                self._prepare_vip_assets()
+            except Exception as exc:
+                LOGGER.warning("prepare VIP files on node %s: %s", self.node_id, exc)
 
-        elif self.node_id == 1:
+        if self.node_id == 1:
             self._wait_for_node1()
 
         self._check_node_in_cluster()
@@ -316,6 +661,9 @@ class CmsStartup:
             "START CMS FAILED",
         )
         self._cms_cmd("stat -server")
+        # Defer vip_failoverd until local vipN is registered/started (see start2 /
+        # ograc_deploy vip step). Starting it here with peer vip already added
+        # caused install-time FAILOVER of vip1 onto node0.
         LOGGER.info(f"===== start cms node {self.node_id} done =====")
 
     def init_container(self):
@@ -373,6 +721,30 @@ class CmsStartup:
             run_cmd(
                 f"source ~/.bashrc 2>/dev/null; cms res -start dss -node {self.node_id}"
             )
+        # Register+start this node's home VIP only (vip0 on node0 start, vip1 on node1).
+        try:
+            self._register_local_vip_res()
+        except Exception as exc:
+            LOGGER.warning("register local VIP on node %s: %s", self.node_id, exc)
+        vip_name = f"vip{self.node_id}"
+        if self._cms_res_exists(vip_name):
+            vip_info = self._vip_params()
+            peer_ids = range(len(vip_info["node_vips"])) if vip_info else range(2)
+            for peer in peer_ids:
+                if peer == self.node_id:
+                    continue
+                LOGGER.info("stop %s on peer node %s before home start", vip_name, peer)
+                exec_popen(
+                    f"source ~/.bashrc 2>/dev/null; cms res -stop {vip_name} -node {peer}"
+                )
+            LOGGER.info("starting %s on home node %s", vip_name, self.node_id)
+            run_cmd(
+                f"source ~/.bashrc 2>/dev/null; cms res -start {vip_name} -node {self.node_id}"
+            )
+        # SCAN VIP: node0 places all; other nodes catch up any still TARGET=OFFLINE
+        # (failoverd intentionally never auto-starts TARGET=OFFLINE).
+        self._ensure_scanvips_started()
+        self._start_vip_failoverd()
         LOGGER.info(f"starting db on node {self.node_id}")
         run_cmd(
             f"source ~/.bashrc 2>/dev/null; cms res -start db -node {self.node_id}"
@@ -382,6 +754,7 @@ class CmsStartup:
     def stop2(self):
         """Daily stop (replaces cms_start2.sh -stop)."""
         LOGGER.info("===== stop2 cms =====")
+        self._stop_vip_failoverd()
         user = os.environ.get("USER", "")
         ret, count, _ = exec_popen(
             f"ps -u {user} | grep cms | grep -v grep | wc -l"
