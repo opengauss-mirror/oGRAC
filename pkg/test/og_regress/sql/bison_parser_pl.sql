@@ -2894,6 +2894,37 @@ end;
 call bison_pl_with_ltt_proc;
 drop procedure bison_pl_with_ltt_proc;
 drop table if exists #bison_pl_with_t;
+
+create or replace function bison_pl_fetch_field_f(num int) return clob
+is
+    v_lang clob := '';
+begin
+    for i in 1 .. num loop
+        v_lang := v_lang || 'e';
+    end loop;
+    return v_lang;
+end;
+/
+
+declare
+    type type_name is record(id int, c_clob clob not null default bison_pl_fetch_field_f(20));
+    rd type_name;
+    c2 sys_refcursor;
+    cursor c is select 7 from sys_dummy;
+begin
+    open c2 for select 10 from sys_dummy;
+    fetch c2 into rd.id;
+    close c2;
+    dbe_output.print_line('result is ' || rd.id);
+    dbe_output.print_line('result is ' || rd.c_clob);
+    open c;
+    fetch c into rd.id;
+    close c;
+    dbe_output.print_line('cursor is ' || rd.id);
+end;
+/
+
+drop function bison_pl_fetch_field_f;
 set serveroutput off;
 alter system set local_temporary_table_enabled = false scope = memory;
 
