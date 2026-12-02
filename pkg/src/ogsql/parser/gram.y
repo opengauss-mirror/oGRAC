@@ -483,6 +483,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %token <str>    IDENT FCONST SCONST XCONST Op CmpOp COMMENTSTRING SET_USER_IDENT SET_IDENT UNDERSCORE_CHARSET FCONST_F FCONST_D
                 OPER_CAT OPER_LSHIFT OPER_RSHIFT
 %token <ival>   ICONST PARAM
+%type <ival>    subscript_iconst
 %token <ival64> I64CONST
 
 %token            LEX_ERROR_TOKEN
@@ -1549,7 +1550,7 @@ indirection_el:
                     }
                     $$ = expr;
                 }
-            | '[' ICONST ']'
+            | '[' subscript_iconst ']'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_indices_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr,
@@ -1558,7 +1559,7 @@ indirection_el:
                     }
                     $$ = expr;
                 }
-            | '[' ICONST ':' ICONST ']'
+            | '[' subscript_iconst ':' subscript_iconst ']'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_indices_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr,
@@ -1566,6 +1567,27 @@ indirection_el:
                         parser_abort_or_yyerror("init array indices failed");
                     }
                     $$ = expr;
+                }
+        ;
+
+subscript_iconst:
+            ICONST
+                {
+                    $$ = $1;
+                }
+            | '+' ICONST
+                {
+                    if ($2 <= 0) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "invalid array subscript");
+                        YYABORT;
+                    }
+                    $$ = $2;
+                }
+            | '-' ICONST
+                {
+                    $$ = 0;
+                    OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "invalid array subscript");
+                    YYABORT;
                 }
         ;
 

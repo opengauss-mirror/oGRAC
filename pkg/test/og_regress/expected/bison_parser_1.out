@@ -5814,6 +5814,44 @@ MATCHED
 
 1 rows fetched.
 
+SQL> drop table if exists bison_array_ss;
+
+Succeed.
+
+SQL> create table bison_array_ss (id int, f10 int[]);
+
+Succeed.
+
+SQL> insert into bison_array_ss values (1, array[1]);
+
+1 rows affected.
+
+SQL> update bison_array_ss set f10[+0767]=123456;
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL> select f10[+0767] from bison_array_ss;
+
+F10         
+------------
+123456      
+
+1 rows fetched.
+
+SQL> update bison_array_ss set f10[-0767]=123456;
+
+OG-00601, [1:31]Sql syntax error: invalid array subscript
+SQL> select f10[-0767] from bison_array_ss;
+
+OG-00601, [1:12]Sql syntax error: invalid array subscript
+SQL> drop table bison_array_ss;
+
+Succeed.
+
 SQL> alter system set use_bison_parser = false;
 
 Succeed.
