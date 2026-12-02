@@ -807,7 +807,13 @@ static inline uint64 align_to_128m(uint64 size)
 
 /* Oracle FLOAT(p) stores the original binary precision in typmod.precision.
  * DECIMAL precision for display and value rounding is ceil(p * 0.30103). */
-#define OG_ORACLE_FLOAT_DECIMAL_PREC(p) ((int32)(((int32)(p) * 30103 + 99999) / 100000))
+enum { OG_FLOAT_PRECISION_RATIO_NUMERATOR = 30103, OG_FLOAT_PRECISION_RATIO_DENOMINATOR = 100000 };
+
+static inline int32 CmOracleFloatDecimalPrec(int32 precision)
+{
+    return (precision * OG_FLOAT_PRECISION_RATIO_NUMERATOR + OG_FLOAT_PRECISION_RATIO_DENOMINATOR - 1) /
+           OG_FLOAT_PRECISION_RATIO_DENOMINATOR;
+}
 
 /* The maximal precision for outputting a decimal */
 #define OG_MAX_DEC_OUTPUT_PREC OG_MAX_NUM_SAVING_PREC

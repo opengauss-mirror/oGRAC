@@ -1967,7 +1967,7 @@ status_t cm_adjust_dec8(dec8_t *dec, int32 precision, int32 scale)
      * scale for this value and use the scale-only primitive: a carry such as
      * 9.99 -> 10 is legal here and must not trigger fixed-precision rejection. */
     if (scale == OG_UNSPECIFIED_NUM_SCALE) {
-        int32 decimal_precision = OG_ORACLE_FLOAT_DECIMAL_PREC(precision);
+        int32 decimal_precision = CmOracleFloatDecimalPrec(precision);
         int32 significant_scale = decimal_precision - (DEC8_GET_SEXP(dec) + 1);
         return cm_dec8_scale(dec, significant_scale, ROUND_HALF_UP);
     }

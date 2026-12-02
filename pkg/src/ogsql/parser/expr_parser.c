@@ -50,7 +50,7 @@ static inline void SqlSetOracleFloatType(typmode_t *type, int32 precision)
 {
     /* Keep the declared binary precision for DDL replay; decimal precision is
      * derived with ceil only for storage sizing, display and value rounding. */
-    int32 numeric_precision = OG_ORACLE_FLOAT_DECIMAL_PREC(precision);
+    int32 numeric_precision = CmOracleFloatDecimalPrec(precision);
     if (numeric_precision < OG_MIN_NUM_PRECISION) {
         numeric_precision = OG_MIN_NUM_PRECISION;
     }

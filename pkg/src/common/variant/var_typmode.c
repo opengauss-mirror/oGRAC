@@ -83,7 +83,7 @@ status_t cm_typmode2text(const typmode_t *typmod, text_t *txt, uint32 max_len)
             OG_RETSUC_IFTRUE((typmod->precision == OG_UNSPECIFIED_NUM_PREC));
             uint32 display_precision = (uint32)typmod->precision;
             if (typmod->scale == OG_UNSPECIFIED_NUM_SCALE) {
-                display_precision = (uint32)OG_ORACLE_FLOAT_DECIMAL_PREC(typmod->precision);
+                display_precision = (uint32)CmOracleFloatDecimalPrec(typmod->precision);
             }
             if (typmod->scale == 0) {
                 cm_concat_fmt(txt, OG_MAX_DATATYPE_STRLEN, "(%u)", display_precision);
