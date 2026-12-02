@@ -789,13 +789,12 @@ void arch_auto_clean_para(arch_proc_context_t *proc_ctx)
     log_point_t dummy_rcy;
     log_point_t dummy_bak;
 
-    if (para_arch_backup_blocks(session)) {
-        if (threshold || nospace || noslot) {
-            para_arch_log_stop("backup", node_id, curr, max_size, OG_FALSE);
-        }
+    if (!threshold && !nospace && !noslot) {
         return;
     }
-    if (!threshold && !nospace && !noslot) {
+
+    if (para_arch_backup_blocks(session)) {
+        para_arch_log_stop("backup", node_id, curr, max_size, OG_FALSE);
         return;
     }
     if (noslot) {
