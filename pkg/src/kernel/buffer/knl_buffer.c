@@ -82,7 +82,10 @@ static void buf_init_list(buf_set_t *set)
     }
 }
 
-static buf_ctrl_t g_init_buf_ctrl = { .bucket_id = OG_INVALID_ID32 };
+static buf_ctrl_t g_init_buf_ctrl = { .bucket_id = OG_INVALID_ID32,
+                                      .gbp_lock_local.s_ref = 0,
+                                      .gbp_lock_local.ww_ref = 0,
+                                      .gbp_lock_local.edge_lock = 0 };
 
 status_t buf_init(knl_session_t *session)
 {
@@ -1446,7 +1449,6 @@ static buf_ctrl_t *buf_gbp_recycle_shmem(knl_session_t *session, buf_set_t *shme
 
     (void)drc_gbp_distribute_unlock(session, lock_ptr, victim_page, LATCH_MODE_X);
     item->gbp_lock_mode = DRC_LOCK_NULL;
-    item->gbp_lock_count = 0;
     item->gbp_store_pending = 0;
 
     return item;

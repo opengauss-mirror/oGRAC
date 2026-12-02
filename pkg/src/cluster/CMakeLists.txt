@@ -2,6 +2,7 @@ include_directories(
 	"${OGRACDB_SRC}/rc"
 	"${OGRACDB_SRC}/mec"
 	"${OGRACDB_SRC}/kernel/common"
+	"${OGRACDB_SRC}/common"
 	"${OGRACDB_SRC}/cms/interface"
 	"${OGRACDB_SRC}/tms"
 	"${OGRACDB_SRC}/fdsa"

@@ -129,7 +129,10 @@ static inline char *drc_get_shmem_scn_addr(remote_sga_t *remote_sga, uint32 node
     return remote_sga->remote_buf_addr[node_id] + drc_get_shmem_scn_offset(remote_sga);
 }
 
-#pragma pack(push, 1)
+/*
+ * Do NOT pack this struct. UB shm may be mapped NONCACHE on aarch64; unaligned
+ * multi-byte loads/stores (and atomics on lock_ptr) then raise SIGBUS / EMT trap 7.
+ */
 typedef struct st_remote_page_info {
     uint64 lock_ptr;
     uint64 head_lsn;
@@ -145,12 +148,16 @@ typedef struct st_remote_page_info {
     uint64 ckpt_flush_state;
 } remote_page_info_t;
 
-#pragma pack(pop)
+/* Expected wire layout of remote_page_info_t shared by every node. Keep these
+ * explicit: the check below pins the layout, so a layout change must also
+ * change the expected size/offsets here. */
+#define GBP_PAGE_INFO_SIZE 56
+#define GBP_PAGE_INFO_GENERATION_OFFSET 40
+#define GBP_PAGE_INFO_CKPT_FLUSH_STATE_OFFSET 48
 
-typedef char gbp_meta_layout_check[(sizeof(remote_page_info_t) == 48 &&
-    offsetof(remote_page_info_t, generation) == 36 &&
-    offsetof(remote_page_info_t, ckpt_flush_state) == 40) ? 1 : -1];
-
+typedef char gbp_meta_layout_check[(sizeof(remote_page_info_t) == GBP_PAGE_INFO_SIZE &&
+    offsetof(remote_page_info_t, generation) == GBP_PAGE_INFO_GENERATION_OFFSET &&
+    offsetof(remote_page_info_t, ckpt_flush_state) == GBP_PAGE_INFO_CKPT_FLUSH_STATE_OFFSET) ? 1 : -1];
 #define GBP_CKPT_MARK_MASK (1ULL << 63)
 #define GBP_CKPT_LSN_MASK  (~GBP_CKPT_MARK_MASK)
 

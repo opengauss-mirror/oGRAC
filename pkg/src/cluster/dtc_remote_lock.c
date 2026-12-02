@@ -14,6 +14,7 @@
 #include <limits.h>
 #include "dtc_drc.h"
 #include "dtc_dcs.h"
+#include "dtc_context.h"
 #include "knl_session.h"
 #include "dtc_remote_lock.h"
 #include "cm_spinlock.h"
@@ -186,6 +187,8 @@ void drc_init_remote_lock(ub_rw_lock_t **ub_lock, ub_lock_config_t *config, ub_l
 {
     uint32 node_id = g_instance->kernel.id;
     remote_sga_t *remote_sga = &DRC_RES_CTX->remote_sga;
+    knl_panic(g_dtc->profile.node_count <= UB_RW_LOCK_MAX_NODES);
+
     uint64 lck_offset = drc_get_dist_lck_offset(remote_sga);
 
     *ub_lock = (ub_rw_lock_t *)(remote_sga->remote_buf_addr[node_id] + lck_offset);
@@ -217,18 +220,22 @@ status_t drc_gbp_distribute_lock(knl_session_t *session, uint64 lock_ptr, page_i
         OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu", lock_ptr);
         return OG_ERROR;
     }
-    // OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] start to get lock address for offset: %p", lock);
     int ret;
     const char *lock_type;
     drc_lock_mode_e lock_mode = (mode == LATCH_MODE_S ? DRC_LOCK_SHARE : DRC_LOCK_EXCLUSIVE);
     ub_location_t lock_location = make_location((uint8)DCS_SELF_INSTID(session));
 
     if (lock_mode == DRC_LOCK_EXCLUSIVE) {
-        ret = ub_rw_lock_x_lock(lock, NULL, &lock_location);
+        ret = ub_rw_lock_x_lock_local(lock, NULL, &lock_location, NULL);
         lock_type = "exlcusive";
     } else {
-        ret = ub_rw_lock_s_lock(lock, NULL, &lock_location);
-        lock_type = "shared";
+        /* S-mode callers must use ub_rw_lock_s_lock_local directly with their
+         * ctrl->gbp_lock_local; this fallback path is for X-only callers
+         * that happen to pass S mode without a ctrl (should not happen in
+         * normal operation). We pass NULL to signal "no local bookkeeping". */
+        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] S lock via drc_gbp_distribute_lock without ctrl, page (%u-%u)",
+                       page_id.file, page_id.page);
+        return OG_ERROR;
     }
 
     if (ret != UB_LOCK_SUCCESS) {
@@ -237,8 +244,6 @@ status_t drc_gbp_distribute_lock(knl_session_t *session, uint64 lock_ptr, page_i
         return OG_ERROR;
     }
 
-    // OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] Success to acquire %s lock for page (%u-%u):%d", lock_type, page_id.file,
-    //                page_id.page, ret);
     return OG_SUCCESS;
 }
 
@@ -265,46 +270,47 @@ void drc_gbp_end_page_store(knl_session_t *session, uint64 lock_ptr)
     ub_rw_lock_end_page_store((ub_rw_lock_t *)(uintptr_t)lock_ptr);
 }
 
-status_t drc_gbp_distribute_lock_for_store(knl_session_t *session, uint64 lock_ptr, page_id_t page_id)
+/*
+ * Common privileged X-lock acquisition shared by drc_gbp_distribute_lock_for_store
+ * and drc_gbp_distribute_lock_reenter. Both callers are explicit, fence-bypass
+ * contexts (redo-apply store and same-session reenter), and both delegate to the
+ * unified ub_rw_lock_x_lock_reenter primitive. The two public wrappers preserve
+ * distinct names for code-readability at the call sites.
+ */
+static status_t drc_gbp_distribute_lock_privileged(knl_session_t *session, uint64 lock_ptr,
+    page_id_t page_id, const char *phase)
 {
     ub_rw_lock_t *lock = (ub_rw_lock_t *)lock_ptr;
     if (lock == NULL) {
-        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu", lock_ptr);
-        return OG_ERROR;
-    }
-
-    ub_location_t lock_location = make_location((uint8)DCS_SELF_INSTID(session));
-    int ret = ub_rw_lock_x_lock_for_store(lock, &lock_location);
-    if (ret != UB_LOCK_SUCCESS) {
-        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to acquire store exclusive lock for page (%u-%u):%d",
-            page_id.file, page_id.page, ret);
-        return OG_ERROR;
-    }
-
-    // OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] Success to acquire store exclusive lock for page (%u-%u):%d",
-    //     page_id.file, page_id.page, ret);
-    return OG_SUCCESS;
-}
-
-status_t drc_gbp_distribute_lock_reenter(knl_session_t *session, uint64 lock_ptr, page_id_t page_id)
-{
-    ub_rw_lock_t *lock = (ub_rw_lock_t *)lock_ptr;
-    if (lock == NULL) {
-        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu", lock_ptr);
+        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu phase:%s", lock_ptr,
+            phase != NULL ? phase : "unknown");
         return OG_ERROR;
     }
 
     ub_location_t lock_location = make_location((uint8)DCS_SELF_INSTID(session));
     int ret = ub_rw_lock_x_lock_reenter(lock, &lock_location);
     if (ret != UB_LOCK_SUCCESS) {
-        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to acquire reenter exclusive lock for page (%u-%u):%d",
-            page_id.file, page_id.page, ret);
+        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to acquire privileged X lock (phase:%s) for page (%u-%u):%d",
+            phase != NULL ? phase : "unknown", page_id.file, page_id.page, ret);
         return OG_ERROR;
     }
 
-    OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] Success to acquire reenter exclusive lock for page (%u-%u):%d",
-        page_id.file, page_id.page, ret);
     return OG_SUCCESS;
+}
+
+status_t drc_gbp_distribute_lock_for_store(knl_session_t *session, uint64 lock_ptr, page_id_t page_id)
+{
+    return drc_gbp_distribute_lock_privileged(session, lock_ptr, page_id, "for_store");
+}
+
+status_t drc_gbp_distribute_lock_reenter(knl_session_t *session, uint64 lock_ptr, page_id_t page_id)
+{
+    status_t ret = drc_gbp_distribute_lock_privileged(session, lock_ptr, page_id, "reenter");
+    if (ret == OG_SUCCESS) {
+        OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] Success to acquire reenter exclusive lock for page (%u-%u)",
+            page_id.file, page_id.page);
+    }
+    return ret;
 }
 
 status_t drc_gbp_distribute_unlock(knl_session_t *session, uint64 lock_ptr, page_id_t page_id, latch_mode_t mode)
@@ -329,15 +335,19 @@ status_t drc_gbp_distribute_unlock(knl_session_t *session, uint64 lock_ptr, page
         }
         lock_mode = (state == INT32_MIN ? DRC_LOCK_EXCLUSIVE : DRC_LOCK_SHARE);
     }
-    // OG_LOG_DEBUG_INF("[DRC-GBP-LOCK] gbp unlock mode %d page (%u-%u)", lock_mode, page_id.file, page_id.page);
     ub_location_t lock_location = make_location((uint8)DCS_SELF_INSTID(session));
 
     if (lock_mode == DRC_LOCK_EXCLUSIVE) {
         ret = ub_rw_lock_x_unlock(lock, NULL, &lock_location);
         lock_type = "exlcusive";
     } else {
-        ret = ub_rw_lock_s_unlock(lock, NULL, &lock_location);
-        lock_type = "shared";
+        /* S-mode unlock requires the caller's ub_rw_lock_local_t, which is only
+         * available via dtc_buf_gbp_unhold. Direct callers must not use this path
+         * for S mode. */
+        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] S unlock via drc_gbp_distribute_unlock (no ctrl), page (%u-%u)",
+                       page_id.file, page_id.page);
+        knl_panic(false);
+        return OG_ERROR;
     }
 
     if (ret != UB_LOCK_SUCCESS) {
@@ -346,8 +356,6 @@ status_t drc_gbp_distribute_unlock(knl_session_t *session, uint64 lock_ptr, page
         return OG_ERROR;
     }
 
-    // OG_LOG_DEBUG_INF("[DRC-GBP-LOCK][%u-%u] Success to release %s lock for page: %d",
-    //                page_id.file, page_id.page, lock_type, ret);
     return OG_SUCCESS;
 }
 

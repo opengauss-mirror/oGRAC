@@ -2182,7 +2182,7 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
                 } else {
                     // OG_LOG_DEBUG_INF("[GBP-LEAVE-BUF][%u-%u] unlock shmem page, gbp_lock %d, shared_count: %u, "
                     //     "gbp_count: %u", ctrl->page_id.file, ctrl->page_id.page, gbp_lock_mode,
-                    //     ctrl->latch.shared_count, ctrl->gbp_lock_count);
+                    //     ctrl->latch.shared_count, ctrl->gbp_lock_local.s_ref);
                 }
             } else {
                 OG_LOG_DEBUG_INF("[GBP-LEAVE-BUF][%u-%u]skip gbp unlock on X reenter, gbp_lock %d, depth: %u",

@@ -44,6 +44,7 @@
 #include "knl_ckpt.h"
 #include "repl_log_replay.h"
 #include "knl_recovery.h"
+#include "dtc_remote_buffer.h"
 
 /* Only accelerate the physical standby's PP persistence while its switchover
  * request waits for primary demotion. No new lifecycle state survives cancel/failure. */
@@ -205,7 +206,7 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_catchup_local_to_remote(knl_session_t 
     if (is_load || ctrl->page->lsn < remote_lsn) {
         ret = dtc_buf_try_load_from_gbp(session, ctrl, LATCH_MODE_S);
     }
-    if (ctrl->gbp_lock_count > 0) {
+    if (cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) > 0) {
         (void)dtc_buf_gbp_unhold(session, ctrl, LATCH_MODE_S);
     }
     if (ret != OG_SUCCESS) {
@@ -2578,6 +2579,66 @@ bool32 ckpt_try_latch_group(knl_session_t *session, buf_ctrl_t *ctrl)
     return OG_TRUE;
 }
 
+static void ckpt_log_pcn_abnormal_diag(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint64 lock_ptr = (shmem_page_meta != NULL) ? shmem_page_meta->lock_ptr : 0;
+    int32 atomic_state = 0;
+    int32 x_owner_node = -1;
+    int32 write_waiters = 0;
+    int32 owner_tid = -1;
+    int32 readonly = 0;
+    int32 readonly_owner_node = -1;
+    int32 readonly_owner_tid = -1;
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+    uint64 ckpt_state = 0;
+    uint32 head_pcn = 0;
+    uint32 tail_pcn = 0;
+
+    if (ctrl->page != NULL) {
+        head_pcn = (uint32)ctrl->page->pcn;
+        tail_pcn = (uint32)PAGE_TAIL(ctrl->page)->pcn;
+    }
+
+    if (shmem_page_meta != NULL) {
+        remote_head_lsn = shmem_page_meta->head_lsn;
+        if (ctrl->shmem_page_addr != NULL) {
+            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        }
+        ckpt_state = gbp_ckpt_get_state(shmem_page_meta);
+    }
+    drc_gbp_lock_info_debug_snapshot(lock_ptr, &atomic_state, &x_owner_node, &write_waiters, &owner_tid,
+        &readonly, &readonly_owner_node, &readonly_owner_tid);
+
+    OG_LOG_RUN_ERR("[DTC-GBP-CKPT-PCN][%u-%u] page pcn abnormal before copy, head_pcn:%u, tail_pcn:%u, type:%u",
+        ctrl->page_id.file, ctrl->page_id.page, head_pcn, tail_pcn,
+        (ctrl->page != NULL) ? (uint32)ctrl->page->type : 0U);
+    OG_LOG_RUN_ERR("[DTC-GBP-CKPT-PCN-DIAG][%u-%u] inst:%u, is_owner:%u, need_check_owner:%u, "
+        "load_status:%u, dirty:%u, remote_dirty:%u, edp:%u, in_ckpt:%u, marked:%u, ctrl_readonly:%u, "
+        "ctrl_lock_mode:%u, gbp_lock_mode:%u, gbp_s_ref:%d, is_in_gbp:%u, gbp_store_pending:%u, "
+        "reload:%u, reload_sid:%u, reload_gen:%u, local_lsn:%llu, remote[%u-%u], "
+        "remote_head_lsn:%llu, remote_tail_lsn:%llu, ckpt_marked:%u, ckpt_state_lsn:%llu, "
+        "ckpt_state:%llu, lock_ptr:%llu, lock_state:%d, x_owner_node:%d, write_waiters:%d, "
+        "owner_tid:%d, readonly:%d, readonly_owner_node:%d, readonly_owner_tid:%d, sid:%u, tid:%d",
+        ctrl->page_id.file, ctrl->page_id.page, (uint32)DCS_SELF_INSTID(session),
+        (uint32)DCS_BUF_CTRL_IS_OWNER(session, ctrl), (uint32)ckpt_need_check_owner(session, ctrl),
+        (uint32)ctrl->load_status, (uint32)ctrl->is_dirty, (uint32)ctrl->is_remote_dirty,
+        (uint32)ctrl->is_edp, (uint32)ctrl->in_ckpt, (uint32)ctrl->is_marked,
+        (uint32)ctrl->is_readonly, (uint32)ctrl->lock_mode, (uint32)ctrl->gbp_lock_mode,
+        (int32)cm_atomic32_get(&ctrl->gbp_lock_local.s_ref), (uint32)ctrl->is_in_gbp,
+        (uint32)ctrl->gbp_store_pending, (uint32)ctrl->gbp_reload_in_progress,
+        (uint32)ctrl->gbp_reload_sid, ctrl->gbp_reload_generation,
+        (ctrl->page != NULL) ? (uint64)ctrl->page->lsn : 0ULL,
+        (shmem_page_meta != NULL) ? (uint32)shmem_page_meta->file_id : 0U,
+        (shmem_page_meta != NULL) ? shmem_page_meta->page_id : 0U,
+        remote_head_lsn, remote_tail_lsn,
+        (uint32)gbp_ckpt_state_is_marked(ckpt_state), (uint64)gbp_ckpt_state_lsn(ckpt_state),
+        ckpt_state, lock_ptr, atomic_state, x_owner_node, write_waiters, owner_tid,
+        readonly, readonly_owner_node, readonly_owner_tid, session->id,
+        (int32)cm_get_current_thread_id());
+}
+
 static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_t *to_flush_ctrl)
 {
     rbp_context_t *rbp_ctx = &session->kernel->rbp_context;
@@ -2603,6 +2664,9 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
         "page id %u-%u type %u", to_flush_ctrl->page_id.file, to_flush_ctrl->page_id.page,
         to_flush_ctrl->page->type, AS_PAGID(to_flush_ctrl->page->id).file,
         AS_PAGID(to_flush_ctrl->page->id).page, to_flush_ctrl->page->type);
+    if (!CHECK_PAGE_PCN(to_flush_ctrl->page)) {
+        ckpt_log_pcn_abnormal_diag(session, to_flush_ctrl);
+    }
     knl_panic_log(CHECK_PAGE_PCN(to_flush_ctrl->page), "page pcn is abnormal, panic info: page %u-%u type %u",
         to_flush_ctrl->page_id.file, to_flush_ctrl->page_id.page, to_flush_ctrl->page->type);
 
