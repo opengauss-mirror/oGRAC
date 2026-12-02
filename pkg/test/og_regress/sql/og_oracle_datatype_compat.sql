@@ -38,7 +38,7 @@ create table od_float_replay(c float(53), c126 float(126));
 show create table od_float_replay;
 drop table od_float_replay purge;
 -- These are the normalized DDL types emitted by SHOW CREATE above.
-create table od_float_replay(c float(50), c126 float(123));
+create table od_float_replay(c float(53), c126 float(126));
 desc od_float_replay;
 insert into od_float_replay values(1.5, 2.5);
 select * from od_float_replay;

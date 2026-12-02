@@ -20,8 +20,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3, -100)
-C_FLOAT126                                   NUMBER(37, -100)
+C_FLOAT10                                    NUMBER(4, -100)
+C_FLOAT126                                   NUMBER(38, -100)
 
 SQL> insert into od_float values(1.5, 123456.789);
 
@@ -59,8 +59,8 @@ SQL> desc od_float;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C_FLOAT10                                    NUMBER(3, -100)
-C_FLOAT126                                   NUMBER(37, -100)
+C_FLOAT10                                    NUMBER(4, -100)
+C_FLOAT126                                   NUMBER(38, -100)
 
 SQL> insert into od_float values(1.5, 123456.789);
 
@@ -100,8 +100,8 @@ SQL> desc od_float_limits;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C10                                          NUMBER(3, -100)
-C53                                          NUMBER(15, -100)
+C10                                          NUMBER(4, -100)
+C53                                          NUMBER(16, -100)
 C8S2                                         BINARY_DOUBLE
 
 SQL> insert into od_float_limits values(1.23456789, 123456.789, 1.239);
@@ -124,9 +124,9 @@ SQL> select * from od_float_limits;
 
 C10                                      C53                                      C8S2
 ---------------------------------------- ---------------------------------------- --------------------
-1.23                                     123456.789                               1.24
-10                                       1000000000000000                         1.24
-1                                        1                                        1.24
+1.235                                    123456.789                               1.24
+9.999                                    999999999999999.9                        1.24
+.9999                                    .9999999999999999                        1.24
 -9.99                                    -.9999                                   1.24
 
 4 rows fetched.
@@ -148,8 +148,8 @@ SQL> show create table od_float_replay;
 
 CREATE TABLE "OD_FLOAT_REPLAY"
 (
-  "C" FLOAT(50),
-  "C126" FLOAT(123)
+  "C" FLOAT(53),
+  "C126" FLOAT(126)
 )
 TABLESPACE "SYSTEM"
 INITRANS 2
@@ -164,7 +164,7 @@ SQL> drop table od_float_replay purge;
 Succeed.
 
 SQL> -- These are the normalized DDL types emitted by SHOW CREATE above.
-SQL> create table od_float_replay(c float(50), c126 float(123));
+SQL> create table od_float_replay(c float(53), c126 float(126));
 
 Succeed.
 
@@ -172,8 +172,8 @@ SQL> desc od_float_replay;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C                                            NUMBER(15, -100)
-C126                                         NUMBER(37, -100)
+C                                            NUMBER(16, -100)
+C126                                         NUMBER(38, -100)
 
 SQL> insert into od_float_replay values(1.5, 2.5);
 
@@ -208,8 +208,8 @@ SQL> desc od_float_limits;
 
 Name                                Null?    Type
 ----------------------------------- -------- ------------------------------------
-C10                                          NUMBER(3, -100)
-C53                                          NUMBER(15, -100)
+C10                                          NUMBER(4, -100)
+C53                                          NUMBER(16, -100)
 C8S2                                         BINARY_DOUBLE
 
 SQL> insert into od_float_limits values(1.23456789, 123456.789, 1.239);
@@ -232,9 +232,9 @@ SQL> select * from od_float_limits;
 
 C10                                      C53                                      C8S2
 ---------------------------------------- ---------------------------------------- --------------------
-1.23                                     123456.789                               1.24
-10                                       1000000000000000                         1.24
-1                                        1                                        1.24
+1.235                                    123456.789                               1.24
+9.999                                    999999999999999.9                        1.24
+.9999                                    .9999999999999999                        1.24
 -9.99                                    -.9999                                   1.24
 
 4 rows fetched.

@@ -24,8 +24,6 @@
 #include "ogconn_stmt.h"
 
 #define OG_FLOAT_EXPORT_MAX_PRECISION 126
-#define OG_FLOAT_EXPORT_SCALE_NUMERATOR 30103
-#define OG_FLOAT_EXPORT_SCALE_DENOMINATOR 100000
 
 typedef enum {
     EXP_NONE,
@@ -4775,13 +4773,10 @@ static inline int ogsql_make_column_def(ogconn_stmt_t stmt, text_t *col_def)
     } else {
         if (col_type.datatype == OG_TYPE_NUMBER && col_type.precision != OG_UNSPECIFIED_NUM_PREC &&
             col_type.scale == OG_UNSPECIFIED_NUM_SCALE) {
-            /* Internal floating-scale NUMBER: export an equivalent FLOAT(p),
-             * never the user-unwritable NUMBER(p,-100) representation. */
-            uint32 float_precision =
-                ((uint32)col_type.precision * OG_FLOAT_EXPORT_SCALE_DENOMINATOR + OG_FLOAT_EXPORT_SCALE_NUMERATOR - 1) /
-                OG_FLOAT_EXPORT_SCALE_NUMERATOR;
-            if (float_precision <= OG_FLOAT_EXPORT_MAX_PRECISION) {
-                cm_concat_fmt(col_def, EXP_MAX_DDL_BUF_SZ, "FLOAT(%u)", float_precision);
+            /* typmod.precision is the declared binary precision, so replay it
+             * verbatim instead of reverse-mapping through decimal precision. */
+            if (col_type.precision <= OG_FLOAT_EXPORT_MAX_PRECISION) {
+                cm_concat_fmt(col_def, EXP_MAX_DDL_BUF_SZ, "FLOAT(%u)", (uint32)col_type.precision);
             } else {
                 OG_RETURN_IFERR(cm_concat_string(col_def, EXP_MAX_DDL_BUF_SZ, "NUMBER"));
             }

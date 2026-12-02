@@ -48,14 +48,15 @@ static inline bool32 SqlIsOracleFloatSession(const char *name)
 
 static inline void SqlSetOracleFloatType(typmode_t *type, int32 precision)
 {
-    /* Oracle FLOAT(p) maps to NUMERIC(floor(p * 0.30103)) with floating scale. */
-    int32 numeric_precision = (int32)(precision * 0.30103);
+    /* Keep the declared binary precision for DDL replay; decimal precision is
+     * derived with ceil only for storage sizing, display and value rounding. */
+    int32 numeric_precision = OG_ORACLE_FLOAT_DECIMAL_PREC(precision);
     if (numeric_precision < OG_MIN_NUM_PRECISION) {
         numeric_precision = OG_MIN_NUM_PRECISION;
     }
     type->datatype = OG_TYPE_NUMBER;
-    type->precision = (uint8)numeric_precision;
-    type->size = (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
+    type->precision = (uint8)precision;
+    type->size = (uint16)MAX_DEC_BYTE_BY_PREC(numeric_precision);
     type->scale = OG_UNSPECIFIED_REAL_SCALE;
 }
 
