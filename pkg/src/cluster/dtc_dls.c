@@ -2187,19 +2187,18 @@ bool32 dls_wait_txn(knl_session_t *session, uint16 rmid)
     DTC_DLS_DEBUG_INF("[DLS] wait txn %llu from instance %u", session->wxid.value, inst_id);
 
     /*
-     * Phase-C: enroll on owner UB wait_mask + sleep local cond; owner kicks via
-     * MES AWAKE on END. Avoids MES WAIT_TXN/ACK RTT while ACTIVE. MES WAIT_TXN
-     * remains fallback when hot/UB path is unusable.
+     * Gbp hot wait: fixed-us poll of owner hot slot (no wait_mask / AWAKE).
+     * MES WAIT_TXN remains fallback when hot path is unusable.
      */
     if (dtc_txn_hot_enabled(session)) {
-        dtc_txn_hot_ub_wait_result_t ub_ret = dtc_txn_hot_ub_wait(session, session->wxid, inst_id);
+        dtc_txn_hot_gbp_wait_result_t gbp_ret = dtc_gbp_hot_txn_wait(session, session->wxid, inst_id);
 
-        if (ub_ret == DTC_TXN_HOT_UB_ENDED) {
-            DTC_DLS_DEBUG_INF("[DLS] wait txn %llu ended via txn_hot UB path", session->wxid.value);
+        if (gbp_ret == DTC_GBP_HOT_TXN_ENDED) {
+            DTC_DLS_DEBUG_INF("[DLS] wait txn %llu ended via txn_hot gbp path", session->wxid.value);
             return OG_TRUE;
         }
-        if (ub_ret == DTC_TXN_HOT_UB_PENDING) {
-            /* still ACTIVE; stay on UB path (no MES WAIT_TXN tax) */
+        if (gbp_ret == DTC_GBP_HOT_TXN_PENDING) {
+            /* still ACTIVE; stay on gbp poll path (no MES WAIT_TXN tax) */
             return OG_FALSE;
         }
         /* FALLBACK -> MES below */
@@ -2244,8 +2243,6 @@ void dls_release_txn(knl_session_t *session, knl_rm_t *rm)
     // remote
     if (DB_ATTR_CLUSTER(session)) {
         drc_release_txn(session, (xid_t *)(&rm->xid), rm->txn->scn, dls_send_txn_msg);
-        /* Phase-C: wake waiters that enrolled on UB wait_mask (no MES WAIT_TXN). */
-        dtc_txn_hot_kick_ub_waiters(session, (xid_t *)(&rm->xid), rm->txn->scn, dls_send_txn_msg);
     }
     return;
 }

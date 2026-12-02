@@ -127,6 +127,8 @@ typedef struct st_knl_stat {
     uint64 buffer_recycle_cnt;
     uint64 buffer_recycle_wait;
     uint64 buffer_recycle_step;
+    uint64 gbp_buffer_recycle_cnt;
+    uint64 gbp_buffer_recycle_wait;
     uint64 cr_reads;
     uint64 cr_gets;             // cr hits
     uint64 dcs_cr_reads;

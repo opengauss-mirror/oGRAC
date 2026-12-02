@@ -175,15 +175,9 @@ static inline bool32 dtc_buf_prepare_ctrl(knl_session_t *session, buf_read_assis
 
 /*
  * Local GBP leftover flags on a data ctrl (is_in_gbp / is_hot / disk_expect_lsn), typically
- * with shmem_page_meta == NULL. Two distinct origins — both share this gate:
- *
- * 1) Post-migrate / promote leftover (page still hot in GBP):
- *    Owner copy-to-GBP sets ctrl->is_in_gbp without attaching shmem_page_meta, and may keep
- *    local dirty; DRC page_hot_stat.is_in_gbp is already true. Not an eviction remnant.
- *
- * 2) Post-eviction leftover (page already cold):
- *    Mapping cleared / dcs_gbp_apply_evict_flush_lsn; disk_expect_lsn or stale is_in_gbp/is_hot may
- *    remain until the body is proven against the eviction floor (barrier_lsn / reload).
+ * with shmem_page_meta == NULL. Owner copy-to-GBP now attaches the mapping; leftover without
+ * meta is post-eviction residual (mapping cleared / dcs_gbp_apply_evict_flush_lsn, stale
+ * is_in_gbp/is_hot / disk_expect_lsn) until the body is proven against the eviction floor.
  *
  * Ordinary dirty pages have none of these flags and must not take the DRC barrier path.
  */
@@ -364,150 +358,76 @@ static inline status_t dcs_copy_page_from_shmem(knl_session_t *session, buf_ctrl
     return OG_SUCCESS;
 }
 
-#define DTC_WAIT_PEER_FLUSH_INTERVAL 1  // unit: ms
+#define DTC_WAIT_GBP_PEER_FLUSH_INTERVAL_US 50
 
-status_t dtc_buf_wait_peer_flush_lsn(knl_session_t *session, buf_ctrl_t *ctrl, uint64 page_lsn)
+/*
+ * One wait path. gbp_rc_on selects recovery-only branches; enable_gbp_rc off never
+ * takes a UB scope and never calls recovery helpers.
+ */
+status_t dtc_gbp_wait_peer_flush_lsn(knl_session_t *session, buf_ctrl_t *ctrl, uint64 page_lsn)
 {
-    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
-        /* Switch-off body. The switch is resolved inside
-         * this function so the interface and its caller stay unchanged. */
-        if (ctrl->shmem_page_meta == NULL) {
-            return OG_SUCCESS;
-        }
-
-        uint16 peer_id = ctrl->shmem_page_meta->xlog_owner_node;
-        uint64 base_page_lsn = ctrl->page->lsn;
-        remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
-
-        if (peer_id >= OG_MAX_INSTANCES || peer_id == DCS_SELF_INSTID(session)) {
-            return OG_SUCCESS;
-        }
-
-        /* peer flush lsn wait is not supported in no-CMS mode */
-        if (DB_CLUSTER_NO_CMS) {
-            return OG_SUCCESS;
-        }
-
-        cluster_view_t view;
-        rc_get_cluster_view(&view, OG_FALSE);
-
-        if (!rc_bitmap64_exist(&view.bitmap, peer_id)) {
-            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer node %u is not alive, wait for reform", ctrl->page_id.file,
-                           ctrl->page_id.page, peer_id);
-            return OG_ERROR;
-        }
-
-        if (rsga->map_success[peer_id] != OG_TRUE) {
-            int mmap_ret = dtc_mmap_remote_data_buf(rsga, peer_id);
-            if (mmap_ret != UBSM_OK || rsga->map_success[peer_id] != OG_TRUE) {
-                OG_LOG_RUN_ERR("[DTC_BUFFER][%u-%u] failed to mmap remote data buf for node %u, ret: %d",
-                               ctrl->page_id.file, ctrl->page_id.page, peer_id, mmap_ret);
-                return OG_ERROR;
-            }
-        }
-
-        uint64 page_timeline_id = remote_page_info_get_timeline_id(ctrl->shmem_page_meta);
-        uint64 peer_timeline_id = drc_get_node_timeline_id(rsga, peer_id);
-
-        if (peer_timeline_id == 0) {
-            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer %u timeline id not initialized yet, wait aborted",
-                           ctrl->page_id.file, ctrl->page_id.page, peer_id);
-            return OG_ERROR;
-        }
-
-        if (peer_timeline_id != page_timeline_id) {
-            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer %u timeline id mismatch "
-                           "(peer=%llu, page=%llu), old incarnation detected",
-                           ctrl->page_id.file, ctrl->page_id.page, peer_id, peer_timeline_id, page_timeline_id);
-            return OG_ERROR;
-        }
-
-        knl_begin_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN, OG_TRUE);
-        for (uint32 i = 0; i < g_instance->kernel.attr.peer_flush_lsn_timeout_ms; i++) {
-            uint64 peer_flush_lsn = drc_get_node_flush_lsn(rsga, peer_id);
-
-            if (peer_flush_lsn >= base_page_lsn) {
-                OG_LOG_DEBUG_INF("[DTC_BUFFER][%u-%u] wait peer %u flush lsn success, page_lsn=%llu, cost_ms=%u",
-                                 ctrl->page_id.file, ctrl->page_id.page, peer_id, base_page_lsn, i);
-                knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-                return OG_SUCCESS;
-            }
-
-            if (RC_REFORM_IN_PROGRESS) {
-                OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] reform in progress while waiting peer %u flush lsn",
-                               ctrl->page_id.file, ctrl->page_id.page, peer_id);
-                knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-                return OG_ERROR;
-            }
-
-            rc_get_cluster_view(&view, OG_FALSE);
-            if (!rc_bitmap64_exist(&view.bitmap, peer_id)) {
-                OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer node %u became not alive while waiting", ctrl->page_id.file,
-                               ctrl->page_id.page, peer_id);
-                knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-                return OG_ERROR;
-            }
-
-            cm_sleep(DTC_WAIT_PEER_FLUSH_INTERVAL);
-        }
-
-        OG_LOG_RUN_ERR("[DTC_BUFFER][%u-%u] timeout waiting peer %u flush lsn, page_lsn=%llu", ctrl->page_id.file,
-                       ctrl->page_id.page, peer_id, base_page_lsn);
-        knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-        return OG_ERROR;
-    }
-    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
-    remote_page_info_t *meta = ctrl->shmem_page_meta;
+    bool32 gbp_rc_on = dtc_gbp_rc_enabled();
+    ub_access_scope_t ub_scope __attribute__((cleanup(dtc_ub_scope_leave))) = { 0, OG_TRUE };
+    remote_page_info_t *meta;
     uint16 peer_id;
     uint64 page_timeline_id;
-    bool32 covered;
-    uint32 meta_home;
+    uint64 peer_timeline_id;
+    uint64 peer_flush_lsn;
+    bool32 covered = OG_FALSE;
 
+    if (gbp_rc_on) {
+        ub_scope = dtc_ub_scope_all();
+        if (!ub_scope.entered) {
+            return DTC_GBP_RETRY;
+        }
+    }
+
+    meta = ctrl->shmem_page_meta;
     if (meta == NULL) {
         return OG_SUCCESS;
     }
-    meta_home = dtc_gbp_sf_addr_home(meta);
-    if (meta_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(meta_home)) {
-        return DTC_GBP_RETRY;
-    }
-    {
-        bool32 guarded = (bool32)(dtc_gbp_sf_enabled() && meta_home < DTC_UB_POOL_NODES &&
-            meta_home != (uint32)DCS_SELF_INSTID(session));
-        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
-        if (guarded) {
-            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
-            if (guard == NULL) {
-                return DTC_GBP_RETRY;
-            }
-            if (sigsetjmp(guard->jb, 1) != 0) {
-                cm_ub_guard_leave();
-                guard = NULL;
-                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
-                dtc_gbp_sf_mark_down(meta_home, "peer flush wait SIGBUS");
-                return DTC_GBP_RETRY;
-            }
+
+    if (gbp_rc_on) {
+        uint32 meta_home = dtc_gbp_sf_addr_home(meta);
+        if (meta_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(meta_home)) {
+            return DTC_GBP_RETRY;
         }
-        peer_id = meta->xlog_owner_node;
-        page_timeline_id = remote_page_info_get_timeline_id(meta);
-        covered = dtc_gbp_recovery_log_covered(meta, page_lsn);
-    }
-    if (covered) {
-        return OG_SUCCESS;
-    }
-    if (peer_id == GBP_LOG_OWNER_RECOVERED) {
-        /* Crash recovery replaced the failed log owner with a coverage
-         * certificate.  Once handoff completed and the retired pool was
-         * reclaimed (phase OFF), the handoff checkpoint has flushed every
-         * inherited image, so the certificate is durable and the page needs no
-         * peer flush.  While recovery is still running, wait for replay or the
-         * handoff instead of failing the read: the old OG_ERROR surfaced as
-         * "failed to read page" and aborted the session (observed right after
-         * the epoch-3 pool reset). */
-        if (!dtc_gbp_recovery_active()) {
+        {
+            bool32 guarded = (bool32)(dtc_gbp_sf_enabled() && meta_home < DTC_UB_POOL_NODES &&
+                meta_home != (uint32)DCS_SELF_INSTID(session));
+            cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+            if (guarded) {
+                guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
+                if (guard == NULL) {
+                    return DTC_GBP_RETRY;
+                }
+                if (sigsetjmp(guard->jb, 1) != 0) {
+                    cm_ub_guard_leave();
+                    guard = NULL;
+                    dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                    dtc_gbp_sf_mark_down(meta_home, "peer flush wait SIGBUS");
+                    return DTC_GBP_RETRY;
+                }
+            }
+            peer_id = meta->xlog_owner_node;
+            page_timeline_id = remote_page_info_get_timeline_id(meta);
+            covered = dtc_gbp_recovery_log_covered(meta, page_lsn);
+        }
+        if (covered) {
             return OG_SUCCESS;
         }
-        return DTC_GBP_RETRY;
+        if (peer_id == GBP_LOG_OWNER_RECOVERED) {
+            /* Coverage certificate: durable after handoff, retry while recovery is still running. */
+            if (!dtc_gbp_recovery_active()) {
+                return OG_SUCCESS;
+            }
+            return DTC_GBP_RETRY;
+        }
+    } else {
+        peer_id = meta->xlog_owner_node;
+        page_timeline_id = remote_page_info_get_timeline_id(meta);
     }
+
     remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
 
     if (peer_id >= OG_MAX_INSTANCES || peer_id == DCS_SELF_INSTID(session)) {
@@ -523,36 +443,31 @@ status_t dtc_buf_wait_peer_flush_lsn(knl_session_t *session, buf_ctrl_t *ctrl, u
     rc_get_cluster_view(&view, OG_FALSE);
 
     if (!rc_bitmap64_exist(&view.bitmap, peer_id)) {
-        /* The peer is gone.  Once its recovery is complete the page is already
-         * certified by this node; do not wait for a reform that may never come. */
-        if (dtc_gbp_recovery_admit_departed_peer(session, ctrl, page_lsn)) {
+        if (gbp_rc_on && dtc_gbp_recovery_admit_departed_peer(session, ctrl, page_lsn)) {
             return OG_SUCCESS;
         }
         OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer node %u is not alive, wait for reform", ctrl->page_id.file,
                        ctrl->page_id.page, peer_id);
-        return DTC_GBP_RETRY;
+        return gbp_rc_on ? DTC_GBP_RETRY : OG_ERROR;
     }
 
     if (rsga->map_success[peer_id] != OG_TRUE) {
         int mmap_ret = dtc_mmap_remote_data_buf(rsga, peer_id);
         if (mmap_ret != UBSM_OK || rsga->map_success[peer_id] != OG_TRUE) {
-            /*
-             * Not a fatal page error.  dtc_mmap_remote_data_buf returns
-             * DTC_GBP_RETRY while the peer pool is (re)joining or was reclaimed;
-             * this page may still bind the old incarnation of a restarted peer.
-             * The buffer read path retires the stale binding and retries; keep the
-             * status retryable instead of letting CM_ABORT kill the process.
-             */
             OG_LOG_RUN_ERR("[DTC_BUFFER][%u-%u] failed to mmap remote data buf for node %u, ret: %d",
                            ctrl->page_id.file, ctrl->page_id.page, peer_id, mmap_ret);
-            return DTC_GBP_RETRY;
+            return gbp_rc_on ? DTC_GBP_RETRY : OG_ERROR;
         }
     }
 
-    bool32 peer_tl_fault = OG_FALSE;
-    uint64 peer_timeline_id = dtc_gbp_sf_peer_timeline(peer_id, &peer_tl_fault);
-    if (peer_tl_fault) {
-        return DTC_GBP_RETRY;
+    if (gbp_rc_on) {
+        bool32 peer_tl_fault = OG_FALSE;
+        peer_timeline_id = dtc_gbp_sf_peer_timeline(peer_id, &peer_tl_fault);
+        if (peer_tl_fault) {
+            return DTC_GBP_RETRY;
+        }
+    } else {
+        peer_timeline_id = drc_get_node_timeline_id(rsga, peer_id);
     }
 
     /*
@@ -565,7 +480,7 @@ status_t dtc_buf_wait_peer_flush_lsn(knl_session_t *session, buf_ctrl_t *ctrl, u
     if (peer_timeline_id == 0) {
         OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer %u timeline id not initialized yet",
                        ctrl->page_id.file, ctrl->page_id.page, peer_id);
-        return session->kernel->attr.enable_gbp_rc ? DTC_GBP_RETRY : OG_ERROR;
+        return gbp_rc_on ? DTC_GBP_RETRY : OG_ERROR;
     }
 
     if (peer_timeline_id != page_timeline_id) {
@@ -578,57 +493,74 @@ status_t dtc_buf_wait_peer_flush_lsn(knl_session_t *session, buf_ctrl_t *ctrl, u
          * so retrying it would spin.  Keep the base hard error for that case.
          * With the recovery switch off the upstream hard error is preserved.
          */
-        return (session->kernel->attr.enable_gbp_rc && page_timeline_id != 0) ? DTC_GBP_RETRY : OG_ERROR;
+        return (gbp_rc_on && page_timeline_id != 0) ? DTC_GBP_RETRY : OG_ERROR;
     }
 
-    knl_begin_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN, OG_TRUE);
-    uint64 peer_flush_lsn = 0;
-    for (uint32 i = 0; i < g_instance->kernel.attr.peer_flush_lsn_timeout_ms; i++) {
-        bool32 peer_fl_fault = OG_FALSE;
-        peer_flush_lsn = dtc_gbp_sf_peer_flush_lsn(peer_id, &peer_fl_fault);
-        if (peer_fl_fault) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            return DTC_GBP_RETRY;
+    knl_begin_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN, OG_TRUE);
+    date_t begin = cm_monotonic_now();
+    uint64 timeout_us = (uint64)g_instance->kernel.attr.peer_flush_lsn_timeout_ms * MICROSECS_PER_MILLISEC;
+    for (;;) {
+        date_t now = cm_monotonic_now();
+        if (gbp_rc_on) {
+            bool32 peer_fl_fault = OG_FALSE;
+            peer_flush_lsn = dtc_gbp_sf_peer_flush_lsn(peer_id, &peer_fl_fault);
+            if (peer_fl_fault) {
+                knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
+                return DTC_GBP_RETRY;
+            }
+        } else {
+            peer_flush_lsn = drc_get_node_flush_lsn(rsga, peer_id);
         }
 
         if (peer_flush_lsn >= page_lsn) {
-            /* Recovery orders serial redo batches by their maximum group LSN. A page transfer
-             * must therefore observe the flushed batch's maximum, not just this page's LSN,
-             * before the next writer generates redo. Otherwise dependent batches can reverse. */
-            dtc_update_lsn(session, peer_flush_lsn);
+            uint32 cost_ms = (uint32)((now - begin) / MICROSECS_PER_MILLISEC);
+            if (gbp_rc_on) {
+                /* Recovery orders serial redo batches by their maximum group LSN. */
+                dtc_update_lsn(session, peer_flush_lsn);
+            }
             OG_LOG_DEBUG_INF("[DTC_BUFFER][%u-%u] wait peer %u flush lsn success, page_lsn=%llu, cost_ms=%u",
-                             ctrl->page_id.file, ctrl->page_id.page, peer_id, page_lsn, i);
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+                             ctrl->page_id.file, ctrl->page_id.page, peer_id, page_lsn, cost_ms);
+            knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
             return OG_SUCCESS;
         }
 
-        if (RC_REFORM_IN_PROGRESS || dtc_gbp_recovery_active()) {
-            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] reform in progress while waiting peer %u flush lsn", ctrl->page_id.file,
-                           ctrl->page_id.page, peer_id);
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            return DTC_GBP_RETRY;
+        if (RC_REFORM_IN_PROGRESS || (gbp_rc_on && dtc_gbp_recovery_active())) {
+            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] reform in progress while waiting peer %u flush lsn",
+                           ctrl->page_id.file, ctrl->page_id.page, peer_id);
+            knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
+            return gbp_rc_on ? DTC_GBP_RETRY : OG_ERROR;
         }
 
-        rc_get_cluster_view(&view, OG_FALSE);
-        if (!rc_bitmap64_exist(&view.bitmap, peer_id)) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-            if (dtc_gbp_recovery_admit_departed_peer(session, ctrl, page_lsn)) {
-                return OG_SUCCESS;
-            }
-            OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer node %u became not alive while waiting", ctrl->page_id.file,
-                           ctrl->page_id.page, peer_id);
-            return DTC_GBP_RETRY;
+        if ((uint64)(now - begin) >= timeout_us) {
+            break;
         }
 
-        cm_sleep(DTC_WAIT_PEER_FLUSH_INTERVAL);
+        cm_usleep(DTC_WAIT_GBP_PEER_FLUSH_INTERVAL_US);
     }
 
-    /* CMS may not have published the failure yet. Release this page and retry; a timeout is not WAL coverage. */
-    OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] timeout waiting peer %u flush lsn, page_lsn=%llu "
-                   "peer_flush_lsn=%llu; retry page after releasing locks", ctrl->page_id.file,
-                   ctrl->page_id.page, peer_id, page_lsn, peer_flush_lsn);
-    knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
-    return DTC_GBP_RETRY;
+    rc_get_cluster_view(&view, OG_FALSE);
+    if (!rc_bitmap64_exist(&view.bitmap, peer_id)) {
+        knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
+        if (gbp_rc_on && dtc_gbp_recovery_admit_departed_peer(session, ctrl, page_lsn)) {
+            return OG_SUCCESS;
+        }
+        OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] peer node %u became not alive while waiting", ctrl->page_id.file,
+                       ctrl->page_id.page, peer_id);
+        return gbp_rc_on ? DTC_GBP_RETRY : OG_ERROR;
+    }
+
+    if (gbp_rc_on) {
+        OG_LOG_RUN_WAR("[DTC_BUFFER][%u-%u] timeout waiting peer %u flush lsn, page_lsn=%llu "
+                       "peer_flush_lsn=%llu; retry page after releasing locks",
+                       ctrl->page_id.file, ctrl->page_id.page, peer_id, page_lsn, peer_flush_lsn);
+        knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
+        return DTC_GBP_RETRY;
+    }
+
+    OG_LOG_RUN_ERR("[DTC_BUFFER][%u-%u] timeout waiting peer %u flush lsn, page_lsn=%llu", ctrl->page_id.file,
+                   ctrl->page_id.page, peer_id, page_lsn);
+    knl_end_session_wait(session, DTC_WAIT_GBP_PEER_FLUSH_LSN);
+    return OG_ERROR;
 }
 
 static status_t dtc_buf_finish_peer_flush(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 gbp_held)
@@ -674,7 +606,7 @@ static status_t dtc_buf_finish_peer_flush(knl_session_t *session, buf_ctrl_t *ct
     if (dtc_gbp_recovery_try_local_image(session, ctrl)) {
         return OG_SUCCESS;
     }
-    status_t status = dtc_buf_wait_peer_flush_lsn(session, ctrl, ctrl->page->lsn);
+    status_t status = dtc_gbp_wait_peer_flush_lsn(session, ctrl, ctrl->page->lsn);
     if (status == OG_SUCCESS) {
         return OG_SUCCESS;
     }
@@ -853,7 +785,11 @@ static status_t dtc_buf_finish_base(knl_session_t *session, buf_read_assist_t *r
     bool32 terminal = OG_FALSE;
 
     BUF_UNPROTECT_PAGE(ctrl->page);
-    if (ctrl->load_status == (uint8)BUF_NEED_LOAD) {
+    /* Same gate as finish_rc: NEED_LOAD after owner publish is LOAD_FAILED→NEED_LOAD
+     * from buf_latch_ctrl. The ctrl may still be dirty and is not DCS owner; disk
+     * buf_load_page panics. Reload through the attached GBP mapping instead. */
+    if (ctrl->load_status == (uint8)BUF_NEED_LOAD &&
+        (!session->kernel->attr.enable_gbp || ctrl->shmem_page_meta == NULL)) {
         status_t load_status = dtc_buf_finish_load_disk(session, ra, ctrl);
         if (load_status != OG_SUCCESS) {
             return load_status;
@@ -877,7 +813,8 @@ static status_t dtc_buf_finish_base(knl_session_t *session, buf_read_assist_t *r
         }
 
         if (session->kernel->attr.enable_gbp &&
-            (ctrl->load_status == (uint8)BUF_NEED_LOAD_FROM_GBP || is_load_from_gbp)) {
+            (ctrl->load_status == (uint8)BUF_NEED_LOAD ||
+             ctrl->load_status == (uint8)BUF_NEED_LOAD_FROM_GBP || is_load_from_gbp)) {
             ret = dtc_buf_try_load_from_gbp_base(session, ctrl, ra->mode);
             if (ret != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[DTC-GBP][%u-%u] failed to load page from gbp.",
@@ -915,7 +852,7 @@ static status_t dtc_buf_finish_base(knl_session_t *session, buf_read_assist_t *r
 
     if (session->kernel->attr.enable_gbp && ra->mode == LATCH_MODE_X && ctrl->shmem_page_meta != NULL &&
         ctrl->shmem_page_meta->xlog_owner_node != DCS_SELF_INSTID(session) && ctrl->page->lsn != 0) {
-        status_t wait_ret = dtc_buf_wait_peer_flush_lsn(session, ctrl, ctrl->page->lsn);
+        status_t wait_ret = dtc_gbp_wait_peer_flush_lsn(session, ctrl, ctrl->page->lsn);
         if (wait_ret != OG_SUCCESS) {
             if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
                 ctrl->gbp_lock_mode != DRC_LOCK_NULL) {
