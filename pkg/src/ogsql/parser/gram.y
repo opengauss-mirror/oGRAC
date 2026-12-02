@@ -7401,6 +7401,25 @@ func_name:      type_function_name
                         }
                         $$ = name_list;
                     }
+                | LONG_P
+                    {
+                        galist_t *name_list = NULL;
+                        char *long_name = NULL;
+                        BISON_MEM_STRDUP(long_name, $1);
+                        cm_str_upper(long_name);
+                        if (sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &name_list) != OG_SUCCESS) {
+                            parser_abort_or_yyerror("create function name list failed.");
+                        }
+                        expr_tree_t *expr = NULL;
+                        if (sql_create_scanned_string_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                            &expr, long_name, @1.loc) != OG_SUCCESS) {
+                            parser_abort_or_yyerror("init const expr failed");
+                        }
+                        if (cm_galist_insert(name_list, expr) != OG_SUCCESS) {
+                            parser_abort_or_yyerror("insert function list failed.");
+                        }
+                        $$ = name_list;
+                    }
                 | ColId indirection
                     {
                         galist_t *name_list = NULL;

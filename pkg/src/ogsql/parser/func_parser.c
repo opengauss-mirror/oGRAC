@@ -559,7 +559,7 @@ static status_t sql_create_cast_arg2(sql_stmt_t *stmt, lex_t *lex, expr_tree_t *
     bool32 is_found = OG_FALSE;
     word_t tword;
     LEX_SAVE(lex);
-    if (lex_try_fetch_datatype(lex, &tword, &is_found) != OG_SUCCESS) {
+    if (lex_try_fetch_datatype(lex, &tword, &is_found, stmt->session->dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
     if (is_found) {

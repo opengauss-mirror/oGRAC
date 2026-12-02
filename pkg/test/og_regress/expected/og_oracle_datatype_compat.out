@@ -82,6 +82,172 @@ SQL> drop table od_float purge;
 Succeed.
 
 SQL>
+SQL> -- 1b. FLOAT keeps floating scale but enforces significant digits; two-argument
+SQL> -- FLOAT still rounds by scale. SHOW CREATE emits replayable FLOAT(p).
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> drop table if exists od_float_limits;
+
+Succeed.
+
+SQL> create table od_float_limits(c10 float(10), c53 float(53), c8s2 float(8,2));
+
+Succeed.
+
+SQL> desc od_float_limits;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C10                                          NUMBER(3, -100)
+C53                                          NUMBER(15, -100)
+C8S2                                         BINARY_DOUBLE
+
+SQL> insert into od_float_limits values(1.23456789, 123456.789, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(9.999, 999999999999999.9, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(0.9999, 0.9999999999999999, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(-9.99, -0.9999, 1.239);
+
+1 rows affected.
+
+SQL> select * from od_float_limits;
+
+C10                                      C53                                      C8S2
+---------------------------------------- ---------------------------------------- --------------------
+1.23                                     123456.789                               1.24
+10                                       1000000000000000                         1.24
+1                                        1                                        1.24
+-9.99                                    -.9999                                   1.24
+
+4 rows fetched.
+
+SQL> drop table od_float_limits purge;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists od_float_replay;
+
+Succeed.
+
+SQL> create table od_float_replay(c float(53), c126 float(126));
+
+Succeed.
+
+SQL> show create table od_float_replay;
+
+CREATE TABLE "OD_FLOAT_REPLAY"
+(
+  "C" FLOAT(50),
+  "C126" FLOAT(123)
+)
+TABLESPACE "SYSTEM"
+INITRANS 2
+MAXTRANS 255
+PCTFREE 8
+FORMAT ASF;
+
+
+
+SQL> drop table od_float_replay purge;
+
+Succeed.
+
+SQL> -- These are the normalized DDL types emitted by SHOW CREATE above.
+SQL> create table od_float_replay(c float(50), c126 float(123));
+
+Succeed.
+
+SQL> desc od_float_replay;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C                                            NUMBER(15, -100)
+C126                                         NUMBER(37, -100)
+
+SQL> insert into od_float_replay values(1.5, 2.5);
+
+1 rows affected.
+
+SQL> select * from od_float_replay;
+
+C                                        C126
+---------------------------------------- ----------------------------------------
+1.5                                      2.5
+
+1 rows fetched.
+
+SQL> drop table od_float_replay purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists od_float_limits;
+
+Succeed.
+
+SQL> create table od_float_limits(c10 float(10), c53 float(53), c8s2 float(8,2));
+
+Succeed.
+
+SQL> desc od_float_limits;
+
+Name                                Null?    Type
+----------------------------------- -------- ------------------------------------
+C10                                          NUMBER(3, -100)
+C53                                          NUMBER(15, -100)
+C8S2                                         BINARY_DOUBLE
+
+SQL> insert into od_float_limits values(1.23456789, 123456.789, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(9.999, 999999999999999.9, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(0.9999, 0.9999999999999999, 1.239);
+
+1 rows affected.
+
+SQL> insert into od_float_limits values(-9.99, -0.9999, 1.239);
+
+1 rows affected.
+
+SQL> select * from od_float_limits;
+
+C10                                      C53                                      C8S2
+---------------------------------------- ---------------------------------------- --------------------
+1.23                                     123456.789                               1.24
+10                                       1000000000000000                         1.24
+1                                        1                                        1.24
+-9.99                                    -.9999                                   1.24
+
+4 rows fetched.
+
+SQL> drop table od_float_limits purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
 SQL> -- 2. Predefined constants: real columns win; unresolvable names become constants.
 SQL> alter system set use_bison_parser = true scope = memory;
 
@@ -127,6 +293,46 @@ nan
 
 1 rows fetched.
 
+SQL> select binary_double_infinity + cast(1 as number2) as inf_add_number2;
+
+INF_ADD_NUMBER2
+--------------------
+inf
+
+1 rows fetched.
+
+SQL> select cast(1 as number2) + binary_double_infinity as number2_add_inf;
+
+NUMBER2_ADD_INF
+--------------------
+inf
+
+1 rows fetched.
+
+SQL> select binary_double_nan + cast(1 as number2) as nan_add_number2;
+
+NAN_ADD_NUMBER2
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select cast(1 as number2) + binary_double_nan as number2_add_nan;
+
+NUMBER2_ADD_NAN
+--------------------
+nan
+
+1 rows fetched.
+
+SQL> select cast(1.5 as real) + cast(2 as number2) as finite_real_number2;
+
+FINITE_REAL_NUMBER2
+----------------------------------------
+3.5
+
+1 rows fetched.
+
 SQL> drop table if exists od_special;
 
 Succeed.
@@ -156,6 +362,50 @@ inf
 1 rows fetched.
 
 SQL> drop table od_special purge;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists od_special_left;
+
+Succeed.
+
+SQL> drop table if exists od_special_right;
+
+Succeed.
+
+SQL> create table od_special_left(binary_double_nan int);
+
+Succeed.
+
+SQL> create table od_special_right(binary_double_nan int);
+
+Succeed.
+
+SQL> insert into od_special_left values(7);
+
+1 rows affected.
+
+SQL> insert into od_special_right values(8);
+
+1 rows affected.
+
+SQL> select binary_double_nan from od_special_left, od_special_right; --error
+
+OG-00601, [1:8]Sql syntax error: column 'BINARY_DOUBLE_NAN' ambiguously defined
+SQL> select l.binary_double_nan from od_special_left l, od_special_right r;
+
+BINARY_DOUBLE_NAN
+-----------------
+7
+
+1 rows fetched.
+
+SQL> drop table od_special_left purge;
+
+Succeed.
+
+SQL> drop table od_special_right purge;
 
 Succeed.
 
@@ -235,6 +485,33 @@ LONG
 1 rows fetched.
 
 SQL> drop table od_long_ident purge;
+
+Succeed.
+
+SQL>
+SQL> -- LONG remains available as a column, a datatype and an unqualified function name.
+SQL> drop function if exists long;
+
+Succeed.
+
+SQL> create or replace function long return int
+  2 is
+  3 begin
+  4     return 7;
+  5 end;
+  6 /
+
+Succeed.
+
+SQL> select long() as long_func;
+
+LONG_FUNC
+------------
+7
+
+1 rows fetched.
+
+SQL> drop function long;
 
 Succeed.
 
@@ -346,6 +623,18 @@ Succeed.
 
 SQL>
 SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> select cast(1 as dec(4)) as dec_cast, cast(1 as decimal(4)) as decimal_cast;
+
+DEC_CAST                                 DECIMAL_CAST
+---------------------------------------- ----------------------------------------
+1                                        1
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
 
