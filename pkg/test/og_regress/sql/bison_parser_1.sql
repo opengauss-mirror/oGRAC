@@ -175,6 +175,13 @@ delete from bison_t1 where (a,b) not in ((1, (select 2, 2))); --error
 -- Tuple IN row lists must retain every row and verify scalar subqueries in every row.
 select count(*) as bison_in_middle_row from sys_dummy where (2, 2) in ((1, 1), (2, 2), (3, 3));
 select count(*) as bison_not_in_middle_row from sys_dummy where (2, 2) not in ((1, 1), (2, 2), (3, 3));
+-- A parenthesized arithmetic expression accepts an IN value list as well as a subquery.
+select count(*) as paren_not_in_list from sys_dummy where (4.14 + 1 * ceil(1)) not in (25 / 10010.222 * sign(3), floor(10) / floor(14) + 100);
+select count(*) as paren_not_in_match from sys_dummy where (1 + 2) not in (3, 4);
+select count(*) as paren_in_match from sys_dummy where (1 + 2) in (3, 9);
+select count(*) as paren_in_miss from sys_dummy where (1 + 2) in (4, 9);
+select count(*) as paren_not_in_subquery from sys_dummy where (1) not in (select 2 from sys_dummy);
+select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
 select count(*) as bison_in_middle_subquery from sys_dummy where (2, 2) in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 select count(*) as bison_not_in_middle_subquery from sys_dummy where (2, 2) not in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 -- A single reduced SELECT retains direct subquery list semantics.

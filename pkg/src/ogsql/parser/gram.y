@@ -148,6 +148,8 @@ static cond_node_t *bison_make_compare_cond(core_yyscan_t yyscanner, expr_tree_t
     cmp_type_t cmp_type, source_location_t loc);
 static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree_t *left, sql_select_t *select_ctx,
     cmp_type_t cmp_type, source_location_t loc);
+static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *expr_list,
+    cmp_type_t cmp_type);
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset);
 static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name);
 static bool32 sql_bison_lookup_role(sql_stmt_t *stmt, text_t *priv_name, char *role_buf, uint32 role_buf_len,
@@ -3231,6 +3233,14 @@ cond_node:
                 }
                 $$ = node;
             }
+            | parenthesized_oper_expr IN_P '(' expr_list_with_select ')'
+            {
+                cond_node_t *node = bison_make_in_list_cond(yyscanner, $1, $4, CMP_TYPE_IN);
+                if (node == NULL) {
+                    parser_abort_or_yyerror("init in cond failed");
+                }
+                $$ = node;
+            }
             | expr_with_select IN_P '(' expr_list_with_select ')'
             {
                 cond_node_t *node = NULL;
@@ -3314,6 +3324,14 @@ cond_node:
             | parenthesized_oper_expr NOT IN_P select_with_parens
             {
                 cond_node_t *node = bison_make_in_select_cond(yyscanner, $1, $4, CMP_TYPE_NOT_IN, @4.loc);
+                if (node == NULL) {
+                    parser_abort_or_yyerror("init not in cond failed");
+                }
+                $$ = node;
+            }
+            | parenthesized_oper_expr NOT IN_P '(' expr_list_with_select ')'
+            {
+                cond_node_t *node = bison_make_in_list_cond(yyscanner, $1, $5, CMP_TYPE_NOT_IN);
                 if (node == NULL) {
                     parser_abort_or_yyerror("init not in cond failed");
                 }
@@ -19255,6 +19273,30 @@ static cond_node_t *bison_make_compare_cond(core_yyscan_t yyscanner, expr_tree_t
     node->cmp->right = right;
     fix_type_for_select_node(node->cmp->left, SELECT_AS_VARIANT);
     fix_type_for_select_node(node->cmp->right, SELECT_AS_VARIANT);
+    return node;
+}
+
+static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *expr_list,
+    cmp_type_t cmp_type)
+{
+    cond_node_t *node = NULL;
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+
+    if (left == NULL || expr_list == NULL) {
+        return NULL;
+    }
+    if (sql_alloc_mem(stmt->context, sizeof(cond_node_t), (void **)&node) != OG_SUCCESS) {
+        return NULL;
+    }
+    node->type = COND_NODE_COMPARE;
+    if (sql_alloc_mem(stmt->context, sizeof(cmp_node_t), (void **)&node->cmp) != OG_SUCCESS) {
+        return NULL;
+    }
+    node->cmp->type = cmp_type;
+    node->cmp->left = left;
+    node->cmp->right = expr_list;
+    fix_type_for_select_node(node->cmp->left, SELECT_AS_VARIANT);
+    fix_type_for_compare_expr_list(node->cmp->right);
     return node;
 }
 
