@@ -1282,7 +1282,6 @@ status_t sql_parse_create_indexes(sql_stmt_t *stmt)
 status_t og_parse_column_list(sql_stmt_t *stmt, galist_t *columns, bool32 *is_func, galist_t *column_list)
 {
     knl_index_col_def_t *column = NULL;
-    status_t status;
 
     cm_galist_init(columns, stmt->context, sql_alloc_mem);
     if (is_func != NULL) {
@@ -1291,16 +1290,13 @@ status_t og_parse_column_list(sql_stmt_t *stmt, galist_t *columns, bool32 *is_fu
 
     for (uint32 i = 0; i < column_list->count; i++) {
         column = (knl_index_col_def_t*)cm_galist_get(column_list, i);
-        status = sql_check_duplicate_index_column(stmt, columns, column);
-        OG_BREAK_IF_ERROR(status);
+        OG_RETURN_IFERR(sql_check_duplicate_index_column(stmt, columns, column));
 
-        status = cm_galist_insert(columns, column);
-        OG_BREAK_IF_ERROR(status);
+        OG_RETURN_IFERR(cm_galist_insert(columns, column));
 
         if (is_func != NULL && column->is_func) {
             *is_func = OG_TRUE;
-            status = sql_verify_index_column_expr(stmt, column);
-            OG_BREAK_IF_ERROR(status);
+            OG_RETURN_IFERR(sql_verify_index_column_expr(stmt, column));
         }
     }
     return OG_SUCCESS;
