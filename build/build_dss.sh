@@ -292,6 +292,9 @@ function clean_dss_build_outputs() {
 }
 
 function apply_cbb_patches() {
+    if is_open_euler; then
+        return
+    fi
     local patch_dir="${OGDB_CODE_PATH}/build/patches"
     if [[ ! -d "${patch_dir}" ]];then
         return
@@ -300,7 +303,6 @@ function apply_cbb_patches() {
     for patch in "${patch_dir}"/*.patch; do
         if [[ -f "${patch}" ]];then
             echo "Applying patch: ${patch}"
-            # If the patch is already applied, skip it instead of prompting for -R.
             if git apply --reverse --check "${patch}" >/dev/null 2>&1; then
                 echo "Patch ${patch} already applied, skipping."
             elif git apply --check "${patch}" >/dev/null 2>&1; then
@@ -363,12 +365,9 @@ function build_package() {
     (
         trap 'cp -p "${cbb_cmake_backup}" "${cbb_cmake_file}"; rm -f "${cbb_cmake_backup}"' EXIT
         sed -i "s/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" OFF)/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" ON)/g" "${cbb_cmake_file}"
-        # Ubuntu gcc 默认开启 -Wformat-security，与 -Werror 叠加会导致编译失败；
-        # gcc13+ 新增的 -Wenum-int-mismatch 同理（该选项仅对 C 有效，需用生成器
-        # 表达式限定 C 语言，否则 C++ 文件编译会报 "not valid for C++"）；
-        # gcc12+ 内建 __FILE_NAME__ 宏，重定义会报 -Wbuiltin-macro-redefined。
-        # RHEL/openEuler 的 gcc 默认不产生这些告警，无影响。
-        sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)" "${cbb_cmake_file}"
+        if ! is_open_euler; then
+            sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)" "${cbb_cmake_file}"
+        fi
         cd "${OGDB_CODE_PATH}/CBB"
         bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
     )
@@ -386,7 +385,9 @@ function build_package() {
         # Ubuntu 的 ld 默认 --as-needed：lz4 排在引用它的 libcbb.a 之前会被判定
         # "暂不需要"而丢弃，导致 LZ4F_* undefined reference；追加 --no-as-needed
         # 与 RHEL/openEuler 的 ld 默认行为对齐（oe 上本就不需要，无影响）。
-        sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)\nset(CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-as-needed\")\nset(CMAKE_SHARED_LINKER_FLAGS \"\${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-as-needed\")" "${dss_cmake_file}"
+        if ! is_open_euler; then
+            sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)\nset(CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-as-needed\")\nset(CMAKE_SHARED_LINKER_FLAGS \"\${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-as-needed\")" "${dss_cmake_file}"
+        fi
         cd "${OGDB_CODE_PATH}/DSS/build/linux/opengauss"
         bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
     )

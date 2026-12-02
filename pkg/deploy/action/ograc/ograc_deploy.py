@@ -84,13 +84,12 @@ class OgracDeploy:
         ensure_dir(install_base, 0o755)
         self._ensure_owned_dir_chain(self.paths.log_dir, 0o750)
         self._ensure_owned_dir_chain(self.paths.ograc_root, 0o750)
-        # rpm 安装时 ograc_root 下的文件由 rpm 释放，属主是 root，
-        # 而 ograc_ctl 以服务用户身份执行，需要整棵服务目录交还给服务用户。
-        rc, _, err = exec_popen(
-            f"chown -hR {self.user_and_group} {self.paths.ograc_root}")
-        if rc:
-            raise RuntimeError(
-                f"chown {self.paths.ograc_root} to {self.user_and_group} failed: {err}")
+        if os.path.isfile(self.paths.rpm_flag):
+            rc, _, err = exec_popen(
+                f"chown -hR {self.user_and_group} {self.paths.ograc_root}")
+            if rc:
+                raise RuntimeError(
+                    f"chown {self.paths.ograc_root} to {self.user_and_group} failed: {err}")
         ensure_file(self.paths.log_file, 0o640, self.user_and_group)
 
     def _run_ctl(self, action: str):
