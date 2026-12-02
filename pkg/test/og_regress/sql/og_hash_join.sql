@@ -78,3 +78,19 @@ SELECT COUNT(*)
  WHERE a.v + b.v < 4 AND b.v + c.v < 4;
 
 DROP TABLE hj_residual PURGE;
+
+DROP TABLE IF EXISTS hj_expr_keys PURGE;
+CREATE TABLE hj_expr_keys (k NUMBER);
+CREATE INDEX hj_expr_key_idx ON hj_expr_keys (TO_CHAR(k));
+INSERT INTO hj_expr_keys SELECT ROWNUM
+  FROM (SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 128) a,
+       (SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 64) b;
+COMMIT;
+ANALYZE TABLE hj_expr_keys COMPUTE STATISTICS;
+
+SELECT COUNT(*)
+  FROM hj_expr_keys a, hj_expr_keys b, hj_expr_keys c
+ WHERE TO_CHAR(a.k) = '1' AND TO_CHAR(a.k) = TO_CHAR(b.k)
+   AND TO_CHAR(b.k) = TO_CHAR(c.k);
+
+DROP TABLE hj_expr_keys PURGE;
