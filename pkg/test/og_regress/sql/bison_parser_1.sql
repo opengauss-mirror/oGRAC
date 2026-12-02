@@ -1713,4 +1713,13 @@ select count(*) from (
     limit 5, 10);
 
 select count(*) as matched from sys_dummy where (null-1) is null and (1-1) is not null and (4-1)/2-2 is not null;
+drop table if exists bison_array_ss;
+create table bison_array_ss (id int, f10 int[]);
+insert into bison_array_ss values (1, array[1]);
+update bison_array_ss set f10[+0767]=123456;
+commit;
+select f10[+0767] from bison_array_ss;
+update bison_array_ss set f10[-0767]=123456;
+select f10[-0767] from bison_array_ss;
+drop table bison_array_ss;
 alter system set use_bison_parser = false;
