@@ -39,6 +39,7 @@
 #include "ogsql_privilege.h"
 #include "pl_ddl_parser.h"
 #include "cm_utils.h"
+#include "cm_dec8.h"
 #include "decl.h"
 
 /* Report a new grammar diagnosis; existing errors must not suppress this path. */
@@ -157,8 +158,8 @@ static status_t sql_bison_make_all_priv_list(sql_stmt_t *stmt, const char *name,
 static status_t sql_bison_copy_cstr_if_present(sql_stmt_t *stmt, char *src, text_t *dst);
 static status_t sql_bison_copy_text_if_present(sql_stmt_t *stmt, text_t *src, text_t *dst);
 static status_t strGetInt64ByLen(const char *str, size_t len, int64 *value);
-static status_t strGetPureInt64(const char *str, int64 *value);
 static status_t strGetInt64(const char *str, int64 *value);
+static status_t strGetSeqvalInt64(const char *str, bool32 is_neg, int64 *value);
 static char* ds_unit_to_str(interval_unit_order_t order);
 static interval_unit_t get_interval_unit(interval_unit_order_t order);
 static interval_unit_t generate_interval_unit(interval_unit_order_t from, interval_unit_order_t to);
@@ -1487,6 +1488,8 @@ indirection_el:
                         &expr, $2, @2.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init const expr failed");
                     }
+                    expr->root->ident_quoted =
+                        pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @2.offset);
                     $$ = expr;
                 }
             | '.' DELETE_P
@@ -4084,6 +4087,8 @@ target_alias_keyword:
             | JSON        { $$ = "JSON"; }
             | JSONB       { $$ = "JSONB"; }
             | OWNER       { $$ = "OWNER"; }
+            | TIME        { $$ = "TIME"; }
+            | YEAR_P      { $$ = "YEAR"; }
         ;
 
 /*****************************************************************************
@@ -7396,6 +7401,8 @@ func_name:      type_function_name
                             &expr, $1, @1.loc) != OG_SUCCESS) {
                             parser_abort_or_yyerror("init const expr failed");
                         }
+                        expr->root->ident_quoted =
+                            pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @1.offset);
                         if (cm_galist_insert(name_list, expr) != OG_SUCCESS) {
                             parser_abort_or_yyerror("insert function list failed.");
                         }
@@ -7412,6 +7419,8 @@ func_name:      type_function_name
                             &expr, $1, @1.loc) != OG_SUCCESS) {
                             parser_abort_or_yyerror("init const expr failed");
                         }
+                        expr->root->ident_quoted =
+                            pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @1.offset);
                         if (cm_galist_insert(name_list, expr) != OG_SUCCESS) {
                             parser_abort_or_yyerror("insert function list failed.");
                         }
@@ -11452,7 +11461,7 @@ BigintOnly:
             FCONST
                 {
                     int64 res = 0;
-                    if (strGetPureInt64($1, &res) != OG_SUCCESS) {
+                    if (strGetSeqvalInt64($1, OG_FALSE, &res) != OG_SUCCESS) {
                         parser_abort_or_yyerror("get int64 failed");
                     }
                     $$ = res;
@@ -11460,7 +11469,7 @@ BigintOnly:
             | '+' FCONST
                 {
                     int64 res = 0;
-                    if (strGetPureInt64($2, &res) != OG_SUCCESS) {
+                    if (strGetSeqvalInt64($2, OG_FALSE, &res) != OG_SUCCESS) {
                         parser_abort_or_yyerror("get int64 failed");
                     }
                     $$ = + res;
@@ -11468,10 +11477,10 @@ BigintOnly:
             | '-' FCONST
                 {
                     int64 res = 0;
-                    if (strGetPureInt64($2, &res) != OG_SUCCESS) {
+                    if (strGetSeqvalInt64($2, OG_TRUE, &res) != OG_SUCCESS) {
                         parser_abort_or_yyerror("get int64 failed");
                     }
-                    $$ = - res;
+                    $$ = res;
                 }
             | SignedIconst
                 {
@@ -17739,6 +17748,7 @@ snapshot_alias_keyword:
             | DEALLOCATE
             | DECLARE
             | DEFAULTS
+            | DEFERRABLE
             | DEFERRED
             | DEFINER
             | DELIMITED
@@ -18355,6 +18365,7 @@ col_name_keyword:
             | UNIQUE
             | FOREIGN
             | OUT_P
+            | OFFSET
         ;
 
 
@@ -18389,7 +18400,6 @@ reserved_keyword:
             | CURRENT_TIME
             | DB_P
             | DEFAULT
-            | DEFERRABLE
             | DELETE_P
             | DESC
             | DISTINCT
@@ -18425,7 +18435,6 @@ reserved_keyword:
             | NOCYCLE
             | NOT
             | NULL_P
-            | OFFSET
             | ON
             | ONLINE
             | ONLY
@@ -19475,14 +19484,31 @@ static status_t strGetInt64ByLen(const char *str, size_t len, int64 *value)
     return OG_SUCCESS;
 }
 
-static status_t strGetPureInt64(const char *str, int64 *value)
-{
-    return strGetInt64ByLen(str, strlen(str), value);
-}
-
 static status_t strGetInt64(const char *str, int64 *value)
 {
     return strGetInt64ByLen(str, strlen(str) - 1, value);
+}
+
+/* Align with lex_expected_fetch_seqval: the text must be an integer, values
+ * beyond the int64 range are clamped to OG_MAX_INT64/OG_MIN_INT64. */
+static status_t strGetSeqvalInt64(const char *str, bool32 is_neg, int64 *value)
+{
+    dec8_t dec;
+    text_t text;
+
+    cm_str2text((char *)str, &text);
+    if (cm_text_to_dec8(&text, &dec) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (!cm_dec8_is_integer(&dec)) {
+        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "sequence value must be a bigint");
+        return OG_ERROR;
+    }
+    if (is_neg) {
+        cm_dec8_negate(&dec);
+    }
+    (void)cm_dec8_to_int64_range(&dec, value, ROUND_TRUNC);
+    return OG_SUCCESS;
 }
 
 static interval_unit_t get_interval_unit(interval_unit_order_t order)

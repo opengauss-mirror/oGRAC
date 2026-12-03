@@ -413,7 +413,9 @@ typedef struct st_expr_node {
     bool8 parent_ref : 1;     // true means is already added to parent refs
     bool8 is_pkg : 1;         // if in user defined pkg
     uint8 lang_type;          // for proc/func lang type
-    uint8 unused[2];
+    uint8 ident_quoted : 1;   // name from a quoted identifier, keep its case
+    uint8 unused : 7;
+    uint8 unused2;
 
     json_func_attr_t json_func_attr; // for json_value/json_query/json_mergepatch
     distinct_t dis_info;

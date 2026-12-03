@@ -214,6 +214,15 @@ static inline status_t sql_word_as_func(sql_stmt_t *stmt, word_t *word, var_word
     return OG_SUCCESS;
 }
 
+static inline status_t sql_expr_copy_func_name(sql_stmt_t *stmt, expr_tree_t *list_expr,
+    word_type_t word_type, sql_text_t *sql_text, sql_text_t *dst)
+{
+    sql_text->value = list_expr->root->value.v_text;
+    sql_text->loc = list_expr->root->loc;
+    return sql_copy_object_name_loc(stmt->context,
+        list_expr->root->ident_quoted ? WORD_TYPE_DQ_STRING : word_type, sql_text, dst);
+}
+
 static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, var_word_t *var_word)
 {
     /* the caller should check the list content, it should be all const string epxr in the list */
@@ -223,7 +232,7 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     sql_text.loc = list_expr->root->loc;
     if (list->count == 1) {
         OG_RETURN_IFERR(
-            sql_copy_object_name_loc(stmt->context, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -238,10 +247,8 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
         OG_RETURN_IFERR(sql_copy_object_name_prefix_tenant_loc(stmt, WORD_TYPE_UNKNOWN,
                                                                &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
         OG_RETURN_IFERR(
-            sql_copy_object_name_loc(stmt->context, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -251,15 +258,11 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     } else if (list->count == 3) {
         OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
         OG_RETURN_IFERR(
-            sql_copy_object_name_loc(stmt->context, WORD_TYPE_UNKNOWN, &sql_text, &var_word->func.pack));
+            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_UNKNOWN, &sql_text, &var_word->func.pack));
         list_expr = cm_galist_get(list, 2);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
         OG_RETURN_IFERR(
-            sql_copy_object_name_loc(stmt->context, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
