@@ -54,6 +54,7 @@ extern "C"
 #define RC_CMS_REMOTE_TARGET      1  // RC CMS REMOTE_TARGET slot id, persist the db resource target  status
 #define RC_CMS_ABORT_REF_MAP      2  // RC CMS ABORT_REF_MAP slot id, persist the db resource abort reference status
 #define RC_REFORM_TRIGGER_VERSION 3  // RC REFORM TRIGER VERSION slot id, persist the db reform version
+#define RC_CMS_INST_LSNR         4  // RC CMS INST_LSNR slot id, persist per-instance db listener host/port
 
 typedef enum e_reform_work_state {
     RC_JOINING          = 0,

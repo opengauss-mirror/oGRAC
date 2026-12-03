@@ -683,6 +683,21 @@ static inline status_t cs_get_int16(cs_packet_t *pack, int16 *value)
     return OG_SUCCESS;
 }
 
+/* read a 2-byte int16 without the 4-byte alignment used by cs_get_int16 */
+static inline status_t cs_get_int16_2(cs_packet_t *pack, int16 *value)
+{
+    int16 temp_value;
+    CM_POINTER(pack);
+    CM_CHECK_RECV_PACK_FREE(pack, sizeof(int16));
+    temp_value = *(int16 *)CS_READ_ADDR(pack);
+    pack->offset += sizeof(int16);
+    temp_value = CS_DIFFERENT_ENDIAN(pack->options) ? cs_reverse_int16(temp_value) : temp_value;
+    if (value != NULL) {
+        *value = temp_value;
+    }
+    return OG_SUCCESS;
+}
+
 static inline status_t cs_get_double(cs_packet_t *pack, double *value)
 {
     double temp_value;

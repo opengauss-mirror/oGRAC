@@ -70,6 +70,8 @@
 
 #define CS_CMD_CEIL          (uint8)32 /* the ceil of cmd */
 
+#define CS_CMD_CMS_NOTIFY    (uint8)64 /* unsolicited CMS cluster-status push to JDBC, matches JDBC CMS_NOTIFY */
+
 typedef enum en_protocol_type {
     PROTO_TYPE_UNKNOWN = 0,
     PROTO_TYPE_CT = 1,

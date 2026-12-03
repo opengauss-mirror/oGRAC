@@ -357,6 +357,8 @@ bool32 check_id_in_list(uint8 inst_id, instance_list_t *list);
 void add_id_to_list(uint8 inst_id, instance_list_t *list);
 
 void rc_notify_cluster_change(struct st_cms_res_status_list_t *res_list);
+typedef void (*rc_jdbc_notify_t)(struct st_cms_res_status_list_t *res_list);
+void rc_register_jdbc_notify(rc_jdbc_notify_t func);
 status_t rc_change_role(uint8 oper);  // 1: upgrade to master; 2:downgrade from master
 void rc_reset_reform_stat(void);
 void rc_sleep_random(uint32 range);

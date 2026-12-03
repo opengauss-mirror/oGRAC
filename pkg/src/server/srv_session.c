@@ -36,6 +36,7 @@
 #include "srv_stat.h"
 #include "dtc_dmon.h"
 #include "cm_io_record.h"
+#include "srv_cms_notify.h"
 
 static sql_stat_t g_stat_info_4_init = { 0 };
 static knl_stat_t g_knl_stat_info_4_init = { 0 };
@@ -191,6 +192,13 @@ status_t srv_reset_session(session_t *session, cs_pipe_t *pipe)
         OG_CHALLENGE_PART_NUM * OG_MAX_CHALLENGE_LEN));
 
     OG_INIT_SPIN_LOCK(session->dbg_ctl_lock);
+    /* send_lock is initialized once when the session is first created and is
+       intentionally not reinitialized here: a broadcast may still hold it, and
+       reinitializing would break the mutual exclusion with send/disconnect */
+    cm_spin_lock(&session->send_lock, NULL);
+    cm_atomic32_set(&session->cms_notify_pending, OG_FALSE);
+    session->cms_notify_gen = 0;
+    cm_spin_unlock(&session->send_lock);
 
     if (session->priv_upgrade) {
         session->priv = OG_FALSE;
@@ -519,6 +527,9 @@ static status_t srv_init_new_session(cs_pipe_t *pipe, session_t *session)
     session->knl_session.trig_ui = NULL;
     session->knl_session.user_locked_ddl = OG_FALSE;
     session->kill_lock = 0;
+    session->send_lock = 0;
+    cm_atomic32_set(&session->cms_notify_pending, OG_FALSE);
+    session->cms_notify_gen = 0;
     session->interactive_info.is_on = OG_FALSE;
     session->interactive_info.is_timeout = OG_FALSE;
     session->interactive_info.response_time = 0;
@@ -871,6 +882,13 @@ void srv_deinit_session(session_t *session)
         cm_spin_unlock_if_exists(target_lock);
     }
 
+    /*
+     * Serialize disconnect and de-auth with the per-session send_lock so a
+     * concurrent CMS broadcast cannot write to a socket that is being closed or
+     * reused. The section is short (socket close + flag writes).
+     */
+    cm_spin_lock(&session->send_lock, NULL);
+
     /* close pipe */
     if (session->pipe != NULL) {
 #ifndef WIN32
@@ -888,6 +906,8 @@ void srv_deinit_session(session_t *session)
     session->is_auth = OG_FALSE;
     session->auth_status = AUTH_STATUS_NONE;
     session->is_reg = OG_FALSE;
+
+    cm_spin_unlock(&session->send_lock);
 
     // this flag can only assigned to false in session initialize phase
     // to make sure that not be killed more than once in following scenario:
@@ -938,7 +958,11 @@ void srv_release_session(session_t *session)
 
 status_t srv_return_error(session_t *session)
 {
-    status_t ret = session->sender->send_result_error(session);
+    status_t ret;
+    cm_spin_lock(&session->send_lock, NULL);
+    ret = session->sender->send_result_error(session);
+    srv_cms_notify_flush_pending(session);
+    cm_spin_unlock(&session->send_lock);
     if (ret != OG_SUCCESS) {
         OG_LOG_DEBUG_ERR("send result error failed, close this session");
     }
@@ -947,7 +971,11 @@ status_t srv_return_error(session_t *session)
 
 status_t srv_return_success(session_t *session)
 {
-    status_t ret = session->sender->send_result_success(session);
+    status_t ret;
+    cm_spin_lock(&session->send_lock, NULL);
+    ret = session->sender->send_result_success(session);
+    srv_cms_notify_flush_pending(session);
+    cm_spin_unlock(&session->send_lock);
     if (ret != OG_SUCCESS) {
         OG_LOG_DEBUG_ERR("send result success failed, close this session");
     }

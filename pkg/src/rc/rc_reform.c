@@ -65,11 +65,25 @@ static void rc_update_cluster_view(cms_res_status_list_t *res_list)
     return;
 }
 
+static rc_jdbc_notify_t g_jdbc_notify = NULL;
+
+/*
+ * Register the callback fired on every CMS cluster-change notification.
+ * Called once at instance startup; only one slot, the last registration wins.
+ */
+void rc_register_jdbc_notify(rc_jdbc_notify_t func)
+{
+    g_jdbc_notify = func;
+}
+
 // cms register functions
 void rc_notify_cluster_change(cms_res_status_list_t *res_list)
 {
     g_rc_ctx->info.fetch_cms_time = RC_TRY_FETCH_CMS;
     OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[RC] cms notify cluster change");
+    if (g_jdbc_notify != NULL) {
+        g_jdbc_notify(res_list);
+    }
 }
 
 status_t rc_change_role(uint8 oper)

@@ -104,6 +104,7 @@ EXTER_ATTACK status_t cs_write_stream_timeout(cs_pipe_t *pipe, const char *buf, 
 EXTER_ATTACK status_t cs_read_stream(cs_pipe_t *pipe, char *buf, uint32 timeout, uint32 max_size, int32 *size);
 EXTER_ATTACK status_t cs_send_bytes(cs_pipe_t *pipe, const char *buf, uint32 size);
 EXTER_ATTACK status_t cs_write(cs_pipe_t *pipe, cs_packet_t *pack);
+EXTER_ATTACK status_t cs_write_timeout(cs_pipe_t *pipe, cs_packet_t *pack, uint32 timeout);
 socket_t cs_get_socket_fd(cs_pipe_t *pipe);
 status_t cs_call(cs_pipe_t *pipe, cs_packet_t *req, cs_packet_t *ack);
 status_t cs_call_ex(cs_pipe_t *pipe, cs_packet_t *req, cs_packet_t *ack);
