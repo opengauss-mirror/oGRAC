@@ -458,7 +458,7 @@ class DssCtl:
             return
         self.reghl_dss_disk()
         self.begin_time = str(datetime.datetime.now()).split(".")[0]
-        if is_open_euler():
+        if is_open_euler() or os.path.exists("/etc/euleros-release"):
             cmd = f"source ~/.bashrc && nohup dssserver -D {self.dss_home} &"
             subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.wait_dss_instance_started()
