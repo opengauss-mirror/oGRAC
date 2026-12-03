@@ -228,6 +228,23 @@ SQL> drop profile bison_ddl_profile;
 
 Succeed.
 
+SQL>
+SQL> create table bison_ddl_pctfree(id int) pctfree 81;
+
+OG-00601, [1:48]Sql syntax error: pctfree must between 0 and 80
+SQL> create table bison_ddl_pctfree(
+  2     c varchar(2000) default 'a' on update cast(cast('c' as char(4000)) as char(4001)) primary key
+  3 ) pctfree 85;
+
+OG-00601, [3:11]Sql syntax error: pctfree must between 0 and 80
+SQL> create table bison_ddl_pctfree(id int) pctfree 80;
+
+Succeed.
+
+SQL> drop table bison_ddl_pctfree;
+
+Succeed.
+
 SQL> 
 SQL> create table bison_ddl_tab(id int, val int);
 

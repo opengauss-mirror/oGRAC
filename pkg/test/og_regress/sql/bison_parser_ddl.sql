@@ -58,6 +58,13 @@ create table "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 create or replace profile bison_ddl_profile limit sessions_per_user 1;
 drop profile bison_ddl_profile;
 
+create table bison_ddl_pctfree(id int) pctfree 81;
+create table bison_ddl_pctfree(
+    c varchar(2000) default 'a' on update cast(cast('c' as char(4000)) as char(4001)) primary key
+) pctfree 85;
+create table bison_ddl_pctfree(id int) pctfree 80;
+drop table bison_ddl_pctfree;
+
 create table bison_ddl_tab(id int, val int);
 create table bison_ddl_type_array_tab (
     i_default_array interval day(4) to second[6],

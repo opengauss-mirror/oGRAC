@@ -13479,7 +13479,7 @@ table_attr:
                     }
                     attr->type = TABLE_ATTR_PCTFREE;
                     if ($2 < 0 || $2 > 80) {
-                        parser_yyerror("initrans must between 0 and 80.");
+                        parser_yyerror("pctfree must between 0 and 80");
                     }
                     attr->int_value = $2;
                     $$ = attr;
