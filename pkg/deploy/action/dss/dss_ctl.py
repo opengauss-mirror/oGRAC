@@ -23,6 +23,7 @@ if ACTION_ROOT not in sys.path:
 from config import get_config, VG_CONFIG, INST_CONFIG
 from log_config import get_logger
 from shared_disk_check import assert_block_device
+from utils import is_open_euler
 
 LOG = get_logger()
 
@@ -457,7 +458,7 @@ class DssCtl:
             return
         self.reghl_dss_disk()
         self.begin_time = str(datetime.datetime.now()).split(".")[0]
-        if os.path.exists("/etc/openEuler-release") or os.path.exists("/etc/euleros-release"):
+        if is_open_euler():
             cmd = f"source ~/.bashrc && nohup dssserver -D {self.dss_home} &"
             subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.wait_dss_instance_started()
