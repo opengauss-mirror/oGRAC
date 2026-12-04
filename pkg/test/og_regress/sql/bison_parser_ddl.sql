@@ -101,6 +101,12 @@ create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int);
 alter table bison_ddl_auto_tab auto_increment = 10;
 drop table if exists bison_ddl_auto_tab;
 
+create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int) auto_increment = 2147483648;
+insert into bison_ddl_auto_tab(val) values (1);
+select id from bison_ddl_auto_tab;
+drop table bison_ddl_auto_tab;
+create table bison_ddl_auto_tab(id int primary key auto_increment, val int) auto_increment = 2147483648;
+
 create table bison_ddl_part_tab(id int, val int)
 partition by range(id) (
     partition p1 values less than (10),

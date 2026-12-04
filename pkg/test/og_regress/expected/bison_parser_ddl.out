@@ -374,6 +374,30 @@ SQL> drop table if exists bison_ddl_auto_tab;
 Succeed.
 
 SQL> 
+SQL> create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int) auto_increment = 2147483648;
+
+Succeed.
+
+SQL> insert into bison_ddl_auto_tab(val) values (1);
+
+1 rows affected.
+
+SQL> select id from bison_ddl_auto_tab;
+
+ID
+--------------------
+2147483648
+
+1 rows fetched.
+
+SQL> drop table bison_ddl_auto_tab;
+
+Succeed.
+
+SQL> create table bison_ddl_auto_tab(id int primary key auto_increment, val int) auto_increment = 2147483648;
+
+OG-00659, INTEGER out of range
+SQL>
 SQL> create table bison_ddl_part_tab(id int, val int)
   2 partition by range(id) (
   3     partition p1 values less than (10),

@@ -430,6 +430,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
              opt_partition_store_in_clause tablespaceList opt_interval_tablespaceList func_args_with_defaults_list
              func_args_with_defaults proc_args grantee_list sys_priv_list obj_priv_list revokee_list
 %type <ival64> num_size opt_blocksize next_size max_size extents_clause BigintOnly SignedIconst opt_punch_size opt_segments
+%type <ival64> auto_increment_start
 %type <uval64> Uint64Only
 %type <dev_def> logfile datafile ctrlfile_file
 %type <inode> instance_node
@@ -10239,6 +10240,11 @@ num_size:
             }
     ;
 
+auto_increment_start:
+            num_size    { $$ = $1; }
+            | I64CONST  { $$ = $1; }
+        ;
+
 opt_blocksize:
             BOLCKSIZE num_size
                 {
@@ -13577,7 +13583,7 @@ table_attr:
                     attr->partition = (parser_table_part*)$1;
                     $$ = attr;
                 }
-            | AUTO_INCREMENT opt_equal num_size
+            | AUTO_INCREMENT opt_equal auto_increment_start
                 {
                     table_attr_t *attr = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
