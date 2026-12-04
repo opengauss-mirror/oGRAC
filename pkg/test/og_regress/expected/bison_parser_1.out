@@ -571,6 +571,55 @@ BISON_NOT_IN_MIDDLE_ROW
 
 1 rows fetched.
 
+SQL> -- A parenthesized arithmetic expression accepts an IN value list as well as a subquery.
+SQL> select count(*) as paren_not_in_list from sys_dummy where (4.14 + 1 * ceil(1)) not in (25 / 10010.222 * sign(3), floor(10) / floor(14) + 100);
+
+PAREN_NOT_IN_LIST   
+--------------------
+1                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_match from sys_dummy where (1 + 2) not in (3, 4);
+
+PAREN_NOT_IN_MATCH  
+--------------------
+0                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_match from sys_dummy where (1 + 2) in (3, 9);
+
+PAREN_IN_MATCH      
+--------------------
+1                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_miss from sys_dummy where (1 + 2) in (4, 9);
+
+PAREN_IN_MISS       
+--------------------
+0                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_subquery from sys_dummy where (1) not in (select 2 from sys_dummy);
+
+PAREN_NOT_IN_SUBQUERY
+---------------------
+1                    
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
+
+PAREN_IN_SUBQUERY   
+--------------------
+1                   
+
+1 rows fetched.
+
 SQL> select count(*) as bison_in_middle_subquery from sys_dummy where (2, 2) in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 
 OG-00601, [1:90]Sql syntax error: too many columns
