@@ -44,6 +44,6 @@ fi
 ACTION=$1
 shift
 
-python3 "${CURRENT_PATH}/ograc_exporter_deploy.py" "${ACTION}" "$@" >> "${LOG_FILE}" 2>&1
-exit_code=$?
+python3 "${CURRENT_PATH}/ograc_exporter_deploy.py" "${ACTION}" "$@" 2>&1 | tee -a "${LOG_FILE}"
+exit_code=${PIPESTATUS[0]}
 exit ${exit_code}

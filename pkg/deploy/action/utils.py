@@ -176,6 +176,21 @@ def copy_tree(src, dst, replace=False, skip_names=None):
         shutil.copy2(src, dst)
 
 
+def get_os_release_value(key, os_release="/etc/os-release"):
+    if not os.path.isfile(os_release):
+        return ""
+    with open(os_release, encoding="utf-8") as release_file:
+        for line in release_file:
+            name, separator, value = line.strip().partition("=")
+            if separator and name == key:
+                return value.strip('"')
+    return ""
+
+
+def is_open_euler(os_release="/etc/os-release"):
+    return get_os_release_value("ID", os_release).lower() == "openeuler"
+
+
 def read_json(filepath):
     """Read JSON file."""
     with open(filepath, "r", encoding="utf-8") as f:

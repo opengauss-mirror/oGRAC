@@ -49,21 +49,6 @@ int32 cm_iof_register(iof_reg_out_t *iof_out)
     }
 
     // Any host can perform reservation operations, but at least one host must perform
-    // On some shared storage (e.g. Huawei VBS) a second RESERVE from another
-    // registrant returns CHECK CONDITION even though the LUN already holds a
-    // valid Write Exclusive, Registrants Only reservation. Query the current
-    // reservation holder first; if a reservation already exists we only need
-    // to remain registered in order to write to the LUN.
-    int64 current_resk = 0;
-    uint32 generation = 0;
-    ret = cm_scsi3_rres(fd, &current_resk, &generation);
-    if (ret == OG_SUCCESS && current_resk != 0) {
-        OG_LOG_RUN_INF("IOfence register succ (reservation already held by rk %lld), rk %lld, dev %s.",
-                       current_resk, CM_OUT_SCSI_RK(iof_out), iof_out->dev);
-        close(fd);
-        return OG_SUCCESS;
-    }
-
     ret = cm_scsi3_reserve(fd, CM_OUT_SCSI_RK(iof_out));
     if (OG_SUCCESS != ret) {
         OG_LOG_DEBUG_ERR("Scsi3 reserve failed, rk %lld, dev %s.", CM_OUT_SCSI_RK(iof_out), iof_out->dev);

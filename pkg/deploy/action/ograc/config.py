@@ -130,6 +130,7 @@ class PathConfig:
         self.instance = instance or InstanceConfig()
         self.ograc_home = ograc_home
         self.data_root = data_root
+        self.rpm_flag = posixpath.join(ograc_home, "installed_by_rpm")
 
         install_conf = install_conf or {}
         self.r_install_path = install_conf.get("R_INSTALL_PATH", posixpath.join(ograc_home, "ograc", "server"))

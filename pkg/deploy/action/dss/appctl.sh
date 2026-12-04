@@ -63,8 +63,8 @@ ACTION=$1
 shift
 
 # ---- 调度到 Python 部署编排器 ----
-python3 "${CURRENT_PATH}/dss_deploy.py" "${ACTION}" "$@" > "${LOG_FILE}" 2>&1
-exit_code=$?
+python3 "${CURRENT_PATH}/dss_deploy.py" "${ACTION}" "$@" 2>&1 | tee -a "${LOG_FILE}"
+exit_code=${PIPESTATUS[0]}
 
 if [ ${exit_code} -ne 0 ]; then
     echo "DSS ${ACTION} failed (exit code: ${exit_code}). Diagnostics emitted above. [Line:${LINENO}, File:${SCRIPT_NAME}]"
