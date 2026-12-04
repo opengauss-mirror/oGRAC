@@ -1274,19 +1274,23 @@ status_t sql_parse_altable_column_rename(sql_stmt_t *stmt, lex_t *lex, knl_altab
     return lex_expected_end(lex);
 }
 
-static status_t og_try_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t *column, type_word_t *type,
-    bool32 *found)
+static status_t og_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t *column, type_word_t *type)
 {
     word_t typword;
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
     if (lex_try_match_datatype_bison(&typword, stmt->session->dbcompatibility) != OG_SUCCESS) {
-        *found = OG_FALSE;
-        return OG_SUCCESS;
+        char *name = W2S(&typword);
+        if (name == NULL) {
+            return OG_ERROR;
+        }
+        if (!type->name_sensitive) {
+            cm_str_lower(name);
+        }
+        OG_SRC_THROW_ERROR_EX(type->loc, ERR_SQL_SYNTAX_ERROR, "datatype expected, but got '%s'", name);
+        return OG_ERROR;
     }
-
-    *found = OG_TRUE;
 
     MEMS_RETURN_IFERR(memset_s(&column->typmod, sizeof(typmode_t), 0, sizeof(typmode_t)));
 
@@ -1582,7 +1586,6 @@ static status_t og_parse_column(sql_stmt_t *stmt, knl_table_def_t *def, parse_co
 {
     text_t name;
     knl_column_def_t *column = NULL;
-    bool32 found = OG_FALSE;
 
     name.str = parse_column->col_name;
     name.len = strlen(parse_column->col_name);
@@ -1601,12 +1604,10 @@ static status_t og_parse_column(sql_stmt_t *stmt, knl_table_def_t *def, parse_co
     column->table = (void *)def;
     cm_galist_init(&column->ref_columns, stmt->context, sql_alloc_mem);
 
-    if (parse_column->type != NULL) {
-        OG_RETURN_IFERR(og_try_parse_column_datatype(stmt, column, parse_column->type, &found));
-    }
-
-    parse_column->has_datatype = found;
-    if (!found) {
+    parse_column->has_datatype = (parse_column->type != NULL);
+    if (parse_column->has_datatype) {
+        OG_RETURN_IFERR(og_parse_column_datatype(stmt, column, parse_column->type));
+    } else {
         *expect_as = OG_TRUE;
         column->datatype = OG_TYPE_UNKNOWN;
     }
