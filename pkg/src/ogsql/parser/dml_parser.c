@@ -2121,6 +2121,16 @@ static void sql_set_view_select_node_type(select_node_t *node)
     sql_set_view_select_node_type(node->right);
 }
 
+static status_t bison_parse_view_query(sql_stmt_t *stmt, sql_text_t *sql, sql_select_t **select_ctx)
+{
+    /* Names in the stored definition are independent of the caller's PL variables. */
+    void *saved_compiler = stmt->pl_compiler;
+    stmt->pl_compiler = NULL;
+    status_t status = raw_parser_internal(stmt, sql, (void **)select_ctx, OG_FALSE, OG_TRUE);
+    stmt->pl_compiler = saved_compiler;
+    return status;
+}
+
 status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **select_ctx, source_location_t *loc)
 {
     sql_text_t sql_text;
@@ -2134,7 +2144,7 @@ status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **
     if (g_instance->sql.use_bison_parser && stmt->session->dbcompatibility == 'A') {
         OG_RETURN_IFERR(sql_stack_safe(stmt));
         /* Reparsed view text must retain the grammar's FOR UPDATE restriction. */
-        OG_RETURN_IFERR(raw_parser_internal(stmt, &sql_text, (void **)select_ctx, OG_FALSE, OG_TRUE));
+        OG_RETURN_IFERR(bison_parse_view_query(stmt, &sql_text, select_ctx));
         if (*select_ctx == NULL) {
             OG_SRC_THROW_ERROR(*loc, ERR_SQL_SYNTAX_ERROR, "SELECT expected in view definition");
             return OG_ERROR;
