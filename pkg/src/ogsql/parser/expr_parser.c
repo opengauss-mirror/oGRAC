@@ -21,6 +21,7 @@
 #include "ogsql_select_parser.h"
 #include "base_compiler.h"
 #include "pl_compiler.h"
+#include "pl_memory.h"
 #include "pl_udt.h"
 #include "ogsql_package.h"
 
@@ -3805,6 +3806,50 @@ static status_t sql_try_convert_static_pl_var_to_param(sql_stmt_t *stmt, expr_no
     node->value.is_null = OG_FALSE;
     node->value.type = OG_TYPE_INTEGER;
     VALUE(uint32, &node->value) = param_id;
+    return OG_SUCCESS;
+}
+
+static bool32 sql_bison_cursor_matches_block(pl_compiler_t *compiler, plv_decl_t *decl, text_t *block)
+{
+    int32 id = decl->vid.block;
+    /* plc_find_block_decl also searches compiler->decls without checking the block name. */
+    return block->len == 0 || (id >= 0 && (uint32)id < compiler->stack.depth &&
+        cm_text_equal_ins(&compiler->stack.items[id].name, block));
+}
+
+status_t sql_bison_create_cursor_rowid_param(sql_stmt_t *stmt, name_with_owner *cursor, expr_tree_t **expr)
+{
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+    plc_variant_name_t var = { .block_name = cursor->owner, .name = cursor->name, .types = PLV_VARIANT_AND_CUR };
+    plv_decl_t *decl = NULL;
+    plv_decl_t *binding = NULL;
+    expr_node_t *node = NULL;
+
+    if (compiler == NULL || compiler->current_input == NULL) {
+        OG_SRC_THROW_ERROR(cursor->loc, ERR_SQL_SYNTAX_ERROR, "CURRENT OF requires a PL/SQL cursor");
+        return OG_ERROR;
+    }
+#ifdef OG_RAC_ING
+    if (IS_COORDINATOR && IS_APP_CONN(compiler->stmt->session)) {
+        OG_SRC_THROW_ERROR(cursor->loc, ERR_PL_SYNTAX_ERROR_FMT, "CURRENT OF is not supported at CN.");
+        return OG_ERROR;
+    }
+#endif
+    plc_find_block_decl(compiler, &var, &decl);
+    if (decl == NULL || decl->type != PLV_CUR || !sql_bison_cursor_matches_block(compiler, decl, &var.block_name)) {
+        OG_SRC_THROW_ERROR(cursor->loc, ERR_INVALID_CURSOR);
+        return OG_ERROR;
+    }
+
+    /* Only this input should read the cursor's ROWID. Other references still use the cursor value. */
+    OG_RETURN_IFERR(pl_alloc_mem(compiler->entity, sizeof(plv_decl_t), (void **)&binding));
+    *binding = *decl;
+    binding->vid.is_rowid = OG_TRUE;
+    OG_RETURN_IFERR(sql_init_expr_node(stmt, expr, &node, OG_TYPE_COLUMN, EXPR_NODE_V_ADDR, cursor->loc));
+    OG_RETURN_IFERR(plc_bison_build_var_address(stmt, binding, node, (int32)OG_INVALID_ID32, (int32)OG_INVALID_ID32));
+    OG_RETURN_IFERR(sql_try_convert_static_pl_var_to_param(stmt, node));
+    APPEND_CHAIN(&((*expr)->chain), node);
+    sql_generate_expr(*expr);
     return OG_SUCCESS;
 }
 
