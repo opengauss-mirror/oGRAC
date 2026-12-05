@@ -1142,8 +1142,23 @@ static bool32 heap_prepare_extend(knl_session_t *session, heap_t *heap, uint32 m
         if (!heap->extending) {
             if (DB_IS_CLUSTER(session)) {
                 bool8 is_extending = OG_FALSE;
-                (void)dtc_get_heap_extend_status(session, heap, part_loc, &is_extending);
-                if (is_extending == OG_FALSE) {
+                bool32 can_extend = OG_FALSE;
+                if (session->kernel->attr.enable_gbp_rc) {
+                    /* GBP process-crash recovery: an unknown peer state must not
+                     * authorize extension, because the peer may be extending the
+                     * same heap while the status RPC was lost. Release the
+                     * distributed lock below before waiting and retrying. */
+                    is_extending = OG_TRUE;
+                    can_extend = (dtc_get_heap_extend_status(session, heap, part_loc, &is_extending) == OG_SUCCESS &&
+                                  !is_extending);
+                } else {
+                    /* Keep the base behaviour when the feature is off: the peer
+                     * status query is advisory and an unanswered query (for
+                     * example during single-node bootstrap) does not block. */
+                    (void)dtc_get_heap_extend_status(session, heap, part_loc, &is_extending);
+                    can_extend = (is_extending == OG_FALSE);
+                }
+                if (can_extend) {
                     heap->extending = OG_TRUE;
                     heap->extend_owner = session->kernel->id;
                     dls_spin_unlock(session, &heap->lock);

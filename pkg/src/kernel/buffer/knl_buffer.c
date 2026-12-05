@@ -9,6 +9,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "ub_pool_lifecycle.h"
 #include "knl_buffer_module.h"
 #include "knl_buffer.h"
 #include "knl_buffer_access.h"
@@ -26,6 +27,7 @@
 #include "cm_memory.h"
 #include "knl_ckpt.h"
 #include "knl_remote_buffer.h"
+#include "dtc_gbp_recovery.h"
 
 /* Non-try GBP alloc: limited recycle+ckpt rounds (no infinite while). */
 #define GBP_GET_CTRL_MAX_RETRY    3U
@@ -547,6 +549,9 @@ static inline int32 buf_find_visited(buf_bucket_t **bucket_visited, uint32 bucke
 
 static inline bool32 buf_can_expire(buf_ctrl_t *ctrl, buf_expire_type_t expire_type)
 {
+    if (dtc_gbp_recovery_keep_local(ctrl->page_id)) {
+        return OG_FALSE;
+    }
     if (expire_type == BUF_EVICT) {
         return BUF_CAN_EVICT(ctrl);
     } else if (SECUREC_UNLIKELY(expire_type == BUF_EXPIRE_PAGE)) {
@@ -560,6 +565,7 @@ static inline bool32 buf_can_expire(buf_ctrl_t *ctrl, buf_expire_type_t expire_t
 
 static bool32 buf_gbp_can_expire_shmem(buf_ctrl_t *ctrl, buf_expire_type_t expire_type)
 {
+    DTC_UB_SCOPE_OR_RETURN(0);
     // TOODO: This should be an atomic load from shmem with UB API
     remote_page_info_t *shmem_meta = ctrl->shmem_page_meta;
     uint16 ref_num = shmem_meta->ref_num;
@@ -777,6 +783,7 @@ static uint32 buf_expire_normal(knl_session_t *session, buf_set_t *set, buf_ctrl
 static uint32 buf_gbp_expire_normal_shmem(knl_session_t *session, buf_set_t *set, buf_ctrl_t *ctrl,
                                       buf_expire_type_t expire_type)
 {
+    DTC_UB_SCOPE_OR_RETURN(0);
     remote_page_info_t *shmem_meta = ctrl->shmem_page_meta;
     if (!buf_gbp_can_expire_shmem(ctrl, expire_type)) {
         // TOODO: this should be an atomic UB store
@@ -1056,6 +1063,7 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
     if (session == NULL || !session->kernel->attr.enable_gbp) {
         return OG_ERROR;
     }
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     // retreive shmem set from global buffer context
     remote_buf_context_t *shmem_ctx = DRC_GBP_BUF_CTX;
 
@@ -1141,6 +1149,52 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
     }
 
     return OG_SUCCESS;
+}
+
+/*
+ * JOIN REFORM demotion: make the GBP slot image durable, then evict it.
+ * Returns OG_SUCCESS when the page no longer has a GBP binding (also when the
+ * slot is already gone), DTC_GBP_RETRY when the caller should retry (image not
+ * yet flushed, slot changed under us, or UB admission closed), and OG_ERROR on
+ * an unrecoverable eviction failure.
+ */
+status_t buf_gbp_demote_for_remaster(knl_session_t *session, page_id_t page_id)
+{
+    ub_access_scope_t scope __attribute__((cleanup(dtc_ub_scope_leave))) = dtc_ub_scope_all();
+
+    if (session == NULL || !session->kernel->attr.enable_gbp_rc || IS_INVALID_PAGID(page_id)) {
+        return OG_ERROR;
+    }
+    if (!scope.entered) {
+        /* UB admission is closed: do not mistake it for a vanished slot. */
+        return DTC_GBP_RETRY;
+    }
+
+    buf_ctrl_t *ctrl = buf_find_shmem_by_pageid(session, page_id);
+    remote_page_info_t *meta = (ctrl == NULL) ? NULL : ctrl->shmem_page_meta;
+    if (ctrl == NULL || meta == NULL || meta->generation == UINT32_MAX ||
+        meta->file_id != page_id.file || meta->page_id != page_id.page) {
+        /* Slot already evicted/reclaimed or tombstoned: only the DRC hot stat can remain. */
+        return drc_gbp_demote_clear_hot_stat(session, page_id);
+    }
+
+    uint64 head_lsn = meta->head_lsn;
+    if (head_lsn != 0) {
+        bool32 need_ckpt = OG_FALSE;
+        if (!buf_gbp_shmem_flush_ready(ctrl, &need_ckpt)) {
+            if (need_ckpt) {
+                ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_CLEAN);
+            }
+            return DTC_GBP_RETRY;
+        }
+    }
+
+    /*
+     * The slot image is durable.  The eviction revalidates (lock_ptr,
+     * head_lsn) under the slot X lock and returns DTC_GBP_RETRY if a writer
+     * advanced the page meanwhile, so retry with a fresh identity.
+     */
+    return drc_gbp_demote_shmem_page_by_ctrl(session, ctrl, meta->lock_ptr, head_lsn);
 }
 
 /*
@@ -1297,6 +1351,7 @@ static bool32 buf_gbp_recycle_shmem_victim_still_valid(buf_ctrl_t *item, buf_lru
  */
 static buf_ctrl_t *buf_gbp_recycle_shmem(knl_session_t *session, buf_set_t *shmem_set, buf_lru_list_t *list)
 {
+    DTC_UB_SCOPE_OR_RETURN(NULL);
     buf_ctrl_t *shift = NULL;
     /*
      * Cap via _GBP_RECYCLE_SCAN_BUDGET / _GBP_RECYCLE_NEED_CKPT_EARLY (defaults 128/16).
@@ -1487,6 +1542,7 @@ static buf_ctrl_t *buf_alloc_hwm(knl_session_t *session, buf_set_t *set)
 
 static inline void buf_bind_compound_shmem_slot(buf_set_t *shmem_set, buf_ctrl_t *ctrl, uint32 id)
 {
+    DTC_UB_SCOPE_OR_RETURN();
     uint32 page_size = g_dtc->kernel->attr.page_size;
 
     ctrl->shmem_page_meta = gbp_meta_at(shmem_set, id);
@@ -1768,6 +1824,7 @@ static inline void buf_update_ctrl_touch_nr(knl_session_t *session, buf_ctrl_t *
 buf_ctrl_t *buf_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_mode_t mode, uint32 options,
                            bool32 in_shmem)
 {
+    DTC_UB_SCOPE_OR_RETURN(NULL);
     uint32 hash_val = buf_page_hash_value(page_id);
     uint32 buf_set_count = in_shmem ? DRC_GBP_BUF_CTX->buf_set_count : session->kernel->buf_ctx.buf_set_count;
     uint32 buf_pool_id = buf_get_pool_id_by_hash(hash_val, buf_set_count);
@@ -1910,6 +1967,72 @@ buf_ctrl_t *buf_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_mode
  * return NULL if the page is loaded or loading by others at this time,
  * otherwise, latch the page and return
  */
+buf_ctrl_t *buf_try_latch_gbp_recovery(knl_session_t *session, page_id_t page_id, bool32 allocate)
+{
+    uint32 hash = buf_page_hash_value(page_id);
+    uint32 pool = buf_get_pool_id_by_hash(hash, session->kernel->buf_ctx.buf_set_count);
+    buf_set_t *set = &session->kernel->buf_ctx.buf_set[pool];
+    uint32 bucket_id = buf_get_bucket_id_by_hash(hash, set->bucket_num);
+    buf_bucket_t *bucket = BUF_GET_BUCKET(set, bucket_id);
+    buf_ctrl_t *fresh = NULL;
+    for (;;) {
+        cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
+        buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, page_id);
+        if (ctrl != NULL) {
+            if (ctrl->latch.stat != LATCH_STATUS_IDLE || ctrl->is_readonly || ctrl->is_marked ||
+                ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress) {
+                cm_spin_unlock(&bucket->lock);
+                ctrl = NULL;
+            } else {
+                ctrl->ref_num++;
+                ctrl->latch.stat = LATCH_STATUS_X;
+                ctrl->latch.sid = session->id;
+                ctrl->latch.xsid = session->id;
+                cm_spin_unlock(&bucket->lock);
+            }
+            if (fresh != NULL) {
+                cm_spin_lock(&set->scan_list.lock, NULL);
+                buf_lru_add_ctrl(&set->scan_list, fresh, BUF_ADD_COLD);
+                cm_spin_unlock(&set->scan_list.lock);
+            }
+            return ctrl;
+        }
+        if (fresh != NULL) {
+            fresh->ref_num = 1;
+            fresh->page_id = page_id;
+            fresh->bucket_id = bucket_id;
+            fresh->buf_pool_id = pool;
+            fresh->latch.stat = LATCH_STATUS_X;
+            fresh->latch.sid = session->id;
+            fresh->latch.xsid = session->id;
+            buf_add_to_bucket(bucket, fresh);
+            cm_spin_unlock(&bucket->lock);
+            cm_spin_lock(&set->list[fresh->list_id].lock, NULL);
+            buf_lru_add_ctrl(&set->list[fresh->list_id], fresh, BUF_ADD_OLD);
+            cm_spin_unlock(&set->list[fresh->list_id].lock);
+            return fresh;
+        }
+        cm_spin_unlock(&bucket->lock);
+        if (!allocate || page_compress(session, page_id) || DATAFILE_GET(session, page_id.file)->in_memory) {
+            return NULL;
+        }
+        fresh = buf_alloc_hwm(session, set);
+        bool32 from_hwm = fresh != NULL;
+        if (fresh == NULL) {
+            fresh = buf_recycle(session, set, &set->scan_list);
+        }
+        if (fresh == NULL) {
+            fresh = buf_recycle(session, set, &set->main_list);
+        }
+        if (fresh == NULL) {
+            ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_CLEAN);
+            return NULL;
+        }
+        buf_init_ctrl(session, set, fresh, from_hwm, ENTER_PAGE_NORMAL);
+        /* Recheck identity under the bucket after the allocation, without waiting on a raced holder. */
+    }
+}
+
 buf_ctrl_t *buf_try_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_mode_t mode, uint32 options,
                                buf_add_pos_t add_pos, bool32 in_shmem)
 {
@@ -2236,6 +2359,7 @@ buf_bucket_t *buf_find_bucket_in_remote_ctx(knl_session_t *session, page_id_t pa
 /** Finds a shmem buffer control by page id in the shmem buffer context. */
 buf_ctrl_t *buf_find_shmem_by_pageid(knl_session_t *session, page_id_t page_id)
 {
+    DTC_UB_SCOPE_OR_RETURN(NULL);
     buf_ctrl_t *ctrl = NULL;
     buf_bucket_t *bucket = buf_find_bucket_in_remote_ctx(session, page_id, DRC_GBP_BUF_CTX);
 
@@ -2616,6 +2740,7 @@ static bool32 buf_session_gbp_x_covers_s(knl_session_t *session, buf_ctrl_t *ctr
 
 bool32 buf_check_resident_page_version(knl_session_t *session, page_id_t page_id)
 {
+    DTC_UB_SCOPE_OR_RETURN(0);
     /*
      * Cluster: DCS fast path + optional RBP pull (when KNL_RBP_ENABLE), aligned with non-cluster resident refresh.
      */

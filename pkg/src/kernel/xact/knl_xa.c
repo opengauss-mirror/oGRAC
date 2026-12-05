@@ -717,6 +717,9 @@ static void xa_commit_phase1(knl_session_t *session, knl_scn_t phase1_scn)
 
     buf_enter_page(session, PAGID_U2N(page_id), LATCH_MODE_X, ENTER_PAGE_RESIDENT);
     cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        dtc_txn_hot_invalidate_item_locked(session, tx_item);
+    }
     txn->scn = tx_inc_scn(session, rm->tx_id.seg_id, txn, phase1_scn);
     txn->status = (uint8)XACT_PHASE1;
     cm_spin_unlock(&tx_item->lock);
@@ -728,6 +731,10 @@ static void xa_commit_phase1(knl_session_t *session, knl_scn_t phase1_scn)
 
     log_atomic_op_end(session);
     dtc_txn_hot_publish_item(session, tx_item, txn, session->curr_lsn);
+    /* Match tx_end: publish HOT PHASE1 before shared SCN publish. */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        KNL_SET_UB_SCN(DB_CURR_SCN_PTR(session), txn->scn);
+    }
 
     if (session->kernel->attr.serialized_commit) {
         cm_spin_unlock(&area->seri_lock);

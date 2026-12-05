@@ -11,6 +11,7 @@
  */
 #include "knl_cluster_module.h"
 #include "dtc_context.h"
+#include "dtc_ub_reclaim.h"
 #include "mes_func.h"
 #include "mes_config.h"
 #include "dtc_drc.h"
@@ -658,7 +659,13 @@ status_t dtc_startup(void)
 static int drc_unmap_shm(remote_sga_t *remote_sga, uint32 inst_count)
 {
     bool all_unmap = true;
-    uint64 data_buf_size = remote_sga->remote_buf_alloc_size;
+    /* Match dtc_mmap_remote_data_buf(): the mapping also contains locks, queues,
+     * flush LSNs and the SCN/transaction regions beyond the page-buffer area.
+     * The switch-off path unmapped remote_buf_alloc_size, which never matches the mapped
+     * length: ubsmem_shmem_unmap fails with 6010 and the pool survives shutdown,
+     * so the next restart refuses the existing allocation. Keep the mapped
+     * length unconditionally (base bug fix). */
+    uint64 data_buf_size = remote_sga->remote_total_pool_size;
 
     for (uint32 i = 0; i < inst_count; i++) {
         if (remote_sga->map_success[i] == OG_FALSE) {
@@ -724,19 +731,52 @@ void dtc_shutdown(knl_session_t *session, bool32 need_ckpt)
 
     drc_res_ctx_t *ogx = DRC_RES_CTX;
 
-    shmem_scn_cleanup();
-    if (session->kernel->attr.enable_gbp) {
+    if (session->kernel->attr.enable_gbp && !session->kernel->attr.enable_gbp_rc) {
+        /* Switch-off teardown while the recovery engine is off. */
+        shmem_scn_cleanup();
         if (drc_deinit_ubsm_mem(&ogx->remote_sga, g_dtc->profile.node_count) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("failed to deinit ubsm_mem");
         }
+        free_dtc_rc();
+        dmon_close();
+    } else if (session->kernel->attr.enable_gbp) {
+        dtc_ub_reclaim_prepare_shutdown();
+        /* Shutdown owns its final detach. A background collector must not
+         * unmap our SGA before GC/SCN and other remaining users are stopped. */
+        dtc_ub_reclaim_stop();
+        if (need_ckpt && g_rc_ctx != NULL && g_rc_ctx->started) {
+            /* Keep the pools, remaster workers and channels alive through LEAVE. */
+            rc_reform_trigger_enable();
+            free_cms_rc(OG_FALSE);
+        }
+        dmon_close();
+        cm_close_thread(&g_drc_res_ctx.gc_thread);
+        shmem_scn_cleanup();
+        (void)dtc_ub_reclaim_shutdown(session, need_ckpt);
+        free_dtc_rc();
+        /* Pool tasks exclusively own unmap; legacy teardown must not retry an
+         * SDK result whose outcome is unknown or delete a surviving allocation. */
+        if (need_ckpt && dtc_ub_local_state(session->kernel->id) == UB_LOCAL_DEALLOCATED) {
+            (void)ub_delete_shm_region(session->kernel->id);
+        }
+        if (need_ckpt && dtc_ub_local_state(session->kernel->id) == UB_LOCAL_DEALLOCATED &&
+            !ogx->remote_sga.map_success[0] && !ogx->remote_sga.map_success[1]) {
+            (void)ubsmem_finalize();
+        }
     } else if (session->kernel->attr.enable_scn_ubsmem) {
         /* SCN-only dedicated UB: region already torn down in shmem_scn_cleanup. */
+        shmem_scn_cleanup();
         if (ubsmem_finalize() != UBSM_OK) {
             OG_LOG_RUN_ERR("ubsmem_finalize failed for SCN-only UB");
         }
+        free_dtc_rc();
+        dmon_close();
+    } else {
+        /* Switch-off path: no GBP and no SCN-UB region to tear down. */
+        shmem_scn_cleanup();
+        free_dtc_rc();
+        dmon_close();
     }
-    free_dtc_rc();
-    dmon_close();
     mes_clean();
     if (!DB_CLUSTER_NO_CMS) {
         cms_res_inst_unregister();

@@ -4427,6 +4427,19 @@ static bool32 ogbak_restore_pid_is_blocked(const char *pid, ogbak_restore_blocke
     return OG_TRUE;
 }
 
+/* Multi-user hosts may run an unrelated installation whose CMS/ogracd must not
+ * block (or be touched by) this restore.  Only processes owned by the invoking
+ * user can be holding this installation's files. */
+static bool32 ogbak_restore_proc_owned_by_self(const char *pid)
+{
+    char path[OG_MAX_FILE_PATH_LENGH] = {0};
+    struct stat st;
+    if (snprintf_s(path, sizeof(path), sizeof(path) - 1, "/proc/%s", pid) < 0) {
+        return OG_FALSE;
+    }
+    return (stat(path, &st) == 0 && st.st_uid == geteuid()) ? OG_TRUE : OG_FALSE;
+}
+
 static status_t ogbak_restore_check_dss_inplace_processes(ogbak_param_t *param,
     const ogbak_scheme_d_evidence_t *scheme_d_evidence, ogbak_scheme_d_provider_t *scheme_d_provider)
 {
@@ -4458,7 +4471,8 @@ static status_t ogbak_restore_check_dss_inplace_processes(ogbak_param_t *param,
     struct dirent *entry = NULL;
     uint32 dssserver_count = 0;
     while ((entry = readdir(dir)) != NULL) {
-        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9' ||
+            ogbak_restore_proc_owned_by_self(entry->d_name) != OG_TRUE) {
             continue;
         }
         char comm[OG_NAME_BUFFER_SIZE] = {0};

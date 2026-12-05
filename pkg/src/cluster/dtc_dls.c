@@ -28,9 +28,41 @@ extern "C" {
 
 #define OG_DLS_SPIN_COUNT (3)
 
-static status_t dls_request_msg(knl_session_t *session, drid_t *id, uint8 dst_inst, uint32 cmd,
-                                drc_req_info_t *req_info, uint64 req_version)
+/* Per-request diagnostics only. Do not propagate these through the business
+ * is_btree_splitting flag or change the lock ACK wire format. */
+typedef enum en_dls_request_failure {
+    DLS_FAILURE_NONE = 0,
+    DLS_FAILURE_UNKNOWN,
+    DLS_FAILURE_BTREE_SPLITTING,
+    DLS_FAILURE_TRANSPORT,
+    DLS_FAILURE_REMOTE,
+    DLS_FAILURE_INVALID_ACK,
+    DLS_FAILURE_REFORM,
+    DLS_FAILURE_RELEASE_TIMEOUT,
+    DLS_FAILURE_INVALID_STATE
+} dls_request_failure_t;
+
+static const char *dls_request_failure_name(dls_request_failure_t failure)
 {
+    switch (failure) {
+        case DLS_FAILURE_NONE: return "NONE";
+        case DLS_FAILURE_BTREE_SPLITTING: return "BTREE_SPLITTING";
+        case DLS_FAILURE_TRANSPORT: return "TRANSPORT_ERROR";
+        case DLS_FAILURE_REMOTE: return "REMOTE_ERROR";
+        case DLS_FAILURE_INVALID_ACK: return "INVALID_ACK";
+        case DLS_FAILURE_REFORM: return "REFORM_CHANGED";
+        case DLS_FAILURE_RELEASE_TIMEOUT: return "RELEASE_TIMEOUT";
+        case DLS_FAILURE_INVALID_STATE: return "INVALID_STATE";
+        default: return "UNKNOWN";
+    }
+}
+
+static status_t dls_request_msg_ex(knl_session_t *session, drid_t *id, uint8 dst_inst, uint32 cmd,
+    drc_req_info_t *req_info, uint64 req_version, dls_request_failure_t *failure)
+{
+    dls_request_failure_t ignored;
+    failure = (failure == NULL) ? &ignored : failure;
+    *failure = DLS_FAILURE_TRANSPORT;
     msg_lock_req_t lock_req;
     status_t ret = OG_SUCCESS;
     mes_message_t recv_msg = { 0 };
@@ -55,17 +87,26 @@ static status_t dls_request_msg(knl_session_t *session, drid_t *id, uint8 dst_in
     }
 
     ret = mes_recv(session->id, &recv_msg, OG_FALSE, lock_req.head.rsn, DLS_WAIT_TIMEOUT);
-    if (ret != OG_SUCCESS || recv_msg.head->cmd == MES_CMD_ERROR_MSG) {
+    if (ret != OG_SUCCESS) {
         DTC_DLS_DEBUG_ERR(
             "[DLS] receive message to instance(%u) failed, type(%u) resource(%llu/%llu/%u) rsn(%u) errcode(%u)",
             dst_inst, cmd, id->key1, id->key2, id->key3, lock_req.head.rsn, ret);
         return ret;
     }
 
+    if (recv_msg.head->cmd != MES_CMD_LOCK_ACK || recv_msg.head->size != sizeof(msg_lock_ack_t)) {
+        *failure = (recv_msg.head->cmd == MES_CMD_ERROR_MSG) ? DLS_FAILURE_REMOTE : DLS_FAILURE_INVALID_ACK;
+        DTC_DLS_DEBUG_ERR("[DLS] invalid lock ack from instance(%u), cmd(%u), size(%u), rsn(%u)",
+            dst_inst, recv_msg.head->cmd, recv_msg.head->size, lock_req.head.rsn);
+        mes_release_message_buf(recv_msg.buffer);
+        return OG_ERROR;
+    }
+
     msg_lock_ack_t *lock_ack = (msg_lock_ack_t *)(recv_msg.buffer);
     uint64 req_version_ack = lock_ack->req_version;
 
     if (DRC_STOP_DLS_REQ_FOR_REFORMING(req_version_ack, session, id)) {
+        *failure = DLS_FAILURE_REFORM;
         DTC_DLS_DEBUG_ERR("[DLS]reforming, request lock owner failed, req_version_ack=%llu, cur_version=%llu",
                           req_version_ack, DRC_GET_CURR_REFORM_VERSION);
         mes_release_message_buf(recv_msg.buffer);
@@ -73,12 +114,20 @@ static status_t dls_request_msg(knl_session_t *session, drid_t *id, uint8 dst_in
     }
 
     ret = lock_ack->lock_status;
+    *failure = (ret == OG_SUCCESS) ? DLS_FAILURE_NONE : DLS_FAILURE_REMOTE;
     if (ret == OG_ERROR && lock_ack->is_btree_splitting) {
+        *failure = DLS_FAILURE_BTREE_SPLITTING;
         session->is_btree_splitting = OG_TRUE;
     }
     mes_release_message_buf(recv_msg.buffer);
 
     return ret;
+}
+
+static status_t dls_request_msg(knl_session_t *session, drid_t *id, uint8 dst_inst, uint32 cmd,
+    drc_req_info_t *req_info, uint64 req_version)
+{
+    return dls_request_msg_ex(session, id, dst_inst, cmd, req_info, req_version, NULL);
 }
 
 static status_t dls_send_msg(knl_session_t *session, drid_t *id, uint32 dst_inst, uint32 cmd)
@@ -109,15 +158,21 @@ static status_t dls_send_msg(knl_session_t *session, drid_t *id, uint32 dst_inst
     return ret;
 }
 
-static status_t dls_request_lock_msg(knl_session_t *session, drid_t *lock_id, uint8 dst_inst, uint32 cmd,
-                                     drc_req_info_t *req_info, wait_event_t event, uint64 req_version)
+static status_t dls_request_lock_msg_ex(knl_session_t *session, drid_t *lock_id, uint8 dst_inst, uint32 cmd,
+    drc_req_info_t *req_info, wait_event_t event, uint64 req_version, dls_request_failure_t *failure)
 {
     status_t ret = OG_SUCCESS;
     knl_begin_session_wait(session, event, OG_TRUE);
-    ret = dls_request_msg(session, lock_id, dst_inst, cmd, req_info, req_version);
+    ret = dls_request_msg_ex(session, lock_id, dst_inst, cmd, req_info, req_version, failure);
     knl_end_session_wait(session, event);
 
     return ret;
+}
+
+static status_t dls_request_lock_msg(knl_session_t *session, drid_t *lock_id, uint8 dst_inst, uint32 cmd,
+    drc_req_info_t *req_info, wait_event_t event, uint64 req_version)
+{
+    return dls_request_lock_msg_ex(session, lock_id, dst_inst, cmd, req_info, event, req_version, NULL);
 }
 
 status_t dls_send_lock_msg(knl_session_t *session, drid_t *lock_id, uint32 dst_inst, uint32 cmd)
@@ -252,8 +307,11 @@ static status_t dls_broadcast_btree_split(knl_session_t *session, drid_t *lock_i
 }
 
 static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lock_id, drc_lock_mode_e mode,
-    uint64 req_version, uint32 release_timeout_ticks, bool8 *is_btree_splitting)
+    uint64 req_version, uint32 release_timeout_ticks, bool8 *is_btree_splitting, dls_request_failure_t *failure)
 {
+    dls_request_failure_t ignored;
+    failure = (failure == NULL) ? &ignored : failure;
+    *failure = DLS_FAILURE_UNKNOWN;
     bool8 is_locked = OG_TRUE;
     bool8 is_owner = OG_FALSE;
     drc_local_latch *latch_stat;
@@ -265,6 +323,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
                       lock_id->part);
 
     if (DRC_STOP_DLS_REQ_FOR_REFORMING(req_version, session, lock_id)) {
+        *failure = DLS_FAILURE_REFORM;
         OG_LOG_RUN_ERR("[DLS]reforming, owner release lock(%u/%u/%u/%u/%u) failed, req_version=%llu, cur_version=%llu",
                        lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, req_version,
                        DRC_GET_CURR_REFORM_VERSION);
@@ -272,12 +331,15 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
     }
 
     if (mode != DRC_LOCK_EXCLUSIVE && mode != DRC_LOCK_SHARE) {
+        *failure = DLS_FAILURE_INVALID_STATE;
         OG_LOG_RUN_ERR("[DLS] invalid mode %d", mode);
         return OG_ERROR;
     }
 
     if (lock_id->type == DR_TYPE_TABLE) {
-        return dls_process_unlock_table(session, lock_id, mode);
+        status_t ret = dls_process_unlock_table(session, lock_id, mode);
+        *failure = (ret == OG_SUCCESS) ? DLS_FAILURE_NONE : DLS_FAILURE_UNKNOWN;
+        return ret;
     }
 
     for (;;) {
@@ -285,6 +347,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         if (lock_res == NULL) {
             OG_LOG_RUN_WAR("[DLS] process unlock table lock(%u/%u/%u/%u/%u) success, local lock res is been recycled",
                            lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part);
+            *failure = DLS_FAILURE_NONE;
             return OG_SUCCESS;
         }
         drc_lock_local_resx(lock_res);
@@ -294,6 +357,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         }
         drc_get_local_lock_statx(lock_res, &is_locked, &is_owner);
         if (is_locked && (lock_id->type == DR_TYPE_SHUTDOWN)) {
+            *failure = DLS_FAILURE_INVALID_STATE;
             lock_res->is_releasing = OG_FALSE;
             drc_unlock_local_resx(lock_res);
             OG_LOG_RUN_WAR("[DLS] lock type is DR_TYPE_SHUTDOWN, do not wait for release");
@@ -301,6 +365,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         }
 
         if (release_timeout_ticks != OG_INVALID_ID32 && times >= release_timeout_ticks) {
+            *failure = DLS_FAILURE_RELEASE_TIMEOUT;
             lock_res->is_releasing = OG_FALSE;
             drc_unlock_local_resx(lock_res);
             OG_LOG_DEBUG_WAR("[DLS] release latch(%u/%u/%u/%u/%u) timeout", lock_id->type, lock_id->uid, lock_id->id,
@@ -318,6 +383,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         }
 
         if (DRC_STOP_DLS_REQ_FOR_REFORMING(req_version, session, lock_id)) {
+            *failure = DLS_FAILURE_REFORM;
             OG_LOG_RUN_ERR("[DLS] reforming, owner release lock(%u/%u/%u/%u/%u) failed, req_version=%llu,"
                            "cur_version=%llu",
                            lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, req_version,
@@ -331,6 +397,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         if ((!is_locked && latch_stat->stat == LATCH_STATUS_IDLE) ||
             (latch_stat->stat == LATCH_STATUS_IX && latch_stat->shared_count == 0)) {
             if (latch_stat->lock_mode == DRC_LOCK_NULL) {
+                *failure = DLS_FAILURE_INVALID_STATE;
                 OG_LOG_RUN_ERR("[DLS] release lock(%u/%u/%u/%u/%u) failed, invalid lock mode", lock_id->type,
                                lock_id->uid, lock_id->id, lock_id->idx, lock_id->part);
                 lock_res->is_releasing = OG_FALSE;
@@ -338,6 +405,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
                 return OG_ERROR;
             }
             if (dls_broadcast_btree_split(session, lock_id, mode) != OG_SUCCESS) {
+                *failure = DLS_FAILURE_BTREE_SPLITTING;
                 lock_res->is_releasing = OG_FALSE;
                 if (is_btree_splitting != NULL) {
                     *is_btree_splitting = true;
@@ -363,6 +431,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
             drc_unlock_local_resx(lock_res);
             DTC_DLS_DEBUG_INF("[DLS] release spinlock(%u/%u/%u/%u/%u) successfully, curr mode:%d", lock_id->type,
                               lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, latch_stat->lock_mode);
+            *failure = DLS_FAILURE_NONE;
             break;
         }
         drc_unlock_local_resx(lock_res);
@@ -498,7 +567,7 @@ status_t dls_process_ask_master_for_lock(knl_session_t *session, mes_message_t *
         if (self_id == owner_id) {
             // master is the owner
             ret = dls_process_release_ownership(session, lock_id, lock_req.req_mode, req_version,
-                                                lock_req.release_timeout_ticks, NULL);
+                                                lock_req.release_timeout_ticks, NULL, NULL);
         } else {
             // somebody is the owner
             ret = dls_request_lock_msg(session, lock_id, owner_id, MES_CMD_RELEASE_LOCK, &req_info, DLS_REQ_LOCK,
@@ -568,13 +637,14 @@ status_t dls_process_ask_master_for_latch(knl_session_t *session, mes_message_t 
                 continue;  // if latch s->x or x->s, we have get owner yet
             }
             // master is the owner
+            dls_request_failure_t failure = DLS_FAILURE_UNKNOWN;
             if (self_id == i) {
                 ret = dls_process_release_ownership(session, lock_id, req_info.req_mode, req_version,
-                                                    lock_req.release_timeout_ticks, NULL);
+                                                    lock_req.release_timeout_ticks, NULL, &failure);
             } else {
                 // somebody is the owner
-                ret = dls_request_lock_msg(session, lock_id, i, MES_CMD_RELEASE_LOCK, &req_info, DLS_REQ_LOCK,
-                                           req_version);
+                ret = dls_request_lock_msg_ex(session, lock_id, i, MES_CMD_RELEASE_LOCK, &req_info, DLS_REQ_LOCK,
+                                             req_version, &failure);
             }
             if (ret != OG_SUCCESS) {
                 // not claimed
@@ -586,8 +656,14 @@ status_t dls_process_ask_master_for_latch(knl_session_t *session, mes_message_t 
                     return OG_ERROR;
                 }
                 drc_cancel_lock_owner_request(req_info.inst_id, lock_id);
-                OG_LOG_RUN_ERR("[DLS] process dls request master ask owner(%u) to release latch(%u/%u/%u/%u/%u) failed",
-                               i, lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part);
+                if (failure == DLS_FAILURE_BTREE_SPLITTING) {
+                } else {
+                    OG_LOG_RUN_ERR("[DLS] owner(%u) release latch(%u/%u/%u/%u/%u) failed, requester(%u/%u), "
+                        "mode(%u), version(%llu/%llu), ret(%d), reason(%s)", i, lock_id->type, lock_id->uid,
+                        lock_id->id, lock_id->idx, lock_id->part, req_info.inst_id, req_info.inst_sid,
+                        req_info.req_mode, req_version, DRC_GET_CURR_REFORM_VERSION, ret,
+                        dls_request_failure_name(failure));
+                }
                 return ret;
             }
             if (req_info.req_mode == DRC_LOCK_EXCLUSIVE) {
@@ -766,7 +842,7 @@ void dls_process_lock_msg(void *sess, mes_message_t *receive_msg)
         case MES_CMD_RELEASE_LOCK:
             // owner receive message, others want the spinlock ownership, so i should release the ownership
             ret = dls_process_release_ownership(session, lock_id, lock_req.req_mode, req_version,
-                                                lock_req.release_timeout_ticks, &is_btree_splitting);
+                                                lock_req.release_timeout_ticks, &is_btree_splitting, NULL);
             break;
         case MES_CMD_TRY_RELEASE_LOCK:
             ret = dls_process_try_release_ownership(session, lock_id, lock_req.req_mode, req_version);
@@ -1963,6 +2039,12 @@ void dls_process_txn_wait(knl_session_t *session, mes_message_t *receive_msg)
         mes_release_message_buf(receive_msg->buffer);
         return;
     }
+    /* Remaster publishes the deposit route before the local deposit area is
+     * prepared. An in-flight WAIT_TXN may already target this new owner. */
+    if (session->kernel->attr.enable_gbp_rc && !dtc_deposit_area_ready(XID_INST_ID(*xid))) {
+        ret = OG_ERROR;
+        goto send_ack;
+    }
     // knl_panic(xid_get_inst_id(session, *xid) == session->kernel->id);
     tx_get_info(session, OG_FALSE, *xid, &txn_info);
     if (txn_info.status == (uint8)XACT_END) {
@@ -1980,6 +2062,7 @@ void dls_process_txn_wait(knl_session_t *session, mes_message_t *receive_msg)
         }
     }
 
+send_ack:
     send_msg = (uint8 *)cm_push(session->stack, mes_size);
     if (send_msg == NULL) {
         OG_LOG_RUN_ERR("msg failed to malloc memory");
@@ -2043,6 +2126,7 @@ bool32 dls_wait_txn(knl_session_t *session, uint16 rmid)
     status_t ret = OG_SUCCESS;
     knl_rm_t *wait_rm = NULL;
     txn_snapshot_t snapshot;
+    txn_info_t txn_info;
     uint8 inst_id;
 
     inst_id = XID_INST_ID(session->wxid);
@@ -2058,6 +2142,48 @@ bool32 dls_wait_txn(knl_session_t *session, uint16 rmid)
     }
 
     inst_id = xid_get_inst_id(session, session->wxid);
+    if (inst_id == session->kernel->id) {
+        if (!session->kernel->attr.enable_gbp_rc) {
+            /* Switch-off path: wait on the local RM condition. */
+            wait_rm = session->kernel->rms[rmid];
+            if (cm_wait_cond(&wait_rm->cond, TX_WAIT_INTERVEL)) {
+                tx_get_snapshot(session, session->wxid.xmap, &snapshot);
+                if (snapshot.xnum != session->wxid.xnum || snapshot.status == (uint8)XACT_END) {
+                    return OG_TRUE;
+                }
+            }
+            return OG_FALSE;
+        }
+        /* The remaster route may be published before the deposit area is
+         * prepared. Do not query the area until dtc_tx_area_load_partial()
+         * marks it ready; after that tx_get_info() is safe even while the
+         * rollback is still running. Never send WAIT_TXN through MES for this
+         * local owner: while a peer connection is down, mes_recv fails
+         * immediately and the wait would spin on the MES buffer pool. */
+        if (!dtc_deposit_area_ready(XID_INST_ID(session->wxid))) {
+            cm_sleep(MES_MSG_RETRY_TIME);
+            return OG_FALSE;
+        }
+
+        tx_get_info(session, OG_FALSE, session->wxid, &txn_info);
+        if (txn_info.status == (uint8)XACT_END) {
+            return OG_TRUE;
+        }
+
+        cm_sleep(TX_WAIT_INTERVEL);
+        return OG_FALSE;
+    }
+
+    if (session->kernel->attr.enable_gbp_rc &&
+        (!rc_instance_accessible(XID_INST_ID(session->wxid)) || inst_id >= OG_MAX_INSTANCES)) {
+        cm_sleep(MES_MSG_RETRY_TIME);
+        return OG_FALSE;
+    }
+    if (session->kernel->attr.enable_gbp_rc && !mes_connection_ready(inst_id)) {
+        cm_sleep(MES_MSG_RETRY_TIME);
+        return OG_FALSE;
+    }
+
     DTC_DLS_DEBUG_INF("[DLS] wait txn %llu from instance %u", session->wxid.value, inst_id);
 
     /*
@@ -2092,8 +2218,12 @@ bool32 dls_wait_txn(knl_session_t *session, uint16 rmid)
                 return OG_TRUE;
             }
         }
+        return OG_FALSE;
     }
 
+    /* Transport or protocol failure (for example mes_recv found a peer
+     * connection interrupted). Back off instead of retrying immediately. */
+    cm_sleep(MES_MSG_RETRY_TIME);
     return OG_FALSE;
 }
 

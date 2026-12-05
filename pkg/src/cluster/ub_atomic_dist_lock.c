@@ -20,11 +20,13 @@
  * ---------------
  * The cluster supports at most 8 nodes. S "presence" and write-waiter
  * "presence" for every node are encoded as two 8-bit bitmaps and packed
- * into the SAME atomic word as the exclusive (X) owner fields and the
+ * into the SAME atomic word as the writer owner fields and the
  * readonly (store-fence) flag. This keeps every state transition a single
  * CAS, which guarantees "S held" and "X held" can never both be observed
  * true at the same time, and eliminates the TOCTOU between readonly and
  * lock acquisition.
+ * The writer owner remains valid while either X or readonly is set, so
+ * releasing X before store does not lose the store-fence owner's identity.
  *
  * The EXACT number of S (or X-waiter) holders per node is intentionally
  * NOT stored in the shared word - only "does this node have at least
@@ -34,10 +36,10 @@
  * word; steady-state lock/unlock calls that are already "non-zero" do
  * not touch the cross-node atomic at all.
  *
- * Crash recovery: clearing the aborted node's bits is a single
- * unconditional CAS. The aborted node is fenced and cannot race on its
- * own bits, and every other node's bits are bitwise-independent, so this
- * is safe at any time without freezing.
+ * Crash recovery uses a single CAS after fencing the aborted node. S/WW
+ * cleanup preserves the writer owner; clearing the aborted writer's X
+ * and readonly requires page recovery to be complete and ordinary page
+ * access to remain gated until publication finishes.
  * -------------------------------------------------------------------------
  */
 
@@ -53,6 +55,45 @@
 #include "knl_cluster_module.h"
 #include "cm_ub_sdk.h"
 #include "ub_rw_lock_local.h"
+#include "ub_rw_lock_recovery.h"
+
+static _Atomic(ub_rw_lock_wait_hook_t) g_gbp_wait_hook;
+static __thread bool32 g_gbp_wait_interrupted;
+/* Reboot-only _ENABLE_GBP_RC. FALSE keeps the base lock semantics; the word
+ * layout itself is an internal ABI and is shared by both modes. */
+static bool32 g_gbp_rc_enabled = OG_FALSE;
+
+void ub_rw_lock_set_gbp_rc(bool32 enabled)
+{
+    __atomic_store_n(&g_gbp_rc_enabled, enabled, __ATOMIC_RELEASE);
+}
+
+static inline bool32 gbp_rc_enabled(void)
+{
+    return __atomic_load_n(&g_gbp_rc_enabled, __ATOMIC_ACQUIRE);
+}
+
+void ub_rw_lock_set_wait_hook(ub_rw_lock_wait_hook_t hook)
+{
+    atomic_store_explicit(&g_gbp_wait_hook, hook, memory_order_release);
+}
+
+bool32 ub_rw_lock_take_interrupted(void)
+{
+    bool32 interrupted = g_gbp_wait_interrupted;
+    g_gbp_wait_interrupted = OG_FALSE;
+    return interrupted;
+}
+
+static inline bool32 gbp_wait_cancelled(const ub_rw_lock_t *lock)
+{
+    ub_rw_lock_wait_hook_t hook = atomic_load_explicit(&g_gbp_wait_hook, memory_order_acquire);
+    if (SECUREC_UNLIKELY(hook != NULL) && hook(lock)) {
+        g_gbp_wait_interrupted = OG_TRUE;
+        return OG_TRUE;
+    }
+    return OG_FALSE;
+}
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -78,10 +119,10 @@
  * [7:0]   s_bitmap  - bit i set => node i currently holds >=1 S
  * [15:8]  ww_bitmap - bit i set => node i currently has >=1 pending X waiter
  * [16]    x_held    - 1 if X is currently held
- * [19:17] x_node    - X owner node id (0..7), valid only if x_held
- * [51:20] x_tid     - X owner tid, valid only if x_held
- * [52]    readonly  - store-fence flag (begin_page_store/end_page_store)
- * [63:53] reserved
+ * [20:17] x_node    - writer node id (0..7), 0xF if neither X nor readonly is set
+ * [52:21] x_tid     - writer tid, valid if x_held || readonly
+ * [53]    readonly  - store-fence flag (begin_page_store/end_page_store)
+ * [63:54] reserved
  */
 
 #ifndef UB_RW_LOCK_MAX_NODES
@@ -101,11 +142,12 @@
 #define GBP_X_HELD_SHIFT     16U
 #define GBP_X_HELD_MASK      0x1ULL
 #define GBP_X_NODE_SHIFT     17U
-#define GBP_X_NODE_MASK      0x7ULL
-#define GBP_X_TID_SHIFT      20U
+#define GBP_X_NODE_MASK      0xFULL
+#define GBP_X_TID_SHIFT      21U
 #define GBP_X_TID_MASK       0xFFFFFFFFULL
-#define GBP_READONLY_SHIFT   52U
+#define GBP_READONLY_SHIFT   53U
 #define GBP_READONLY_MASK    0x1ULL
+#define GBP_LOCK_NODE_INVALID_VALUE 0xFU
 #define GBP_LOCK_TID_INVALID_VALUE (-1)
 
 struct ub_rw_lock {
@@ -122,6 +164,11 @@ static inline uint64_t gbp_lock_pack(uint8_t s_bitmap, uint8_t ww_bitmap, bool32
     int32 x_tid, bool32 readonly)
 {
     uint64_t w = 0;
+
+    if (!x_held && !readonly) {
+        x_node = GBP_LOCK_NODE_INVALID_VALUE;
+        x_tid = GBP_LOCK_TID_INVALID_VALUE;
+    }
 
     w |= ((uint64_t)s_bitmap & GBP_S_BITMAP_MASK) << GBP_S_BITMAP_SHIFT;
     w |= ((uint64_t)ww_bitmap & GBP_WW_BITMAP_MASK) << GBP_WW_BITMAP_SHIFT;
@@ -145,7 +192,7 @@ static inline void gbp_lock_unpack(uint64_t w, uint8_t *s_bitmap, uint8_t *ww_bi
 
 static inline uint64_t gbp_lock_word_empty(void)
 {
-    return gbp_lock_pack(0, 0, OG_FALSE, 0, GBP_LOCK_TID_INVALID_VALUE, OG_FALSE);
+    return gbp_lock_pack(0, 0, OG_FALSE, GBP_LOCK_NODE_INVALID_VALUE, GBP_LOCK_TID_INVALID_VALUE, OG_FALSE);
 }
 
 static inline bool32 gbp_lock_cas(atomic_uint_fast64_t *lock_word, uint64_t *expected, uint64_t desired)
@@ -188,11 +235,14 @@ static inline uint64_t gbp_lock_make_x(uint8_t node_id, int32 tid)
  * for the actual observation (gbp_s_bit_wait_open).
  */
 
-static void gbp_s_bit_open(struct ub_rw_lock *lock, ub_rw_lock_local_t *local, uint8_t node_id)
+static bool32 gbp_s_bit_open(struct ub_rw_lock *lock, ub_rw_lock_local_t *local, uint8_t node_id)
 {
     uint32_t spin = 0;
 
     for (;;) {
+        if (gbp_wait_cancelled(lock)) {
+            return OG_FALSE;
+        }
         cm_spin_lock(&local->edge_lock, NULL);
         uint64_t old = atomic_load_explicit(&lock->lock_word, memory_order_acquire);
         uint8_t s_bitmap, ww_bitmap, x_node;
@@ -203,15 +253,23 @@ static void gbp_s_bit_open(struct ub_rw_lock *lock, ub_rw_lock_local_t *local, u
 
         if (s_bitmap & (1U << node_id)) {
             cm_spin_unlock(&local->edge_lock);
-            break; /* already visible - idempotent */
+            return OG_TRUE; /* already visible - idempotent */
         }
+        /*
+         * S may be acquired while the store fence is active.  The read path
+         * treats readonly as "publication pending": after acquiring S it
+         * re-checks the fence/page, drops the S reference and retries, so the
+         * writer can drain S and finish the store.  Keeping this semantic
+         * preserves the recovery and unit-test expectations around S during
+         * a fence.
+         */
         if (!x_held && ww_bitmap == 0) {
             uint64_t neww = gbp_lock_pack((uint8_t)(s_bitmap | (1U << node_id)), ww_bitmap, x_held, x_node,
                 x_tid, readonly);
             uint64_t expected = old;
             if (gbp_lock_cas(&lock->lock_word, &expected, neww)) {
                 cm_spin_unlock(&local->edge_lock);
-                break;
+                return OG_TRUE;
             }
         }
         cm_spin_unlock(&local->edge_lock);
@@ -224,16 +282,19 @@ static void gbp_s_bit_open(struct ub_rw_lock *lock, ub_rw_lock_local_t *local, u
     }
 }
 
-static void gbp_s_bit_wait_open(struct ub_rw_lock *lock, uint8_t node_id)
+static bool32 gbp_s_bit_wait_open(struct ub_rw_lock *lock, uint8_t node_id)
 {
     uint32_t spin = 0;
 
     for (;;) {
+        if (gbp_wait_cancelled(lock)) {
+            return OG_FALSE;
+        }
         uint64_t w = atomic_load_explicit(&lock->lock_word, memory_order_acquire);
         uint8_t s_bitmap = (uint8_t)((w >> GBP_S_BITMAP_SHIFT) & GBP_S_BITMAP_MASK);
 
         if (s_bitmap & (1U << node_id)) {
-            return;
+            return OG_TRUE;
         }
         cpu_pause();
         spin++;
@@ -254,13 +315,16 @@ static inline bool32 gbp_s_writer_pending(struct ub_rw_lock *lock)
 }
 
 /* Block until no write-waiter is pending (ww_bitmap == 0). */
-static void gbp_s_wait_writer_drain(struct ub_rw_lock *lock)
+static bool32 gbp_s_wait_writer_drain(struct ub_rw_lock *lock)
 {
     uint32_t spin = 0;
 
     for (;;) {
+        if (gbp_wait_cancelled(lock)) {
+            return OG_FALSE;
+        }
         if (!gbp_s_writer_pending(lock)) {
-            return;
+            return OG_TRUE;
         }
         cpu_pause();
         spin++;
@@ -426,14 +490,39 @@ void ub_rw_lock_set_readonly(ub_rw_lock_t *lock, bool32 readonly, const char *ph
     oldv = ub_rw_lock_get_readonly(lock);
     state = ub_rw_lock_get_state(lock);
 
+    if (SECUREC_LIKELY(!gbp_rc_enabled())) {
+        /* Switch-off semantics: the fence is a raw bit toggle and does not
+         * require X or an existing owner. */
+        for (;;) {
+            uint64_t old = atomic_load_explicit(&l->lock_word, memory_order_acquire);
+            uint64_t neww = readonly ? (old | (1ULL << GBP_READONLY_SHIFT)) :
+                (old & ~(1ULL << GBP_READONLY_SHIFT));
+            uint64_t expected = old;
+            if (gbp_lock_cas(&l->lock_word, &expected, neww)) {
+                break;
+            }
+        }
+        OG_LOG_DEBUG_INF("[GBP-LOCK-READONLY-DIAG][%s] lock_ptr:%llu old:%d want:%d after:%d lock_state:%d "
+            "tid:%d (base semantics)", phase != NULL ? phase : "unknown", (uint64)(uintptr_t)lock, (int32)oldv,
+            (int32)readonly, (int32)readonly, state, (int32)cm_get_current_thread_id());
+        return;
+    }
+
     for (;;) {
         uint64_t old = atomic_load_explicit(&l->lock_word, memory_order_acquire);
-        uint64_t neww = old;
-        if (readonly) {
-            neww |= (1ULL << GBP_READONLY_SHIFT);
-        } else {
-            neww &= ~(1ULL << GBP_READONLY_SHIFT);
+        uint8_t s_bitmap, ww_bitmap, x_node;
+        bool32 x_held, old_readonly;
+        int32 x_tid;
+
+        gbp_lock_unpack(old, &s_bitmap, &ww_bitmap, &x_held, &x_node, &x_tid, &old_readonly);
+        /* A new fence inherits its owner from X; an existing fence may be reasserted. */
+        if (SECUREC_UNLIKELY(readonly && !x_held && !old_readonly)) {
+            OG_LOG_RUN_ERR("[GBP-LOCK] cannot begin page store without X, phase:%s",
+                phase != NULL ? phase : "unknown");
+            return;
         }
+        /* pack clears the owner only after both X and the fence have been released. */
+        uint64_t neww = gbp_lock_pack(s_bitmap, ww_bitmap, x_held, x_node, x_tid, readonly);
         uint64_t expected = old;
         if (gbp_lock_cas(&l->lock_word, &expected, neww)) {
             break;
@@ -467,7 +556,8 @@ static inline bool32 gbp_lock_x_try_rollback(ub_rw_lock_t *lock, const ub_locati
         return OG_FALSE;
     }
     gbp_lock_unpack(oldw, &s_bitmap, &ww_bitmap, &x_held, &x_node, &x_tid, &readonly);
-    neww = gbp_lock_pack(s_bitmap, ww_bitmap, OG_FALSE, 0, GBP_LOCK_TID_INVALID_VALUE, readonly);
+    neww = gbp_lock_pack(s_bitmap, ww_bitmap, OG_FALSE, gbp_rc_enabled() ? x_node : 0,
+        gbp_rc_enabled() ? x_tid : GBP_LOCK_TID_INVALID_VALUE, readonly);
     return gbp_lock_cas(&l->lock_word, &oldw, neww);
 }
 
@@ -499,8 +589,7 @@ uint64 ub_rw_lock_get_owner_node(ub_rw_lock_t *lock)
     gbp_lock_unpack(w, &s_bitmap, &ww_bitmap, &x_held, &x_node, &x_tid, &readonly);
     (void)s_bitmap;
     (void)ww_bitmap;
-    (void)readonly;
-    if (!x_held) {
+    if (!x_held && !(readonly && gbp_rc_enabled())) {
         return UINT64_MAX;
     }
     return ((uint64)x_node << 32) | (uint32)x_tid;
@@ -575,17 +664,19 @@ ub_lock_result_t ub_rw_lock_s_lock_local(ub_rw_lock_t *lock, const ub_lock_polic
         if (!gbp_s_writer_pending(l)) {
             break; /* follower OK: no writer waiting globally */
         }
-        gbp_s_wait_writer_drain(l);
+        if (!gbp_s_wait_writer_drain(l)) {
+            return UB_LOCK_ERROR;
+        }
     }
 
     prev = cm_atomic32_add(&local->s_ref, 1) - 1;
-    if (prev != 0) {
-        /* Follower: wait for the opener to publish the bit */
-        gbp_s_bit_wait_open(l, node_id);
-        return UB_LOCK_SUCCESS;
+    bool32 opened = prev != 0 ? gbp_s_bit_wait_open(l, node_id) : gbp_s_bit_open(l, local, node_id);
+    if (!opened) {
+        if (cm_atomic32_add(&local->s_ref, -1) == 0) {
+            gbp_s_bit_close(l, local, node_id);
+        }
+        return UB_LOCK_ERROR;
     }
-
-    gbp_s_bit_open(l, local, node_id);
     return UB_LOCK_SUCCESS;
 }
 
@@ -636,9 +727,9 @@ void ub_rw_lock_end_page_store(ub_rw_lock_t *lock)
  *     itself, so waiting on the fence would deadlock against itself.
  *   - drc_gbp_distribute_lock_reenter: caller is the session that owns
  *     the current store fence, reentering after buf_leave_page(changed).
- * Both cases are explicit callers that already know they may bypass the
- * fence, so this function only does the CAS acquisition; it neither spins
- * on readonly nor opens the local ww_ref.
+ * Both cases must match the retained fence owner before bypassing readonly.
+ * Recovery must finish or explicitly transfer the old fence before another
+ * writer may acquire X here. This function does not open the local ww_ref.
  */
 
 ub_lock_result_t ub_rw_lock_x_lock_reenter(ub_rw_lock_t *lock, const ub_location_t *location)
@@ -646,6 +737,11 @@ ub_lock_result_t ub_rw_lock_x_lock_reenter(ub_rw_lock_t *lock, const ub_location
     struct ub_rw_lock *l = (struct ub_rw_lock *)lock;
     uint32_t spinCount = 0;
     uint64_t oldw = atomic_load_explicit(&l->lock_word, memory_order_acquire);
+
+    if (SECUREC_UNLIKELY(!gbp_node_id_valid(location->node_id))) {
+        OG_LOG_RUN_ERR("[GBP-LOCK] reenter X lock fail, invalid node_id:%u", location->node_id);
+        return UB_LOCK_ERROR;
+    }
 
     if (SECUREC_UNLIKELY(gbp_lock_is_x_held_word(oldw, location->node_id, location->tid))) {
         return UB_LOCK_SUCCESS;
@@ -658,8 +754,12 @@ ub_lock_result_t ub_rw_lock_x_lock_reenter(ub_rw_lock_t *lock, const ub_location
 
         oldw = atomic_load_explicit(&l->lock_word, memory_order_acquire);
         gbp_lock_unpack(oldw, &s_bitmap, &ww_bitmap, &x_held, &x_node, &x_tid, &readonly);
-        (void)x_node;
-        (void)x_tid;
+        if (SECUREC_UNLIKELY(gbp_rc_enabled() && readonly &&
+            (x_node != location->node_id || x_tid != location->tid))) {
+            OG_LOG_RUN_ERR("[GBP-LOCK] reenter X lock fail, fence owner:%u/%d caller:%u/%d",
+                x_node, x_tid, location->node_id, location->tid);
+            return UB_LOCK_ERROR;
+        }
 
         if (!x_held && s_bitmap == 0) {
             uint64_t neww = gbp_lock_pack(0, ww_bitmap, OG_TRUE, location->node_id, location->tid, readonly);
@@ -713,6 +813,12 @@ ub_lock_result_t ub_rw_lock_x_lock_local(ub_rw_lock_t *lock, const ub_lock_polic
 
     for (;;) {
         while (ub_rw_lock_get_readonly(lock)) {
+            if (gbp_wait_cancelled(lock)) {
+                if (local != NULL && ww_opened) {
+                    gbp_ww_close(l, local, node_id);
+                }
+                return UB_LOCK_ERROR;
+            }
             oldw = atomic_load_explicit(&l->lock_word, memory_order_acquire);
             if (gbp_lock_is_x_held_word(oldw, node_id, location->tid)) {
                 /* May have published ww on a prior outer-loop iteration. */
@@ -747,6 +853,13 @@ ub_lock_result_t ub_rw_lock_x_lock_local(ub_rw_lock_t *lock, const ub_lock_polic
             uint8_t s_bitmap, ww_bitmap, x_node;
             bool32 x_held, readonly;
             int32 x_tid;
+
+            if (gbp_wait_cancelled(lock)) {
+                if (local != NULL && ww_opened) {
+                    gbp_ww_close(l, local, node_id);
+                }
+                return UB_LOCK_ERROR;
+            }
 
             oldw = atomic_load_explicit(&l->lock_word, memory_order_acquire);
             if (gbp_lock_is_x_held_word(oldw, node_id, location->tid)) {
@@ -812,7 +925,11 @@ ub_lock_result_t ub_rw_lock_x_unlock(ub_rw_lock_t *lock, const ub_lock_policy_t 
     }
 
     for (;;) {
-        uint64_t neww = gbp_lock_pack(s_bitmap, ww_bitmap, OG_FALSE, 0, GBP_LOCK_TID_INVALID_VALUE, readonly);
+        /* The switch-off path cleared the owner on X release; the recovery engine keeps
+         * it while the surviving readonly fence needs the writer identity. */
+        uint8_t owner_node = SECUREC_UNLIKELY(gbp_rc_enabled()) ? x_node : 0;
+        int32 owner_tid = SECUREC_UNLIKELY(gbp_rc_enabled()) ? x_tid : GBP_LOCK_TID_INVALID_VALUE;
+        uint64_t neww = gbp_lock_pack(s_bitmap, ww_bitmap, OG_FALSE, owner_node, owner_tid, readonly);
         uint64_t expected = oldw;
 
         if (gbp_lock_cas(&l->lock_word, &expected, neww)) {
@@ -870,18 +987,17 @@ void ub_rw_lock_debug_read(const ub_rw_lock_t *lock, int32 *out_state, int32 *ou
     if (x_held) {
         *out_owner_node = (int32)x_node;
         *out_owner_tid = x_tid;
-        /* readonly fence is set by the current X owner during page store */
-        if (readonly) {
-            *out_readonly_owner_node = (int32)x_node;
-            *out_readonly_owner_tid = x_tid;
-        }
+    }
+    if (readonly) {
+        *out_readonly_owner_node = (int32)x_node;
+        *out_readonly_owner_tid = x_tid;
     }
 }
 
 /* ================= crash recovery =================
  *
  * Single-CAS crash recovery: clear the aborted node's S-presence bit,
- * write-waiter-presence bit, and optionally clear X ownership if it
+ * write-waiter-presence bit, and optionally clear X and the store fence if they
  * belonged to the aborted node. Never needs a freeze: the aborted node
  * is fenced and cannot race with this CAS on its own bits, and every
  * other node's bits are bitwise-independent.
@@ -889,8 +1005,8 @@ void ub_rw_lock_debug_read(const ub_rw_lock_t *lock, int32 *out_state, int32 *ou
  * Recovery is split into two phases:
  *   - UB_RW_RECOVER_S_ONLY: clear S + WW bits during remaster, before
  *     log replay. This unblocks other nodes' S/X waiters without
- *     touching the abort node's X lock.
- *   - UB_RW_RECOVER_ALL: also clear X ownership, called after log
+ *     touching the abort node's X lock or store fence.
+ *   - UB_RW_RECOVER_ALL: also clear X and the store fence, called after log
  *     replay is complete so that the page is safe for new writers.
  */
 bool32 ub_rw_lock_recover_abort_node(ub_rw_lock_t *lock, uint8 abort_node_id, uint8 mode)
@@ -910,6 +1026,7 @@ bool32 ub_rw_lock_recover_abort_node(ub_rw_lock_t *lock, uint8 abort_node_id, ui
         uint8_t new_s;
         uint8_t new_ww;
         bool32 new_x_held;
+        bool32 new_readonly;
         uint8_t new_x_node;
         int32 new_x_tid;
 
@@ -918,30 +1035,100 @@ bool32 ub_rw_lock_recover_abort_node(ub_rw_lock_t *lock, uint8 abort_node_id, ui
         new_s = (uint8_t)(s_bitmap & (uint8_t)~(1U << abort_node_id));
         new_ww = (uint8_t)(ww_bitmap & (uint8_t)~(1U << abort_node_id));
         new_x_held = x_held;
+        new_readonly = readonly;
         new_x_node = x_node;
         new_x_tid = x_tid;
-        if (mode == UB_RW_RECOVER_ALL && x_held && x_node == abort_node_id) {
+        if (mode == UB_RW_RECOVER_ALL && (x_held || readonly) && x_node == abort_node_id) {
             new_x_held = OG_FALSE;
-            new_x_node = 0;
+            new_readonly = OG_FALSE;
+            new_x_node = GBP_LOCK_NODE_INVALID_VALUE;
             new_x_tid = GBP_LOCK_TID_INVALID_VALUE;
         }
 
-        if (new_s == s_bitmap && new_ww == ww_bitmap && new_x_held == x_held) {
+        if (new_s == s_bitmap && new_ww == ww_bitmap && new_x_held == x_held && new_readonly == readonly) {
             break; /* nothing to clean, idempotent stop */
         }
 
-        uint64_t neww = gbp_lock_pack(new_s, new_ww, new_x_held, new_x_node, new_x_tid, readonly);
+        uint64_t neww = gbp_lock_pack(new_s, new_ww, new_x_held, new_x_node, new_x_tid, new_readonly);
         uint64_t expected = old;
         if (gbp_lock_cas(&l->lock_word, &expected, neww)) {
             changed = OG_TRUE;
-            OG_LOG_RUN_INF("[GBP-LOCK-RECOVERY] cleared node %u (mode=%u): s_bit=%d ww_bit=%d x_cleared=%d",
+            OG_LOG_RUN_INF("[GBP-LOCK-RECOVERY] cleared node %u (mode=%u): s_bit=%d ww_bit=%d x_cleared=%d "
+                "readonly_cleared=%d",
                 abort_node_id, mode, (s_bitmap & (1U << abort_node_id)) != 0,
                 (ww_bitmap & (1U << abort_node_id)) != 0,
-                (mode == UB_RW_RECOVER_ALL && x_held && x_node == abort_node_id));
+                (x_held && !new_x_held), (readonly && !new_readonly));
             break;
         }
         /* lost the CAS race against a live node's own bit; retry with a fresh snapshot */
     }
 
     return changed;
+}
+
+bool32 ub_rw_lock_read_snapshot(const ub_rw_lock_t *lock, ub_rw_lock_snapshot_t *snapshot)
+{
+    if (lock == NULL || snapshot == NULL) {
+        return OG_FALSE;
+    }
+    const struct ub_rw_lock *l = (const struct ub_rw_lock *)lock;
+    snapshot->word = atomic_load_explicit(&l->lock_word, memory_order_acquire);
+    gbp_lock_unpack(snapshot->word, &snapshot->s_bitmap, &snapshot->ww_bitmap, &snapshot->x_held,
+        &snapshot->x_node, &snapshot->x_tid, &snapshot->readonly);
+    return OG_TRUE;
+}
+
+bool32 ub_rw_lock_try_x(ub_rw_lock_t *lock, const ub_location_t *location)
+{
+    ub_rw_lock_snapshot_t s;
+    if (location == NULL || !gbp_node_id_valid(location->node_id) || !ub_rw_lock_read_snapshot(lock, &s)) {
+        return OG_FALSE;
+    }
+    if (s.x_held || s.readonly || s.s_bitmap != 0) {
+        return OG_FALSE;
+    }
+    uint64_t expected = s.word;
+    return gbp_lock_cas(&((struct ub_rw_lock *)lock)->lock_word, &expected,
+        gbp_lock_pack(0, s.ww_bitmap, OG_TRUE, location->node_id, location->tid, OG_FALSE));
+}
+
+bool32 ub_rw_lock_try_s(ub_rw_lock_t *lock, const ub_location_t *location, ub_rw_lock_local_t *local)
+{
+    if (lock == NULL || location == NULL || local == NULL || !gbp_node_id_valid(location->node_id)) {
+        return OG_FALSE;
+    }
+    cm_spin_lock(&local->edge_lock, NULL);
+    ub_rw_lock_snapshot_t s;
+    (void)ub_rw_lock_read_snapshot(lock, &s);
+    if (s.x_held || s.ww_bitmap != 0) {
+        cm_spin_unlock(&local->edge_lock);
+        return OG_FALSE;
+    }
+    uint64_t expected = s.word;
+    uint64_t desired = gbp_lock_pack(s.s_bitmap | (1U << location->node_id), s.ww_bitmap,
+        s.x_held, s.x_node, s.x_tid, s.readonly);
+    (void)cm_atomic32_add(&local->s_ref, 1);
+    bool32 acquired = gbp_lock_cas(&((struct ub_rw_lock *)lock)->lock_word, &expected, desired);
+    if (!acquired) {
+        (void)cm_atomic32_add(&local->s_ref, -1);
+    }
+    cm_spin_unlock(&local->edge_lock);
+    return acquired;
+}
+
+bool32 ub_rw_lock_try_recover_x(ub_rw_lock_t *lock, uint8 abort_node, const ub_location_t *location)
+{
+    ub_rw_lock_snapshot_t s;
+    if (!gbp_node_id_valid(abort_node) || location == NULL || !gbp_node_id_valid(location->node_id) ||
+        location->node_id == abort_node || !ub_rw_lock_read_snapshot(lock, &s)) {
+        return OG_FALSE;
+    }
+    uint8 live_s = s.s_bitmap & (uint8)~(1U << abort_node);
+    if (live_s != 0 || ((s.x_held || s.readonly) && s.x_node != abort_node)) {
+        return OG_FALSE;
+    }
+    uint64_t expected = s.word;
+    return gbp_lock_cas(&((struct ub_rw_lock *)lock)->lock_word, &expected,
+        gbp_lock_pack(0, s.ww_bitmap & (uint8)~(1U << abort_node), OG_TRUE,
+            location->node_id, location->tid, OG_TRUE));
 }

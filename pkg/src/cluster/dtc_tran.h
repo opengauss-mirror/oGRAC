@@ -68,6 +68,10 @@ status_t dtc_tx_area_load(knl_session_t *session, uint8 inst_id);
 status_t dtc_tx_area_init_partial(knl_session_t *session, uint8 inst_id);
 status_t dtc_tx_area_load_partial(knl_session_t *session, uint8 inst_id);
 void dtc_rollback_close(knl_session_t *session, uint8 inst_id);
+/* True once a failed instance's deposit area has been prepared locally. The
+ * remaster route may be published earlier, so waiters must not query the area
+ * before this becomes true. The flag is cleared when the area is released. */
+bool32 dtc_deposit_area_ready(uint8 inst_id);
 
 status_t dtc_tx_rollback_start(knl_session_t *session, uint8 inst_id);
 void dtc_tx_rollback_close(knl_session_t *session, uint8 inst_id);

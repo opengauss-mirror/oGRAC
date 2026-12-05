@@ -96,6 +96,11 @@ knl_scn_t shmem_scn_read_node(uint32 node_id);
  * or smaller (e.g. ack->scn). No peer fan-out.
  */
 void shmem_scn_raise_local_from_node(knl_session_t *session, uint32 node_id, knl_scn_t fallback_scn);
+knl_scn_t shmem_scn_read_atomic(atomic_t *local_scn);
+knl_scn_t shmem_scn_add_atomic(atomic_t *local_scn);
+void shmem_scn_update_max_atomic(atomic_t *local_scn, knl_scn_t scn);
+void shmem_scn_cleanup(void);
+void shmem_scn_forget_node(uint32 node);
 
 #ifdef __cplusplus
 }

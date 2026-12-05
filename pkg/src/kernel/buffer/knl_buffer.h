@@ -200,6 +200,11 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     volatile uint8 gbp_reload_in_progress; /* GBP->LBP reload in progress, readers must wait */
     volatile uint16 gbp_reload_sid; /* session id that owns reload, OG_INVALID_ID16 if none */
     volatile uint32 gbp_reload_generation; /* incremented after each successful GBP reload */
+    bool8 gbp_version_valid;
+    atomic32_t gbp_version_seq;
+    uint16 gbp_version_owner;
+    uint64 gbp_version_timeline;
+    uint64 gbp_version_lsn;
 
     volatile uint8 is_edp;  // used only in DTC, 0: no, 1: yes, this page is old version, can be discard only after
                             // latest version in other instance is cleaned. Not dirty, but stale.
@@ -440,6 +445,8 @@ buf_ctrl_t *buf_try_alloc_compress(knl_session_t *session, page_id_t wanted_page
 /** Evict a page from shmem: invalidate metadata, remove from hash, and demote in LRU. */
 status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, remote_page_info_t *out_shmem_page_meta,
                          bool32 list_locked);
+/* Join remaster: flush + evict a GBP page whose partition moved to another master. */
+status_t buf_gbp_demote_for_remaster(knl_session_t *session, page_id_t page_id);
 void buf_lru_add_ctrl(buf_lru_list_t *list, buf_ctrl_t *ctrl, buf_add_pos_t pos);
 void buf_stash_marked_page(buf_set_t *set, buf_lru_list_t *list, buf_ctrl_t *ctrl);
 void buf_balance_set_list(buf_set_t *set);

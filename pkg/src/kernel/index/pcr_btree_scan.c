@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_index_module.h"
+#include "dtc_gbp_recovery.h"
 #include "pcr_btree_scan.h"
 #include "rcr_btree_scan.h"
 #include "knl_table.h"
@@ -345,7 +346,7 @@ static status_t pcrb_enter_locate_page(knl_session_t *session, btree_search_t *s
         if (level == search_info->tree_info.level - 1 && search_info->read_root_copy) {
             search_info->read_root_copy = OG_FALSE;
             session->index_root = search_info->btree->root_copy;
-            if (BTREE_ROOT_COPY_VALID(session->index_root)) {
+            if (!dtc_gbp_recovery_active() && BTREE_ROOT_COPY_VALID(session->index_root)) {
                 page = (btree_page_t *)BTREE_GET_ROOT_COPY(session->index_root);
                 if (btree_check_segment_scn(page, PAGE_TYPE_PCRB_NODE, search_info->seg_scn) == OG_SUCCESS) {
                     session->curr_page = (char *)page;

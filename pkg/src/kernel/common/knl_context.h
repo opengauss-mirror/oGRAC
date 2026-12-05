@@ -317,6 +317,7 @@ typedef struct st_knl_attr {
     uint32 txn_undo_usage_alarm_threshold;
     bool32 temptable_support_batch;
     bool32 enable_gbp;
+    bool32 enable_gbp_rc; /* GBP process-crash recovery engine; requires enable_gbp and USE_ATOMIC_LOCK */
     bool32 enable_scn_ubsmem; /* without enable_gbp: dedicated SCN UB; with enable_gbp SCN stays in GBP */
     bool32 enable_gbp_stats; /* GBP page-path timing/counters; off skips cm_monotonic_now on hot path */
     uint32 gbp_page_hot_threshold;

@@ -38,6 +38,7 @@
 #include "knl_redo_mailbox.h"
 #include "knl_redo_source.h"
 #include "dtc_switchover.h"
+#include "dtc_gbp_recovery.h"
 
 page_stack_t g_dtc_rcy_page_id_stack;
 
@@ -659,6 +660,9 @@ status_t dtc_rcy_set_item_update_need_replay(rcy_set_bucket_t *bucket, page_id_t
     }
     while (item != NULL) {
         if (IS_SAME_PAGID(item->page_id, page_id)) {
+            if (!need_replay && (item->gbp_force_replay || dtc_gbp_recovery_force(page_id))) {
+                return OG_SUCCESS;
+            }
             if (item->last_dirty_lsn <= curr_page_lsn) {
                 item->need_replay = need_replay;
             }
@@ -1153,10 +1157,10 @@ static void dtc_rcy_merge_rcy_item_fields(rcy_set_item_t *dst, const rcy_set_ite
     }
     if (src->first_dirty_lsn < dst->first_dirty_lsn || dst->first_dirty_lsn == 0) {
         dst->first_dirty_lsn = src->first_dirty_lsn;
+        dst->pcn = src->pcn;
     }
     if (src->last_dirty_lsn > dst->last_dirty_lsn) {
         dst->last_dirty_lsn = src->last_dirty_lsn;
-        dst->pcn = src->pcn;
     }
     if (src->dirty_min_lfn != 0 && (dst->dirty_min_lfn == 0 || src->dirty_min_lfn < dst->dirty_min_lfn)) {
         dst->dirty_min_lfn = src->dirty_min_lfn;
@@ -1165,6 +1169,7 @@ static void dtc_rcy_merge_rcy_item_fields(rcy_set_item_t *dst, const rcy_set_ite
         dst->dirty_max_lfn = src->dirty_max_lfn;
     }
     dst->need_replay = (bool8)(dst->need_replay || src->need_replay);
+    dst->gbp_force_replay = (bool8)(dst->gbp_force_replay || src->gbp_force_replay);
     dst->need_check_leave_changed = (bool8)(dst->need_check_leave_changed || src->need_check_leave_changed);
     {
         bool32 overflow_before = dst->analyze_rbp.touch_overflow;
@@ -2024,6 +2029,12 @@ status_t dtc_rcy_record_page_into_local(knl_session_t *session, dtc_rcy_local_se
     if (item != NULL) {
         DTC_RCY_DIAG_INC(diag, counts, record_hit);
         item->need_replay = OG_TRUE;
+        /* Batches are analyzed concurrently, so an older record may arrive after a newer one.
+         * The base pcn must always pair with the earliest analyzed record of the page. */
+        if (lsn < item->first_dirty_lsn) {
+            item->first_dirty_lsn = lsn;
+            item->pcn = pcn;
+        }
         if (lsn > item->last_dirty_lsn) {
             item->last_dirty_lsn = lsn;
         }
@@ -4993,6 +5004,9 @@ bool32 dtc_page_in_rcyset(knl_session_t *session, page_id_t page_id)
     item = dtc_rcy_get_item(bucket, page_id);
     uint64 curr_page_lsn = OG_INVALID_ID64;
     if (item != NULL && item->need_replay) {
+        if (item->gbp_force_replay || dtc_gbp_recovery_force(page_id)) {
+            return OG_TRUE;
+        }
         buf_bucket_t *buf_bucket = buf_find_bucket(session, page_id);
         cm_spin_lock(&buf_bucket->lock, NULL);
         buf_ctrl_t *ctrl = buf_find_from_bucket(buf_bucket, page_id);
@@ -9345,6 +9359,7 @@ static bool32 ckpt_prcy_flush_check(knl_session_t *session)
 #define CHECK_INTERVAL 100
 status_t dtc_update_ckpt_log_point(void)
 {
+    OG_RETURN_IFERR(dtc_gbp_recovery_wait_handoff((knl_session_t *)g_rc_ctx->session));
     // wait prcy ckpt finish
     OG_LOG_RUN_INF("[RC][partial start] start waiting prcy ckpt done, session->kernel->lsn=%llu, "
                    "g_rc_ctx->status=%u",
@@ -13553,6 +13568,13 @@ static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
 
+    if (dtc_gbp_recovery_active()) {
+        rbp_knl_abort_dtc_read(session);
+        session->kernel->redo_ctx.rcy_with_rbp = OG_FALSE;
+        session->kernel->redo_ctx.last_rcy_with_rbp = OG_FALSE;
+        return OG_SUCCESS;
+    }
+
     if (dtc_rcy->full_recovery || dtc_rcy->standby_recovery_lrp_targets) {
         dtc_rcy_pcn_diag_finish_rbp_prepare(session, DTC_PCND_RBP_PREP_SKIP_NO_RBP);
         return OG_SUCCESS;
@@ -13787,7 +13809,8 @@ static status_t dtc_rcy_partial_recovery(knl_session_t *session)
 
     dtc_rcy->recovery_status = RECOVERY_ANALYSIS;
     RC_STEP_BEGIN(rf_detail->recovery_set_create_elapsed);
-    if ((dtc_rcy->standby_recovery_lrp_targets || dtc_rcy_analyze_batches_runtime(session) != OG_SUCCESS) &&
+    if ((dtc_gbp_recovery_active() || dtc_rcy->standby_recovery_lrp_targets ||
+         dtc_rcy_analyze_batches_runtime(session) != OG_SUCCESS) &&
         dtc_rcy_analyze_batches_paral(session) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY][partial recovery] failed to paral analyze redo logs, dtc_rcy->failed=%u, "
                        "dtc_rcy->ss->canceled=%u",
@@ -13797,6 +13820,7 @@ static status_t dtc_rcy_partial_recovery(knl_session_t *session)
     }
     RC_STEP_END(rf_detail->recovery_set_create_elapsed, RC_STEP_FINISH);
 
+    OG_RETURN_IFERR(dtc_gbp_recovery_analysis_done(session));
     dtc_rcy_set_num_stat();
 
     // send recovery set to each alive node and wait for response
@@ -13910,6 +13934,7 @@ static status_t dtc_rcy_partial_recovery(knl_session_t *session)
         session->kernel->rcy_ctx.rcy_end = OG_TRUE;
     }
 
+    OG_RETURN_IFERR(dtc_gbp_recovery_before_publish(session));
     OG_LOG_RUN_INF("[DTC RCY] finish redo replay, session lsn=%llu", ((knl_session_t *)g_rc_ctx->session)->kernel->lsn);
 
     if (rc_set_redo_replay_done(g_rc_ctx->session, &(g_rc_ctx->info), OG_FALSE) != OG_SUCCESS) {
@@ -14003,6 +14028,7 @@ static status_t dtc_rcy_init_context(knl_session_t *session, dtc_rcy_context_t *
     errno_t ret;
 
     knl_panic(count <= OG_MAX_INSTANCES);
+    dtc_rcy->gbp_merge_buf = NULL;
     dtc_rcy->curr_node_idx = OG_INVALID_ID8;
     dtc_rcy->curr_node = OG_INVALID_ID8;
     dtc_rcy->curr_blk_size = OG_INVALID_ID16;

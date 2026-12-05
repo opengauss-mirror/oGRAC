@@ -2830,7 +2830,8 @@ static status_t pcrb_try_split_page(knl_session_t *session, knl_cursor_t *cursor
          * A failed query does not mean the other node is idle. Continuing the split from here
          * allocates the same ufp page the owner just consumed.
          */
-        if (remote_status != OG_SUCCESS || other_node_splitting) {
+        if (remote_status != OG_SUCCESS || other_node_splitting ||
+            trigger_version != DRC_GET_CURR_REFORM_VERSION) {
             dls_unlatch(session, &btree->struct_latch, &session->stat_btree);
             if (remote_status != OG_SUCCESS) {
                 cm_reset_error();

@@ -772,14 +772,27 @@ knl_scn_t tx_inc_scn(knl_session_t *session, uint32 seg_id, txn_t *txn, knl_scn_
 
     cm_spin_lock(&area->scn_lock, &session->stat->spin_stat.stat_inc_scn);
 
-    if (xa_scn != OG_INVALID_ID64) {
-        scn = xa_scn;
-        // if (scn > KNL_GET_SCN(&session->kernel->scn)) {
-        //     KNL_SET_SCN(&session->kernel->scn, scn);
-        // }
-        DB_SET_CURR_SCN(session, scn);
+    /*
+     * Allocate commit SCN locally and fan out after publishing END/PHASE1.
+     * Callers also invalidate HOT under item->lock BEFORE entering here: other
+     * SCN publishers may overtake us before our own fan-out.
+     */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        if (xa_scn != OG_INVALID_ID64) {
+            scn = xa_scn;
+            KNL_SET_UB_SCN_LOCAL(DB_CURR_SCN_PTR(session), scn);
+        } else {
+            scn = knl_inc_scn_local(DB_CURR_SCN_PTR(session), init_time, &now, seq,
+                                    session->kernel->attr.systime_inc_threshold);
+        }
     } else {
-        scn = knl_inc_scn(DB_CURR_SCN_PTR(session), init_time, &now, seq, session->kernel->attr.systime_inc_threshold);
+        if (xa_scn != OG_INVALID_ID64) {
+            scn = xa_scn;
+            DB_SET_CURR_SCN(session, scn);
+        } else {
+            scn = knl_inc_scn(DB_CURR_SCN_PTR(session), init_time, &now, seq,
+                              session->kernel->attr.systime_inc_threshold);
+        }
     }
 
     if (undo->ow_scn < txn->scn && txn->status != (uint8)XACT_PHASE1) {
@@ -856,12 +869,19 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
     buf_enter_page(session, PAGID_U2N(page_id), LATCH_MODE_X, ENTER_PAGE_RESIDENT);
 
     cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        dtc_txn_hot_invalidate_item_locked(session, tx_item);
+    }
     txn->scn = tx_inc_scn(session, rm->tx_id.seg_id, txn, xa_scn);
     tx_item->rmid = OG_INVALID_ID16;
     txn->status = (uint8)XACT_END;
     /* publish T2: END + in_progress=1, align UB with owner before unlock */
     dtc_txn_hot_publish_item_locked(session, tx_item, txn, 0);
     cm_spin_unlock(&tx_item->lock);
+    /* HOT END is visible; now publish commit SCN into shared single-owner slot. */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        KNL_SET_UB_SCN(DB_CURR_SCN_PTR(session), txn->scn);
+    }
     cm_atomic_set(&session->kernel->commit_scn, (int64)txn->scn);
 
     redo.scn = txn->scn;

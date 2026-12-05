@@ -126,6 +126,7 @@ typedef struct st_ckpt_queue {
 
 typedef struct st_ckpt_sort_item {
     buf_ctrl_t *ctrl;
+    remote_page_info_t *gbp_ckpt_meta; /* pinned until the complete I/O callback, independent of ctrl rebinding */
     uint32 buf_id;
     bool8 need_punch;
     bool8 gbp_ckpt_mark;

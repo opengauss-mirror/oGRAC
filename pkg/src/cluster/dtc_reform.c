@@ -31,6 +31,8 @@
 #include "repl_log_send.h"
 #include "dtc_rbp_rt_aly.h"
 #include "knl_db_alter.h"
+#include "dtc_gbp_recovery.h"
+#include "dtc_ub_reclaim.h"
 
 #define DTC_RCY_STANDBY_RETRY_SLEEP_TIME 30000
 
@@ -63,6 +65,7 @@ status_t init_dtc_rc(void)
 
 void free_dtc_rc(void)
 {
+    dtc_gbp_recovery_close();
     cm_close_thread(&g_drc_res_ctx.gc_thread);
 
     if (g_rc_ctx == NULL || g_rc_ctx->started == OG_FALSE) {
@@ -420,6 +423,7 @@ static status_t dtc_primary_load_partial_deposit_tx_area(knl_session_t *session,
 
     g_rc_ctx->status = REFORM_OPEN;
 
+    OG_RETURN_IFERR(dtc_gbp_recovery_open());
     while (DB_IN_BG_ROLLBACK(session)) {
         cm_sleep(DTC_REFORM_WAIT_TIME);
     }
@@ -645,6 +649,10 @@ status_t rc_master_rollback_node(reform_detail_t *detail)
 
 status_t rc_master_wait_ckpt_finish(reform_mode_t mode)
 {
+    if (mode == REFORM_MODE_PLANED &&
+        dtc_gbp_recovery_wait_handoff((knl_session_t *)g_rc_ctx->session) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     if (mode == REFORM_MODE_OUT_OF_PLAN && dtc_update_ckpt_log_point()) {
         g_rc_ctx->info.failed_reform_status = g_rc_ctx->status;
         OG_LOG_RUN_ERR("[RC] failed to do ckpt in reform");
@@ -1140,6 +1148,17 @@ status_t rc_start_new_reform(reform_mode_t mode)
         }
     }
     rc_reform_init(&g_rc_ctx->info);
+    if (g_instance->kernel.attr.enable_gbp_rc &&
+        g_rc_ctx->info.reform_list[REFORM_LIST_BEFORE].inst_id_count == 1 &&
+        g_rc_ctx->info.reform_list[REFORM_LIST_AFTER].inst_id_count == 0 &&
+        g_rc_ctx->info.reform_list[REFORM_LIST_JOIN].inst_id_count == 0 &&
+        g_rc_ctx->info.reform_list[REFORM_LIST_LEAVE].inst_id_count == 1 &&
+        g_rc_ctx->info.reform_list[REFORM_LIST_LEAVE].inst_id_list[0] == g_instance->kernel.id) {
+        OG_RETURN_IFERR(dtc_ub_reclaim_last_leave((knl_session_t *)g_rc_ctx->session, &g_rc_ctx->info));
+        g_rc_ctx->status = REFORM_OPEN;
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(dtc_gbp_recovery_prepare((knl_session_t *)g_rc_ctx->session, &g_rc_ctx->info));
     OG_LOG_RUN_INF("[RC] new reform init successfully, g_rc_ctx->status=%u", g_rc_ctx->status);
     SYNC_POINT_GLOBAL_START(OGRAC_REFORM_BUILD_CHANNEL_DELAY, NULL, 1000); // delay 1000ms
     SYNC_POINT_GLOBAL_END;
@@ -1432,6 +1451,12 @@ status_t rc_start_lrpl_proc(knl_session_t *session)
 
 void rc_after_reform_done(knl_session_t *session)
 {
+    if (session != NULL && session->kernel->attr.enable_gbp_rc) {
+        dtc_ub_reclaim_reform_done(session, &g_rc_ctx->info);
+        if (g_rc_ctx->info.role != REFORM_ROLE_LEAVE && dtc_ub_reclaim_start() != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[UB-RECLAIM] cannot start reclaim worker; retaining mappings");
+        }
+    }
     if (session == NULL || !DB_IS_OPEN(session) || g_rc_ctx->info.role == REFORM_ROLE_LEAVE) {
         return;
     }
