@@ -9,6 +9,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "ub_pool_lifecycle.h"
 #include "knl_cluster_module.h"
 #include "cm_defs.h"
 #include "dtc_drc.h"
@@ -36,6 +37,9 @@
 #endif
 #include "dtc_remote_lock.h"
 #include "dtc_remote_buffer.h"
+#include "dtc_gbp_recovery.h"
+#include "knl_buffer.h"
+#include "ub_pool_lifecycle.h"
 
 extern bool32 g_enable_fdsa;
 drc_res_ctx_t g_drc_res_ctx;  // need to put it to global DTC instance structure later
@@ -93,6 +97,8 @@ typedef struct st_drc_free_mig_res_param {
 #define DRC_PART_REMASTER_ID(part_id) (g_drc_res_ctx.part_mngr.remaster_mngr.target_part_map[(part_id)].inst_id)
 
 #define DRC_MASTER_INFO_STAT(stat_id) ((g_drc_res_ctx.stat.stat_info + (stat_id))->cnt)
+
+static status_t drc_remaster_gbp_demote_part(knl_session_t *session, uint16 part_id);
 
 bool32 dtc_is_in_rcy(void)
 {
@@ -1376,6 +1382,7 @@ static inline void drc_init_page_converting(drc_buf_res_t *buf_res)
 static status_t drc_clear_converting_q(knl_session_t *session, claim_info_t *claim_info, drc_buf_res_t *buf_res,
                                        page_id_t *remote_page_id)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     page_id_t page_id = buf_res->page_id;
     drc_req_info_t *converting_req = &(buf_res->converting.req_info);
@@ -1727,6 +1734,7 @@ static void inline reset_page_hot_stat(knl_session_t *session, drc_buf_res_t *bu
 status_t drc_request_page_owner(knl_session_t *session, page_id_t pagid, drc_req_info_t *req_info, bool32 is_try,
                                 drc_req_owner_result_t *result)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     status_t ret;
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
@@ -1917,6 +1925,11 @@ allocated:
      *  (2) invalid page addr for requester after gbp lru victim
      */
     if (session->kernel->attr.enable_gbp && buf_res->page_hot_stat.is_in_gbp) {
+        if (!dtc_gbp_recovery_readable(session, pagid)) {
+            cm_spin_unlock(&bucket->lock);
+            cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+            return OG_ERROR;
+        }
         if (buf_res->page_hot_stat.shmem_page_addr == NULL) {
             DTC_DRC_DEBUG_ERR("[DRC][%u-%u][req page from gbp]: is_in_gbp is true, but shmem_page_addr is invalid, "
                               "request id=%d, readonly_copies=%llu",
@@ -2078,8 +2091,9 @@ allocated:
         }
     }
 
-    if (can_cvt && session->kernel->attr.enable_gbp && ret == OG_SUCCESS &&
-        req_info->req_mode == DRC_LOCK_EXCLUSIVE && result->type != DRC_REQ_OWNER_ALREADY_OWNER) {
+    if (can_cvt && session->kernel->attr.enable_gbp && dtc_gbp_recovery_allocation_allowed() &&
+        ret == OG_SUCCESS && req_info->req_mode == DRC_LOCK_EXCLUSIVE &&
+        result->type != DRC_REQ_OWNER_ALREADY_OWNER) {
         // Successfuly made an ownership conversion for a cold page
         buf_res->page_hot_stat.owner_changed_number++;
         // TOODO: What is a 1 "unit time"
@@ -2195,6 +2209,7 @@ status_t drc_clean_edp_info(edp_page_info_t page)
 // dcs_master_handle_ack_page_ready_in_gbp
 void drc_claim_page_to_hot(knl_session_t *session, claim_info_t *claim_info, uint64 req_version)
 {
+    DTC_UB_SCOPE_OR_RETURN();
     page_id_t page_id = claim_info->page_id;
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
@@ -6351,6 +6366,20 @@ status_t drc_migrate_master_blk(knl_session_t *session, drc_remaster_task_t *rem
     OG_LOG_DEBUG_INF("[DRC] remaster migrate buf res start, partId(%u), from (%d) to (%d).", remaster_task->part_id,
                      remaster_task->export_inst, remaster_task->import_inst);
     knl_panic(remaster_task->status == PART_WAIT_MIGRATE);
+    /*
+     * JOIN REFORM: pages of this partition that are still in GBP on this node
+     * are demoted first, so the migrated buf_res is a plain cold resource and
+     * the new master never reads an old disk image while a newer one is in our
+     * shared pool.  The demotion waits for the slot image to become durable.
+     */
+    if (dtc_gbp_rc_enabled()) {
+        ret = drc_remaster_gbp_demote_part(session, remaster_task->part_id);
+        if (ret != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DRC] demote exported gbp pages failed, partId(%u), from (%d) to (%d), ret(%u).",
+                           remaster_task->part_id, remaster_task->export_inst, remaster_task->import_inst, ret);
+            return ret;
+        }
+    }
     ret = drc_send_buf_master_blk(session, remaster_task, &buf_res_cnt);
     if (ret != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DRC]send page resource info error,return error:%u, partId(%u), bufResCnt(%u).", ret,
@@ -7041,6 +7070,10 @@ static status_t drc_handle_lock_res_recovery(knl_session_t *session, uint8 inst_
 
 void drc_get_page_owner_id_for_rcy(knl_session_t *session, page_id_t pagid, uint8 *id)
 {
+    if (dtc_gbp_recovery_force(pagid)) {
+        *id = OG_INVALID_ID8;
+        return;
+    }
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     drc_res_bucket_t *bucket;
     drc_buf_res_t *buf_res;
@@ -7359,9 +7392,15 @@ status_t drc_remaster_recovery(knl_session_t *session, reform_info_t *reform_inf
 
         OG_LOG_RUN_INF("[DRC]instance(%u) remaster handle abort inst(%u) start", self_id, abort_id);
         ret = drc_handle_buf_res_recovery(session, abort_id);
+        if (ret == OG_SUCCESS) {
+            ret = dtc_gbp_recovery_rebuild(session);
+        }
         OG_LOG_RUN_INF("[DRC]instance(%u) remaster handle abort inst(%u) end, ret=%d", self_id, abort_id, ret);
     }
 
+    if (ret == OG_SUCCESS && reform_info->reform_list[REFORM_LIST_LEAVE].inst_id_count != 0) {
+        ret = dtc_gbp_recovery_rebuild(session);
+    }
     OG_LOG_RUN_INF("[DRC]instance(%u) remaster clean and recovery success, clean page cnt(%lld) clean lock cnt(%lld) "
                    "rcy page cnt(%lld) recovery lock cnt(%llu) clean convert cnt(%lld).",
                    self_id, cm_atomic_get(&ogx->stat.clean_page_cnt), cm_atomic_get(&ogx->stat.clean_lock_cnt),
@@ -8210,6 +8249,7 @@ void drc_invalidate_datafile_buf_res(knl_session_t *session, uint32 file_id)
 
 status_t drc_gbp_invalidate_shmem_page(knl_session_t *session, page_id_t page_id)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     if (SECUREC_UNLIKELY(IS_INVALID_PAGID(page_id))) {
         OG_LOG_RUN_ERR("invalid param page_file: %d", page_id.file);
         return OG_ERROR;
@@ -8224,8 +8264,104 @@ status_t drc_gbp_invalidate_shmem_page(knl_session_t *session, page_id_t page_id
     return drc_gbp_invalidate_shmem_page_by_ctrl(session, shmem_ctrl, OG_FALSE);
 }
 
-status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, bool32 list_locked)
+status_t drc_rebuild_gbp_page(knl_session_t *session, page_id_t page_id,
+    remote_page_info_t *meta, page_head_t *page)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
+    drc_global_res_t *global = &DRC_RES_CTX->global_buf_res;
+    drc_res_bucket_t *bucket = drc_get_buf_map_bucket(&global->res_map, page_id.file, page_id.page);
+    cm_spin_lock(&bucket->lock, NULL);
+    bool32 exists = drc_res_map_lookup(&global->res_map, bucket, (char *)&page_id) != NULL;
+    cm_spin_unlock(&bucket->lock);
+    if (!exists) {
+        uint32 idx;
+        OG_RETURN_IFERR(drc_res_pool_alloc_batch_item(&global->res_map.res_pool, &idx, 1));
+        page_info_t info = { .page_id = page_id, .lock_mode = DRC_LOCK_NULL, .is_edp = OG_FALSE, .lsn = 0 };
+        uint32 used = 0;
+        drc_rcy_page_info(&info, (uint8)session->kernel->id, idx, &used);
+        if (used == 0) {
+            drc_res_pool_free_batch_item(&global->res_map.res_pool, &idx, 1);
+        }
+    }
+    uint32 part = drc_page_partid(page_id);
+    cm_spin_lock(&global->res_part_stat_lock[part], NULL);
+    cm_spin_lock(&bucket->lock, NULL);
+    drc_buf_res_t *res = (drc_buf_res_t *)drc_res_map_lookup(&global->res_map, bucket, (char *)&page_id);
+    if (res == NULL) {
+        cm_spin_unlock(&bucket->lock);
+        cm_spin_unlock(&global->res_part_stat_lock[part]);
+        return OG_ERROR;
+    }
+    res->claimed_owner = (uint8)session->kernel->id;
+    res->mode = DRC_LOCK_NULL;
+    res->page_hot_stat.is_in_gbp = OG_TRUE;
+    res->page_hot_stat.shmem_page_meta = meta;
+    res->page_hot_stat.shmem_page_addr = page;
+    res->readonly_copies = 0;
+    res->edp_map = 0;
+    res->pending = DRC_RES_INVALID_ACTION;
+    res->need_recover = dtc_gbp_recovery_force(page_id);
+    cm_spin_unlock(&bucket->lock);
+    cm_spin_unlock(&global->res_part_stat_lock[part]);
+    return OG_SUCCESS;
+}
+
+status_t drc_adopt_gbp_page(knl_session_t *session, page_id_t page_id, uint64 lsn)
+{
+    drc_global_res_t *global = &DRC_RES_CTX->global_buf_res;
+    drc_res_bucket_t *bucket = drc_get_buf_map_bucket(&global->res_map, page_id.file, page_id.page);
+    uint32 part = drc_page_partid(page_id);
+    if (!cm_spin_try_lock(&global->res_part_stat_lock[part])) {
+        return DTC_GBP_RETRY;
+    }
+    if (!cm_spin_try_lock(&bucket->lock)) {
+        cm_spin_unlock(&global->res_part_stat_lock[part]);
+        return DTC_GBP_RETRY;
+    }
+    drc_buf_res_t *res = (drc_buf_res_t *)drc_res_map_lookup(&global->res_map, bucket, (char *)&page_id);
+    if (res == NULL) {
+        cm_spin_unlock(&bucket->lock);
+        cm_spin_unlock(&global->res_part_stat_lock[part]);
+        return OG_ERROR;
+    }
+    res->claimed_owner = (uint8)session->kernel->id;
+    res->mode = DRC_LOCK_EXCLUSIVE;
+    res->lsn = lsn;
+    res->page_hot_stat.is_in_gbp = OG_FALSE;
+    res->page_hot_stat.shmem_page_meta = NULL;
+    res->page_hot_stat.shmem_page_addr = NULL;
+    res->readonly_copies = 0;
+    res->edp_map = 0;
+    res->pending = DRC_RES_INVALID_ACTION;
+    res->need_recover = dtc_gbp_recovery_force(page_id);
+    cm_spin_unlock(&bucket->lock);
+    cm_spin_unlock(&global->res_part_stat_lock[part]);
+    return OG_SUCCESS;
+}
+
+bool32 drc_gbp_binding_matches(page_id_t page_id, remote_page_info_t *meta, page_head_t *page)
+{
+    drc_global_res_t *global = &DRC_RES_CTX->global_buf_res;
+    drc_res_bucket_t *bucket = drc_get_buf_map_bucket(&global->res_map, page_id.file, page_id.page);
+    cm_spin_lock(&bucket->lock, NULL);
+    drc_buf_res_t *res = (drc_buf_res_t *)drc_res_map_lookup(&global->res_map, bucket, (char *)&page_id);
+    bool32 matches = res != NULL && res->page_hot_stat.is_in_gbp &&
+        res->page_hot_stat.shmem_page_meta == meta && res->page_hot_stat.shmem_page_addr == page;
+    cm_spin_unlock(&bucket->lock);
+    return matches;
+}
+
+typedef struct st_drc_gbp_demote_expect {
+    bool32 check;
+    uint64 lock_ptr;
+    uint64 head_lsn;
+} drc_gbp_demote_expect_t;
+
+static status_t drc_gbp_invalidate_shmem_page_by_ctrl_internal(knl_session_t *session, buf_ctrl_t *shmem_ctrl,
+                                                               bool32 list_locked, bool32 allow_remaster,
+                                                               const drc_gbp_demote_expect_t *expect)
+{
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     page_id_t page_id = shmem_ctrl->page_id;
     drc_res_ctx_t *ogx = DRC_RES_CTX;
     drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
@@ -8244,7 +8380,7 @@ status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_
     cm_spin_lock(&bucket->lock, NULL);
 
     // TOODO not sure if remaster still happens with gbp ctrl, but kept it here
-    if (drc_remaster_in_progress()) {
+    if (!allow_remaster && drc_remaster_in_progress()) {
         cm_spin_unlock(&bucket->lock);
         cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
         OG_LOG_RUN_WAR("[DRC][%u-%u]reforming, buf res recycle failed, cur_version=%llu", page_id.file, page_id.page,
@@ -8281,16 +8417,42 @@ status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_
     uint64 lock_ptr = shmem_ctrl->shmem_page_meta->lock_ptr;
     status_t ret = drc_gbp_distribute_lock(session, lock_ptr, page_id, LATCH_MODE_X);
     if (ret != OG_SUCCESS) {
+        if (dtc_gbp_rc_enabled()) {
+            buf_res->pending = DRC_RES_INVALID_ACTION;
+        }
         cm_spin_unlock(&bucket->lock);
         cm_spin_unlock(&ogx->global_buf_res.res_part_stat_lock[part_id]);
         OG_LOG_RUN_ERR("[DRC][%u-%u] failed to acquire hot page lock, shmem lock offset %llu", page_id.file,
                        page_id.page, lock_ptr);
         return OG_ERROR;
     }
+    /*
+     * JOIN demotion revalidates the slot identity under the slot X lock: the
+     * image was proven durable at (lock_ptr, head_lsn) before the lock was
+     * taken, so a changed head means a writer committed in between and we must
+     * not evict the newer, not-yet-flushed image.
+     */
+    if (expect != NULL && expect->check) {
+        remote_page_info_t *meta = shmem_ctrl->shmem_page_meta;
+        bool32 unchanged = (bool32)(meta != NULL && IS_SAME_PAGID(shmem_ctrl->page_id, page_id) &&
+            meta->lock_ptr == expect->lock_ptr && meta->generation != UINT32_MAX &&
+            meta->file_id == page_id.file && meta->page_id == page_id.page &&
+            meta->head_lsn == expect->head_lsn);
+        if (!unchanged) {
+            buf_res->pending = DRC_RES_INVALID_ACTION;
+            (void)drc_gbp_distribute_unlock(session, lock_ptr, page_id, LATCH_MODE_X);
+            cm_spin_unlock(&bucket->lock);
+            cm_spin_unlock(&ogx->global_buf_res.res_part_stat_lock[part_id]);
+            return DTC_GBP_RETRY;
+        }
+    }
     // we should first check if the page evict is successful, then edit the global metadata.
     // Else the global state would be incorrect if we fail to evict the shmem
     remote_page_info_t out_shmem_page_meta;
     if (buf_gbp_shmem_evict(session, shmem_ctrl, &out_shmem_page_meta, list_locked) != OG_SUCCESS) {
+        if (dtc_gbp_rc_enabled()) {
+            buf_res->pending = DRC_RES_INVALID_ACTION;
+        }
         drc_gbp_distribute_unlock(session, lock_ptr, page_id, LATCH_MODE_X);
         cm_spin_unlock(&bucket->lock);
         cm_spin_unlock(&ogx->global_buf_res.res_part_stat_lock[part_id]);
@@ -8314,6 +8476,145 @@ status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_
     cm_spin_unlock(&bucket->lock);
     cm_spin_unlock(&ogx->global_buf_res.res_part_stat_lock[part_id]);
     DTC_DRC_DEBUG_INF("[DRC][%u-%u] buf_res invalidated shmem page", page_id.file, page_id.page);
+    return OG_SUCCESS;
+}
+
+status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, bool32 list_locked)
+{
+    return drc_gbp_invalidate_shmem_page_by_ctrl_internal(session, shmem_ctrl, list_locked, OG_FALSE, NULL);
+}
+
+status_t drc_gbp_demote_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, uint64 expected_lock_ptr,
+                                           uint64 expected_head_lsn)
+{
+    drc_gbp_demote_expect_t expect = { OG_TRUE, expected_lock_ptr, expected_head_lsn };
+
+    return drc_gbp_invalidate_shmem_page_by_ctrl_internal(session, shmem_ctrl, OG_FALSE, OG_TRUE, &expect);
+}
+
+/* The shared slot is gone (already evicted/reclaimed); drop a leftover DRC hot binding. */
+status_t drc_gbp_demote_clear_hot_stat(knl_session_t *session, page_id_t page_id)
+{
+    drc_res_ctx_t *ogx = DRC_RES_CTX;
+    drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
+
+    if (session == NULL || !session->kernel->attr.enable_gbp || IS_INVALID_PAGID(page_id)) {
+        return OG_SUCCESS;
+    }
+    drc_res_bucket_t *bucket = drc_get_buf_map_bucket(&g_buf_res->res_map, page_id.file, page_id.page);
+    uint32 part_id = drc_page_partid(page_id);
+    cm_spin_lock(&g_buf_res->res_part_stat_lock[part_id], NULL);
+    cm_spin_lock(&bucket->lock, NULL);
+    drc_buf_res_t *buf_res = (drc_buf_res_t *)drc_res_map_lookup(&ogx->global_buf_res.res_map, bucket,
+                                                                 (char *)&page_id);
+    if (buf_res != NULL && buf_res->page_hot_stat.is_in_gbp) {
+        remote_page_info_t *meta = buf_res->page_hot_stat.shmem_page_meta;
+        if (meta != NULL) {
+            uint32 home = dtc_ub_address_node(meta);
+            if (home < DTC_UB_POOL_NODES && home != DCS_SELF_INSTID(session)) {
+                remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+                ub_local_state_t state = dtc_ub_local_state(home);
+                bool32 live = (sga->map_success[home] == OG_TRUE && sga->remote_buf_addr[home] != NULL &&
+                    state != UB_LOCAL_UNMAPPED && state != UB_LOCAL_DEALLOCATED && state != UB_LOCAL_UNUSED);
+                if (live) {
+                    /* A healthy peer still owns the slot: local demotion cannot reclaim it. */
+                    cm_spin_unlock(&bucket->lock);
+                    cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+                    OG_LOG_RUN_ERR("[DRC-GBP-JOIN] page %u-%u is bound to live peer pool %u; cannot demote locally",
+                                   page_id.file, page_id.page, home);
+                    return OG_ERROR;
+                }
+            }
+        }
+        reset_page_hot_stat(session, buf_res);
+        buf_res->claimed_owner = OG_INVALID_ID8;
+        buf_res->mode = DRC_LOCK_NULL;
+        buf_res->readonly_copies = 0;
+        buf_res->edp_map = 0;
+        buf_res->latest_edp = OG_INVALID_ID8;
+        buf_res->latest_edp_lsn = 0;
+        buf_res->pending = DRC_RES_INVALID_ACTION;
+    }
+    cm_spin_unlock(&bucket->lock);
+    cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+    return OG_SUCCESS;
+}
+
+/*
+ * JOIN REFORM: a partition has been reassigned to another (joining) master.
+ * Every GBP page of that partition must leave GBP before the buf_res migration
+ * message is sent.  The new master only receives the cold resource fields, so
+ * a page left with an old-master binding would be read from disk there while
+ * its newest image still lives in this node's shared pool.  Demotion (flush +
+ * evict) makes the disk image authoritative first; the migrated resource then
+ * carries claimed_owner=INVALID and the new master grants ownership normally.
+ */
+#define DRC_GBP_DEMOTE_BATCH       32
+#define DRC_GBP_DEMOTE_TIMEOUT_US  (300 * MICROSECS_PER_SECOND)
+
+static status_t drc_remaster_gbp_demote_part(knl_session_t *session, uint16 part_id)
+{
+    drc_res_ctx_t *ogx = DRC_RES_CTX;
+    drc_global_res_t *g_buf_res = &(ogx->global_buf_res);
+    drc_res_pool_t *res_pool = &g_buf_res->res_map.res_pool;
+    date_t start = cm_monotonic_now();
+    uint64 demoted = 0;
+
+    if (session == NULL || !session->kernel->attr.enable_gbp_rc ||
+        part_id >= DRC_MAX_PART_NUM) {
+        return OG_SUCCESS;
+    }
+    for (;;) {
+        page_id_t ids[DRC_GBP_DEMOTE_BATCH];
+        uint32 count = 0;
+        uint32 idx;
+
+        cm_spin_lock(&g_buf_res->res_part_stat_lock[part_id], NULL);
+        idx = g_buf_res->res_parts[part_id].first;
+        while (idx != OG_INVALID_ID32 && count < DRC_GBP_DEMOTE_BATCH) {
+            drc_buf_res_t *buf_res = (drc_buf_res_t *)DRC_GET_RES_ADDR_BY_ID(res_pool, idx);
+            if (buf_res->page_hot_stat.is_in_gbp) {
+                ids[count++] = buf_res->page_id;
+            }
+            idx = buf_res->node.next;
+        }
+        cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
+
+        if (count == 0) {
+            break;
+        }
+        for (uint32 i = 0; i < count; i++) {
+            status_t ret;
+            do {
+                ret = buf_gbp_demote_for_remaster(session, ids[i]);
+                if (ret == OG_SUCCESS) {
+                    break;
+                }
+                if (ret != DTC_GBP_RETRY) {
+                    OG_LOG_RUN_ERR("[DRC-GBP-JOIN] demote page %u-%u failed, part=%u ret=%d demoted=%llu",
+                                   ids[i].file, ids[i].page, (uint32)part_id, (int32)ret, (uint64)demoted);
+                    return ret;
+                }
+                if (rc_reform_cancled()) {
+                    OG_LOG_RUN_WAR("[DRC-GBP-JOIN] demote canceled, part=%u page=%u-%u",
+                                   (uint32)part_id, ids[i].file, ids[i].page);
+                    return OG_ERROR;
+                }
+                if ((uint64)(cm_monotonic_now() - start) > DRC_GBP_DEMOTE_TIMEOUT_US) {
+                    OG_LOG_RUN_ERR("[DRC-GBP-JOIN] demote timeout, part=%u page=%u-%u demoted=%llu",
+                                   (uint32)part_id, ids[i].file, ids[i].page, (uint64)demoted);
+                    return OG_ERROR;
+                }
+                cm_sleep(1);
+            } while (ret == DTC_GBP_RETRY);
+            demoted++;
+        }
+        if ((uint64)(cm_monotonic_now() - start) > DRC_GBP_DEMOTE_TIMEOUT_US) {
+            OG_LOG_RUN_ERR("[DRC-GBP-JOIN] demote timeout scanning part=%u demoted=%llu", (uint32)part_id,
+                           (uint64)demoted);
+            return OG_ERROR;
+        }
+    }
     return OG_SUCCESS;
 }
 

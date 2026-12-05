@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_cluster_module.h"
+#include "dtc_gbp_recovery.h"
 #include "knl_temp_space.h"
 #include "dtc_ckpt.h"
 #include "dtc_dcs.h"
@@ -615,6 +616,10 @@ status_t dcs_ckpt_remote_edp_prepare(knl_session_t *session, ckpt_context_t *ogx
         }
 
         if (clean_lsn > ctrl->page->lsn && g_rc_ctx->status >= REFORM_RECOVER_DONE) {
+            if (gbp_result == CKPT_GBP_PREPARE_CLAIMED) {
+                (void)gbp_ckpt_cas_state(ctrl->shmem_page_meta, gbp_claimed_state, gbp_old_state);
+                dtc_gbp_ckpt_end(ctrl->shmem_page_meta);
+            }
             buf_unlatch_page(session, ctrl);
             OG_LOG_RUN_ERR(
                 "[CKPT][%u-%u][ckpt remote prepare]: invalid edp request, clean lsn %llu, ctrl page lsn %llu",
@@ -667,6 +672,8 @@ status_t dcs_ckpt_remote_edp_prepare(knl_session_t *session, ckpt_context_t *ogx
         w_group->items[w_group->count].buf_id = w_group->count;
         w_group->items[w_group->count].need_punch = OG_FALSE;
         w_group->items[w_group->count].gbp_ckpt_mark = (bool8)(gbp_result == CKPT_GBP_PREPARE_CLAIMED);
+        w_group->items[w_group->count].gbp_ckpt_meta =
+            (gbp_result == CKPT_GBP_PREPARE_CLAIMED && dtc_gbp_rc_enabled()) ? ctrl->shmem_page_meta : NULL;
         w_group->items[w_group->count].gbp_ckpt_lsn = gbp_ckpt_lsn;
         w_group->items[w_group->count].gbp_claimed_state = gbp_claimed_state;
         w_group->items[w_group->count].gbp_old_state = gbp_old_state;

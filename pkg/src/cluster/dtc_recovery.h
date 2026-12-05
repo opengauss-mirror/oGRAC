@@ -116,6 +116,7 @@ typedef struct st_rcy_set_item {
     uint32 pcn;
     uint8 master_id;
     volatile bool8 need_replay;
+    bool8 gbp_force_replay; /* owner/local-LSN shortcuts cannot discard an unverified GBP page */
     bool8 rbp_required;
     bool8 rbp_verified;
     bool8 need_check_leave_changed;
@@ -447,6 +448,10 @@ typedef struct st_dtc_rcy_node {
      */
     thread_t read_thread;
     knl_session_t *read_session;
+    /* Pin the source ring slot until all groups in this batch have been merged. */
+    log_cursor_t gbp_merge_cursor;
+    log_batch_t *gbp_merge_source;
+    log_group_t *gbp_merge_group;
 } dtc_rcy_node_t;
 
 typedef struct st_rcy_node_stat {
@@ -551,6 +556,7 @@ typedef struct st_dtc_rcy_context {
     uint16 replay_thread_num; /* must hold LOG_REPLAY_PROCESSES up to OG_MAX_PARAL_RCY (512) */
     uint16 curr_blk_size;
     uint64 curr_batch_lsn;
+    char *gbp_merge_buf;
     uint64 end_lsn_restore_recovery;
     knl_session_t *ss;
     uint32 msg_sent;
@@ -696,6 +702,10 @@ rcy_set_item_t *dtc_rcy_get_item(rcy_set_bucket_t *bucket, page_id_t page_id);
 status_t dtc_rcy_process_batch(knl_session_t *session, log_batch_t *batch);
 bool32 dtc_rcy_validate_batch(const log_batch_t *batch, uint32 available_size);
 status_t dtc_rcy_init_standby_logfiles(knl_session_t *session);
+typedef status_t (*dtc_rcy_merge_loader_t)(knl_session_t *session, uint32 node_idx, log_batch_t **batch);
+status_t dtc_rcy_merge_batches(knl_session_t *session, log_batch_t **batch, uint32 *node_idx,
+    dtc_rcy_merge_loader_t load);
+void dtc_rcy_advance_dss_point(log_point_t *point, const log_batch_t *batch, uint16 block_size);
 status_t dtc_add_dirtypage_for_recovery(knl_session_t *session, page_id_t page_id);
 status_t dtc_update_ckpt_log_point(void);
 EXTER_ATTACK status_t dtc_rcy_set_update_no_need_replay_batch(rcy_set_t *rcy_set,

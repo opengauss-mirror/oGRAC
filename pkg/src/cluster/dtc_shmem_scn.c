@@ -555,6 +555,35 @@ void shmem_scn_invalidate_cache(void)
     shmem_scn_unpublish();
 }
 
+void shmem_scn_forget_node(uint32 node)
+{
+    if (node >= OG_MAX_INSTANCES) {
+        return;
+    }
+    shmem_scn_mgr_t *mgr = shmem_scn_mgr();
+
+    /*
+     * The abandoned node's SCN slot lives inside its GBP remote SGA.  Once the
+     * pool is reclaimed its mapping is invalid, so drop the local map state
+     * before the reclaim deletes the allocation; otherwise the commit fanout
+     * keeps writing through the stale address (observed as SIGSEGV in
+     * shmem_scn_ub_atomic_raise right after the reclaim's release request).
+     * unmap_node is mode-aware: in GBP mode it only drops local references and
+     * never unmaps the remote SGA slot itself.
+     */
+    if (g_instance != NULL && node != g_instance->kernel.id) {
+        shmem_scn_unmap_node(node);
+    }
+    /* Compare against the cached binding owner, not only the current master.
+     * A failover moves master_id to the survivor before the old owner's pool is
+     * reclaimed; the old check therefore missed exactly the slot whose pool was
+     * being torn down (observed as SEGV_ACCERR in shmem_scn_read_atomic from a
+     * jobs thread).  Drop the cache for either identity. */
+    if (node == mgr->owner_id || node == shmem_scn_get_owner_id()) {
+        shmem_scn_invalidate_cache();
+    }
+}
+
 #ifndef WIN32
 static shmem_scn_slot_t *shmem_scn_slot_of(uint32 node_id)
 {
@@ -679,6 +708,20 @@ static status_t shmem_scn_map_node(uint32 node_id)
 {
     if (g_shmem_scn_degraded) {
         return OG_ERROR;
+    }
+    /*
+     * Never (re)map the SCN slot of a node that has left the cluster view: the
+     * slot is embedded in that node's pool, which the reclaim will delete.  The
+     * periodic try_map_peers() would otherwise resurrect the stale mapping right
+     * after shmem_scn_forget_node() cleared it, and the commit fanout would
+     * fault on the released address.
+     */
+    if (g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc && node_id != g_instance->kernel.id) {
+        cluster_view_t view;
+        rc_get_cluster_view(&view, OG_FALSE);
+        if (!rc_bitmap64_exist(&view.bitmap, node_id)) {
+            return OG_ERROR;
+        }
     }
     if (shmem_scn_use_dedicated_ub()) {
         return shmem_scn_map_dedicated_node(node_id);

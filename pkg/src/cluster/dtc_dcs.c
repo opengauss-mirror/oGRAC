@@ -9,6 +9,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "ub_pool_lifecycle.h"
 #include "knl_cluster_module.h"
 #include "dtc_dcs.h"
 #include "knl_ckpt.h"
@@ -38,6 +39,7 @@
 #include "dtc_remote_lock.h"
 #include "dtc_remote_buffer.h"
 #include "dtc_switchover.h"
+#include "dtc_gbp_recovery.h"
 
 bool32 dcs_page_latch_usable[][DRC_LOCK_MODE_MAX] = {
     // DRC_LOCK_NULL,  DRC_LOCK_SHARE, DRC_LOCK_EXCLUSIVE, DRC_LOCK_MODE_MAX
@@ -213,11 +215,26 @@ static inline void dcs_get_page_from_gbp(knl_session_t *session, buf_ctrl_t *ctr
     ctrl->load_status = (uint8)BUF_NEED_LOAD_FROM_GBP;
 
     if (ctrl->is_edp) {
-        /* the clean edp msg may not be processed. */
-        knl_panic(ctrl && ctrl->is_dirty && ctrl->is_edp && !ctrl->is_readonly);
-        dcs_buf_clean_ctrl_edp(session, ctrl, OG_TRUE);
-        DTC_DCS_DEBUG_INF("[DCS-GBP]edp page[%u-%u] (lsn:%lld) is ok", ctrl->page_id.file, ctrl->page_id.page,
-                          ctrl->page->lsn);
+        if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+            /* Switch-off path: the old owner's local image is cleaned before conversion. */
+            knl_panic(ctrl && ctrl->is_dirty && ctrl->is_edp && !ctrl->is_readonly);
+            dcs_buf_clean_ctrl_edp(session, ctrl, OG_TRUE);
+            DTC_DCS_DEBUG_INF("[DCS-GBP]edp page[%u-%u] (lsn:%lld) is ok", ctrl->page_id.file,
+                              ctrl->page_id.page, ctrl->page->lsn);
+        } else {
+            /* A GBP address is not a disk-flush acknowledgement. Convert the EDP
+             * to a GBP-backed dirty copy without dropping its old checkpoint pin.
+             * Re-enqueueing after the next write would use a newer trunc_point and
+             * could omit this node's earlier redo during full recovery. */
+            buf_set_t *set = &session->kernel->buf_ctx.buf_set[ctrl->buf_pool_id];
+            buf_bucket_t *bucket = BUF_GET_BUCKET(set, ctrl->bucket_id);
+            cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
+            if (ctrl->is_edp) {
+                knl_panic(ctrl->is_dirty && ctrl->in_ckpt && !ctrl->is_readonly);
+                ctrl->is_edp = 0;
+            }
+            cm_spin_unlock(&bucket->lock);
+        }
     }
 
     /*
@@ -239,6 +256,9 @@ static inline void dcs_get_page_from_gbp(knl_session_t *session, buf_ctrl_t *ctr
     DTC_DCS_DEBUG_INF("[DCS-GBP][%u-%u][dcs get page from gbp] success", ctrl->page_id.file, ctrl->page_id.page);
 }
 
+static inline bool32 dcs_gbp_owner_alive(uint8 owner);
+static inline bool32 dcs_gbp_addr_mapped(remote_sga_t *rsga, const char *addr);
+
 /**
  * This is the couterpart function for dcs_handle_page_from_owner.
  * Instead of sending the 8kb page from owner to requester. A address in shared memory of master is sent back.
@@ -248,13 +268,20 @@ static status_t dcs_handle_gbp_from_owner(knl_session_t *session, buf_ctrl_t *ct
                                           drc_lock_mode_e mode)
 {
     msg_ask_page_ack_t *ack = (msg_ask_page_ack_t *)(msg->buffer);
+    uint8 gbp_owner = ack->gbp_owner_id;
+
+    /* A departed owner's pool may already be unmapped/deallocated; never
+     * resolve an address from it.  Retry and let the next reform remaster. */
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && !dcs_gbp_owner_alive(gbp_owner)) {
+        return DTC_GBP_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
 
     knl_panic(ack->head.cmd == MES_CMD_PAGE_READY);
     knl_panic(DCS_BUF_CTRL_NOT_OWNER(session, ctrl));
 
     /* --- Compute local pointers from (gbp_owner_id + offsets), no ubsm_shmem_map() --- */
     remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
-    uint8 gbp_owner = ack->gbp_owner_id;
 
     /* Ensure the gbp_owner's UBSM segment is mapped on this requester node */
     if (rsga->map_success[gbp_owner] != OG_TRUE) {
@@ -280,6 +307,9 @@ static status_t dcs_handle_gbp_from_owner(knl_session_t *session, buf_ctrl_t *ct
     }
 
     char *base = rsga->remote_buf_addr[gbp_owner];
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && !dcs_gbp_addr_mapped(rsga, base)) {
+        return DTC_GBP_RETRY;
+    }
     remote_page_info_t *shmem_page_meta = NULL;
     page_head_t *shmem_page_addr = NULL;
     if (gbp_resolve_from_meta_off(base, ack->shmem_page_meta_off, &shmem_page_meta, &shmem_page_addr) != OG_SUCCESS) {
@@ -577,6 +607,47 @@ static inline status_t dcs_handle_ack_need_load(knl_session_t *session, mes_mess
     return OG_SUCCESS;
 }
 
+/* True only while the owner is part of the current cluster view.  A GBP ack
+ * that names a departed node must not be resolved: its pool may already be
+ * unmapped and deallocated, and the address would fault. */
+static inline bool32 dcs_gbp_owner_alive(uint8 owner)
+{
+    /* The aliveness gate belongs to the recovery engine.  With the switch
+     * off, keep the base behavior: no view lookup and the owner counts as
+     * alive, so callers never turn a switch-off ack into DTC_GBP_RETRY. */
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+        return OG_TRUE;
+    }
+    cluster_view_t view;
+    if (owner >= OG_MAX_INSTANCES) {
+        return OG_FALSE;
+    }
+    rc_get_cluster_view(&view, OG_FALSE);
+    if (DB_CLUSTER_NO_CMS) {
+        return OG_TRUE;
+    }
+    return rc_bitmap64_exist(&view.bitmap, owner);
+}
+
+/* A retired pool can be unmapped while stale DRC/meta references survive.
+ * Only an address inside a currently mapped pool range may be dereferenced. */
+static inline bool32 dcs_gbp_addr_mapped(remote_sga_t *rsga, const char *addr)
+{
+    if (addr == NULL) {
+        return OG_FALSE;
+    }
+    for (uint32 node = 0; node < OG_MAX_INSTANCES; node++) {
+        char *base = rsga->remote_buf_addr[node];
+        if (base == NULL || rsga->map_success[node] != OG_TRUE) {
+            continue;
+        }
+        if (addr >= base && addr < base + rsga->remote_buf_alloc_size) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
 // This function updates the state of the buf_ctrl_t, but does not read page from message so the requester will ask
 // again to read from shmem addr in the dcs_request_page loop So it will return OG_EAGAIN to tell the requester to start
 // over
@@ -585,6 +656,12 @@ static status_t dcs_handle_ack_need_check_gbp(knl_session_t *session, uint32 mas
 {
     msg_ask_page_ack_t *ack = (msg_ask_page_ack_t *)msg->buffer;
     page_id_t page_id = ctrl->page_id;
+    uint8 gbp_owner = ack->gbp_owner_id;
+
+    if (!dcs_gbp_owner_alive(gbp_owner)) {
+        return DTC_GBP_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
 
     if (DRC_STOP_DCS_IO_FOR_REFORMING(ack->req_version, session, page_id)) {
         OG_LOG_RUN_ERR("[DCS][%u-%u]reforming, handle ack need_check_gbp failed, req_version=%llu, cur_version=%llu",
@@ -593,11 +670,13 @@ static status_t dcs_handle_ack_need_check_gbp(knl_session_t *session, uint32 mas
     }
 
     remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
-    uint8 gbp_owner = ack->gbp_owner_id;
 
     uint64 meta_off64 = ack->shmem_page_meta_off;
 
     char *base = rsga->remote_buf_addr[gbp_owner];
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && !dcs_gbp_addr_mapped(rsga, base)) {
+        return DTC_GBP_RETRY;
+    }
     remote_page_info_t *shmem_page_meta = NULL;
     page_head_t *shmem_page_addr = NULL;
     if (gbp_resolve_from_meta_off(base, meta_off64, &shmem_page_meta, &shmem_page_addr) != OG_SUCCESS) {
@@ -658,6 +737,16 @@ static inline status_t dcs_handle_ack_already_in_gbp(knl_session_t *session, uin
 {
     msg_ask_page_ack_t *ack = (msg_ask_page_ack_t *)(msg->buffer);
     page_id_t page_id = ctrl->page_id;
+    uint8 gbp_owner = ack->gbp_owner_id;
+
+    /* The ack may still name a node that just departed.  Its pool can be
+     * unmapped/deallocated, so resolve nothing and retry through reform
+     * instead of turning the read into a fatal error. */
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && !dcs_gbp_owner_alive(gbp_owner)) {
+        return DTC_GBP_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
+
     if (DRC_STOP_DCS_IO_FOR_REFORMING(ack->req_version, session, page_id)) {
         // master inst down
         OG_LOG_RUN_ERR("[DCS][%u-%u]reforming, handle ack page ready failed, masterId=%u,"
@@ -678,7 +767,6 @@ static inline status_t dcs_handle_ack_already_in_gbp(knl_session_t *session, uin
     }
 
     remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
-    uint8 gbp_owner = ack->gbp_owner_id;
     char *base = NULL;
     uint64 alloc;
     uint64 page_sz;
@@ -727,30 +815,41 @@ static inline status_t dcs_handle_ack_already_in_gbp(knl_session_t *session, uin
         OG_LOG_RUN_ERR("[DCS-GBP][%u-%u]: ack->gbp_owner_id %d, ctrl->shmem_page_meta->claimed_owner %d, meta addr:%p",
             page_id.file, page_id.page, ack->gbp_owner_id, ctrl->shmem_page_meta->claimed_owner,
             ctrl->shmem_page_meta);
-        return OG_ERROR;
+        return SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) ? DTC_GBP_RETRY : OG_ERROR;
     }
 
     if (ack->scn != 0) {
         DB_RAISE_LOCAL_SCN(session, ack->scn);
     }
 
-    if ((flags & MES_FLAG_NEED_LOAD) && ctrl->is_edp) { /* clean edp msg may come later. */
-        DTC_DCS_DEBUG_INF("[DCS][%u-%u][%s]: need load, and clean edp, dirty=%u", ctrl->page_id.file,
-                          ctrl->page_id.page, MES_CMD2NAME(msg->head->cmd), ctrl->is_dirty);
-        dcs_buf_clean_ctrl_edp(session, ctrl, OG_TRUE);
-    }
-
-    knl_panic(lock_mode == ack->mode);
-    ctrl->lock_mode = lock_mode;
-    ctrl->is_fixed = 0;
-    if (ctrl->lock_mode == DRC_LOCK_EXCLUSIVE) {
-        ctrl->is_edp = 0;
-        ctrl->is_remote_dirty = DCS_ACK_PG_IS_DIRTY(msg) || DCS_ACK_PG_IS_REMOTE_DIRTY(msg);
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+        /* Switch-off conversion and state update. */
+        if ((flags & MES_FLAG_NEED_LOAD) && ctrl->is_edp) {
+            DTC_DCS_DEBUG_INF("[DCS][%u-%u][%s]: need load, and clean edp, dirty=%u", ctrl->page_id.file,
+                              ctrl->page_id.page, MES_CMD2NAME(msg->head->cmd), ctrl->is_dirty);
+            dcs_buf_clean_ctrl_edp(session, ctrl, OG_TRUE);
+        }
+        knl_panic(lock_mode == ack->mode);
+        ctrl->lock_mode = lock_mode;
+        ctrl->is_fixed = 0;
+        if (ctrl->lock_mode == DRC_LOCK_EXCLUSIVE) {
+            ctrl->is_edp = 0;
+            ctrl->is_remote_dirty = DCS_ACK_PG_IS_DIRTY(msg) || DCS_ACK_PG_IS_REMOTE_DIRTY(msg);
+        } else {
+            ctrl->is_remote_dirty = 0;
+        }
+        ctrl->force_request = 0;
     } else {
-        ctrl->is_remote_dirty = 0;
+        knl_panic(lock_mode == ack->mode);
+        dcs_get_page_from_gbp(session, ctrl, lock_mode);
+        if (ctrl->lock_mode == DRC_LOCK_EXCLUSIVE) {
+            ctrl->is_edp = 0;
+            ctrl->is_remote_dirty = DCS_ACK_PG_IS_DIRTY(msg) || DCS_ACK_PG_IS_REMOTE_DIRTY(msg);
+        } else {
+            ctrl->is_remote_dirty = 0;
+        }
     }
 
-    ctrl->force_request = 0;
     CM_MFENCE;
 
     DTC_DCS_DEBUG_INF(
@@ -1330,6 +1429,7 @@ static inline void dcs_prepare_page_ready_gbp_ack(knl_session_t *session, uint8 
 static status_t dcs_owner_copy_page_to_gbp(knl_session_t *session, uint8 master_id, msg_page_req_t *page_req,
                                            msg_ask_page_ack_t *ask_page)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     buf_ctrl_t *ctrl = NULL;
     status_t ret;
     bool32 skip_check = page_req->is_retry; /* retry to ask owner for page. It's safe to resend page as the claimed
@@ -1493,6 +1593,14 @@ static status_t dcs_owner_copy_page_to_gbp(knl_session_t *session, uint8 master_
     master_shmem_page_meta.xlog_owner_node = page_req->head.dst_inst;
     uint64 dst_timeline_id = drc_get_node_timeline_id(rsga, page_req->head.dst_inst);
     remote_page_info_set_timeline_id(&master_shmem_page_meta, dst_timeline_id);
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled())) {
+        (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
+        ctrl->gbp_version_owner = master_shmem_page_meta.xlog_owner_node;
+        ctrl->gbp_version_timeline = dst_timeline_id;
+        ctrl->gbp_version_lsn = ctrl->page->lsn;
+        ctrl->gbp_version_valid = OG_TRUE;
+        (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
+    }
     master_shmem_page_meta.claimed_owner = master_id;  // This node, i.e. the owner;
 
     errno_t err = memcpy_s(shmem_page_meta, offsetof(remote_page_info_t, ckpt_flush_state), &master_shmem_page_meta,
@@ -1509,6 +1617,15 @@ static status_t dcs_owner_copy_page_to_gbp(knl_session_t *session, uint8 master_
     ctrl->is_in_gbp = OG_TRUE;
     ask_page->gbp_slot_generation = shmem_page_meta->generation;
     page_req->gbp_slot_generation = shmem_page_meta->generation;
+
+    /* Keep the old owner's dirty checkpoint pin, but make every subsequent
+     * flush participate in the GBP claim/version protocol. The shared image
+     * is now valid, including when reform interrupts the acknowledgement. */
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled())) {
+        ctrl->shmem_page_meta = shmem_page_meta;
+        ctrl->shmem_page_addr = shmem_page_addr;
+        ctrl->is_in_gbp = OG_TRUE;
+    }
 
     // Release global Lock
     OG_LOG_DEBUG_INF("[DCS-GBP][%u-%u]: Releasing exclusive lock after write", page_req->page_id.file,
@@ -1601,6 +1718,7 @@ static status_t dcs_owner_transfer_page_to_gbp(knl_session_t *session, uint8 mas
 static status_t dcs_send_requester_gbp_addr(knl_session_t *session, msg_page_req_t *page_req,
                                             msg_ask_page_ack_t *ask_page, bool32 promoted) // UB-stats
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     status_t ret;
     uint16 size = (uint16)sizeof(msg_ask_page_ack_t);
 
@@ -1713,6 +1831,7 @@ static inline status_t dcs_notify_owner_for_page_r(knl_session_t *session, uint8
 static status_t dcs_notify_owner_for_page_to_gbp(knl_session_t *session, uint8 owner_id, msg_page_req_t *page_req,
                                                  bool32 *owner_is_master, msg_ask_page_ack_t *ack_from_owner_l)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     status_t ret;
     msg_page_req_t page_req_to_owner = *page_req;
 
@@ -1859,20 +1978,39 @@ static inline void dcs_send_requester_get_page_from_gbp(knl_session_t *session, 
     // this page not in memory of dcs owner but in gbp, notify requester to load page from gbp
     msg_ask_page_ack_t ack_to_requester;
 
-    page_req->gbp_owner_id = DCS_SELF_INSTID(session);
-
     remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
-    char *base = rsga->remote_buf_addr[DCS_SELF_INSTID(session)];
     char *p_addr = (char *)result->shmem_page_addr;
     remote_page_info_t *p_meta = NULL;
     uint64 meta_off64;
 
-    if (gbp_meta_from_page_local((page_head_t *)p_addr, &p_meta) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[DCS-GBP-GET-PAGE][%u-%u] failed to resolve meta from page %p", page_req->page_id.file,
-                       page_req->page_id.page, p_addr);
-        return;
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+        /* Switch-off path: the address always belongs to this node's own pool. */
+        page_req->gbp_owner_id = DCS_SELF_INSTID(session);
+        char *base = rsga->remote_buf_addr[DCS_SELF_INSTID(session)];
+        if (gbp_meta_from_page_local((page_head_t *)p_addr, &p_meta) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DCS-GBP-GET-PAGE][%u-%u] failed to resolve meta from page %p", page_req->page_id.file,
+                           page_req->page_id.page, p_addr);
+            return;
+        }
+        meta_off64 = (uint64)((char *)p_meta - base);
+    } else {
+        uint8 home;
+        /* The owner may have departed and its pool been unmapped/deallocated.
+         * Never dereference an address outside the currently mapped pools: grant a
+         * local disk load instead of building a GBP ack from stale memory. */
+        if (!dcs_gbp_owner_alive(result->curr_owner_id) || !dcs_gbp_addr_mapped(rsga, p_addr)) {
+            dcs_send_requester_granted(session, page_req, 0);
+            return;
+        }
+
+        if (gbp_meta_from_page_any((page_head_t *)p_addr, &home, &p_meta) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[DCS-GBP-GET-PAGE][%u-%u] failed to resolve meta from page %p",
+                           page_req->page_id.file, page_req->page_id.page, p_addr);
+            return;
+        }
+        page_req->gbp_owner_id = home;
+        meta_off64 = (uint64)((char *)p_meta - rsga->remote_buf_addr[home]);
     }
-    meta_off64 = (uint64)((char *)p_meta - base);
 
     ack_to_requester.lsn = DB_CURR_LSN(session);
     ack_to_requester.scn = DB_CURR_SCN(session);
@@ -1910,6 +2048,7 @@ static inline void dcs_send_error_msg(knl_session_t *session, msg_page_req_t *pa
 static status_t dcs_prep_gbp_page_req(knl_session_t *session, drc_req_owner_result_t *result, drc_req_info_t *req_info,
                                   page_id_t page_id, msg_page_req_t *page_req)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     page_req->req_mode = req_info->req_mode;
     page_req->curr_mode = req_info->curr_mode;
     page_req->page_id = page_id;
@@ -2026,6 +2165,7 @@ static status_t dcs_master_handle_page_ready_in_gbp(knl_session_t *session, msg_
                                                     msg_ask_page_ack_t *ack_msg_from_owner,
                                                     msg_ask_page_ack_t *ack_to_requester)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     DTC_DCS_DEBUG_INF("[DCS-LBP-TO-GBP][%u-%u]: 4.ownerismaster, handle page ready in gbp, start claim page is hot.",
                    page_req->page_id.file, page_req->page_id.page);
 
@@ -2055,6 +2195,7 @@ static status_t dcs_master_handle_page_ready_in_gbp(knl_session_t *session, msg_
 static status_t dcs_master_handle_ack_page_ready_in_gbp(knl_session_t *session, uint8 owner_id,
                                                         msg_page_req_t *page_req, msg_ask_page_ack_t *ack_to_requester)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     mes_message_t msg;
     status_t ret = mes_recv(session->id, &msg, OG_TRUE, mes_get_current_rsn(session->id), DCS_WAIT_MSG_TIMEOUT);
     if (SECUREC_UNLIKELY(ret != OG_SUCCESS)) {
@@ -2099,6 +2240,12 @@ static status_t dcs_master_handle_ack_page_ready_in_gbp(knl_session_t *session, 
 
 void dcs_process_ask_master_for_page(void *sess, mes_message_t *receive_msg)
 {
+    ub_access_scope_t ub_scope __attribute__((cleanup(dtc_ub_scope_leave))) = dtc_ub_scope_all();
+    if (!ub_scope.entered) {
+        mes_send_error_msg(receive_msg->head);
+        mes_release_message_buf(receive_msg->buffer);
+        return;
+    }
     drc_req_owner_result_t result;
     knl_session_t *session = (knl_session_t *)sess;
     if (sizeof(msg_page_req_t) != receive_msg->head->size) {
@@ -2538,6 +2685,7 @@ void dcs_process_claim_ownership_req_batch(void *sess, mes_message_t *receive_ms
 static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, drc_lock_mode_e req_mode,
                                       drc_page_gdp_move_action_type gbp_to_lbp)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     uint64 req_version = DRC_GET_CURR_REFORM_VERSION;
     page_id_t page_id = ctrl->page_id;
 
@@ -2698,12 +2846,28 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
             // do NOT mes_release_message_buf() because msg.buffer points to stack
             return ret;
         }
-        case DRC_REQ_OWNER_IN_GBP:
+        case DRC_REQ_OWNER_IN_GBP: {
             ctrl->shmem_page_addr = result.shmem_page_addr;
-            if (gbp_meta_from_page_local(result.shmem_page_addr, &ctrl->shmem_page_meta) != OG_SUCCESS) {
-                OG_LOG_RUN_ERR("[DCS][%u-%u] failed to resolve meta from gbp page %p", page_id.file, page_id.page,
-                    result.shmem_page_addr);
-                return OG_ERROR;
+            if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+                /* Switch-off path: resolve the meta from this node's own pool. */
+                if (gbp_meta_from_page_local(result.shmem_page_addr, &ctrl->shmem_page_meta) != OG_SUCCESS) {
+                    OG_LOG_RUN_ERR("[DCS][%u-%u] failed to resolve meta from gbp page %p", page_id.file,
+                        page_id.page, result.shmem_page_addr);
+                    return OG_ERROR;
+                }
+            } else {
+                uint8 home;
+                /* The DRC may still name a departed owner whose pool was unmapped
+                 * and deallocated.  Never dereference that address. */
+                if (!dcs_gbp_owner_alive(result.curr_owner_id) ||
+                    !dcs_gbp_addr_mapped(&DRC_RES_CTX->remote_sga, (char *)result.shmem_page_addr)) {
+                    return DTC_GBP_RETRY;
+                }
+                if (gbp_meta_from_page_any(result.shmem_page_addr, &home, &ctrl->shmem_page_meta) != OG_SUCCESS) {
+                    OG_LOG_RUN_ERR("[DCS][%u-%u] failed to resolve meta from gbp page %p", page_id.file,
+                        page_id.page, result.shmem_page_addr);
+                    return OG_ERROR;
+                }
             }
             ctrl->is_in_gbp = OG_TRUE;
             ctrl->gbp_slot_generation = ctrl->shmem_page_meta->generation;
@@ -2718,6 +2882,8 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
                               page_id.file, page_id.page, DCS_SELF_INSTID(session), DCS_SELF_INSTID(session),
                               result.req_mode, ctrl->lock_mode);
             return OG_SUCCESS;
+
+        }
 
         default: {
             knl_end_session_wait(session, DCS_REQ_MASTER4PAGE_1WAY);
@@ -2757,6 +2923,10 @@ status_t dcs_request_page(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t pa
             DTC_DCS_DEBUG_INF("[DCS][%u-%u][dcs request page]: leave, load_status=%u", page_id.file, page_id.page,
                               ctrl->load_status);
             return OG_SUCCESS;
+        }
+
+        if (dtc_ub_scope_should_retry()) {
+            return DTC_GBP_RETRY;
         }
 
         if (!dtc_dcs_readable(session, page_id)) {

@@ -1,0 +1,475 @@
+/* Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ * Licensed under Mulan PSL v2. */
+#include "knl_cluster_module.h"
+#include "dtc_ub_reclaim.h"
+#include "dtc_remote_buffer.h"
+#include "dtc_drc.h"
+#include "dtc_gbp_recovery.h"
+#include "dtc_shmem_scn.h"
+#include "knl_ckpt.h"
+#include "cm_ubs_mem.h"
+#include <pthread.h>
+#include <sys/random.h>
+
+typedef struct st_ub_reclaim_task {
+    char *base;
+    uint64 bytes;
+    uint64 generation;
+    uint64 epoch;
+    uint32 collector;
+    char name[DTC_UB_POOL_NAME_BYTES];
+    bool32 attached;
+    bool32 requested;
+    bool32 sdk_unmapped;
+    bool32 sdk_deleted;
+    bool32 retain_object;
+    bool32 sdk_blocked;
+    const char *retention_reason;
+} ub_reclaim_task_t;
+
+static ub_reclaim_task_t g_ub_tasks[DTC_UB_POOL_NODES];
+static pthread_mutex_t g_ub_reclaim_lock = PTHREAD_MUTEX_INITIALIZER;
+static thread_t g_ub_reclaim_thread;
+static knl_session_t *g_ub_reclaim_session;
+static bool32 g_ub_reclaim_started;
+static uint64 g_ub_incarnation;
+
+static status_t ub_random_generation(uint64 *generation)
+{
+    ssize_t n;
+    do {
+        n = getrandom(generation, sizeof(*generation), 0);
+    } while (n < 0 && errno == EINTR);
+    return n == sizeof(*generation) && *generation != 0 ? OG_SUCCESS : OG_ERROR;
+}
+
+status_t dtc_ub_pool_initialize(remote_sga_t *sga, const char *name)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return OG_SUCCESS;
+    }
+    uint32 self = g_instance->kernel.id;
+    ub_pool_header_t *header = (ub_pool_header_t *)sga->remote_buf_addr[self];
+    uint64 generation = 0;
+    /* Pool generation and process incarnation need not share a lifetime. */
+    if (self >= DTC_UB_POOL_NODES || header == NULL ||
+        (g_ub_incarnation == 0 && ub_random_generation(&g_ub_incarnation) != OG_SUCCESS) ||
+        ub_random_generation(&generation) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    dtc_ub_control_publish(&header->ready, 0);
+    header->generation = generation;
+    header->format = DTC_UB_POOL_FORMAT;
+    header->header_bytes = DTC_UB_POOL_HEADER_BYTES;
+    header->owner = self;
+    header->mapping_bytes = sga->remote_total_pool_size;
+    header->collector = OG_INVALID_ID32;
+    if (strcpy_s(header->object_name, sizeof(header->object_name), name) != EOK) {
+        return OG_ERROR;
+    }
+    for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
+        (void)memset_s(&header->slots[node], sizeof(header->slots[node]), 0, sizeof(header->slots[node]));
+    }
+    header->slots[self].incarnation = g_ub_incarnation;
+    dtc_ub_control_publish(&header->data_safe_epoch, 0);
+    dtc_ub_control_publish(&header->close_epoch, 0);
+    dtc_ub_control_publish(&header->ready, DTC_UB_POOL_READY);
+    return dtc_ub_pool_attach(sga, self, name);
+}
+
+status_t dtc_ub_pool_attach_locked(remote_sga_t *sga, uint32 node, const char *name)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return OG_SUCCESS;
+    }
+    uint32 self = g_instance->kernel.id;
+    dtc_ub_local_set_self(self);
+    ub_pool_header_t *header = (ub_pool_header_t *)sga->remote_buf_addr[node];
+    if (node >= DTC_UB_POOL_NODES || self >= DTC_UB_POOL_NODES || header == NULL ||
+        dtc_ub_control_load(&header->ready) != DTC_UB_POOL_READY || header->format != DTC_UB_POOL_FORMAT ||
+        header->header_bytes != DTC_UB_POOL_HEADER_BYTES || header->owner != node ||
+        header->mapping_bytes != sga->remote_total_pool_size || header->generation == 0 ||
+        strcmp(header->object_name, name) != 0 || dtc_ub_control_load(&header->close_epoch) != 0) {
+        return OG_ERROR;
+    }
+    if (g_ub_incarnation == 0 && ub_random_generation(&g_ub_incarnation) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    uint64 old = __sync_val_compare_and_swap(&header->slots[self].incarnation, 0, g_ub_incarnation);
+    if ((old != 0 && old != g_ub_incarnation) || dtc_ub_control_load(&header->close_epoch) != 0 ||
+        dtc_ub_control_load(&header->ready) != DTC_UB_POOL_READY) {
+        return OG_ERROR;
+    }
+    ub_reclaim_task_t *task = &g_ub_tasks[node];
+    if (!task->attached) {
+        task->base = (char *)header;
+        task->bytes = header->mapping_bytes;
+        task->generation = header->generation;
+        if (strcpy_s(task->name, sizeof(task->name), name) != EOK ||
+            !dtc_ub_local_attach(node, header, task->bytes, task->generation)) {
+            return OG_ERROR;
+        }
+        task->attached = OG_TRUE;
+    }
+    status_t status = task->generation == header->generation ? OG_SUCCESS : OG_ERROR;
+    return status;
+}
+void dtc_ub_mapping_begin(void)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return;
+    }
+    pthread_mutex_lock(&g_ub_reclaim_lock);
+}
+void dtc_ub_mapping_end(void)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return;
+    }
+    pthread_mutex_unlock(&g_ub_reclaim_lock);
+}
+status_t dtc_ub_pool_attach(remote_sga_t *sga, uint32 node, const char *name)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return OG_SUCCESS;
+    }
+    dtc_ub_mapping_begin();
+    status_t status = dtc_ub_pool_attach_locked(sga, node, name);
+    dtc_ub_mapping_end();
+    return status;
+}
+
+static bool32 ub_task_validate(ub_reclaim_task_t *task, uint32 node, ub_pool_header_t *header)
+{
+    return dtc_ub_control_load(&header->ready) == DTC_UB_POOL_READY &&
+        header->generation == task->generation && header->owner == node &&
+        header->slots[g_instance->kernel.id].incarnation == g_ub_incarnation &&
+        header->mapping_bytes == task->bytes && strcmp(task->name, header->object_name) == 0;
+}
+
+static bool32 ub_forget_local_bindings(knl_session_t *session, uint32 home)
+{
+    /* Admission is closed and all earlier users/completions have drained. */
+    for (uint32 part = 0; part < session->kernel->buf_ctx.buf_set_count; part++) {
+        buf_set_t *set = &session->kernel->buf_ctx.buf_set[part];
+        for (uint32 slot = 0; slot < set->hwm; slot++) {
+            buf_ctrl_t *ctrl = &set->ctrls[slot];
+            if (dtc_ub_address_node(ctrl->shmem_page_meta) != home) {
+                continue;
+            }
+            uint32 bucket_id = ctrl->bucket_id;
+            if (bucket_id == OG_INVALID_ID32) {
+                continue; /* An unpublished ctrl is reset before it can be reused. */
+            }
+            buf_bucket_t *bucket = BUF_GET_BUCKET(set, bucket_id);
+            cm_spin_lock(&bucket->lock, NULL);
+            if (ctrl->bucket_id != bucket_id || dtc_ub_address_node(ctrl->shmem_page_meta) != home) {
+                cm_spin_unlock(&bucket->lock);
+                continue;
+            }
+            /* Never detach an active page or silently lose a dirty owner. */
+            if (ctrl->ref_num != 0 || ctrl->gbp_reload_in_progress || ctrl->gbp_lock_mode != 0 ||
+                ctrl->is_readonly || ctrl->gbp_store_pending ||
+                (ctrl->is_dirty && ctrl->lock_mode != DRC_LOCK_EXCLUSIVE)) {
+                cm_spin_unlock(&bucket->lock);
+                return OG_FALSE;
+            }
+            ctrl->shmem_page_meta = NULL;
+            ctrl->shmem_page_addr = NULL;
+            ctrl->is_in_gbp = OG_FALSE;
+            if (ctrl->load_status == BUF_NEED_LOAD_FROM_GBP) {
+                ctrl->load_status = BUF_NEED_LOAD;
+                ctrl->force_request = OG_TRUE;
+            }
+            cm_spin_unlock(&bucket->lock);
+        }
+    }
+    return dtc_gbp_recovery_forget_pool(home) == OG_SUCCESS;
+}
+
+static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
+{
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    if (!task->sdk_unmapped) {
+        int ret = ubsmem_shmem_unmap(task->base, task->bytes);
+        if (ret != UBSM_OK) {
+            if (ret != UBSM_ERR_IN_USING) {
+                task->sdk_blocked = OG_TRUE;
+                task->retain_object = OG_TRUE;
+                task->retention_reason = "SDK unmap result requires inspection";
+            }
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[UB-RECLAIM] unmap pending node=%u generation=%llu ret=%d", node, task->generation, ret);
+            return;
+        }
+        task->sdk_unmapped = OG_TRUE;
+        if (node == g_instance->kernel.id) {
+            sga->data_buf = NULL;
+            sga->lock_buf = NULL;
+            sga->node_flush_lsn = NULL;
+            shmem_scn_invalidate_cache();
+        }
+        sga->map_success[node] = OG_FALSE;
+        sga->remote_buf_addr[node] = NULL;
+        dtc_ub_local_unmapped(node);
+    }
+    if (task->collector != g_instance->kernel.id || task->sdk_deleted || task->retain_object) {
+        return;
+    }
+    int ret = ubsmem_shmem_deallocate(task->name);
+    if (ret != UBSM_OK) {
+        if (ret != UBSM_ERR_IN_USING) {
+            task->sdk_blocked = OG_TRUE;
+            task->retain_object = OG_TRUE;
+            task->retention_reason = "SDK delete result requires inspection";
+        }
+        /* IN_USING, NOT_FOUND and permission errors are not deletion certificates. */
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[UB-RECLAIM] delete pending name=%s generation=%llu ret=%d", task->name, task->generation, ret);
+        return;
+    }
+    task->sdk_deleted = OG_TRUE;
+    dtc_ub_local_deleted(node);
+    /* The old epoch's pool object is gone.  Release the recovery quarantine so
+     * a later reform (node rejoin / view update) can initialize a fresh epoch;
+     * dtc_gbp_recovery_reset() re-checks handoff, retire and teardown itself. */
+    dtc_gbp_recovery_reset();
+}
+
+void dtc_ub_reclaim_poll(knl_session_t *session)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return;
+    }
+    pthread_mutex_lock(&g_ub_reclaim_lock);
+    for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
+        ub_reclaim_task_t *task = &g_ub_tasks[node];
+        if (!task->attached || task->sdk_deleted || task->sdk_blocked) {
+            continue;
+        }
+        if (dtc_ub_local_state(node) >= UB_LOCAL_SEALED) {
+            ub_reclaim_sdk(task, node); /* Never dereference task->base in this branch. */
+            continue;
+        }
+        ub_pool_header_t *header = (ub_pool_header_t *)task->base;
+        uint32 self = session->kernel->id;
+        uint64 epoch = dtc_ub_control_load(&header->close_epoch);
+        if (epoch == 0 || !ub_task_validate(task, node, header) ||
+            header->collector >= DTC_UB_POOL_NODES ||
+            dtc_ub_control_load(&header->data_safe_epoch) != epoch ||
+            dtc_ub_control_load(&header->slots[self].request_epoch) != epoch) {
+            continue;
+        }
+        if (task->epoch != 0 && task->epoch != epoch) {
+            continue;
+        }
+        task->epoch = epoch;
+        task->collector = (uint32)header->collector;
+        if (dtc_ub_local_state(node) == UB_LOCAL_OPEN) {
+            remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+            sga->retired_flush_lsn[node] = drc_get_node_flush_lsn(sga, node);
+            sga->retired_timeline[node] = drc_get_node_timeline_id(sga, node);
+        }
+        if (!dtc_ub_local_close(node) || !dtc_ub_local_idle(node) || !dtc_gbp_ckpt_idle()) {
+            continue;
+        }
+        shmem_scn_forget_node(node);
+        if (!ub_forget_local_bindings(session, node)) {
+            continue;
+        }
+        dtc_ub_control_publish(&header->slots[self].quiesced_epoch, epoch);
+        bool32 others_done = OG_TRUE;
+        if (task->collector == self) {
+            for (uint32 peer = 0; peer < DTC_UB_POOL_NODES; peer++) {
+                if (peer == self) {
+                    continue;
+                }
+                others_done = others_done &&
+                    (dtc_ub_control_load(&header->slots[peer].no_access_epoch) == epoch ||
+                     dtc_ub_control_load(&header->slots[peer].fenced_epoch) == epoch ||
+                     dtc_ub_control_load(&header->slots[peer].departed_epoch) != 0);
+            }
+        }
+        if (!others_done && !task->retain_object) {
+            continue;
+        }
+        dtc_ub_control_publish(&header->slots[self].no_access_epoch, epoch);
+        dtc_ub_local_seal(node); /* Last SGA access is strictly before this transition. */
+        ub_reclaim_sdk(task, node);
+    }
+    pthread_mutex_unlock(&g_ub_reclaim_lock);
+}
+
+static void ub_reclaim_proc(thread_t *thread)
+{
+    knl_session_t *session = thread->argument;
+    cm_set_thread_name("ub reclaim");
+    KNL_SESSION_SET_CURR_THREADID(session, cm_get_current_thread_id());
+    while (!thread->closed) {
+        dtc_ub_reclaim_poll(session);
+        cm_sleep(10);
+    }
+}
+
+status_t dtc_ub_reclaim_start(void)
+{
+    if (!dtc_gbp_rc_enabled() || g_ub_reclaim_started || !g_instance->kernel.attr.enable_gbp) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(g_knl_callback.alloc_knl_session(OG_TRUE, (knl_handle_t *)&g_ub_reclaim_session));
+    if (cm_create_thread(ub_reclaim_proc, 0, g_ub_reclaim_session, &g_ub_reclaim_thread) != OG_SUCCESS) {
+        g_knl_callback.release_knl_session(g_ub_reclaim_session);
+        g_ub_reclaim_session = NULL;
+        return OG_ERROR;
+    }
+    g_ub_reclaim_started = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+void dtc_ub_reclaim_stop(void)
+{
+    if (g_ub_reclaim_started) {
+        cm_close_thread(&g_ub_reclaim_thread);
+        g_knl_callback.release_knl_session(g_ub_reclaim_session);
+        g_ub_reclaim_session = NULL;
+        g_ub_reclaim_started = OG_FALSE;
+    }
+}
+
+void dtc_ub_reclaim_prepare_shutdown(void)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return;
+    }
+    dtc_ub_local_shutdown();
+}
+
+/* The last instance has completed db_close's full checkpoint; no remaster or
+ * owner handoff remains. A peer must have an irrevocable departure/fence proof. */
+status_t dtc_ub_reclaim_last_leave(knl_session_t *session, reform_info_t *info)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return OG_ERROR;
+    }
+    uint32 self = session->kernel->id;
+    pthread_mutex_lock(&g_ub_reclaim_lock);
+    ub_reclaim_task_t *task = &g_ub_tasks[self];
+    if (!task->attached || info->trigger_version == 0 || dtc_ub_pool_allocation_allowed()) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        return OG_ERROR;
+    }
+    ub_pool_header_t *header = (ub_pool_header_t *)task->base;
+    uint32 peer = 1 - self;
+    if (!ub_task_validate(task, self, header)) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        return OG_ERROR;
+    }
+    /* Absence from membership alone cannot authorize physical deletion. */
+    task->retain_object = header->slots[peer].incarnation == 0 ||
+        (dtc_ub_control_load(&header->slots[peer].departed_epoch) == 0 &&
+         dtc_ub_control_load(&header->slots[peer].fenced_epoch) == 0);
+    if (task->retain_object) {
+        task->retention_reason = "peer departure/fencing is not proved";
+    }
+    uint64 epoch = info->trigger_version;
+    header->collector = self;
+    if (dtc_ub_control_load(&header->slots[peer].fenced_epoch) != 0) {
+        /* Re-express the already established fence for this pool's close epoch. */
+        dtc_ub_control_publish(&header->slots[peer].fenced_epoch, epoch);
+    }
+    dtc_ub_control_publish(&header->data_safe_epoch, epoch);
+    dtc_ub_control_publish(&header->close_epoch, epoch);
+    dtc_ub_control_publish(&header->slots[self].request_epoch, epoch);
+    task->requested = OG_TRUE;
+    pthread_mutex_unlock(&g_ub_reclaim_lock);
+    return OG_SUCCESS;
+}
+
+void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
+{
+    if (!dtc_gbp_rc_enabled() || !session->kernel->attr.enable_gbp || info->trigger_version == 0 ||
+        info->master_id != session->kernel->id) {
+        return;
+    }
+    uint32 home;
+    bool32 leave;
+    if (!dtc_gbp_recovery_release_ready(&home, &leave)) {
+        return;
+    }
+    pthread_mutex_lock(&g_ub_reclaim_lock);
+    ub_reclaim_task_t *task = &g_ub_tasks[home];
+    if (task->attached && !task->requested && dtc_ub_local_state(home) == UB_LOCAL_OPEN) {
+        ub_pool_header_t *header = (ub_pool_header_t *)task->base;
+        uint64 epoch = dtc_gbp_recovery_epoch();
+        if (epoch == info->trigger_version && ub_task_validate(task, home, header) &&
+            header->slots[0].incarnation != 0 && header->slots[1].incarnation != 0) {
+            /* Stop the SCN commit fanout from touching the peer SCN slot before the
+             * release is published: the slot is embedded in the pool being released. */
+            shmem_scn_forget_node(home);
+            header->collector = leave ? home : session->kernel->id;
+            if (!leave) {
+                dtc_ub_control_publish(&header->slots[home].fenced_epoch, epoch);
+                ub_reclaim_task_t *local = &g_ub_tasks[session->kernel->id];
+                if (local->attached && dtc_ub_local_state(session->kernel->id) == UB_LOCAL_OPEN) {
+                    ub_pool_header_t *local_header = (ub_pool_header_t *)local->base;
+                    if (local_header->slots[home].incarnation == header->slots[home].incarnation) {
+                        dtc_ub_control_publish(&local_header->slots[home].fenced_epoch, epoch);
+                    }
+                }
+            }
+            dtc_ub_control_publish(&header->data_safe_epoch, epoch);
+            dtc_ub_control_publish(&header->close_epoch, epoch);
+            for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
+                dtc_ub_control_publish(&header->slots[node].request_epoch, epoch);
+            }
+            task->requested = OG_TRUE;
+        }
+    }
+    pthread_mutex_unlock(&g_ub_reclaim_lock);
+}
+
+status_t dtc_ub_reclaim_shutdown(knl_session_t *session, bool32 graceful)
+{
+    if (!dtc_gbp_rc_enabled()) {
+        return OG_SUCCESS;
+    }
+    dtc_ub_reclaim_stop();
+    if (!session->kernel->attr.enable_gbp || !graceful) {
+        /* Abnormal termination must retain allocations for the survivor. */
+        return OG_SUCCESS;
+    }
+    uint32 self = session->kernel->id;
+    while (g_ub_tasks[self].attached && !g_ub_tasks[self].sdk_deleted && !g_ub_tasks[self].sdk_blocked &&
+           !(g_ub_tasks[self].retain_object && g_ub_tasks[self].sdk_unmapped)) {
+        dtc_ub_reclaim_poll(session);
+        cm_sleep(10);
+    }
+    if (g_ub_tasks[self].retain_object) {
+        OG_LOG_RUN_WAR("[UB-RECLAIM] shutdown retained allocation %s: %s",
+            g_ub_tasks[self].name, g_ub_tasks[self].retention_reason);
+    }
+    uint32 peer = 1 - self;
+    ub_reclaim_task_t *other = &g_ub_tasks[peer];
+    if (other->attached && dtc_ub_local_state(peer) == UB_LOCAL_OPEN) {
+        (void)dtc_ub_local_close(peer);
+        while (!dtc_ub_local_idle(peer) || !dtc_gbp_ckpt_idle()) {
+            cm_sleep(10);
+        }
+        shmem_scn_forget_node(peer);
+        if (!ub_forget_local_bindings(session, peer)) {
+            OG_LOG_RUN_WAR("[UB-RECLAIM] shutdown retained peer mapping %s: local bindings are not quiescent",
+                other->name);
+            return OG_ERROR;
+        }
+        ub_pool_header_t *header = (ub_pool_header_t *)other->base;
+        if (!ub_task_validate(other, peer, header)) {
+            return OG_ERROR;
+        }
+        other->epoch = g_ub_tasks[self].epoch;
+        other->collector = peer;
+        dtc_ub_control_publish(&header->slots[self].departed_epoch, other->epoch);
+        dtc_ub_local_seal(peer);
+        ub_reclaim_sdk(other, peer);
+    }
+    return OG_SUCCESS;
+}

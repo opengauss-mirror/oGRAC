@@ -2106,6 +2106,7 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
         }
 
         if (!ctrl->is_readonly) {
+            buf_pin_gbp_changed_page(session, ctrl);
             ctrl->is_readonly = 1;
             session->changed_pages[session->changed_count++] = ctrl;
             if (ENABLE_PARA_LOG_FLUSH(session)) {

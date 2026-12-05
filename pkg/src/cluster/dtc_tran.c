@@ -30,6 +30,19 @@ void dtc_standby_set_txn_ready(knl_session_t *session, bool32 ready)
     cm_unlatch(&g_standby_txn_latch, NULL);
 }
 
+/* The remaster deposit route is published before the local transaction area is
+ * prepared. Waiters must not read the area until this flag is set, otherwise
+ * they can see an uninitialized undo/transaction area. */
+static atomic32_t g_deposit_area_ready[OG_MAX_INSTANCES];
+
+bool32 dtc_deposit_area_ready(uint8 inst_id)
+{
+    if (inst_id >= OG_MAX_INSTANCES) {
+        return OG_FALSE;
+    }
+    return cm_atomic32_get(&g_deposit_area_ready[inst_id]) != 0;
+}
+
 status_t dtc_get_remote_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, uint8 dst_id, txn_info_t *txn_info)
 {
     msg_txn_info_t request;
@@ -585,7 +598,9 @@ status_t dtc_tx_area_load_partial(knl_session_t *session, uint8 inst_id)
 
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
     tx_area_deposit_prepare(session, undo_set);
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 1);
     if (dtc_tx_rollback_start(session, inst_id) != OG_SUCCESS) {
+        cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
         OG_LOG_RUN_ERR("[RC] failed to start partial dtc_tx_rollback");
         return OG_ERROR;
     }
@@ -604,6 +619,7 @@ status_t dtc_tx_area_load(knl_session_t *session, uint8 inst_id)
 
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
     tx_area_release(session, undo_set);
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
     if (dtc_tx_rollback_start(session, inst_id) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[RC] failed to start dtc_tx_rollback");
         return OG_ERROR;
@@ -646,6 +662,7 @@ void dtc_rollback_close(knl_session_t *session, uint8 inst_id)
         return;
     }
 
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
     OG_LOG_RUN_INF("[RC] release deposit transaction area for instance %u", inst_id);
 
     dtc_tx_rollback_close(session, inst_id);

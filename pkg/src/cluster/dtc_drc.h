@@ -838,6 +838,18 @@ void drc_invalidate_datafile_buf_res(knl_session_t *session, uint32 file_id);
 /** invalidates a shmem page. */
 status_t drc_gbp_invalidate_shmem_page(knl_session_t *session, page_id_t pagid);
 status_t drc_gbp_invalidate_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, bool32 list_locked);
+/*
+ * JOIN REFORM: evict a GBP page whose DRC partition moved to another master.
+ * The caller passes the slot identity (lock_ptr, head_lsn) it observed when it
+ * proved the image durable; the eviction revalidates that identity under the
+ * slot X lock and returns DTC_GBP_RETRY if the page changed.  Allowed while a
+ * remaster is in progress: the caller demotes every GBP page of an exported
+ * partition before the buf_res migration message is sent.
+ */
+status_t drc_gbp_demote_shmem_page_by_ctrl(knl_session_t *session, buf_ctrl_t *shmem_ctrl, uint64 expected_lock_ptr,
+                                           uint64 expected_head_lsn);
+/* Clear a leftover DRC hot binding when the shared slot is already gone. */
+status_t drc_gbp_demote_clear_hot_stat(knl_session_t *session, page_id_t page_id);
 /* DROP TABLE: tombstone GBP slot and clear DRC without eviction reload barrier. */
 status_t drc_gbp_drop_identity(knl_session_t *session, page_id_t page_id);
 #ifdef __cplusplus

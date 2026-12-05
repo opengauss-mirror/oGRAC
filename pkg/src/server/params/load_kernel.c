@@ -1754,6 +1754,15 @@ status_t srv_load_kernel_params(void)
 
     // for ub gbp
     OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP", &attr->enable_gbp));
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP_RC", &attr->enable_gbp_rc));
+    if (!attr->enable_gbp && attr->enable_gbp_rc) {
+        OG_LOG_RUN_WAR("[GBP-RCY] _ENABLE_GBP_RC=TRUE ignored because _ENABLE_GBP=FALSE");
+        attr->enable_gbp_rc = OG_FALSE;
+    } else if (attr->enable_gbp && !attr->enable_gbp_rc) {
+        OG_LOG_RUN_INF("[GBP-RCY] process-crash recovery disabled by _ENABLE_GBP_RC=FALSE");
+    } else if (attr->enable_gbp) {
+        OG_LOG_RUN_INF("[GBP-RCY] process-crash recovery enabled");
+    }
     OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_SCN_UBSMEM", &attr->enable_scn_ubsmem));
     if (attr->enable_gbp && attr->enable_scn_ubsmem) {
         OG_LOG_RUN_WAR("[SHMEM-SCN] _ENABLE_SCN_UBSMEM has no layout effect while _ENABLE_GBP is TRUE "

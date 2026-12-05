@@ -60,6 +60,7 @@ typedef struct st_page_stack {
     struct st_buf_ctrl *pages[KNL_MAX_PAGE_STACK_DEPTH];
     latch_mode_t latch_modes[KNL_MAX_PAGE_STACK_DEPTH];
     uint8 gbp_lock_modes[KNL_MAX_PAGE_STACK_DEPTH]; /* 0: no GBP lock held for this stack frame */
+    uint32 ub_scope_masks[KNL_MAX_PAGE_STACK_DEPTH]; /* local UB lifetime pins */
     bool32 is_skip[KNL_MAX_PAGE_STACK_DEPTH];
     uint32 log_begin[KNL_MAX_ATOMIC_PAGES];
     page_id_t rbp_aly_page_id[KNL_MAX_PAGE_STACK_DEPTH];
@@ -502,6 +503,7 @@ typedef struct st_knl_session {
 
     uint32 dirty_count;
     uint32 changed_count;
+    uint32 gbp_changed_ub_mask; /* Per-thread pins retained through redo completion. */
     struct st_buf_ctrl *dirty_pages[KNL_MAX_ATOMIC_PAGES];
     struct st_buf_ctrl *changed_pages[KNL_MAX_ATOMIC_PAGES];  // all dirty pages affected by atomic operation
     /* Snapped para_redo_pub of each changed page, taken before this group is copied. */

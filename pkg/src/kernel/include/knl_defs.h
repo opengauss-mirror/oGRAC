@@ -198,6 +198,17 @@ static inline knl_scn_t knl_inc_ub_scn(atomic_t *p_scn)
 #define KNL_RAISE_LOCAL_UB_SCN(p_scn, scn) knl_raise_local_ub_scn(p_scn, scn)
 #define KNL_INC_UB_SCN(p_scn) knl_inc_ub_scn(p_scn)
 
+/* HOT commit window: allocate on kernel SCN first, publish with KNL_SET_UB_SCN after END/PHASE1. */
+static inline void knl_set_ub_scn_local_hot(atomic_t *p_scn, knl_scn_t scn)
+{
+    if (scn > KNL_GET_SCN(p_scn)) {
+        KNL_SET_SCN(p_scn, scn);
+    }
+}
+
+#define KNL_SET_UB_SCN_LOCAL(p_scn, scn) knl_set_ub_scn_local_hot(p_scn, scn)
+#define KNL_INC_UB_SCN_LOCAL(p_scn) KNL_INC_SCN(p_scn)
+
 // gen scn with given seq
 #define KNL_TIMESEQ_TO_SCN(time_val, init_time, seq) OG_TIMESEQ_TO_SCN(time_val, init_time, seq)
 

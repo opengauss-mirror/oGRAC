@@ -281,6 +281,17 @@ static inline knl_scn_t knl_peek_next_scn(time_t init_time, timeval_t *p_now, ui
     return curr_scn + 1;
 }
 
+static inline knl_scn_t knl_inc_scn_local(atomic_t *local_scn, time_t init_time, timeval_t *p_now, uint64 seq,
+    int64 threshold)
+{
+    knl_scn_t base_scn = KNL_GET_UB_SCN(local_scn);
+    knl_scn_t next_scn = knl_peek_next_scn(init_time, p_now, seq, base_scn, threshold);
+    if (next_scn > base_scn + 1) {
+        KNL_SET_UB_SCN_LOCAL(local_scn, next_scn - 1);
+    }
+    return KNL_INC_UB_SCN_LOCAL(local_scn);
+}
+
 static inline knl_scn_t knl_inc_scn(atomic_t *local_scn, time_t init_time, timeval_t *p_now, uint64 seq,
     int64 threshold)
 {

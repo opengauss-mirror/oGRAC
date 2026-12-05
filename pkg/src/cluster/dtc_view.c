@@ -9,6 +9,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "ub_pool_lifecycle.h"
 #include <stdint.h>
 #include "knl_cluster_module.h"
 #include "cm_base.h"
@@ -1387,6 +1388,7 @@ static status_t dtc_view_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cursor
 
 static status_t dtc_view_gbp_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cursor)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     knl_session_t *session = (knl_session_t *)se;
     gbp_buf_ctrl_scan_t *scan = (gbp_buf_ctrl_scan_t *)cursor->page_buf;
     remote_buf_context_t *gbp = DRC_GBP_BUF_CTX;
@@ -1473,6 +1475,7 @@ static void dtc_view_gbp_lock_info_mode_str(char *buf, uint32 cap, int32 st, int
 
 static status_t dtc_view_gbp_lock_info_fetch(knl_handle_t se, knl_cursor_t *cursor)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     knl_session_t *session = (knl_session_t *)se;
     gbp_buf_ctrl_scan_t *scan = (gbp_buf_ctrl_scan_t *)cursor->page_buf;
     remote_buf_context_t *gbp = DRC_GBP_BUF_CTX;

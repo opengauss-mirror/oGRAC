@@ -14,6 +14,8 @@
 #include "dtc_dcs.h"
 #include "dtc_dls.h"
 #include "dtc_context.h"
+#include "dtc_reform.h"
+#include "dtc_gbp_recovery.h"
 #include "knl_datafile.h"
 #include "knl_buflatch.h"
 
@@ -384,6 +386,32 @@ status_t dtc_process_btree_splitting(knl_session_t *session, char *data, uint8 s
 status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_part_locate_t part_loc,
                                     bool8 *is_splitting)
 {
+    uint8 self = (uint8)session->kernel->id;
+    uint8 dst_id = (self == 0) ? 1 : 0;
+    uint64 reform_version = DRC_GET_CURR_REFORM_VERSION;
+    cluster_view_t view;
+    if (dtc_gbp_rc_enabled()) {
+        /* Include JOINING/LEAVING nodes: absence from the ordinary joined bitmap
+         * does not prove that a peer has stopped accessing its index structure. */
+        rc_get_cluster_view4reform(&view);
+        *is_splitting = OG_TRUE;
+        if (!rc_bitmap64_exist(&view.bitmap, self)) {
+            return OG_ERROR;
+        }
+        if (!rc_bitmap64_exist(&view.bitmap, dst_id)) {
+            /* The trigger publishes a new view before the reform thread freezes.
+             * An old DONE status must not authorize access in that window. OPEN
+             * for this view permits business while checkpoint is still finishing. */
+            bool32 current_open = g_rc_ctx->status == REFORM_OPEN && g_rc_ctx->info.next_version == view.version;
+            if (g_rc_ctx->status < REFORM_OPEN || (!view.is_stable && !current_open) ||
+                reform_version != DRC_GET_CURR_REFORM_VERSION) {
+                return OG_ERROR;
+            }
+            *is_splitting = OG_FALSE;
+            return OG_SUCCESS;
+        }
+    }
+
     msg_broadcast_data_t bcast;
     msg_broadcast_btree_data_t btree_data;
 
@@ -395,7 +423,6 @@ status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_
     btree_data.split_status = btree->is_splitting;
 
     uint16 msg_size = sizeof(msg_broadcast_data_t) + sizeof(msg_broadcast_btree_data_t);
-    uint8 dst_id = (session->kernel->id == 0) ? 1 : 0;
     /* A downed peer cannot be inside pcrb_split_page. An alive peer that does not answer can. */
     if (session->kernel->attr.clustered && dtc_is_inst_fault(dst_id) == OG_SUCCESS) {
         *is_splitting = OG_FALSE;
@@ -414,14 +441,24 @@ status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_
         return OG_ERROR;
     }
 
-    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK)) {
+    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK ||
+        msg.head->size != sizeof(msg_btree_split_status_t))) {
         mes_release_message_buf(msg.buffer);
         return OG_ERROR;
     }
 
     msg_btree_split_status_t *split_ack = (msg_btree_split_status_t *)(msg.buffer);
-    *is_splitting = split_ack->is_splitting;
+    bool8 peer_splitting = split_ack->is_splitting;
     mes_release_message_buf(msg.buffer);
+    if (dtc_gbp_rc_enabled()) {
+        cluster_view_t current;
+        rc_get_cluster_view4reform(&current);
+        if (current.version != view.version || current.bitmap != view.bitmap ||
+            reform_version != DRC_GET_CURR_REFORM_VERSION) {
+            return OG_ERROR;
+        }
+    }
+    *is_splitting = peer_splitting;
 
     OG_LOG_DEBUG_INF("[DTC][get btree split status]: uid/table_id/part/subpart:[%d-%d-%u-%u], split_owner:%d, "
         "split_status:%d, struct version:%llu, result split status:%d", btree_data.uid, btree_data.table_id,
@@ -634,6 +671,31 @@ status_t dtc_process_heap_extend(knl_session_t *session, char *data, uint8 src_i
 #define DTC_GET_HEAP_EXTEND_STATUS_TIMEOUT (1000)
 status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_part_locate_t part_loc, bool8 *extending)
 {
+    uint8 self = (uint8)session->kernel->id;
+    uint8 dst_id = (self == 0) ? 1 : 0;
+    uint64 reform_version = DRC_GET_CURR_REFORM_VERSION;
+    cluster_view_t view;
+    if (dtc_gbp_rc_enabled()) {
+        /* JOINING/LEAVING peers may still extend their heaps. Use the reform
+         * membership, without waiting for a stable view while holding heap->lock. */
+        rc_get_cluster_view4reform(&view);
+        *extending = OG_TRUE;
+        if (!rc_bitmap64_exist(&view.bitmap, self)) {
+            return OG_ERROR;
+        }
+        if (!rc_bitmap64_exist(&view.bitmap, dst_id)) {
+            /* A newly published view with the previous reform's DONE is not yet
+             * recovered. The current OPEN permits business during final checkpoint. */
+            bool32 current_open = g_rc_ctx->status == REFORM_OPEN && g_rc_ctx->info.next_version == view.version;
+            if (g_rc_ctx->status < REFORM_OPEN || (!view.is_stable && !current_open) ||
+                reform_version != DRC_GET_CURR_REFORM_VERSION) {
+                return OG_ERROR;
+            }
+            *extending = OG_FALSE;
+            return OG_SUCCESS;
+        }
+    }
+
     msg_broadcast_data_t bcast;
     msg_broadcast_heap_data_t heap_data;
 
@@ -644,7 +706,6 @@ status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_pa
     heap_data.compacting = heap->compacting;
 
     uint16 msg_size = sizeof(msg_broadcast_data_t) + sizeof(msg_broadcast_heap_data_t);
-    uint8 dst_id = (session->kernel->id == 0) ? 1 : 0;
     mes_init_send_head(&bcast.head, MES_CMD_BROADCAST_DATA, msg_size, OG_INVALID_ID32, session->kernel->id,
                        dst_id, session->id, OG_INVALID_ID16);
     bcast.type = HEAP_EXTEND_STATUS;
@@ -661,17 +722,28 @@ status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_pa
         return OG_ERROR;
     }
 
-    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK)) {
+    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK ||
+        msg.head->size != sizeof(msg_heap_extend_status_t))) {
         mes_release_message_buf(msg.buffer);
         return OG_ERROR;
     }
 
     msg_heap_extend_status_t *extend_ack = (msg_heap_extend_status_t *)(msg.buffer);
-    *extending = extend_ack->is_extending;
-    if (extend_ack->is_extending) {
-        heap->extend_owner = extend_ack->extend_owner;
-    }
+    bool8 peer_extending = extend_ack->is_extending;
+    uint8 peer_owner = extend_ack->extend_owner;
     mes_release_message_buf(msg.buffer);
+    if (dtc_gbp_rc_enabled()) {
+        cluster_view_t current;
+        rc_get_cluster_view4reform(&current);
+        if (current.version != view.version || current.bitmap != view.bitmap ||
+            reform_version != DRC_GET_CURR_REFORM_VERSION) {
+            return OG_ERROR;
+        }
+    }
+    *extending = peer_extending;
+    if (peer_extending) {
+        heap->extend_owner = peer_owner;
+    }
 
     OG_LOG_DEBUG_INF("[DTC][get heap extend status]: uid/table_id/part/subpart:[%d-%d-%u-%u], "
         "exend owner=%d, result extending:%d",

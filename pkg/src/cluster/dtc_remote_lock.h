@@ -30,6 +30,7 @@
 #include "dtc_remote_buffer.h"
 #include "cm_ub_sdk.h"
 #include "ub_rw_lock_local.h"
+#include "ub_rw_lock_recovery.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,6 +39,12 @@ extern "C" {
 #define UB_RW_LOCK_MAX_NODES 8U
 #endif
 
+/* The lock region can exceed 4 GiB even when each data partition is small. */
+static inline uint64 drc_gbp_lock_offset(uint32 part, uint32 capacity, uint32 slot)
+{
+    return ((uint64)part * capacity + slot) * UB_RW_LOCK_SIZE;
+}
+
 status_t drc_gbp_distribute_lock(knl_session_t *session, uint64 lock_ptr, page_id_t page_id, latch_mode_t mode);
 status_t drc_gbp_distribute_lock_for_store(knl_session_t *session, uint64 lock_ptr, page_id_t page_id);
 status_t drc_gbp_distribute_lock_reenter(knl_session_t *session, uint64 lock_ptr, page_id_t page_id);
@@ -45,10 +52,12 @@ void drc_gbp_begin_page_store(knl_session_t *session, uint64 lock_ptr);
 void drc_gbp_end_page_store(knl_session_t *session, uint64 lock_ptr);
 status_t drc_gbp_distribute_unlock(knl_session_t *session, uint64 lock_ptr, page_id_t page_id, latch_mode_t mode);
 
+/* A new store fence must be set while holding X; its owner survives X unlock. */
 void ub_rw_lock_set_readonly(ub_rw_lock_t *lock, bool32 readonly, const char *phase);
 bool32 ub_rw_lock_get_readonly(ub_rw_lock_t *lock);
 void ub_rw_lock_begin_page_store(ub_rw_lock_t *lock);
 void ub_rw_lock_end_page_store(ub_rw_lock_t *lock);
+/* Bypassing readonly requires the caller to match the retained fence owner. */
 ub_lock_result_t ub_rw_lock_x_lock_reenter(ub_rw_lock_t *lock, const ub_location_t *location);
 ub_lock_result_t ub_rw_lock_s_lock(ub_rw_lock_t *lock, const ub_lock_policy_t *policy,
     const ub_location_t *location);
@@ -88,8 +97,8 @@ ub_lock_result_t ub_rw_lock_x_unlock(ub_rw_lock_t *lock, const ub_lock_policy_t 
 
 /*
  * Crash recovery modes:
- *   UB_RW_RECOVER_S_ONLY - clear S + WW bits only (remaster phase, before replay)
- *   UB_RW_RECOVER_ALL     - also clear X ownership (after replay completes)
+ *   UB_RW_RECOVER_S_ONLY - clear S + WW bits, preserve X/fence owner (before replay)
+ *   UB_RW_RECOVER_ALL     - also clear the aborted writer's X and readonly (after replay)
  */
 #ifndef UB_RW_RECOVER_S_ONLY
 #define UB_RW_RECOVER_S_ONLY  0U

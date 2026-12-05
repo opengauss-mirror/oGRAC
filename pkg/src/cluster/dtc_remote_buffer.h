@@ -37,6 +37,7 @@
 #include "mes_func.h"
 #include "dtc_drc_stat.h"
 #include "dtc_buffer.h"
+#include "ub_pool_lifecycle.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,9 @@ typedef struct st_remote_sga {
     uint64 remote_pool_reserve_offset;
     char *remote_buf_addr[OG_MAX_INSTANCES]; /* allocated in UB shared memory */
     bool map_success[OG_MAX_INSTANCES];
+    uint64 retired_flush_lsn[DTC_UB_POOL_NODES];
+    uint64 retired_timeline[DTC_UB_POOL_NODES];
+    char object_names[DTC_UB_POOL_NODES][DTC_UB_POOL_NAME_BYTES];
     char *data_buf; /* each remote data buf is managed by master node. */
     char *lock_buf;
     char *node_flush_lsn;
@@ -331,6 +335,7 @@ status_t gbp_resolve_from_meta_off(char *pool_base, uint64 meta_off, remote_page
 
 /* Local GBP: derive meta from page address (page is in local buf_set page region). */
 status_t gbp_meta_from_page_local(page_head_t *page, remote_page_info_t **meta_out);
+status_t gbp_meta_from_page_any(page_head_t *page, uint8 *home, remote_page_info_t **meta_out);
 
 /* Local GBP: derive page from meta address. */
 status_t gbp_page_from_meta_local(remote_page_info_t *meta, page_head_t **page_out);
@@ -354,20 +359,34 @@ static inline uint64 remote_page_info_get_timeline_id(const remote_page_info_t *
 
 static inline void drc_set_node_timeline_id(remote_sga_t *rsga, uint64 timeline_id)
 {
+    DTC_UB_SELF_SCOPE_OR_RETURN();
     if (rsga->node_flush_lsn != NULL) {
         cm_atomic_set((atomic_t *)(rsga->node_flush_lsn + sizeof(atomic_t)), (int64)timeline_id);
     }
 }
 
+static inline atomic_t *drc_get_node_timeline_word(remote_sga_t *rsga, uint32 node_id)
+{
+    return (atomic_t *)(rsga->remote_buf_addr[node_id] +
+        drc_get_node_flush_lsn_offset(rsga) + sizeof(atomic_t));
+}
+
 static inline uint64 drc_get_node_timeline_id(remote_sga_t *rsga, uint32 node_id)
 {
-    atomic_t *peer_timeline_id_ptr =
-        (atomic_t *)(rsga->remote_buf_addr[node_id] + drc_get_node_flush_lsn_offset(rsga) + sizeof(atomic_t));
-    return (uint64)cm_atomic_get(peer_timeline_id_ptr);
+    if (node_id >= DTC_UB_POOL_NODES) {
+        return 0;
+    }
+    ub_access_scope_t scope __attribute__((cleanup(dtc_ub_scope_leave))) = dtc_ub_scope_enter(1U << node_id);
+    if (!scope.entered || rsga->remote_buf_addr[node_id] == NULL) {
+        return rsga->retired_timeline[node_id];
+    }
+    atomic_t *word = drc_get_node_timeline_word(rsga, node_id);
+    return (uint64)cm_atomic_get(word);
 }
 
 static inline void drc_set_node_flush_lsn(remote_sga_t *rsga, uint64 lsn)
 {
+    DTC_UB_SELF_SCOPE_OR_RETURN();
     if (rsga->node_flush_lsn != NULL) {
         cm_atomic_set((atomic_t *)rsga->node_flush_lsn, (int64)lsn);
     }
@@ -375,8 +394,15 @@ static inline void drc_set_node_flush_lsn(remote_sga_t *rsga, uint64 lsn)
 
 static inline uint64 drc_get_node_flush_lsn(remote_sga_t *rsga, uint32 node_id)
 {
-    atomic_t *peer_flush_lsn_ptr = (atomic_t *)(rsga->remote_buf_addr[node_id] + drc_get_node_flush_lsn_offset(rsga));
-    return (uint64)cm_atomic_get(peer_flush_lsn_ptr);
+    if (node_id >= DTC_UB_POOL_NODES) {
+        return 0;
+    }
+    ub_access_scope_t scope __attribute__((cleanup(dtc_ub_scope_leave))) = dtc_ub_scope_enter(1U << node_id);
+    if (!scope.entered || rsga->remote_buf_addr[node_id] == NULL) {
+        return rsga->retired_flush_lsn[node_id];
+    }
+    atomic_t *word = (atomic_t *)(rsga->remote_buf_addr[node_id] + drc_get_node_flush_lsn_offset(rsga));
+    return (uint64)cm_atomic_get(word);
 }
 
 status_t drc_init_remote_buffer();

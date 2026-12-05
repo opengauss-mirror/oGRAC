@@ -9,6 +9,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "ub_pool_lifecycle.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <limits.h>
@@ -215,6 +216,7 @@ static ub_location_t make_location(uint8 node_id)
 // The following API implementation are same with atmoic lock
 status_t drc_gbp_distribute_lock(knl_session_t *session, uint64 lock_ptr, page_id_t page_id, latch_mode_t mode)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, OG_ERROR);
     ub_rw_lock_t *lock = (ub_rw_lock_t *)lock_ptr;
     if (lock == NULL) {
         OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu", lock_ptr);
@@ -249,6 +251,7 @@ status_t drc_gbp_distribute_lock(knl_session_t *session, uint64 lock_ptr, page_i
 
 void drc_gbp_begin_page_store(knl_session_t *session, uint64 lock_ptr)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, );
     (void)session;
     if (lock_ptr == 0) {
         OG_LOG_DEBUG_INF("[GBP-LOCK-READONLY-DIAG][begin_page_store] skip lock_ptr=0 tid:%d",
@@ -260,6 +263,7 @@ void drc_gbp_begin_page_store(knl_session_t *session, uint64 lock_ptr)
 
 void drc_gbp_end_page_store(knl_session_t *session, uint64 lock_ptr)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, );
     (void)session;
     if (lock_ptr == 0) {
         OG_LOG_DEBUG_INF("[GBP-LOCK-READONLY-DIAG][end_page_store] skip lock_ptr=0 tid:%d",
@@ -280,6 +284,7 @@ void drc_gbp_end_page_store(knl_session_t *session, uint64 lock_ptr)
 static status_t drc_gbp_distribute_lock_privileged(knl_session_t *session, uint64 lock_ptr,
     page_id_t page_id, const char *phase)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, OG_ERROR);
     ub_rw_lock_t *lock = (ub_rw_lock_t *)lock_ptr;
     if (lock == NULL) {
         OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to get lock address for offset: %llu phase:%s", lock_ptr,
@@ -315,6 +320,7 @@ status_t drc_gbp_distribute_lock_reenter(knl_session_t *session, uint64 lock_ptr
 
 status_t drc_gbp_distribute_unlock(knl_session_t *session, uint64 lock_ptr, page_id_t page_id, latch_mode_t mode)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, OG_ERROR);
     ub_rw_lock_t *lock = (ub_rw_lock_t *)lock_ptr;
     if (lock == NULL) {
         OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to acquire lock for page");
@@ -363,6 +369,8 @@ void drc_gbp_lock_info_debug_snapshot(uint64 lock_ptr, int32 *atomic_state, int3
     int32 *write_waiters, int32 *owner_tid, int32 *readonly, int32 *readonly_owner_node,
     int32 *readonly_owner_tid)
 {
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN((const void *)(uintptr_t)lock_ptr, );
+#if USE_ATOMIC_LOCK
     if (lock_ptr == 0) {
         *atomic_state = 0;
         *x_owner_node = -1;
@@ -375,5 +383,15 @@ void drc_gbp_lock_info_debug_snapshot(uint64 lock_ptr, int32 *atomic_state, int3
     }
     ub_rw_lock_debug_read((const ub_rw_lock_t *)(uintptr_t)lock_ptr, atomic_state, x_owner_node, write_waiters,
         owner_tid, readonly, readonly_owner_node, readonly_owner_tid);
+#else
+    (void)lock_ptr;
+    *atomic_state = 0;
+    *x_owner_node = -1;
+    *write_waiters = 0;
+    *owner_tid = -1;
+    *readonly = 0;
+    *readonly_owner_node = -1;
+    *readonly_owner_tid = -1;
+#endif
 }
 

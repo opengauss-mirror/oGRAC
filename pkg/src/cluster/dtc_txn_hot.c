@@ -19,6 +19,8 @@
 #include "dtc_shmem_scn.h"
 #include "knl_database.h"
 #include "rc_reform.h"
+#include "ub_pool_lifecycle.h"
+#include "dtc_gbp_recovery.h"
 #include "mes_func.h"
 #include "dtc_tran.h"
 
@@ -353,6 +355,58 @@ void dtc_txn_hot_publish_item(knl_session_t *session, tx_item_t *item, txn_t *tx
     cm_spin_lock(&item->lock, &session->stat->spin_stat.stat_txn);
     dtc_txn_hot_publish_item_locked(session, item, txn, end_lsn);
     cm_spin_unlock(&item->lock);
+}
+
+static dtc_txn_hot_t *hot_resolve_local_item(knl_session_t *session, tx_item_t *item)
+{
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    hot_layout_t lay;
+    undo_set_t *set;
+    undo_t *undo;
+    tx_id_t id;
+    uint32 index;
+
+    if (!hot_layout_get(session, sga, session->kernel->id, &lay)) {
+        return NULL;
+    }
+    set = UNDO_SET(session, session->kernel->id);
+    id = tx_xmap_get_txid(session, item->xmap);
+    if (id.seg_id >= lay.undo_segments) {
+        return NULL;
+    }
+    undo = &set->undos[id.seg_id];
+    if (undo->capacity != lay.capacity_per_seg || id.item_id >= lay.capacity_per_seg) {
+        return NULL;
+    }
+    index = id.seg_id * lay.capacity_per_seg + id.item_id;
+    return hot_slot_from_layout(&lay, index);
+}
+
+/* Hold item->lock; the next publication closes the unreadable commit epoch. */
+void dtc_txn_hot_invalidate_item_locked(knl_session_t *session, tx_item_t *item)
+{
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
+        return;
+    }
+    DTC_UB_SELF_SCOPE_OR_RETURN();
+    dtc_txn_hot_t *slot = hot_resolve_local_item(session, item);
+
+    if (slot == NULL) {
+        return;
+    }
+    /*
+     * The owner holds item->lock. Keep HOT unreadable from BEFORE commit SCN
+     * allocation until the new END/PHASE1 snapshot is published. Another SCN
+     * publisher can overtake this commit, so delaying its own fan-out is not
+     * sufficient. Readers of an odd epoch fall back to the locked owner path.
+     */
+    if (((uint64)cm_atomic_get(&slot->seq) & 1) == 0) {
+        (void)cm_atomic_inc(&slot->seq);
+    }
+    CM_MFENCE;
+    /* A previous XA prepare record cannot certify the upcoming END record. */
+    (void)cm_atomic_set(&slot->end_lsn, 0);
+    CM_MFENCE;
 }
 
 void dtc_txn_hot_raise_ow_scn(knl_session_t *session, uint32 seg_id, knl_scn_t scn)

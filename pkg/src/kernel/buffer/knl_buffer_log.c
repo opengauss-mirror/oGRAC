@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_buffer_module.h"
+#include "dtc_gbp_recovery.h"
 #include "knl_buffer_log.h"
 #include "knl_buflatch.h"
 #include "knl_buffer_access.h"
@@ -132,6 +133,11 @@ static void rd_enter_page_internal(knl_session_t *session, log_entry_t *log, boo
     }
 
     page_head_t *curr_page_head = NULL;
+    if (dtc_gbp_recovery_skip_redo(session, page_id)) {
+        buf_enter_invalid_page(session, LATCH_MODE_X);
+        session->page_stack.is_skip[session->page_stack.depth - 1] = OG_TRUE;
+        return;
+    }
     uint64 curr_page_lsn = 0;
     bool32 need_skip = OG_FALSE;
     status_t status = buf_read_page(session, page_id, LATCH_MODE_X, options);
@@ -203,6 +209,7 @@ static void abr_leave_page(knl_session_t *session, bool32 changed, bool32 is_ski
         PAGE_TAIL(ctrl->page)->pcn++;
 
         if (!ctrl->is_readonly) {
+            buf_pin_gbp_changed_page(session, ctrl);
             ctrl->is_readonly = 1;
             session->changed_pages[session->changed_count++] = ctrl;
             knl_panic_log(session->changed_count <= 1, "the changed page count of current session is abnormal, "
