@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-name: openGauss_oGRAC_PR
+name: PR-pipeline_oGRAC
 
 on:
   pull_request_target:
@@ -126,7 +126,7 @@ stages:
     select: selected_by_default
     jobs:
       oGRAC_compile:
-        name: oGRAC_compile
+        name: UT_compile
         timeout-minutes: 60
         if: ${{ jobs.Detect_file_changes.outputs.need_compile == 'yes' }}
         continue-on-error: true
