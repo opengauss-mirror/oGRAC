@@ -4122,6 +4122,12 @@ target_alias_keyword:
             | COLUMNS     { $$ = "COLUMNS"; }
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
+            | MONTH_P     { $$ = "MONTH"; }
+            | DAY_P       { $$ = "DAY"; }
+            | HOUR_P      { $$ = "HOUR"; }
+            | MINUTE_P    { $$ = "MINUTE"; }
+            | SECOND_P    { $$ = "SECOND"; }
+            | VALUE_P     { $$ = "VALUE"; }
             | JSON        { $$ = "JSON"; }
             | JSONB       { $$ = "JSONB"; }
             | OWNER       { $$ = "OWNER"; }
