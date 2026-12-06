@@ -28,6 +28,8 @@
 
 #define OGBAK_BACKUP_RETRY_MAX_NUM 2
 #define OGBAK_BACKUP_CECHK_ONLINE_TIME 5
+/* Replaces -c when the backup statement is sent on stdin. ogsql then returns the SQL status. */
+static char g_ogsql_exit_on_error_opt[] = "-e";
 
 const struct option ogbak_backup_options[] = {
     {OGBAK_LONG_OPTION_BACKUP, no_argument, NULL, OGBAK_PARSE_OPTION_COMMON},
@@ -326,7 +328,13 @@ status_t ogbak_do_ogsql_backup(char *path, char *params[], bool32 *retry, bool32
                 (void)memset_s(params[OGSQL_STATEMENT_INDEX], strlen(params[OGSQL_STATEMENT_INDEX]), 0,
                     strlen(params[OGSQL_STATEMENT_INDEX]));
             }
-            params[OGSQL_STATEMENT_INDEX - 1] = NULL;
+            /*
+             * Drop the statement from argv so the backup password is not visible in the process
+             * list, and ask ogsql to exit with the SQL status. Clearing -c without -e makes ogsql
+             * read stdin and then exit 0 even when BACKUP fails.
+             */
+            params[OGSQL_STATEMENT_INDEX] = NULL;
+            params[OGSQL_STATEMENT_INDEX - 1] = g_ogsql_exit_on_error_opt;
         }
         close(pipe_stdout[PARENT_ID]);
         dup2(pipe_stdout[CHILD_ID], STD_OUT_ID);

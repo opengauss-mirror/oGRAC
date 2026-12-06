@@ -20,6 +20,9 @@
 #define OGSQL_NAME    "OGSQL"
 #define OGSQL_MAX_PARAMETER_CNT   (uint32)10
 
+/* Set by -e. Stdin SQL otherwise always exits 0, which hides statement failures. */
+static bool32 g_ogsql_exit_on_sql_error = OG_FALSE;
+
 #ifdef WIN32
 const char *ogsql_get_dbversion()
 {
@@ -57,8 +60,9 @@ static void ogsql_show_usage(void)
     ogsql_printf("    sysdba: Database administrator.\n");
     ogsql_printf("    clsmgr: Cluster administrator.\n");
     ogsql_printf("\n");
-    ogsql_printf("  <options> is [-q] [-w <timeout>] [-a] [-D \"data_home_path\"]\n");
+    ogsql_printf("  <options> is [-q] [-e] [-w <timeout>] [-a] [-D \"data_home_path\"]\n");
     ogsql_printf("    -q: Cancels the SSL login authentication. \n");
+    ogsql_printf("    -e: When SQL is read from standard input, exit with the statement status.\n");
     ogsql_printf("    -w: Timeout interval for the client to connect to the database.\n");
     ogsql_printf("    <timeout>: Timeout interval (unit: second). The default value is 60s.\n"
                 "               There are also special values. Value -1 indicates that the timeout interval is infinite,\n"
@@ -220,6 +224,14 @@ static status_t ogsql_parse_conn_args(int32 argc, char *argv[], text_t *conn_tex
             continue;
         }
 
+        if (cm_str_equal(argv[loop], "-e")) {
+            if (loop == 1) {
+                return OG_ERROR;
+            }
+            g_ogsql_exit_on_sql_error = OG_TRUE;
+            continue;
+        }
+
         if (cm_str_equal(argv[loop], "-w")) {
             if (loop == 1) {
                 return OG_ERROR;
@@ -362,7 +374,10 @@ int32 main(int32 argc, char *argv[])
     }
 
     /* run OGSQL from standard input stream */
-    ogsql_run(stdin, OG_FALSE, g_cmd_buf, sizeof(g_cmd_buf));
+    status_t sql_status = ogsql_run(stdin, OG_FALSE, g_cmd_buf, sizeof(g_cmd_buf));
     ogsql_free_config();
+    if (g_ogsql_exit_on_sql_error == OG_TRUE && sql_status != OG_SUCCESS) {
+        ogsql_exit(OG_FALSE, sql_status);
+    }
     ogsql_exit(OG_FALSE, 0);
 }
