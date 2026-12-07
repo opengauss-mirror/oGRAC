@@ -4538,7 +4538,7 @@ static status_t ogbak_restore_check_params(ogbak_param_t *param)
         return OG_ERROR;
     }
     if (param->is_in_place != OG_TRUE && (param->target_dir.str == NULL || param->target_dir.len == 0)) {
-        printf("[ogbackup]The --target-dir parameter cannot be NULL for offline restore!\n");
+        printf("[ogbackup]offline restore requires either --in-place --force or --target-dir=<absolute path>\n");
         return OG_ERROR;
     }
     if (param->backup_dir.len >= OG_MAX_FILE_PATH_LENGH ||
