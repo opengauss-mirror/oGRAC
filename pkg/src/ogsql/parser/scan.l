@@ -1023,6 +1023,10 @@ other            .
                             nchars--;
                             break;
                         }
+                        if (nchars == 3 && (yytext[0] == '!' || yytext[0] == '^') && yytext[1] == '=') {
+                            nchars--;
+                            break;
+                        }
                         int        ic;
 
                         for (ic = nchars-2; ic >= 0; ic--)

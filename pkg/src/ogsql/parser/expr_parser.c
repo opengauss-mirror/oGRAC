@@ -2234,6 +2234,48 @@ static sql_stmt_t *sql_bison_param_source_stmt(sql_stmt_t *stmt)
     return stmt;
 }
 
+/*
+ * In a row trigger compiled by the Bison parser, :old/:new references in a static SQL
+ * statement are rewritten to positional placeholders (":1 ", ":2 ", ...) before the text
+ * is parsed, and their value addresses are appended to the line's input list in that same
+ * order (see plc_rewrite_trigger_variants). PL variables referenced by the same statement
+ * are bound later, in parse order, so a sequential pnid here would not match the
+ * pre-appended input entries. The placeholder number is the 1-based input index; use it
+ * as the pnid so the executor reads the matching input entry.
+ */
+static status_t sql_bison_trigger_param_pnid(sql_stmt_t *stmt, word_t *word, bool32 *is_positional, uint32 *pnid)
+{
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+    text_t num_text;
+    uint32 num;
+
+    *is_positional = OG_FALSE;
+    if (compiler == NULL || compiler->type != PL_TRIGGER || compiler->current_input == NULL ||
+        stmt->context->type == OGSQL_TYPE_ANONYMOUS_BLOCK) {
+        return OG_SUCCESS;
+    }
+    if (word->text.len < 2 || word->text.str[0] != ':') {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 1; i < word->text.len; i++) {
+        if (!CM_IS_DIGIT(word->text.str[i])) {
+            /* host parameters are not allowed in trigger static SQL, as the native parser reports */
+            OG_SRC_THROW_ERROR(word->loc, ERR_PL_PARAM_USE);
+            return OG_ERROR;
+        }
+    }
+    num_text.str = word->text.str + 1;
+    num_text.len = word->text.len - 1;
+    OG_RETURN_IFERR(cm_text2uint32(&num_text, &num));
+    if (num == 0 || num > compiler->current_input->count) {
+        OG_SRC_THROW_ERROR(word->loc, ERR_PL_PARAM_USE);
+        return OG_ERROR;
+    }
+    *is_positional = OG_TRUE;
+    *pnid = num - 1;
+    return OG_SUCCESS;
+}
+
 static status_t sql_add_param_mark_bison(sql_stmt_t *stmt, const sql_text_t *source, word_t *word,
     int32 source_offset, bool32 *is_repeated, uint32 *pnid)
 {
@@ -2271,7 +2313,12 @@ static status_t sql_add_param_mark_bison(sql_stmt_t *stmt, const sql_text_t *sou
         OG_RETURN_IFERR(cm_text2uint32(&num_text, &num));
     }
 
-    if (word->text.len >= 2 && CHECK_PARAM_NAME_NEEDED(stmt)) {
+    bool32 is_trig_positional = OG_FALSE;
+    OG_RETURN_IFERR(sql_bison_trigger_param_pnid(stmt, word, &is_trig_positional, pnid));
+
+    if (is_trig_positional) {
+        stmt->context->pname_count++;
+    } else if (word->text.len >= 2 && CHECK_PARAM_NAME_NEEDED(stmt)) {
         *pnid = stmt->context->pname_count;
         for (uint32 i = 0; i < stmt->context->params->count; i++) {
             param_mark = (sql_param_mark_t *)cm_galist_get(stmt->context->params, i);
@@ -2878,6 +2925,7 @@ static status_t sql_create_expr_node(sql_stmt_t *stmt, expr_tree_t *expr, word_t
     (*node)->dis_info.idx = OG_INVALID_ID32;
     (*node)->optmz_info = (expr_optmz_info_t) { OPTIMIZE_NONE, 0 };
     (*node)->format_json = OG_FALSE;
+    (*node)->ident_quoted = OG_FALSE;
     (*node)->json_func_attr = (json_func_attr_t) { 0, 0 };
     (*node)->typmod.is_array = 0;
     (*node)->value.v_col.ss_start = OG_INVALID_ID32;
@@ -3404,6 +3452,7 @@ status_t sql_init_expr_node(sql_stmt_t *stmt, expr_tree_t **expr, expr_node_t **
     (*node)->dis_info.idx = OG_INVALID_ID32;
     (*node)->optmz_info = (expr_optmz_info_t) { OPTIMIZE_NONE, 0 };
     (*node)->format_json = OG_FALSE;
+    (*node)->ident_quoted = OG_FALSE;
     (*node)->json_func_attr = (json_func_attr_t) { 0, 0 };
     (*node)->typmod.is_array = 0;
     (*node)->value.v_col.ss_start = OG_INVALID_ID32;
