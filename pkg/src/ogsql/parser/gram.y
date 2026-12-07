@@ -119,7 +119,15 @@ static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, in
 static bool check_in_rows_match(galist_t *rows, uint32 cols, expr_tree_t **expr);
 static void bison_set_select_type(sql_select_t *select_ctx, select_type_t type);
 static status_t bison_assign_select_limit(limit_item_t *target, const limit_item_t *source);
-static status_t bison_apply_table_pivot(sql_stmt_t *stmt, sql_table_t *table, galist_t *pivot_list);
+typedef struct st_bison_pivot_clause {
+    pivot_items_t *items;
+    sql_array_t *pending_ssa;
+} bison_pivot_clause_t;
+
+static status_t bison_apply_pivot_list(sql_stmt_t *stmt, sql_table_t *table, sql_query_t *query,
+    galist_t *pivot_list);
+static status_t bison_create_pivot_clause(sql_stmt_t *stmt, source_location_t loc, pivot_type_t type,
+    sql_array_t *pending_ssa, bison_pivot_clause_t **clause);
 static status_t bison_apply_table_snapshot(core_yyscan_t yyscanner, int next_token, sql_table_t *table,
     sql_snapshot_type_t type, expr_tree_t *expr, source_location_t clause_loc, source_location_t end_loc);
 static void bison_report_invalid_table_alias(core_yyscan_t yyscanner, lex_location_t alias_loc,
@@ -296,7 +304,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     limit_item_t        *limit_item;
     sql_withas_factor_t *withas_factor;
     expr_with_alias     *expr_alias;
-    pivot_items_t       *pivot_item;
+    struct st_bison_pivot_clause *pivot_item;
     expr_with_as_expr   *expr_alias_as;
     swcb_clause         *swcb;
     for_update_clause   *for_update;
@@ -2396,55 +2404,41 @@ unpivot_in_list_element:
                 }
         ;
 
+/* Give each PIVOT its own SSA before parsing its aggregate arguments. */
 pivot_clause:
-            PIVOT_TOK target_list FOR expr_list_with_select IN_P '(' target_list ')' ')'
+            PIVOT_TOK select_scope target_list FOR expr_list_with_select IN_P '(' target_list ')' ')'
                 {
-                    pivot_items_t *pivot_items = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(pivot_items_t), (void **)&pivot_items) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed");
-                    }
-                    if (sql_create_pivot_items(stmt, &pivot_items, @1.loc, PIVOT_TYPE) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("init pivot failed");
-                    }
-                    if (sql_parse_pivot_aggr_list($2, &pivot_items->aggr_expr, pivot_items->aggr_alias, OG_FALSE) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("parse pivot aggr list failed");
-                    }
-                    pivot_items->for_expr = $4;
-                    if (sql_parse_pivot_aggr_list($7, &pivot_items->in_expr, pivot_items->alias, OG_TRUE) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("parse pivot in list failed");
-                    }
-                    $$ = pivot_items;
-                }
-            | PIVOT_TOK target_list FOR '(' multi_expr_list ')' IN_P '(' pivot_in_list ')' ')'
-                {
-                    pivot_items_t *pivot_items = NULL;
-                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(pivot_items_t), (void **)&pivot_items) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed");
-                    }
-                    if (sql_create_pivot_items(stmt, &pivot_items, @1.loc, PIVOT_TYPE) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("init pivot failed");
-                    }
-                    if (sql_parse_pivot_aggr_list($2, &pivot_items->aggr_expr, pivot_items->aggr_alias, OG_FALSE)  != OG_SUCCESS) {
+                    bison_pop_pending_ssa(yyscanner);
+                    BISON_ABORT_IFERR(bison_create_pivot_clause(stmt, @1.loc, PIVOT_TYPE, $2, &$$));
+                    pivot_items_t *pivot_items = $$->items;
+                    if (sql_parse_pivot_aggr_list($3, &pivot_items->aggr_expr, pivot_items->aggr_alias, OG_FALSE) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse pivot aggr list failed");
                     }
                     pivot_items->for_expr = $5;
-                    if (sql_parse_pivot_in_list(pivot_items, $9) != OG_SUCCESS) {
+                    if (sql_parse_pivot_aggr_list($8, &pivot_items->in_expr, pivot_items->alias, OG_TRUE) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse pivot in list failed");
                     }
-                    $$ = pivot_items;
+                }
+            | PIVOT_TOK select_scope target_list FOR '(' multi_expr_list ')' IN_P '(' pivot_in_list ')' ')'
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    bison_pop_pending_ssa(yyscanner);
+                    BISON_ABORT_IFERR(bison_create_pivot_clause(stmt, @1.loc, PIVOT_TYPE, $2, &$$));
+                    pivot_items_t *pivot_items = $$->items;
+                    if (sql_parse_pivot_aggr_list($3, &pivot_items->aggr_expr, pivot_items->aggr_alias, OG_FALSE)  != OG_SUCCESS) {
+                        parser_abort_or_yyerror("parse pivot aggr list failed");
+                    }
+                    pivot_items->for_expr = $6;
+                    if (sql_parse_pivot_in_list(pivot_items, $10) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("parse pivot in list failed");
+                    }
                 }
             | unpivot_include_or_exclude_nulls expr_list_with_paren FOR expr_list_with_paren IN_P '(' unpivot_in_list ')' ')'
                 {
-                    pivot_items_t *pivot_items = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(pivot_items_t), (void **)&pivot_items) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed");
-                    }
-                    if (sql_create_pivot_items(stmt, &pivot_items, @1.loc, UNPIVOT_TYPE) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("init unpivot failed");
-                    }
+                    BISON_ABORT_IFERR(bison_create_pivot_clause(stmt, @1.loc, UNPIVOT_TYPE, NULL, &$$));
+                    pivot_items_t *pivot_items = $$->items;
 
                     pivot_items->include_nulls = $1;
 
@@ -2459,7 +2453,6 @@ pivot_clause:
                     if (sql_parse_unpivot_in_list(stmt, pivot_items, $7) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse unpivot in list failed");
                     }
-                    $$ = pivot_items;
                 }
         ;
 
@@ -2735,7 +2728,7 @@ simple_select:
                 select_ctx->calc_found_rows = select_ctx->first_query->calc_found_rows = $4;
                 select_ctx->first_query->has_distinct = $5;
 
-                if (sql_parse_pivot_clause_list(stmt, select_ctx->first_query, $8) != OG_SUCCESS) {
+                if (bison_apply_pivot_list(stmt, NULL, select_ctx->first_query, $8) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create pivot subselect failed");
                 }
 
@@ -4252,13 +4245,13 @@ pivot_table:
             relation_expr pivot_clause_list %prec UMINUS
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    BISON_ABORT_IFERR(bison_apply_table_pivot(stmt, $1, $2));
+                    BISON_ABORT_IFERR(bison_apply_pivot_list(stmt, $1, NULL, $2));
                     $$ = $1;
                 }
             | table_source pivot_clause_list %prec UMINUS
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    BISON_ABORT_IFERR(bison_apply_table_pivot(stmt, $1, $2));
+                    BISON_ABORT_IFERR(bison_apply_pivot_list(stmt, $1, NULL, $2));
                     $$ = $1;
                 }
         ;
@@ -19040,17 +19033,28 @@ static status_t bison_apply_table_snapshot(core_yyscan_t yyscanner, int next_tok
     return OG_SUCCESS;
 }
 
-static status_t bison_apply_table_pivot(sql_stmt_t *stmt, sql_table_t *table, galist_t *pivot_list)
+static status_t bison_create_pivot_clause(sql_stmt_t *stmt, source_location_t loc, pivot_type_t type,
+    sql_array_t *pending_ssa, bison_pivot_clause_t **clause)
 {
-    pivot_items_t *pivot_item = NULL;
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(bison_pivot_clause_t), (void **)clause));
+    (*clause)->pending_ssa = pending_ssa;
+    return sql_create_pivot_items(stmt, &(*clause)->items, loc, type);
+}
 
+static status_t bison_apply_pivot_list(sql_stmt_t *stmt, sql_table_t *table, sql_query_t *query, galist_t *pivot_list)
+{
     if (pivot_list == NULL) {
         return OG_SUCCESS;
     }
 
     for (uint32 i = 0; i < pivot_list->count; i++) {
-        pivot_item = (pivot_items_t *)cm_galist_get(pivot_list, i);
-        OG_RETURN_IFERR(sql_create_pivot_sub_select(stmt, table, NULL, pivot_item));
+        bison_pivot_clause_t *clause = (bison_pivot_clause_t *)cm_galist_get(pivot_list, i);
+        OG_RETURN_IFERR(sql_create_pivot_sub_select(stmt, table, query, clause->items));
+        if (clause->pending_ssa != NULL) {
+            sql_table_t *pivot_table = table == NULL ? (sql_table_t *)sql_array_get(&query->tables, 0) : table;
+            OG_RETURN_IFERR(attach_pending_subselects_to_query(pivot_table->select_ctx->first_query,
+                clause->pending_ssa));
+        }
     }
     return OG_SUCCESS;
 }
