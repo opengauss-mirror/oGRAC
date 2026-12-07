@@ -1723,7 +1723,19 @@ SQL> create table bison_diag_loc_ctas as select 1 a, 'd';
 OG-00601, [1:49]Sql syntax error: must name expression with a column alias
 SQL> create table bison_diag_loc_ctas(a nosuchtype, b int) as select 1, 2;
 
-OG-00601, [1:50]Sql syntax error: may not specify column datatypes in CREATE TABLE
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'nosuchtype'
+SQL> create table bison_diag_loc_ctas(a cursor[]);
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'cursor'
+SQL> create table bison_diag_loc_ctas(a cursor[]) as select 1 from sys_dummy;
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'cursor'
+SQL> create table bison_diag_loc_ctas(id tinyints not null, age tinyint, name varchar2(10));
+
+OG-00601, [1:37]Sql syntax error: datatype expected, but got 'tinyints'
+SQL> create table bison_diag_loc_ctas(a tinyints not null) as select 1 from sys_dummy;
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'tinyints'
 SQL> create table bison_diag_loc_ctas(primary key(a)) as select 1;
 
 OG-00601, [1:60]Sql syntax error: must name expression with a column alias

@@ -685,6 +685,10 @@ create sequence bison_diag_loc_seq minvalue 1 nominvalue cycle;
 create table bison_diag_loc_ctas(a, b int) as select 1, 'd';
 create table bison_diag_loc_ctas as select 1 a, 'd';
 create table bison_diag_loc_ctas(a nosuchtype, b int) as select 1, 2;
+create table bison_diag_loc_ctas(a cursor[]);
+create table bison_diag_loc_ctas(a cursor[]) as select 1 from sys_dummy;
+create table bison_diag_loc_ctas(id tinyints not null, age tinyint, name varchar2(10));
+create table bison_diag_loc_ctas(a tinyints not null) as select 1 from sys_dummy;
 create table bison_diag_loc_ctas(primary key(a)) as select 1;
 create table bison_diag_loc_ctas(
     a int, b default 'c');
