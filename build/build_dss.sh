@@ -329,6 +329,10 @@ function build_package() {
     if [[ x"${THIRD_PATH}" == x"" ]];then
         check_third_party_path
     fi
+    if is_open_euler; then
+        export CC=${THIRD_PATH}/buildtools/gcc10.3/gcc/bin/gcc
+        export cc=${THIRD_PATH}/buildtools/gcc10.3/gcc/bin/gcc
+    fi
     export GCCFOLDER=${THIRD_PATH}/buildtools/gcc10.3
     export LD_LIBRARY_PATH=$GCCFOLDER/gcc/lib64:$GCCFOLDER/isl/lib:$GCCFOLDER/mpc/lib/:$GCCFOLDER/mpfr/lib/:$GCCFOLDER/gmp/lib/:$LD_LIBRARY_PATH
     local os_version=$(get_open_euler_version 2>/dev/null || true)
@@ -375,31 +379,30 @@ function build_package() {
     (
         trap 'cp -p "${cbb_cmake_backup}" "${cbb_cmake_file}"; rm -f "${cbb_cmake_backup}"' EXIT
         sed -i "s/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" OFF)/OPTION(ENABLE_EXPORT_API \"Enable hidden internal api\" ON)/g" "${cbb_cmake_file}"
-        if ! is_open_euler; then
-            sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)" "${cbb_cmake_file}"
-        fi
         cd "${OGDB_CODE_PATH}/CBB"
-        bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        if is_open_euler; then
+            sh build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        else
+            sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)" "${cbb_cmake_file}"
+            bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        fi
     )
     echo "Start to compile DSS."
     (
-        # Ubuntu gcc 默认开启 -Wformat-security、gcc13+ 新增 -Wenum-int-mismatch，
-        # 与 -Werror 叠加会导致编译失败（后者仅对 C 有效，需限定 C 语言，否则
-        # C++ 编译报 "not valid for C++"）。
-        # DSS 为独立仓，此处构建期打补丁并在退出时还原，不改动 DSS 源码仓内容。
-        local dss_cmake_file="${OGDB_CODE_PATH}/DSS/CMakeLists.txt"
-        local dss_cmake_backup
-        dss_cmake_backup=$(mktemp)
-        cp -p "${dss_cmake_file}" "${dss_cmake_backup}"
-        trap 'cp -p "${dss_cmake_backup}" "${dss_cmake_file}"; rm -f "${dss_cmake_backup}"' EXIT
-        # Ubuntu 的 ld 默认 --as-needed：lz4 排在引用它的 libcbb.a 之前会被判定
-        # "暂不需要"而丢弃，导致 LZ4F_* undefined reference；追加 --no-as-needed
-        # 与 RHEL/openEuler 的 ld 默认行为对齐（oe 上本就不需要，无影响）。
-        if ! is_open_euler; then
+        if is_open_euler; then
+            cd "${OGDB_CODE_PATH}/DSS/build/linux/opengauss"
+            sh build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
+        else
+            # DSS 为独立仓，此处构建期打补丁并在退出时还原，不改动 DSS 源码仓内容。
+            local dss_cmake_file="${OGDB_CODE_PATH}/DSS/CMakeLists.txt"
+            local dss_cmake_backup
+            dss_cmake_backup=$(mktemp)
+            cp -p "${dss_cmake_file}" "${dss_cmake_backup}"
+            trap 'cp -p "${dss_cmake_backup}" "${dss_cmake_file}"; rm -f "${dss_cmake_backup}"' EXIT
             sed -i "/add_compile_options(-Werror)/a add_compile_options(-Wno-format-security -Wno-builtin-macro-redefined -Wno-maybe-uninitialized -Wno-stringop-overread -Wno-dangling-pointer -Wno-unused-result -Wno-array-bounds)\nadd_compile_options(\$<\$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)\nset(CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-as-needed\")\nset(CMAKE_SHARED_LINKER_FLAGS \"\${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-as-needed\")" "${dss_cmake_file}"
+            cd "${OGDB_CODE_PATH}/DSS/build/linux/opengauss"
+            bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
         fi
-        cd "${OGDB_CODE_PATH}/DSS/build/linux/opengauss"
-        bash build.sh -3rd "${THIRD_PATH}" -m "${BUILD_TYPE}" -t cmake
     )
     echo "Start to copy bin/lib source."
     mkdir -p "${OGDB_CODE_PATH}"/dss/{lib,bin}
