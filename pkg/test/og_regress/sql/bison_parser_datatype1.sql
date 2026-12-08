@@ -171,6 +171,32 @@ select '1234'::nchar varying(5);
 select '1234'::nchar varying(5 char); --error
 select '1234'::nchar varying(5 byte); --error
 
+-- Character length signs must reach the same range checks as unsigned lengths.
+select atan(cast(-9223372036854775809 as bigint)),tan(cast(9223372036854775808 as bigint)) from sys_dummy;
+select atan(cast(-2147483649 as integer)),tan(cast(2147483648 as integer)) from sys_dummy;
+select atan(cast(0 as char(0)))from sys_dummy;
+select atan(cast(0 as char(-1)))from sys_dummy;
+select atan(cast(0 as char(8001)))from sys_dummy;
+select atan(cast(0 as varchar(-1))) from sys_dummy;
+select atan(cast(0 as varchar2(-1))) from sys_dummy;
+select atan(cast(0 as nchar(-1))) from sys_dummy;
+select atan(cast(0 as nvarchar(-1))) from sys_dummy;
+select atan(cast(0 as nvarchar2(-1))) from sys_dummy;
+select atan(cast(0 as char(-1 byte))) from sys_dummy;
+select atan(cast(0 as char(-1 char))) from sys_dummy;
+select atan(cast(0 as char(-0))) from sys_dummy;
+select atan(cast(0 as char(+0))) from sys_dummy;
+select atan(cast(0 as char(-2147483648))) from sys_dummy;
+-- Wide length values must not wrap into a valid int32 size.
+select atan(cast(0 as char(4294967297))) from sys_dummy;
+select atan(cast(0 as char(-4294967295))) from sys_dummy;
+select atan(cast(0 as char(1))) from sys_dummy;
+select atan(cast(0 as char(8000))) from sys_dummy;
+select atan(cast(0 as char(+1))) from sys_dummy;
+select atan(cast(0 as char(+8000))) from sys_dummy;
+select atan(cast(0 as nchar(+1))) from sys_dummy;
+select atan(cast(0 as nvarchar2(+1))) from sys_dummy;
+
 create table char_test (char_col nvarchar2(50));
 insert into char_test values (N'一二三四');	
 insert into char_test values (N'こんにちは');	
