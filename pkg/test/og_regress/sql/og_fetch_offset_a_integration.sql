@@ -70,3 +70,19 @@ SELECT COUNT(*) FROM og_fetch_in_t WHERE id IN (
     SELECT id FROM og_fetch_in_t ORDER BY id FETCH FIRST 0 ROWS ONLY
 );
 DROP TABLE og_fetch_in_t PURGE;
+
+CREATE TABLE og_fu_rowid_l (id INT, padding VARCHAR(2000), rid VARCHAR(18));
+CREATE TABLE og_fu_rowid_r (id INT, rid VARCHAR(18));
+INSERT INTO og_fu_rowid_l VALUES (1, RPAD('a', 1500, 'a'), NULL), (2, RPAD('b', 1500, 'b'), NULL);
+INSERT INTO og_fu_rowid_r VALUES (1, NULL);
+UPDATE og_fu_rowid_l l SET rid = (SELECT src.ROWID FROM og_fu_rowid_l src WHERE src.id = l.id);
+UPDATE og_fu_rowid_r r SET rid = (SELECT src.ROWID FROM og_fu_rowid_r src WHERE src.id = r.id);
+COMMIT;
+SELECT CASE WHEN l.ROWID = l.rid
+    AND (r.ROWID = r.rid OR (r.id IS NULL AND r.ROWID IS NULL)) THEN l.id ELSE -1 END
+FROM og_fu_rowid_l l LEFT JOIN og_fu_rowid_r r ON l.id = r.id
+WHERE LENGTH(l.padding) = 1500
+ORDER BY l.id FOR UPDATE NOWAIT;
+ROLLBACK;
+DROP TABLE og_fu_rowid_l PURGE;
+DROP TABLE og_fu_rowid_r PURGE;
