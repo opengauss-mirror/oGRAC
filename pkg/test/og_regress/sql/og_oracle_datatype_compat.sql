@@ -59,6 +59,7 @@ alter system set use_bison_parser = true scope = memory;
 -- 2. Predefined constants: real columns win; unresolvable names become constants.
 alter system set use_bison_parser = true scope = memory;
 select binary_float_infinity as bf_inf, binary_double_nan as bd_nan;
+select binary_float_infinity[1]; --error
 select binary_double_infinity + binary_float_nan as mixed_nan;
 select binary_double_infinity - binary_double_infinity as inf_sub_inf;
 select binary_double_infinity + cast(1 as number) as inf_add_num;
@@ -88,6 +89,7 @@ drop table od_special_right purge;
 
 alter system set use_bison_parser = false scope = memory;
 select binary_float_infinity as bf_inf_native, binary_double_nan as bd_nan_native;
+select binary_float_infinity[1]; --error
 select binary_double_infinity + cast(1 as number) as inf_add_num_native;
 alter system set use_bison_parser = true scope = memory;
 
