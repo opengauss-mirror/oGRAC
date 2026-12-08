@@ -179,6 +179,7 @@ status_t cm_read_device_nocheck(device_type_t type, int32 handle, int64 offset, 
 status_t cm_write_device(device_type_t type, int32 handle, int64 offset, const void *buf, int32 size);
 status_t cm_query_device(device_type_t type, const char *name, void *file_list, uint32 *file_num);
 status_t cm_get_size_device(device_type_t type, int32 handle, int64 *file_size);
+status_t cm_get_device_alloc_size(device_type_t type, const char *name, int64 *alloc_size);
 int64 cm_seek_device(device_type_t type, int32 handle, int64 offset, int32 origin);
 bool32 cm_exist_device(device_type_t type, const char *name);
 status_t cm_extend_device(device_type_t type, int32 handle, char *buf, uint32 buf_size, int64 size, bool32 prealloc);

@@ -687,6 +687,32 @@ status_t cm_query_device(device_type_t type, const char *name, void *file_list, 
     return OG_SUCCESS;
 }
 
+status_t cm_get_device_alloc_size(device_type_t type, const char *name, int64 *alloc_size)
+{
+    if (type == DEV_TYPE_FILE) {
+        struct stat stat_info = { 0 };
+        OG_RETURN_IFERR(cm_file_get_status(name, &stat_info));
+#ifndef WIN32
+        *alloc_size = (int64)stat_info.st_blocks * FILE_BLOCK_SIZE_512;
+#else
+        *alloc_size = (int64)stat_info.st_size;
+#endif
+    } else if (type == DEV_TYPE_RAW) {
+        if (g_raw_device_op.raw_stat == NULL) {
+            OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
+            return OG_ERROR;
+        }
+        dss_stat_t stat_info = { 0 };
+        OG_RETURN_IFERR(g_raw_device_op.raw_stat(name, &stat_info));
+        /* DSS size is allocated capacity; written_size is the written high water mark. */
+        *alloc_size = (int64)stat_info.size;
+    } else {
+        OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t cm_get_size_device(device_type_t type, int32 handle, int64 *file_size)
 {
     if (type == DEV_TYPE_FILE) {
