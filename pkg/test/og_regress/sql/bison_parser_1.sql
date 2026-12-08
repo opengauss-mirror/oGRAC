@@ -1634,6 +1634,17 @@ alter system set use_bison_parser = true;
 select regexp_count('123123123123', '123', 3, 'i') count;
 select 1 clob;
 select 1 jsonb;
+-- IP is a non-reserved keyword and can be used as a bare SELECT alias.
+select 1 ip;
+select case when 1 = 1 then 7 end iP;
+
+-- Keep the scalar subquery inside CASE and resolve the alias in ORDER BY.
+select case when t.id = 1 then (select 7 from sys.sys_dummy) end ip
+from (select 1 as id from sys.sys_dummy) t order by ip;
+
+select case when 1 = 1 then 7 end as ip;
+select case when 1 = 1 then 7 end "IP";
+select 8 year, 9 time;
 create table bison_alias_print_media(ad_composite blob);
 select to_blob(ad_composite) blob from bison_alias_print_media;
 drop table bison_alias_print_media;
