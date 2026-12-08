@@ -4125,6 +4125,7 @@ target_alias_keyword:
             | COLUMNS     { $$ = "COLUMNS"; }
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
+            | IP          { $$ = "IP"; }
             | JSON        { $$ = "JSON"; }
             | JSONB       { $$ = "JSONB"; }
             | OWNER       { $$ = "OWNER"; }
