@@ -1827,7 +1827,11 @@ OG-00601, [7:44]Sql syntax error: unexpected ORDER SIBLINGS
 SQL> 
 SQL> select * from bison_t1 order siblings by a; -- error
 
-OG-00601, [1:43]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
+OG-00601, [1:24]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
+SQL> select * from (select a from bison_t1 order siblings by a
+  2 ) t; -- error
+
+OG-00601, [1:39]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
 SQL> 
 SQL> SELECT 
   2     employee_id,

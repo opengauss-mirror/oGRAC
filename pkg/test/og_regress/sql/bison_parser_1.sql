@@ -624,6 +624,8 @@ START WITH manager_id IS NULL
 CONNECT BY PRIOR employee_id = manager_id) order siblings by employee_id;
 
 select * from bison_t1 order siblings by a; -- error
+select * from (select a from bison_t1 order siblings by a
+) t; -- error
 
 SELECT 
     employee_id,

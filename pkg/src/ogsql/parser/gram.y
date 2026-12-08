@@ -2754,7 +2754,8 @@ simple_select:
                     if (select_ctx->first_query->connect_by_cond == NULL ||
                         select_ctx->first_query->group_sets->count > 0 ||
                         select_ctx->first_query->having_cond != NULL) {
-                        parser_yyerror("ORDER SIBLINGS BY clause not allowed here.");
+                        OG_SRC_THROW_ERROR(@13.loc, ERR_SQL_SYNTAX_ERROR, "ORDER SIBLINGS BY clause not allowed here.");
+                        YYABORT;
                     }
                     select_ctx->first_query->order_siblings = OG_TRUE;
                     BISON_ABORT_IFERR(cm_galist_copy(select_ctx->first_query->sort_items, $13));
