@@ -210,6 +210,8 @@ typedef struct st_dtc_rbp_rt_aly_ctx {
     uint32 lfn_point_capacity;
 } dtc_rbp_rt_aly_ctx_t;
 
+bool32 dtc_rbp_rt_aly_configured(bool32 use_rbp, bool32 for_recovery, bool32 rt_analysis, uint32 node_count,
+    bool32 enable_dbstor);
 status_t dtc_rbp_rt_aly_start(knl_session_t *session);
 void dtc_rbp_rt_aly_close(knl_session_t *session);
 void dtc_rbp_rt_aly_mark_unsafe(uint64 reason);

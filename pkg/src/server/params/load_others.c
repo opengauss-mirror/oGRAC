@@ -1015,6 +1015,9 @@ status_t srv_load_params(void)
 
     OG_RETURN_IFERR(srv_load_cluster_params());
 
+    /* RBP runtime attributes and the control file are not loaded yet. */
+    OG_RETURN_IFERR(srv_check_pfile_session_capacity(NULL));
+
     OG_RETURN_IFERR(srv_load_gdv_params());
 
     OG_RETURN_IFERR(srv_load_other_params());

@@ -263,40 +263,20 @@ status_t sql_notify_als_normal_emerge_sess_factor(void *se, void *item, char *va
     return cm_str2real(value, &g_instance->kernel.attr.normal_emerge_sess_factor);
 }
 
-status_t sql_verify_als_sessions(void *se, void *lex, void *def)
+static status_t sql_check_sessions_upper_bound(uint32 num)
 {
-    uint32 num;
-
-    knl_alter_sys_def_t *sys_def = (knl_alter_sys_def_t *)def;
-    if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-
-    if (num <= g_instance->kernel.reserved_sessions + g_instance->sql_emerg_pool.max_sessions) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SESSIONS",
-            (int64)(g_instance->kernel.reserved_sessions + g_instance->sql_emerg_pool.max_sessions + 1));
-        return OG_ERROR;
-    }
-
     if (num > OG_MAX_SESSIONS) {
         OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "SESSIONS", (int64)OG_MAX_SESSIONS);
         return OG_ERROR;
     }
-
-    // SESSIONS modified:  current_value <= num <= expanded_max_sessions will work immediately,
-    // otherwise use SCOPE=PFILE to work after reboot
-    if (num <= g_instance->session_pool.expanded_max_sessions && num >= g_instance->session_pool.max_sessions) {
-        g_instance->session_pool.max_sessions = num;
-        return OG_SUCCESS;
-    }
-
-    OG_RETURN_IFERR(sql_parse_scope_clause(sys_def, (lex_t *)lex) != OG_SUCCESS);
-    if (sys_def->scope != CONFIG_SCOPE_DISK) {
-        OG_SET_HINT("[NOTICE]%s", "Use SCOPE=PFILE to take effect after reboot.");
-        return OG_ERROR;
-    }
-
     return OG_SUCCESS;
+}
+
+status_t sql_verify_als_sessions(void *se, void *lex, void *def)
+{
+    uint32 num;
+    OG_RETURN_IFERR(sql_verify_uint32(lex, def, &num));
+    return sql_check_sessions_upper_bound(num);
 }
 
 status_t sql_verify_als_prefetch_rows(void *se, void *lex, void *def)
@@ -1111,37 +1091,8 @@ status_t sql_bison_extra_als_deadlock_detect_interval(SQL_BISON_VERIFY_ARGS)
 status_t sql_bison_extra_als_sessions(SQL_BISON_VERIFY_ARGS)
 {
     uint32 num;
-
-    knl_alter_sys_def_t *sys_def = (knl_alter_sys_def_t *)def;
-    if (sql_bison_extra_parse_uint32(source, def, &num) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-
-    if (num <= g_instance->kernel.reserved_sessions + g_instance->sql_emerg_pool.max_sessions) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SESSIONS",
-            (int64)(g_instance->kernel.reserved_sessions + g_instance->sql_emerg_pool.max_sessions + 1));
-        return OG_ERROR;
-    }
-
-    if (num > OG_MAX_SESSIONS) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "SESSIONS", (int64)OG_MAX_SESSIONS);
-        return OG_ERROR;
-    }
-
-    // SESSIONS modified:  current_value <= num <= expanded_max_sessions will work immediately,
-    // otherwise use SCOPE=PFILE to work after reboot
-    if (num <= g_instance->session_pool.expanded_max_sessions && num >= g_instance->session_pool.max_sessions) {
-        g_instance->session_pool.max_sessions = num;
-        return OG_SUCCESS;
-    }
-
-    // The Bison grammar has already parsed SCOPE into sys_def before this verifier is called.
-    if (sys_def->scope != CONFIG_SCOPE_DISK) {
-        OG_SET_HINT("[NOTICE]%s", "Use SCOPE=PFILE to take effect after reboot.");
-        return OG_ERROR;
-    }
-
-    return OG_SUCCESS;
+    OG_RETURN_IFERR(sql_bison_extra_parse_uint32(source, def, &num));
+    return sql_check_sessions_upper_bound(num);
 }
 
 status_t sql_bison_extra_als_uds_file_permissions(SQL_BISON_VERIFY_ARGS)

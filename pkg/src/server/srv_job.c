@@ -440,11 +440,16 @@ static void job_run(const job_info_t *def, const int64 start_time)
         return;
     }
 
-    /* run this job */
+    /* Report the diagnostic from this scheduling attempt. */
+    cm_reset_error();
     if (job_create_task_session(def) != OG_SUCCESS) {
-        OG_LOG_RUN_WAR("create session for job failed");
-        OG_LOG_ALARM(WARN_JOB, "'job-id':'" PRINT_FMT_INT64 "','error-message':'%s'}", def->job_id,
-            g_tls_error.message);
+        int32 code;
+        const char *message;
+        cm_get_error(&code, &message, NULL);
+        /* The run logger attaches the current error code and message. */
+        OG_LOG_RUN_WAR("create session for job (" PRINT_FMT_INT64 ") failed", def->job_id);
+        OG_LOG_ALARM(WARN_JOB, "'job-id':'" PRINT_FMT_INT64 "','error-message':'OG-%05d: %s'}",
+            def->job_id, code, message);
         return;
     }
 }

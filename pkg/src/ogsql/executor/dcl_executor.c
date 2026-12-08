@@ -16,6 +16,7 @@
 #include "ogsql_expr.h"
 #include "ogsql_privilege.h"
 #include "srv_instance.h"
+#include "srv_param_common.h"
 #include "srv_replica.h"
 #include "pl_trigger.h"
 #include "pl_memory.h"
@@ -30,23 +31,9 @@
 extern "C" {
 #endif
 
-static status_t sql_set_param(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
+static status_t sql_write_param(knl_session_t *se, knl_alter_sys_def_t *def, config_item_t *item)
 {
-    CM_POINTER(ogsql_stmt);
-    knl_session_t *se = KNL_SESSION(ogsql_stmt);
-    database_t *db = &se->kernel->db;
-    config_item_t *item = NULL;
     bool32 force = OG_TRUE;
-    if (db->status != DB_STATUS_MOUNT && db->status != DB_STATUS_OPEN) {
-        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "set param only work in mount or open state");
-        return OG_ERROR;
-    }
-
-    item = &se->kernel->attr.config->items[def->param_id];
-    if (def->param_id != item->id) {
-        OG_THROW_ERROR_EX(ERR_ASSERT_ERROR, "def->param_id(%u) == item->id(%u)", def->param_id, item->id);
-        return OG_ERROR;
-    }
 
     if (def->scope != CONFIG_SCOPE_DISK) {
         if (item->notify && item->notify((knl_handle_t)se, (void *)item, def->value)) {
@@ -65,8 +52,30 @@ static status_t sql_set_param(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
         force = OG_FALSE; // can not alter parameter whose attr is readonly  for release
 #endif
     }
-    if (cm_alter_config(se->kernel->attr.config, def->param, def->value, def->scope, force) != OG_SUCCESS) {
+    return cm_alter_config(se->kernel->attr.config, def->param, def->value, def->scope, force);
+}
+
+static status_t sql_set_param(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
+{
+    CM_POINTER(ogsql_stmt);
+    knl_session_t *se = KNL_SESSION(ogsql_stmt);
+    database_t *db = &se->kernel->db;
+    config_item_t *item = NULL;
+    if (db->status != DB_STATUS_MOUNT && db->status != DB_STATUS_OPEN) {
+        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "set param only work in mount or open state");
         return OG_ERROR;
+    }
+
+    item = &se->kernel->attr.config->items[def->param_id];
+    if (def->param_id != item->id) {
+        OG_THROW_ERROR_EX(ERR_ASSERT_ERROR, "def->param_id(%u) == item->id(%u)", def->param_id, item->id);
+        return OG_ERROR;
+    }
+
+    if (srv_is_session_capacity_param(item->id)) {
+        OG_RETURN_IFERR(srv_set_session_parameter(se, def));
+    } else {
+        OG_RETURN_IFERR(sql_write_param(se, def, item));
     }
     OG_LOG_RUN_WAR("parameter %s has been changed successfully", def->param);
     OG_LOG_ALARM(WARN_PARAMCHANGE, "parameter : %s", def->param);

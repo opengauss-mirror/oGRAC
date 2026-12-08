@@ -2661,6 +2661,12 @@ status_t rcy_pp_replay_logic_group(knl_session_t *session, log_group_t *group)
     return status;
 }
 
+uint32 rcy_pp_parser_count(uint32 workers, uint32 requested)
+{
+    uint32 count = MIN(MAX(requested, RCY_PP_PARSERS_MIN), RCY_PP_MAX_PARSERS);
+    return workers >= count ? count : RCY_PP_PARSERS_MIN;
+}
+
 status_t rcy_pp_prepare(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;
@@ -2681,17 +2687,7 @@ status_t rcy_pp_prepare(knl_session_t *session)
     }
 
     pp->worker_num = rcy->capacity;
-    {
-        uint32 want = session->kernel->attr.rcy_pp_parsers;
-
-        if (want < RCY_PP_PARSERS_MIN) {
-            want = RCY_PP_PARSERS_MIN;
-        } else if (want > RCY_PP_MAX_PARSERS) {
-            want = RCY_PP_MAX_PARSERS;
-        }
-        /* Need at least as many workers as parsers to keep shard fan-out sensible. */
-        pp->parser_num = (pp->worker_num >= want) ? want : RCY_PP_PARSERS_MIN;
-    }
+    pp->parser_num = rcy_pp_parser_count(pp->worker_num, kernel->attr.rcy_pp_parsers);
     {
         uint32 batch_ring_depth = session->kernel->attr.rcy_pp_batch_ring_depth;
 

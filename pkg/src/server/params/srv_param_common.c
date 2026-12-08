@@ -12,6 +12,11 @@
 #include "srv_module.h"
 #include "srv_instance.h"
 #include "srv_param_common.h"
+#include "srv_param_def.h"
+#include "cm_dbs_intf.h"
+#include "dtc_context.h"
+#include "dtc_session.h"
+#include "knl_recovery.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -228,6 +233,252 @@ status_t sql_notify_als_onoff(void *se, void *item, char *value)
 char *srv_get_param(const char *name)
 {
     return cm_get_config_value(&g_instance->config, name);
+}
+
+typedef struct st_session_limits {
+    uint32 sessions;
+    uint32 parallel;
+    uint32 emerg;
+    uint32 tasks;
+    uint32 channels;
+    uint32 replay;
+    uint32 preload;
+    uint32 parsers;
+    uint32 page_parallel;
+    bool32 clustered;
+    bool32 dual_cluster;
+    bool32 para_flush;
+    uint64 rbp_sessions;
+} session_limits_t;
+
+static void srv_running_session_limits(session_limits_t *limits)
+{
+    const knl_attr_t *attr = &g_instance->kernel.attr;
+    limits->sessions = g_instance->session_pool.max_sessions;
+    limits->parallel = g_instance->sql_par_pool.max_sessions;
+    limits->emerg = g_instance->sql_emerg_pool.max_sessions;
+    limits->tasks = g_dtc->profile.task_num;
+    limits->channels = g_dtc->profile.channel_num;
+    limits->replay = attr->log_replay_processes;
+    limits->preload = attr->rcy_preload_processes;
+    limits->parsers = attr->rcy_pp_parsers;
+    limits->page_parallel = attr->rcy_page_parallel;
+    limits->clustered = attr->clustered;
+    limits->dual_cluster = attr->enable_dual_cluster;
+    limits->para_flush = attr->enable_para_log_flush;
+    const rbp_attr_t *rbp = &g_instance->kernel.rbp_attr;
+    limits->rbp_sessions = rbp->use_rbp ? OG_RBP_SESSION_COUNT : 0;
+    if (limits->clustered && dtc_rbp_rt_aly_configured(rbp->use_rbp, rbp->rbp_for_recovery,
+        rbp->rbp_rt_analysis, g_instance->kernel.db.ctrl.core.node_count, cm_dbs_is_enable_dbs())) {
+        limits->rbp_sessions += 1ULL + rbp->rbp_rt_parse_workers + rbp->rbp_rt_page_owner_workers;
+    }
+}
+
+static const char *srv_session_pfile_value(uint32 id, const knl_alter_sys_def_t *change)
+{
+    if (change != NULL && id == change->param_id) {
+        return change->value;
+    }
+    const config_item_t *item = &g_instance->config.items[id];
+    return (item->is_default || CM_IS_EMPTY_STR(item->pfile_value)) ? item->default_value : item->pfile_value;
+}
+
+static status_t srv_pfile_rbp_bool(uint32 id, const knl_alter_sys_def_t *change, bool32 *value)
+{
+    text_t text;
+    cm_str2text((char *)srv_session_pfile_value(id, change), &text);
+    if (!srv_match_bool_text_ext(&text, value)) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, g_instance->config.items[id].name);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t srv_pfile_rbp_sessions(const knl_alter_sys_def_t *change, session_limits_t *limits)
+{
+    bool32 use_rbp, for_recovery, rt_analysis;
+    OG_RETURN_IFERR(srv_pfile_rbp_bool(PARAM_USE_RBP, change, &use_rbp));
+    limits->rbp_sessions = use_rbp ? OG_RBP_SESSION_COUNT : 0;
+    if (!use_rbp || !limits->clustered) {
+        return OG_SUCCESS;
+    }
+
+    OG_RETURN_IFERR(srv_pfile_rbp_bool(PARAM_RBP_FOR_RECOVERY, change, &for_recovery));
+    OG_RETURN_IFERR(srv_pfile_rbp_bool(PARAM_RBP_RT_ANALYSIS, change, &rt_analysis));
+    bool32 dbstor = cm_str_equal_ins(srv_session_pfile_value(PARAM_ENABLE_DBSTOR, change), "TRUE");
+    if (dtc_rbp_rt_aly_configured(use_rbp, for_recovery, rt_analysis, g_instance->kernel.db.ctrl.core.node_count,
+        dbstor)) {
+        uint32 parsers, owners;
+        OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_RBP_RT_PARSE_WORKERS, change), &parsers));
+        OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_RBP_RT_PAGE_OWNER_WORKERS, change), &owners));
+        limits->rbp_sessions += 1ULL + parsers + owners;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t srv_pfile_session_limits(const knl_alter_sys_def_t *change, session_limits_t *limits)
+{
+    OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_SESSIONS, change), &limits->sessions));
+    OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_PARALLEL_MAX_THREADS, change), &limits->parallel));
+    OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_SUPER_USER_RESERVED_SESSIONS, change), &limits->emerg));
+    OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_LOG_REPLAY_PROCESSES, change), &limits->replay));
+    OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_REPLAY_PRELOAD_PROCESSES, change), &limits->preload));
+    limits->clustered = cm_str_equal_ins(srv_session_pfile_value(PARAM_CLUSTER_DATABASE, change), "TRUE");
+    if (limits->clustered) {
+        OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_OGRAC_TASK_NUM, change), &limits->tasks));
+        OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM_INTERCONNECT_CHANNEL_NUM, change), &limits->channels));
+        limits->dual_cluster = cm_str_equal_ins(srv_session_pfile_value(PARAM_ENABLE_DUAL_CLUSTER, change), "TRUE");
+        limits->para_flush = cm_str_equal_ins(srv_session_pfile_value(PARAM_ENABLE_PARA_LOG_FLUSH, change), "TRUE");
+        if (limits->dual_cluster) {
+            OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM__RCY_PAGE_PARALLEL, change),
+                &limits->page_parallel));
+            OG_RETURN_IFERR(cm_str2uint32(srv_session_pfile_value(PARAM__RCY_PP_PARSERS, change), &limits->parsers));
+        }
+    }
+    return srv_pfile_rbp_sessions(change, limits);
+}
+
+static status_t srv_validate_session_limits(const session_limits_t *limits)
+{
+    const core_ctrl_t *core = &g_instance->kernel.db.ctrl.core;
+    uint64 reserved = (uint64)OG_SYS_SESSIONS + limits->parallel + MIN(MAX(limits->emerg, 1), OG_MAX_EMERG_SESSIONS);
+    uint64 recovery = 0;
+    if (limits->replay > OG_MIN_PARAL_RCY) {
+        recovery = (uint64)limits->replay + limits->preload;
+        if (limits->clustered && limits->dual_cluster && limits->page_parallel != 0 &&
+            core->db_role == REPL_ROLE_PHYSICAL_STANDBY) {
+            /* Allow a subsequent replay cycle without RBP. */
+            recovery += rcy_pp_parser_count(limits->replay, limits->parsers);
+        }
+    }
+    if (limits->clustered) {
+        reserved += (uint64)limits->tasks + limits->channels + DTC_SQL_SESSION_NUM + DTC_BACKGROUND_SESSION_NUM;
+        if (!limits->para_flush) {
+            /* Before MOUNT only the one-source lower bound is known. Recheck after loading the control file. */
+            recovery += limits->dual_cluster ? MAX(core->node_count, 1) : 1;
+        }
+    }
+    /* UNDO can finish its prefetch on the calling session if no worker session is available. */
+    uint64 minimum = reserved + limits->rbp_sessions + recovery + 1;
+    if (limits->sessions < minimum) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SESSIONS", (int64)minimum);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t srv_check_session_capacity(void)
+{
+    session_limits_t limits;
+    srv_running_session_limits(&limits);
+    return srv_validate_session_limits(&limits);
+}
+
+status_t srv_check_pfile_session_capacity(const knl_alter_sys_def_t *change)
+{
+    session_limits_t limits = { 0 };
+    OG_RETURN_IFERR(srv_pfile_session_limits(change, &limits));
+    return srv_validate_session_limits(&limits);
+}
+
+bool32 srv_is_session_capacity_param(uint32 id)
+{
+    switch (id) {
+        case PARAM_SESSIONS:
+        case PARAM_PARALLEL_MAX_THREADS:
+        case PARAM_SUPER_USER_RESERVED_SESSIONS:
+        case PARAM_CLUSTER_DATABASE:
+        case PARAM_ENABLE_DUAL_CLUSTER:
+        case PARAM_ENABLE_PARA_LOG_FLUSH:
+        case PARAM_OGRAC_TASK_NUM:
+        case PARAM_INTERCONNECT_CHANNEL_NUM:
+        case PARAM_LOG_REPLAY_PROCESSES:
+        case PARAM_REPLAY_PRELOAD_PROCESSES:
+        case PARAM_USE_RBP:
+        case PARAM_RBP_FOR_RECOVERY:
+        case PARAM_RBP_RT_ANALYSIS:
+        case PARAM_RBP_RT_PARSE_WORKERS:
+        case PARAM_RBP_RT_PAGE_OWNER_WORKERS:
+        case PARAM_ENABLE_DBSTOR:
+        case PARAM__RCY_PAGE_PARALLEL:
+        case PARAM__RCY_PP_PARSERS:
+            return OG_TRUE;
+        default:
+            return OG_FALSE;
+    }
+}
+
+static status_t srv_apply_session_parameter(knl_alter_sys_def_t *def)
+{
+    uint32 value = 0;
+    switch (def->param_id) {
+        case PARAM_CLUSTER_DATABASE:
+        case PARAM_ENABLE_DUAL_CLUSTER:
+        case PARAM_ENABLE_PARA_LOG_FLUSH:
+        case PARAM_USE_RBP:
+        case PARAM_RBP_FOR_RECOVERY:
+        case PARAM_RBP_RT_ANALYSIS:
+        case PARAM_ENABLE_DBSTOR:
+            OG_RETURN_IFERR(sql_notify_als_bool(NULL, NULL, def->value));
+            break;
+        default:
+            OG_RETURN_IFERR(cm_str2uint32(def->value, &value));
+            break;
+    }
+
+    if (def->param_id == PARAM__RCY_PP_PARSERS && (value < RCY_PP_PARSERS_MIN || value > RCY_PP_PARSERS_MAX)) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_PARSERS", (int64)RCY_PP_PARSERS_MIN,
+            (int64)RCY_PP_PARSERS_MAX);
+        return OG_ERROR;
+    }
+    if (def->scope != CONFIG_SCOPE_MEMORY) {
+        OG_RETURN_IFERR(srv_check_pfile_session_capacity(def));
+    }
+
+    uint32 *runtime_value = NULL;
+    if (def->scope != CONFIG_SCOPE_DISK) {
+        session_limits_t limits;
+        srv_running_session_limits(&limits);
+        switch (def->param_id) {
+            case PARAM_SESSIONS:
+                if (value < limits.sessions || value > g_instance->session_pool.expanded_max_sessions) {
+                    OG_THROW_ERROR(ERR_INVALID_OPERATION, ", use SCOPE=PFILE to change SESSIONS after reboot");
+                    return OG_ERROR;
+                }
+                limits.sessions = value;
+                runtime_value = &g_instance->session_pool.max_sessions;
+                break;
+            case PARAM_PARALLEL_MAX_THREADS:
+                limits.parallel = value;
+                runtime_value = &g_instance->sql_par_pool.max_sessions;
+                break;
+            case PARAM__RCY_PP_PARSERS:
+                limits.parsers = value;
+                runtime_value = &g_instance->kernel.attr.rcy_pp_parsers;
+                break;
+            default:
+                break; /* The other settings take effect on restart. */
+        }
+        if (runtime_value != NULL) {
+            OG_RETURN_IFERR(srv_validate_session_limits(&limits));
+        }
+    }
+
+    OG_RETURN_IFERR(cm_alter_config(&g_instance->config, def->param, def->value, def->scope, OG_FALSE));
+    if (runtime_value != NULL) {
+        *runtime_value = value;
+    }
+    return OG_SUCCESS;
+}
+
+/* A dependency can change after the statement is prepared. Check the proposed values at execution. */
+status_t srv_set_session_parameter(knl_session_t *session, knl_alter_sys_def_t *def)
+{
+    static latch_t capacity_latch = { 0 };
+    cm_latch_x(&capacity_latch, session->id, NULL);
+    status_t status = srv_apply_session_parameter(def);
+    cm_unlatch(&capacity_latch, NULL);
+    return status;
 }
 
 status_t srv_get_param_bool32(char *param_name, bool32 *param_value)

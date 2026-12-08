@@ -1512,12 +1512,6 @@ status_t srv_load_kernel_params(void)
         return OG_ERROR;
     }
 
-    if (g_instance->session_pool.max_sessions <= g_instance->kernel.reserved_sessions +
-        g_instance->sql_emerg_pool.max_sessions + g_instance->sql_par_pool.max_sessions) {
-        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "SESSIONS");
-        return OG_ERROR;
-    }
-
     OG_RETURN_IFERR(srv_get_ckpt_param(attr));
 
     if (attr->enable_quick_ckpt) {

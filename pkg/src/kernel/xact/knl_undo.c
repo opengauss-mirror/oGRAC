@@ -164,36 +164,39 @@ void temp2_undo_init(knl_session_t *session)
     }
 }
 
+/* Load one worker's disjoint segments. The caller holds the undo space entry page. */
+static void undo_load_segments(knl_session_t *session, undo_init_worker_t *worker)
+{
+    undo_set_t *undo_set = worker->undo_set;
+    for (uint32 i = worker->lseg_no; i < worker->rseg_no; i += UNDO_INIT_THREAD_NUMS) {
+        undo_set->undos[i].entry = worker->entry[i];
+        buf_enter_page(session, PAGID_U2N(worker->entry[i]), LATCH_MODE_S, ENTER_PAGE_RESIDENT);
+        undo_set->undos[i].segment = (undo_segment_t *)(CURR_PAGE(session) + PAGE_HEAD_SIZE);
+        buf_leave_page(session, OG_FALSE);
+
+        for (uint32 j = 0; j < undo_set->undos[i].segment->txn_page_count; j++) {
+            buf_enter_page(session, PAGID_U2N(undo_set->undos[i].segment->txn_page[j]), LATCH_MODE_S,
+                           ENTER_PAGE_RESIDENT);
+            undo_set->undos[i].txn_pages[j] = (txn_page_t *)CURR_PAGE(session);
+            buf_leave_page(session, OG_FALSE);
+        }
+    }
+}
+
 static void undo_init_proc(thread_t *thread)
 {
     undo_init_worker_t *worker = (undo_init_worker_t *)thread->argument;
+    undo_init_ctx_t *undo_ctx = worker->undo_ctx;
     knl_session_t *session = NULL;
     if (g_knl_callback.alloc_knl_session(OG_TRUE, (knl_handle_t *)&session) != OG_SUCCESS) {
-        worker->status = OG_ERROR;
-        (void)cm_atomic_dec(&worker->undo_ctx->undo_init_active_workers);
+        /* During replay its workers may already hold the entire pool. Let the caller load this shard. */
+        worker->status = cm_get_error_code() == ERR_TOO_MANY_CONNECTIONS ? OG_EAGAIN : OG_ERROR;
+        (void)cm_atomic_dec(&undo_ctx->undo_init_active_workers);
         return;
     }
-    undo_init_ctx_t *undo_ctx = worker->undo_ctx;
-    undo_page_id_t *entry = worker->entry;
-    uint32 lseg_no = worker->lseg_no;
-    uint32 rseg_no = worker->rseg_no;
-    undo_set_t *undo_set = worker->undo_set;
-    OG_LOG_RUN_INF("prefetch start thread %u", lseg_no);
+    OG_LOG_RUN_INF("prefetch start thread %u", worker->lseg_no);
     if (!thread->closed) {
-        for (uint32 i = lseg_no; i < rseg_no; i += UNDO_INIT_THREAD_NUMS) {
-            undo_set->undos[i].entry = entry[i];
-
-            buf_enter_page(session, PAGID_U2N(entry[i]), LATCH_MODE_S, ENTER_PAGE_RESIDENT);
-            undo_set->undos[i].segment = (undo_segment_t *)(CURR_PAGE(session) + PAGE_HEAD_SIZE);
-            buf_leave_page(session, OG_FALSE);
-
-            for (uint32 j = 0; j < undo_set->undos[i].segment->txn_page_count; j++) {
-                buf_enter_page(session, PAGID_U2N(undo_set->undos[i].segment->txn_page[j]), LATCH_MODE_S,
-                               ENTER_PAGE_RESIDENT);
-                undo_set->undos[i].txn_pages[j] = (txn_page_t *)CURR_PAGE(session);
-                buf_leave_page(session, OG_FALSE);
-            }
-        }
+        undo_load_segments(session, worker);
     }
     worker->status = thread->closed ? OG_ERROR : OG_SUCCESS;
     thread->closed = OG_TRUE;
@@ -201,7 +204,7 @@ static void undo_init_proc(thread_t *thread)
         (void)cm_atomic_dec(&undo_ctx->undo_init_active_workers);
     }
     g_knl_callback.release_knl_session(session);
-    OG_LOG_RUN_INF("prefetch end thread %u", lseg_no);
+    OG_LOG_RUN_INF("prefetch end thread %u", worker->lseg_no);
     return;
 }
 
@@ -240,7 +243,9 @@ status_t undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lse
 
     for (uint32 k = 0; k < started; k++) {
         cm_close_thread(&undo_ctx.workers[k].thread);
-        if (undo_ctx.workers[k].status != OG_SUCCESS) {
+        if (undo_ctx.workers[k].status == OG_EAGAIN) {
+            undo_load_segments(session, &undo_ctx.workers[k]);
+        } else if (undo_ctx.workers[k].status != OG_SUCCESS) {
             status = OG_ERROR;
         }
     }

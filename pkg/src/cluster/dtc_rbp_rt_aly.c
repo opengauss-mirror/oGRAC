@@ -60,15 +60,19 @@ static void dtc_rbp_rt_clear_local_sets(dtc_rbp_rt_aly_ctx_t *ctx);
 #define DTC_RBP_RT_UNSAFE_DRAIN_RUNTIME_QUEUE_TIMEOUT 28
 #define DTC_RBP_RT_UNSAFE_STOP_RELEASE 13
 
+bool32 dtc_rbp_rt_aly_configured(bool32 use_rbp, bool32 for_recovery, bool32 rt_analysis, uint32 node_count,
+    bool32 enable_dbstor)
+{
+    return use_rbp && for_recovery && rt_analysis && node_count == DTC_RBP_RT_RECOVERY_NODE_COUNT && !enable_dbstor;
+}
+
 static inline bool32 dtc_rbp_rt_enabled(knl_session_t *session)
 {
     if (session == NULL || g_dtc == NULL || !DB_IS_CLUSTER(session)) {
         return OG_FALSE;
     }
-    return (bool32)(KNL_RBP_ENABLE(session->kernel) && KNL_RBP_FOR_RECOVERY(session->kernel) &&
-                    KNL_RBP_RT_ANALYSIS(session->kernel) &&
-                    g_dtc->profile.node_count == DTC_RBP_RT_RECOVERY_NODE_COUNT &&
-                    !cm_dbs_is_enable_dbs());
+    return dtc_rbp_rt_aly_configured(KNL_RBP_ENABLE(session->kernel), KNL_RBP_FOR_RECOVERY(session->kernel),
+        KNL_RBP_RT_ANALYSIS(session->kernel), g_dtc->profile.node_count, cm_dbs_is_enable_dbs());
 }
 
 static void dtc_rbp_rt_atomic_list_init(dtc_rcy_atomic_list *list)
