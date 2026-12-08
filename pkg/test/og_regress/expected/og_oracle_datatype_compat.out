@@ -464,6 +464,26 @@ SQL> drop table od_long purge;
 
 Succeed.
 
+SQL>
+SQL> -- Issue #477: LONG RAW is also a PL parameter, return and local variable type.
+SQL> drop function if exists od_long_raw_fn;
+
+Succeed.
+
+SQL> create or replace function od_long_raw_fn(p in long raw) return long raw as
+  2     v long raw;
+  3 begin
+  4     v := p;
+  5     return v;
+  6 end;
+  7 /
+
+Succeed.
+
+SQL> drop function od_long_raw_fn;
+
+Succeed.
+
 SQL> drop table if exists od_long_ident;
 
 Succeed.
@@ -539,6 +559,24 @@ SQL> create table od_clob_raw(c clob raw); --error
 
 OG-00601, [1:33]Sql syntax error: constraint expected but raw found
 SQL> drop table od_long purge;
+
+Succeed.
+
+SQL> drop function if exists od_long_raw_fn;
+
+Succeed.
+
+SQL> create or replace function od_long_raw_fn(p in long raw) return long raw as
+  2     v long raw;
+  3 begin
+  4     v := p;
+  5     return v;
+  6 end;
+  7 /
+
+Succeed.
+
+SQL> drop function od_long_raw_fn;
 
 Succeed.
 

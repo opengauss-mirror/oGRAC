@@ -99,6 +99,17 @@ create table od_clob_raw(c clob raw); --error
 create table od_text_raw(c text raw); --error
 create table od_nchar_raw(c nchar raw); --error
 drop table od_long purge;
+
+-- Issue #477: LONG RAW is also a PL parameter, return and local variable type.
+drop function if exists od_long_raw_fn;
+create or replace function od_long_raw_fn(p in long raw) return long raw as
+    v long raw;
+begin
+    v := p;
+    return v;
+end;
+/
+drop function od_long_raw_fn;
 drop table if exists od_long_ident;
 create table od_long_ident(long int);
 insert into od_long_ident values(1);
@@ -122,6 +133,15 @@ create table od_long(c_long long, c_raw long raw);
 desc od_long;
 create table od_clob_raw(c clob raw); --error
 drop table od_long purge;
+drop function if exists od_long_raw_fn;
+create or replace function od_long_raw_fn(p in long raw) return long raw as
+    v long raw;
+begin
+    v := p;
+    return v;
+end;
+/
+drop function od_long_raw_fn;
 alter system set use_bison_parser = true scope = memory;
 
 -- 4. DEC aliases DECIMAL and remains usable as an identifier.
