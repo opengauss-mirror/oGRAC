@@ -106,6 +106,7 @@ static bool32 pl_bison_assign_left_starts_with_colon(core_yyscan_t yyscanner, in
 static status_t compile_assign_left_from_offsets(core_yyscan_t yyscanner, int start_offset, int end_offset,
     expr_node_t **left);
 static status_t compile_assign_left_from_sql(sql_stmt_t *stmt, text_t *src, expr_node_t **left);
+static status_t compile_assignment(core_yyscan_t yyscanner, expr_node_t *left, source_location_t loc);
 static status_t parse_expr_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line);
 static status_t parse_call_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line, source_location_t loc);
 static status_t read_return_sql_construct(sql_stmt_t *stmt, text_t *src, pl_line_return_t *line);
@@ -798,7 +799,6 @@ stmt_assign:
                     pl_compiler_t *compiler = (pl_compiler_t*)stmt->pl_compiler;
                     expr_node_t *left = NULL;
                     text_t *left_src = NULL;
-                    text_t *expr_src = NULL;
                     bool32 is_proc_call = OG_FALSE;
                     int tok;
 
@@ -844,19 +844,20 @@ stmt_assign:
                         if (left == NULL) {
                             parser_yyerror("compile assignment target failed");
                         }
-                        expr_src = read_sql_expression(';', yyscanner);
-                        if (expr_src == NULL) {
-                            YYABORT;
-                        }
-                        BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_normal_t), LINE_SETVAL, @1.loc,
-                            (pl_line_ctrl_t **)&line));
-                        line->left = left;
-                        BISON_ABORT_IFERR(plc_check_var_as_left(compiler, line->left, @1.loc, NULL));
-                        BISON_ABORT_IFERR(parse_expr_from_sql(stmt, expr_src, line));
-                        BISON_ABORT_IFERR(plc_clone_expr_node(compiler, &line->left));
-                        BISON_ABORT_IFERR(pl_bison_clone_expr_tree(compiler, &line->expr));
-                        BISON_ABORT_IFERR(pl_bison_clone_cond_tree(compiler, &line->cond));
+                        BISON_ABORT_IFERR(compile_assignment(yyscanner, left, @1.loc));
                     }
+                }
+            | PARAM COLON_EQUALS
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    expr_tree_t *target = NULL;
+
+                    if (stmt->context->type != OGSQL_TYPE_ANONYMOUS_BLOCK) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_PL_PARAM_USE);
+                        YYABORT;
+                    }
+                    BISON_ABORT_IFERR(sql_create_paramref_expr(stmt, &target, $1, @1));
+                    BISON_ABORT_IFERR(compile_assignment(yyscanner, target->root, @1.loc));
                 }
         ;
 
@@ -3412,6 +3413,26 @@ static status_t compile_assign_left_from_sql(sql_stmt_t *stmt, text_t *src, expr
     OG_RETURN_IFERR(plc_check_var_as_left(compiler, expr->root, expr->loc, NULL));
     *left = expr->root;
     return OG_SUCCESS;
+}
+
+static status_t compile_assignment(core_yyscan_t yyscanner, expr_node_t *left, source_location_t loc)
+{
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+    pl_line_normal_t *line = NULL;
+    text_t *expr_src = read_sql_expression(';', yyscanner);
+
+    if (expr_src == NULL) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_normal_t), LINE_SETVAL, loc,
+        (pl_line_ctrl_t **)&line));
+    line->left = left;
+    OG_RETURN_IFERR(plc_check_var_as_left(compiler, left, loc, NULL));
+    OG_RETURN_IFERR(parse_expr_from_sql(stmt, expr_src, line));
+    OG_RETURN_IFERR(plc_clone_expr_node(compiler, &line->left));
+    OG_RETURN_IFERR(pl_bison_clone_expr_tree(compiler, &line->expr));
+    return pl_bison_clone_cond_tree(compiler, &line->cond);
 }
 
 static status_t parse_expr_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line)
