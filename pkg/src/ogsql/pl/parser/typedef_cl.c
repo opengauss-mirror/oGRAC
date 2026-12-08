@@ -901,7 +901,8 @@ static status_t plc_compile_record_def_datatype(pl_compiler_t *compiler, lex_t *
     lex->key_word_count = ELEMENT_COUNT(key_words);
 
     LEX_SAVE(lex);
-    if (lex_try_fetch_datatype(lex, word, &is_found) != OG_SUCCESS || !is_found) {
+    if (lex_try_fetch_datatype(lex, word, &is_found, compiler->stmt->session->dbcompatibility) != OG_SUCCESS ||
+        !is_found) {
         LEX_RESTORE(lex);
         if (lex_expected_fetch(lex, word) != OG_SUCCESS) {
             lex->key_words = save_key_words;

@@ -20,6 +20,42 @@ select * from od_float;
 create table od_float_bad(c float(127)); --error
 drop table od_float purge;
 
+-- 1b. FLOAT keeps floating scale but enforces significant digits; two-argument
+-- FLOAT still rounds by scale. SHOW CREATE emits replayable FLOAT(p).
+alter system set use_bison_parser = true scope = memory;
+drop table if exists od_float_limits;
+create table od_float_limits(c10 float(10), c53 float(53), c8s2 float(8,2));
+desc od_float_limits;
+insert into od_float_limits values(1.23456789, 123456.789, 1.239);
+insert into od_float_limits values(9.999, 999999999999999.9, 1.239);
+insert into od_float_limits values(0.9999, 0.9999999999999999, 1.239);
+insert into od_float_limits values(-9.99, -0.9999, 1.239);
+select * from od_float_limits;
+drop table od_float_limits purge;
+
+drop table if exists od_float_replay;
+create table od_float_replay(c float(53), c126 float(126));
+show create table od_float_replay;
+drop table od_float_replay purge;
+-- These are the normalized DDL types emitted by SHOW CREATE above.
+create table od_float_replay(c float(53), c126 float(126));
+desc od_float_replay;
+insert into od_float_replay values(1.5, 2.5);
+select * from od_float_replay;
+drop table od_float_replay purge;
+
+alter system set use_bison_parser = false scope = memory;
+drop table if exists od_float_limits;
+create table od_float_limits(c10 float(10), c53 float(53), c8s2 float(8,2));
+desc od_float_limits;
+insert into od_float_limits values(1.23456789, 123456.789, 1.239);
+insert into od_float_limits values(9.999, 999999999999999.9, 1.239);
+insert into od_float_limits values(0.9999, 0.9999999999999999, 1.239);
+insert into od_float_limits values(-9.99, -0.9999, 1.239);
+select * from od_float_limits;
+drop table od_float_limits purge;
+alter system set use_bison_parser = true scope = memory;
+
 -- 2. Predefined constants: real columns win; unresolvable names become constants.
 alter system set use_bison_parser = true scope = memory;
 select binary_float_infinity as bf_inf, binary_double_nan as bd_nan;
@@ -27,12 +63,28 @@ select binary_double_infinity + binary_float_nan as mixed_nan;
 select binary_double_infinity - binary_double_infinity as inf_sub_inf;
 select binary_double_infinity + cast(1 as number) as inf_add_num;
 select cast(1 as number) + binary_float_nan as num_add_nan;
+select binary_double_infinity + cast(1 as number2) as inf_add_number2;
+select cast(1 as number2) + binary_double_infinity as number2_add_inf;
+select binary_double_nan + cast(1 as number2) as nan_add_number2;
+select cast(1 as number2) + binary_double_nan as number2_add_nan;
+select cast(1.5 as real) + cast(2 as number2) as finite_real_number2;
 drop table if exists od_special;
 create table od_special(binary_float_infinity number, binary_double_nan int);
 insert into od_special values(42, 7);
 select binary_float_infinity, binary_double_nan from od_special;
 select binary_double_infinity as const_inf from od_special;
 drop table od_special purge;
+
+drop table if exists od_special_left;
+drop table if exists od_special_right;
+create table od_special_left(binary_double_nan int);
+create table od_special_right(binary_double_nan int);
+insert into od_special_left values(7);
+insert into od_special_right values(8);
+select binary_double_nan from od_special_left, od_special_right; --error
+select l.binary_double_nan from od_special_left l, od_special_right r;
+drop table od_special_left purge;
+drop table od_special_right purge;
 
 alter system set use_bison_parser = false scope = memory;
 select binary_float_infinity as bf_inf_native, binary_double_nan as bd_nan_native;
@@ -52,6 +104,17 @@ create table od_long_ident(long int);
 insert into od_long_ident values(1);
 select long from od_long_ident;
 drop table od_long_ident purge;
+
+-- LONG remains available as a column, a datatype and an unqualified function name.
+drop function if exists long;
+create or replace function long return int
+is
+begin
+    return 7;
+end;
+/
+select long() as long_func;
+drop function long;
 
 alter system set use_bison_parser = false scope = memory;
 drop table if exists od_long;
@@ -80,3 +143,5 @@ select * from od_dec;
 drop table od_dec purge;
 
 alter system set use_bison_parser = false scope = memory;
+select cast(1 as dec(4)) as dec_cast, cast(1 as decimal(4)) as decimal_cast;
+alter system set use_bison_parser = true scope = memory;
