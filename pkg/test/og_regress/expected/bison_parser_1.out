@@ -5511,6 +5511,51 @@ SQL> drop table bison_alias_emp;
 Succeed.
 
 SQL> 
+SQL> with lead_ids as (
+  2     select 1 as id from sys_dummy union all
+  3     select 2 from sys_dummy union all
+  4     select 3 from sys_dummy
+  5 )
+  6 select id, lead(id, 1, -1) over (order by id asc) as lead_asc,
+  7        lead(id, 1, -1) over (order by id desc) as lead_desc,
+  8        lag(id, 1, -1) over (order by id asc) as lag_asc
+  9 from lead_ids order by id;
+
+ID           LEAD_ASC     LEAD_DESC    LAG_ASC
+------------ ------------ ------------ ------------
+1            2            -1           -1
+2            3            1            1
+3            -1           2            2
+
+3 rows fetched.
+
+SQL>
+SQL> create table bison_lead_order_keys (id int, key_val int);
+
+Succeed.
+
+SQL> insert into bison_lead_order_keys values (1, 10), (2, null), (3, 20), (4, 10);
+
+4 rows affected.
+
+SQL> select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as lead_nf,
+  2        lead(id, 1, -1) over (order by key_val desc nulls last, id asc) as lead_nl
+  3 from bison_lead_order_keys order by id;
+
+ID           LEAD_NF      LEAD_NL
+------------ ------------ ------------
+1            3            4
+2            4            -1
+3            -1           1
+4            1            2
+
+4 rows fetched.
+
+SQL> drop table bison_lead_order_keys purge;
+
+Succeed.
+
+SQL>
 SQL> -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 SQL> drop table if exists bison_delete_alias_t1;
 
