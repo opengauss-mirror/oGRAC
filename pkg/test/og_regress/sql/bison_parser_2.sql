@@ -191,7 +191,8 @@ drop table if exists t_view1;
 -- OR REPLACE
 drop view if exists view_replace;
 create view view_replace as select 1 as col1;
-create or replace view view_replace as select 2 as col1;
+create or replace view view_replace as select src . * from (select 2 as col1, 3 as col2) src;
+select col1, col2 from view_replace;
 drop view if exists view_replace;
 
 -- FORCE
