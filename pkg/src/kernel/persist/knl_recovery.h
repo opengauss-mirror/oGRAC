@@ -754,6 +754,7 @@ void rcy_free_buffer(rcy_context_t *rcy);
 status_t rcy_init_context(knl_session_t *session);
 /* ---- page level parallel replay: dispatcher side (see rcy_pp_ctx_t) ---- */
 bool32 rcy_pp_enabled(knl_session_t *session);
+uint32 rcy_pp_parser_count(uint32 workers, uint32 requested);
 status_t rcy_pp_prepare(knl_session_t *session);
 void rcy_pp_quiesce(knl_session_t *session);
 void rcy_pp_release(knl_session_t *session);

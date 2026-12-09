@@ -14,6 +14,7 @@
 #include "dtc_session.h"
 #include "dtc_context.h"
 #include "srv_instance.h"
+#include "srv_param_common.h"
 #include "dml_executor.h"
 
 // sql session wait fetch timeout.
@@ -146,6 +147,7 @@ static status_t dtc_init_kernel_sessions(void)
 
 status_t dtc_init_proc_sessions(void)
 {
+    OG_RETURN_IFERR(srv_check_session_capacity());
     if (dtc_init_sql_sessions() != OG_SUCCESS) {
         OG_LOG_RUN_ERR("dtc_init_sql_sessions failed.");
         return OG_ERROR;

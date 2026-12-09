@@ -597,6 +597,7 @@ static status_t cm_close_config_stream(config_stream_t *stream)
 
     if (stream->offset > 0) {
         if (cm_write_file(stream->config->file, stream->config->file_buf, (int32)stream->offset) != OG_SUCCESS) {
+            cm_close_file(stream->config->file);
             return OG_ERROR;
         }
 
@@ -619,65 +620,44 @@ static status_t cm_close_config_stream(config_stream_t *stream)
     return OG_SUCCESS;
 }
 
-status_t cm_save_config(config_t *config)
+static status_t cm_write_config_item(config_stream_t *stream, const config_item_t *item, const char *value)
+{
+    if (cm_str_equal_ins(item->name, "_FACTOR_KEY") || cm_str_equal_ins(item->name, "HAVE_SSL")) {
+        return OG_SUCCESS;
+    }
+    if (!CM_IS_EMPTY_STR(item->comment)) {
+        OG_RETURN_IFERR(cm_write_config_stream(stream, item->comment));
+        OG_RETURN_IFERR(cm_write_config_stream(stream, "\n"));
+    }
+    OG_RETURN_IFERR(cm_write_config_stream(stream, item->hit_alias ? item->alias : item->name));
+    OG_RETURN_IFERR(cm_write_config_stream(stream, " = "));
+    OG_RETURN_IFERR(cm_write_config_stream(stream, value));
+    return cm_write_config_stream(stream, "\n");
+}
+
+/* Serialize the proposed last entry before publishing its value to other parameter changes. */
+static status_t cm_save_config_change(config_t *config, const config_item_t *changed, const char *value)
 {
     config_stream_t stream;
-    CM_POINTER(config);
-
-    if (cm_open_config_stream(config, &stream) != OG_SUCCESS) {
+    OG_RETURN_IFERR(cm_open_config_stream(config, &stream));
+    for (config_item_t *item = config->first_item; item != NULL; item = item->next) {
+        if (item != changed && !(item->flag & FLAG_INFILE) &&
+            cm_write_config_item(&stream, item, item->pfile_value) != OG_SUCCESS) {
+            cm_close_file(config->file);
+            return OG_ERROR;
+        }
+    }
+    if (changed != NULL && cm_write_config_item(&stream, changed, value) != OG_SUCCESS) {
+        cm_close_file(config->file);
         return OG_ERROR;
     }
-
-    config_item_t *item = config->first_item;
-
-    while (item != NULL) {
-        /* skip item loaded from embeded parameter file */
-        if (item->flag & FLAG_INFILE) {
-            item = item->next;
-            continue;
-        }
-
-        /* don't save factor_key/have_ssl in parameter file */
-        if (cm_str_equal_ins(item->name, "_FACTOR_KEY") || cm_str_equal_ins(item->name, "HAVE_SSL")) {
-            item = item->next;
-            continue;
-        }
-
-        if (!CM_IS_EMPTY_STR(item->comment)) {
-            if (cm_write_config_stream(&stream, item->comment) != OG_SUCCESS) {
-                return OG_ERROR;
-            }
-            if (cm_write_config_stream(&stream, "\n") != OG_SUCCESS) {
-                return OG_ERROR;
-            }
-        }
-
-        if (item->hit_alias) {
-            if (cm_write_config_stream(&stream, item->alias) != OG_SUCCESS) {
-                return OG_ERROR;
-            }
-        } else {
-            if (cm_write_config_stream(&stream, item->name) != OG_SUCCESS) {
-                return OG_ERROR;
-            }
-        }
-
-        if (cm_write_config_stream(&stream, " = ") != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-
-        if (cm_write_config_stream(&stream, item->pfile_value) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-
-        if (cm_write_config_stream(&stream, "\n") != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-
-        item = item->next;
-    }
-
     return cm_close_config_stream(&stream);
+}
+
+status_t cm_save_config(config_t *config)
+{
+    CM_POINTER(config);
+    return cm_save_config_change(config, NULL, NULL);
 }
 
 // fixing IFILE problems, move changing item to the bottom of config each time
@@ -824,42 +804,34 @@ static bool32 cm_check_config_same(config_item_t *item, const char *value)
 
 static status_t cm_alter_config_item(config_t *config, config_item_t *item, const char *value, config_scope_t scope)
 {
-    size_t value_len;
-    errno_t errcode;
-
-    if (item->is_default) {
-        if (cm_alloc_config_buf(config, OG_PARAM_BUFFER_SIZE, &item->value) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-        if (cm_alloc_config_buf(config, OG_PARAM_BUFFER_SIZE, &item->pfile_value) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
+    size_t value_len = strlen(value);
+    if (value_len >= OG_PARAM_BUFFER_SIZE) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, item->name, (int64)OG_PARAM_BUFFER_SIZE - 1);
+        return OG_ERROR;
     }
-
-    item->is_default = OG_FALSE;
-
-    value_len = (uint32)strlen(value);
-    if (scope != CONFIG_SCOPE_DISK) {
-        errcode = strncpy_s(item->value, OG_PARAM_BUFFER_SIZE, value, (size_t)value_len);
-        if (errcode != EOK) {
-            OG_THROW_ERROR(ERR_SYSTEM_CALL, errcode);
-            return OG_ERROR;
-        }
+    if (item->is_default && item->value == NULL) {
+        OG_RETURN_IFERR(cm_alloc_config_buf(config, OG_PARAM_BUFFER_SIZE, &item->value));
     }
-    item->flag &= ~FLAG_INFILE;
+    if (item->is_default && item->pfile_value == NULL) {
+        OG_RETURN_IFERR(cm_alloc_config_buf(config, OG_PARAM_BUFFER_SIZE, &item->pfile_value));
+    }
+    if (item->is_default && item->default_value != NULL && scope != CONFIG_SCOPE_BOTH) {
+        /* Preserve the untouched scope when the first change overrides a default. */
+        char *unchanged = (scope == CONFIG_SCOPE_DISK) ? item->value : item->pfile_value;
+        MEMS_RETURN_IFERR(strcpy_s(unchanged, OG_PARAM_BUFFER_SIZE, item->default_value));
+    }
     if (scope != CONFIG_SCOPE_MEMORY) {
-        errcode = strncpy_s(item->pfile_value, OG_PARAM_BUFFER_SIZE, value, (size_t)value_len);
-        if (errcode != EOK) {
-            OG_THROW_ERROR(ERR_SYSTEM_CALL, errcode);
-            return OG_ERROR;
-        }
+        OG_RETURN_IFERR(cm_save_config_change(config, item, value));
+        item->flag &= ~FLAG_INFILE;
+        MEMS_RETURN_IFERR(memmove_s(item->pfile_value, OG_PARAM_BUFFER_SIZE, value, value_len + 1));
         if (item != config->last_item) {
             cm_set_config_first_last_item(config, item);
         }
-        if (cm_save_config(config) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
     }
+    if (scope != CONFIG_SCOPE_DISK) {
+        MEMS_RETURN_IFERR(memmove_s(item->value, OG_PARAM_BUFFER_SIZE, value, value_len + 1));
+    }
+    item->is_default = OG_FALSE;
     item->is_diff = (scope != CONFIG_SCOPE_BOTH) ? OG_TRUE : OG_FALSE;
     return OG_SUCCESS;
 }
