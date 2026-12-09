@@ -1824,8 +1824,8 @@ status_t sql_create_cast_convert_expr(sql_stmt_t *stmt, expr_tree_t **expr, expr
     return OG_SUCCESS;
 }
 
-/* PL fragments need the function identity before cloning their condition tree. */
-static status_t sql_bison_bind_cond_func(sql_stmt_t *stmt, expr_node_t *node)
+/* PL clones expressions before verification and uses the function ID to copy special arguments. */
+static status_t sql_bison_bind_builtin_func(sql_stmt_t *stmt, expr_node_t *node)
 {
     node->value.v_func.func_id = sql_get_func_id_with_dialect(
         &node->word.func.name.value, stmt->session->dbcompatibility);
@@ -1844,7 +1844,7 @@ status_t sql_create_if_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, cond_
     if (sql_create_special_funccall_expr(stmt, expr, &node, "if", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(sql_bison_bind_cond_func(stmt, node));
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->cond_arg = cond_tree;
     node->argument = first_arg;
@@ -1861,7 +1861,7 @@ status_t sql_create_lnnvl_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, co
     if (sql_create_special_funccall_expr(stmt, expr, &node, "lnnvl", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(sql_bison_bind_cond_func(stmt, node));
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->cond_arg = cond_tree;
     APPEND_CHAIN(&((*expr)->chain), node);
@@ -1876,6 +1876,7 @@ status_t sql_create_trim_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, tri
     if (sql_create_special_funccall_expr(stmt, expr, &node, "trim", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->ext_args = trim_type;
     if (trim->reverse) {

@@ -3620,6 +3620,18 @@ SQL>
 SQL> set serveroutput on;
 
 ON
+SQL> declare
+  2     s varchar2(12) := 'xAx';
+  3 begin
+  4     s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+  5     dbe_output.print_line(s);
+  6 end;
+  7 /
+
+Ax|A|xA
+
+PL/SQL procedure successfully completed.
+
 SQL> begin
   2     execute immediate 'declare a int; begin
   3         select :x into a from sys_dummy;

@@ -2160,6 +2160,13 @@ from (select bison_pl_clob_piece() || bison_pl_clob_piece() || 'tail' as payload
 drop function if exists bison_pl_clob_piece;
 
 set serveroutput on;
+declare
+    s varchar2(12) := 'xAx';
+begin
+    s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+    dbe_output.print_line(s);
+end;
+/
 begin
     execute immediate 'declare a int; begin
         select :x into a from sys_dummy;
