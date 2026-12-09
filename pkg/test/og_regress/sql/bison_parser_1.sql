@@ -1644,6 +1644,23 @@ create table bison_alias_emp(empno number(4) not null, ename varchar2(10), job v
 select deptno, ename, sal, dense_rank() over (partition by deptno order by sal) dense_rank from bison_alias_emp where deptno = 30 order by dense_rank, ename;
 drop table bison_alias_emp;
 
+with lead_ids as (
+    select 1 as id from sys_dummy union all
+    select 2 from sys_dummy union all
+    select 3 from sys_dummy
+)
+select id, lead(id, 1, -1) over (order by id asc) as lead_asc,
+       lead(id, 1, -1) over (order by id desc) as lead_desc,
+       lag(id, 1, -1) over (order by id asc) as lag_asc
+from lead_ids order by id;
+
+create table bison_lead_order_keys (id int, key_val int);
+insert into bison_lead_order_keys values (1, 10), (2, null), (3, 20), (4, 10);
+select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as lead_nf,
+       lead(id, 1, -1) over (order by key_val desc nulls last, id asc) as lead_nl
+from bison_lead_order_keys order by id;
+drop table bison_lead_order_keys purge;
+
 -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 drop table if exists bison_delete_alias_t1;
 drop table if exists bison_delete_alias_t2;

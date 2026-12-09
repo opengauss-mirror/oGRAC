@@ -1222,21 +1222,26 @@ static status_t sql_create_winsort_node(sql_stmt_t *stmt, expr_tree_t *expr, wor
     return sql_build_winsort_node(stmt, word, *node);
 }
 
+static status_t sql_prepare_lead_winsort(winsort_args_t *args, source_location_t loc)
+{
+    if (args->sort_items == NULL || args->sort_items->count == 0) {
+        OG_SRC_THROW_ERROR(loc, ERR_SQL_SYNTAX_ERROR, "missing ORDER BY expression in the window specification");
+        return OG_ERROR;
+    }
+
+    // LEAD uses the LAG executor with the window sorted in reverse.
+    for (uint32 i = 0; i < args->sort_items->count; i++) {
+        sort_item_t *item = (sort_item_t *)cm_galist_get(args->sort_items, i);
+        item->direction = (item->direction == SORT_MODE_DESC) ? SORT_MODE_ASC : SORT_MODE_DESC;
+        item->nulls_pos = (item->nulls_pos == SORT_NULLS_FIRST) ? SORT_NULLS_LAST : SORT_NULLS_FIRST;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t sql_valid_winsort_node_sp(expr_node_t *node, word_t *word)
 {
     if (cm_compare_text_str_ins(&node->argument->root->word.func.name.value, "LEAD") == 0) {
-        if (node->win_args->sort_items == NULL || node->win_args->sort_items->count == 0) {
-            OG_SRC_THROW_ERROR(word->text.loc, ERR_SQL_SYNTAX_ERROR,
-                "missing ORDER BY expression in the window specification");
-            return OG_ERROR;
-        }
-
-        // lead ... order by a asc b desc  == lag ... order by a desc b asc
-        for (uint32 i = 0; i < node->win_args->sort_items->count; i++) {
-            sort_item_t *item = (sort_item_t *)cm_galist_get(node->win_args->sort_items, i);
-            item->direction = (item->direction == SORT_MODE_DESC) ? SORT_MODE_ASC : SORT_MODE_DESC;
-            item->nulls_pos = (item->nulls_pos == SORT_NULLS_FIRST) ? SORT_NULLS_LAST : SORT_NULLS_FIRST;
-        }
+        return sql_prepare_lead_winsort(node->win_args, word->text.loc);
     } else if (cm_compare_text_str_ins(&node->argument->root->word.func.name.value, "LAG") == 0) {
         if (node->win_args->sort_items == NULL || node->win_args->sort_items->count == 0) {
             OG_SRC_THROW_ERROR(word->text.loc, ERR_SQL_SYNTAX_ERROR,
@@ -1753,6 +1758,9 @@ status_t sql_create_winsort_node_bison(sql_stmt_t *stmt, expr_tree_t *func_expr,
         }
 
         over_node->win_args = winsort_args;
+        if (cm_compare_text_str_ins(&func_node->word.func.name.value, "LEAD") == 0) {
+            OG_RETURN_IFERR(sql_prepare_lead_winsort(winsort_args, func_node->loc));
+        }
         APPEND_CHAIN(&func_expr->chain, over_node);
     } else {
         APPEND_CHAIN(&func_expr->chain, func_node);
