@@ -20,6 +20,7 @@ test: og_order_by_eliminate
 test: og_exp_imp
 test: bison_parser_1
 test: bison_operator_sign
+test: bison_pivot_subquery
 test: og_auto_increment
 test: og_index_unique
 test: og_alter_add_date_default
