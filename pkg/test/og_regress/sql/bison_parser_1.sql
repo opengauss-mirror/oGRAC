@@ -1636,6 +1636,7 @@ alter system set use_bison_parser = true;
 select regexp_count('123123123123', '123', 3, 'i') count;
 select 1 clob;
 select 1 jsonb;
+select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
 create table bison_alias_print_media(ad_composite blob);
 select to_blob(ad_composite) blob from bison_alias_print_media;
 drop table bison_alias_print_media;

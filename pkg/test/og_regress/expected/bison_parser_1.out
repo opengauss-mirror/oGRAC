@@ -5480,6 +5480,14 @@ JSONB
 
 1 rows fetched.
 
+SQL> select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
+
+MONTH        DAY          HOUR         MINUTE       SECOND       VALUE
+------------ ------------ ------------ ------------ ------------ ----------------------------------------
+2            3            4            5            6            7
+
+1 rows fetched.
+
 SQL> create table bison_alias_print_media(ad_composite blob);
 
 Succeed.
