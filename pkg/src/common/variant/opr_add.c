@@ -328,6 +328,13 @@ static inline status_t add_real_number(opr_operand_set_t *op_set)
 
 static inline status_t add_real_number2(opr_operand_set_t *op_set)
 {
+    if (isinf(OP_LEFT(op_set)->v_real) || isnan(OP_LEFT(op_set)->v_real)) {
+        variant_t right = *OP_RIGHT(op_set);
+        right.type = OG_TYPE_REAL;
+        right.v_real = cm_dec_to_real(&OP_RIGHT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, OP_LEFT(op_set), &right, op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER2;
     return cm_real_add_dec(OP_LEFT(op_set)->v_real, &OP_RIGHT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }
@@ -491,6 +498,13 @@ static inline status_t add_number2_bigint(opr_operand_set_t *op_set)
 
 static inline status_t add_number2_real(opr_operand_set_t *op_set)
 {
+    if (isinf(OP_RIGHT(op_set)->v_real) || isnan(OP_RIGHT(op_set)->v_real)) {
+        variant_t left = *OP_LEFT(op_set);
+        left.type = OG_TYPE_REAL;
+        left.v_real = cm_dec_to_real(&OP_LEFT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, &left, OP_RIGHT(op_set), op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER2;
     return cm_real_add_dec(OP_RIGHT(op_set)->v_real, &OP_LEFT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }

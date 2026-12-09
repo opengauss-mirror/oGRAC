@@ -1008,35 +1008,14 @@ other            .
                     }
 
                     /*
-                     * For SQL compatibility, '+' and '-' cannot be the
-                     * last char of a multi-char operator unless the operator
-                     * contains chars that are not in SQL operators.
-                     * The idea is to lex '=-' as two operators, but not
-                     * to forbid operator names like '?-' that could not be
-                     * sequences of SQL operators.
+                     * Supported operators never end in '+' or '-'. Leave trailing
+                     * signs for the next token, including after '%' and bitwise operators.
                      */
                     while (nchars > 1 &&
                            (yytext[nchars-1] == '+' ||
                             yytext[nchars-1] == '-'))
                     {
-                        if (nchars == 3 && yytext[0] == '|' && yytext[1] == '|') {
-                            nchars--;
-                            break;
-                        }
-                        if (nchars == 3 && (yytext[0] == '!' || yytext[0] == '^') && yytext[1] == '=') {
-                            nchars--;
-                            break;
-                        }
-                        int        ic;
-
-                        for (ic = nchars-2; ic >= 0; ic--)
-                        {
-                            if (strchr("~!#^&|?%", yytext[ic]))
-                                break;
-                        }
-                        if (ic >= 0)
-                            break; /* found a char that makes it OK */
-                        nchars--; /* else remove the +/-, and check again */
+                        nchars--;
                     }
 
                     SET_YYLLOC();

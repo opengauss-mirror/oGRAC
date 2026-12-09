@@ -1070,22 +1070,32 @@ static status_t sql_execute_for_update(sql_stmt_t *stmt, sql_cursor_t *cursor, p
     return mtrl_open_rs_cursor(&stmt->mtrl, cursor->mtrl.for_update, &cursor->mtrl.cursor);
 }
 
-static void pad_cursor_row_for_update(sql_table_cursor_t *table_cur, mtrl_cursor_t *mtrl_cursor)
+static status_t pad_cursor_row_for_update(sql_table_cursor_t *table_cur, mtrl_cursor_t *mtrl_cursor)
 {
     if (OG_IS_SUBSELECT_TABLE(table_cur->table->type)) {
         mtrl_row_t *row = &table_cur->sql_cur->mtrl.cursor.row;
         row->data = mtrl_cursor->row.data;
         cm_decode_row(mtrl_cursor->row.data, row->offsets, row->lens, NULL);
-        return;
+        return OG_SUCCESS;
     }
 
     knl_cursor_t *knl_cur = table_cur->knl_cur;
     knl_cur->row = (row_head_t *)mtrl_cursor->row.data;
-    cm_decode_row(mtrl_cursor->row.data, knl_cur->offsets, knl_cur->lens, NULL);
     if (table_cur->table->type == NORMAL_TABLE) {
-        uint32 rs_row_size = ((row_head_t *)knl_cur->row)->size;
-        knl_cur->rowid = *(rowid_t *)(knl_cur->row + rs_row_size - KNL_ROWID_LEN);
+        if (table_cur->table->subslct_tab_usage == SUBSELECT_4_NORMAL_JOIN) {
+            uint32 rs_row_size = knl_cur->row->size;
+            if (rs_row_size < sizeof(row_head_t) + KNL_ROWID_LEN) {
+                OG_THROW_ERROR(ERR_INVALID_ROWID);
+                return OG_ERROR;
+            }
+            const char *rowid_data = mtrl_cursor->row.data + rs_row_size - KNL_ROWID_LEN;
+            MEMS_RETURN_IFERR(memcpy_s(&knl_cur->rowid, KNL_ROWID_LEN, rowid_data, KNL_ROWID_LEN));
+        } else {
+            knl_cur->rowid = INVALID_ROWID;
+        }
     }
+    cm_decode_row(mtrl_cursor->row.data, knl_cur->offsets, knl_cur->lens, NULL);
+    return OG_SUCCESS;
 }
 
 static status_t mtrl_move_cursor_for_update(mtrl_context_t *ogx, mtrl_cursor_t *mtrl_cursor)
@@ -1129,7 +1139,7 @@ static status_t sql_fetch_mtrl_row_for_update(mtrl_context_t *ogx, sql_cursor_t 
         } else {
             OG_RETURN_IFERR(mtrl_move_cursor_for_update(ogx, mtrl_cursor));
         }
-        pad_cursor_row_for_update(table_cur, mtrl_cursor);
+        OG_RETURN_IFERR(pad_cursor_row_for_update(table_cur, mtrl_cursor));
     }
     return OG_SUCCESS;
 }

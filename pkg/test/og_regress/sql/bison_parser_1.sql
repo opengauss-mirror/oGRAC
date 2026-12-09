@@ -624,6 +624,8 @@ START WITH manager_id IS NULL
 CONNECT BY PRIOR employee_id = manager_id) order siblings by employee_id;
 
 select * from bison_t1 order siblings by a; -- error
+select * from (select a from bison_t1 order siblings by a
+) t; -- error
 
 SELECT 
     employee_id,
@@ -1645,12 +1647,30 @@ from (select 1 as id from sys.sys_dummy) t order by ip;
 select case when 1 = 1 then 7 end as ip;
 select case when 1 = 1 then 7 end "IP";
 select 8 year, 9 time;
+select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
 create table bison_alias_print_media(ad_composite blob);
 select to_blob(ad_composite) blob from bison_alias_print_media;
 drop table bison_alias_print_media;
 create table bison_alias_emp(empno number(4) not null, ename varchar2(10), job varchar2(9), mgr number(4), hiredate date, sal number(7, 2), comm number(7, 2), deptno number(2));
 select deptno, ename, sal, dense_rank() over (partition by deptno order by sal) dense_rank from bison_alias_emp where deptno = 30 order by dense_rank, ename;
 drop table bison_alias_emp;
+
+with lead_ids as (
+    select 1 as id from sys_dummy union all
+    select 2 from sys_dummy union all
+    select 3 from sys_dummy
+)
+select id, lead(id, 1, -1) over (order by id asc) as lead_asc,
+       lead(id, 1, -1) over (order by id desc) as lead_desc,
+       lag(id, 1, -1) over (order by id asc) as lag_asc
+from lead_ids order by id;
+
+create table bison_lead_order_keys (id int, key_val int);
+insert into bison_lead_order_keys values (1, 10), (2, null), (3, 20), (4, 10);
+select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as lead_nf,
+       lead(id, 1, -1) over (order by key_val desc nulls last, id asc) as lead_nl
+from bison_lead_order_keys order by id;
+drop table bison_lead_order_keys purge;
 
 -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 drop table if exists bison_delete_alias_t1;

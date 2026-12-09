@@ -559,7 +559,7 @@ static status_t sql_create_cast_arg2(sql_stmt_t *stmt, lex_t *lex, expr_tree_t *
     bool32 is_found = OG_FALSE;
     word_t tword;
     LEX_SAVE(lex);
-    if (lex_try_fetch_datatype(lex, &tword, &is_found) != OG_SUCCESS) {
+    if (lex_try_fetch_datatype(lex, &tword, &is_found, stmt->session->dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
     if (is_found) {
@@ -1222,21 +1222,26 @@ static status_t sql_create_winsort_node(sql_stmt_t *stmt, expr_tree_t *expr, wor
     return sql_build_winsort_node(stmt, word, *node);
 }
 
+static status_t sql_prepare_lead_winsort(winsort_args_t *args, source_location_t loc)
+{
+    if (args->sort_items == NULL || args->sort_items->count == 0) {
+        OG_SRC_THROW_ERROR(loc, ERR_SQL_SYNTAX_ERROR, "missing ORDER BY expression in the window specification");
+        return OG_ERROR;
+    }
+
+    // LEAD uses the LAG executor with the window sorted in reverse.
+    for (uint32 i = 0; i < args->sort_items->count; i++) {
+        sort_item_t *item = (sort_item_t *)cm_galist_get(args->sort_items, i);
+        item->direction = (item->direction == SORT_MODE_DESC) ? SORT_MODE_ASC : SORT_MODE_DESC;
+        item->nulls_pos = (item->nulls_pos == SORT_NULLS_FIRST) ? SORT_NULLS_LAST : SORT_NULLS_FIRST;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t sql_valid_winsort_node_sp(expr_node_t *node, word_t *word)
 {
     if (cm_compare_text_str_ins(&node->argument->root->word.func.name.value, "LEAD") == 0) {
-        if (node->win_args->sort_items == NULL || node->win_args->sort_items->count == 0) {
-            OG_SRC_THROW_ERROR(word->text.loc, ERR_SQL_SYNTAX_ERROR,
-                "missing ORDER BY expression in the window specification");
-            return OG_ERROR;
-        }
-
-        // lead ... order by a asc b desc  == lag ... order by a desc b asc
-        for (uint32 i = 0; i < node->win_args->sort_items->count; i++) {
-            sort_item_t *item = (sort_item_t *)cm_galist_get(node->win_args->sort_items, i);
-            item->direction = (item->direction == SORT_MODE_DESC) ? SORT_MODE_ASC : SORT_MODE_DESC;
-            item->nulls_pos = (item->nulls_pos == SORT_NULLS_FIRST) ? SORT_NULLS_LAST : SORT_NULLS_FIRST;
-        }
+        return sql_prepare_lead_winsort(node->win_args, word->text.loc);
     } else if (cm_compare_text_str_ins(&node->argument->root->word.func.name.value, "LAG") == 0) {
         if (node->win_args->sort_items == NULL || node->win_args->sort_items->count == 0) {
             OG_SRC_THROW_ERROR(word->text.loc, ERR_SQL_SYNTAX_ERROR,
@@ -1753,6 +1758,9 @@ status_t sql_create_winsort_node_bison(sql_stmt_t *stmt, expr_tree_t *func_expr,
         }
 
         over_node->win_args = winsort_args;
+        if (cm_compare_text_str_ins(&func_node->word.func.name.value, "LEAD") == 0) {
+            OG_RETURN_IFERR(sql_prepare_lead_winsort(winsort_args, func_node->loc));
+        }
         APPEND_CHAIN(&func_expr->chain, over_node);
     } else {
         APPEND_CHAIN(&func_expr->chain, func_node);
@@ -1824,8 +1832,8 @@ status_t sql_create_cast_convert_expr(sql_stmt_t *stmt, expr_tree_t **expr, expr
     return OG_SUCCESS;
 }
 
-/* PL fragments need the function identity before cloning their condition tree. */
-static status_t sql_bison_bind_cond_func(sql_stmt_t *stmt, expr_node_t *node)
+/* PL clones expressions before verification and uses the function ID to copy special arguments. */
+static status_t sql_bison_bind_builtin_func(sql_stmt_t *stmt, expr_node_t *node)
 {
     node->value.v_func.func_id = sql_get_func_id_with_dialect(
         &node->word.func.name.value, stmt->session->dbcompatibility);
@@ -1844,7 +1852,7 @@ status_t sql_create_if_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, cond_
     if (sql_create_special_funccall_expr(stmt, expr, &node, "if", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(sql_bison_bind_cond_func(stmt, node));
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->cond_arg = cond_tree;
     node->argument = first_arg;
@@ -1861,7 +1869,7 @@ status_t sql_create_lnnvl_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, co
     if (sql_create_special_funccall_expr(stmt, expr, &node, "lnnvl", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(sql_bison_bind_cond_func(stmt, node));
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->cond_arg = cond_tree;
     APPEND_CHAIN(&((*expr)->chain), node);
@@ -1876,6 +1884,7 @@ status_t sql_create_trim_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, tri
     if (sql_create_special_funccall_expr(stmt, expr, &node, "trim", loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(sql_bison_bind_builtin_func(stmt, node));
 
     node->ext_args = trim_type;
     if (trim->reverse) {

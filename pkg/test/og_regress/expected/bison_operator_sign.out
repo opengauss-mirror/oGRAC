@@ -1,0 +1,250 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_operator_sign_tab purge;
+
+Succeed.
+
+SQL> create table bison_operator_sign_tab (
+  2     id int, a uint, b binary_uint32, c integer unsigned, d int, e int
+  3 );
+
+Succeed.
+
+SQL> insert into bison_operator_sign_tab values (1, 1, 2, 3, -2, -3);
+
+1 rows affected.
+
+SQL> insert into bison_operator_sign_tab values (2, null, null, null, null, null);
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL>
+SQL> -- Unary signs on either side of each operator, including NULL operands.
+SQL> select a%-b as rhs_minus, a%+b as rhs_plus, -a%b as lhs_minus, -a%-b as both_minus
+  2 from bison_operator_sign_tab order by id;
+
+RHS_MINUS            RHS_PLUS     LHS_MINUS            BOTH_MINUS
+-------------------- ------------ -------------------- --------------------
+1                    1            -1                   -1
+
+
+2 rows fetched.
+
+SQL> select a&-b as rhs_minus, a&+b as rhs_plus, -a&b as lhs_minus, -a&-b as both_minus
+  2 from bison_operator_sign_tab order by id;
+
+RHS_MINUS            RHS_PLUS             LHS_MINUS            BOTH_MINUS
+-------------------- -------------------- -------------------- --------------------
+0                    0                    2                    -2
+
+
+2 rows fetched.
+
+SQL> select a^-b as rhs_minus, a^+b as rhs_plus, -a^b as lhs_minus, -a^-b as both_minus
+  2 from bison_operator_sign_tab order by id;
+
+RHS_MINUS            RHS_PLUS             LHS_MINUS            BOTH_MINUS
+-------------------- -------------------- -------------------- --------------------
+-1                   3                    -3                   1
+
+
+2 rows fetched.
+
+SQL> select a|-b as rhs_minus, a|+b as rhs_plus, -a|b as lhs_minus, -a|-b as both_minus
+  2 from bison_operator_sign_tab order by id;
+
+RHS_MINUS            RHS_PLUS             LHS_MINUS            BOTH_MINUS
+-------------------- -------------------- -------------------- --------------------
+-1                   3                    -1                   -1
+
+
+2 rows fetched.
+
+SQL>
+SQL> -- Retain the complete operator chains and CASE expressions from the reproducer.
+SQL> select -b%-a%-c%-d%-e as chain_mod, -b^-a^-c^-d^-e as chain_xor,
+  2        -b|-a|-c|-d|-e as chain_or, -b>>-a>>-c>>-d>>-e as chain_shift
+  3 from bison_operator_sign_tab order by id;
+
+CHAIN_MOD            CHAIN_XOR            CHAIN_OR             CHAIN_SHIFT
+-------------------- -------------------- -------------------- --------------------
+0                    -3                   -1                   0
+
+
+2 rows fetched.
+
+SQL> select case when -a&-e=3 then a else -b end as case_and,
+  2        case when (-a^e)=2 then 1 else b end as case_xor
+  3 from bison_operator_sign_tab order by id;
+
+CASE_AND             CASE_XOR
+-------------------- --------------------
+1                    1
+
+
+2 rows fetched.
+
+SQL> select 1%-2 as mod_literal, 1&-2 as and_literal, 1^-2 as xor_literal, 1|-2 as or_literal
+  2 from bison_operator_sign_tab where id = 1;
+
+MOD_LITERAL          AND_LITERAL          XOR_LITERAL          OR_LITERAL
+-------------------- -------------------- -------------------- --------------------
+1                    0                    -1                   -1
+
+1 rows fetched.
+
+SQL>
+SQL> -- Multiple unary signs already parse when separated from the binary operator.
+SQL> select a%+-b as mod_signs, a&++b as and_signs, a^+-b as xor_signs, a|++b as or_signs
+  2 from bison_operator_sign_tab order by id;
+
+MOD_SIGNS            AND_SIGNS            XOR_SIGNS            OR_SIGNS
+-------------------- -------------------- -------------------- --------------------
+1                    0                    -1                   3
+
+
+2 rows fetched.
+
+SQL>
+SQL> -- Preserve compound operators and their following signs.
+SQL> select case when a!=-b then 1 else 0 end as ne_minus,
+  2        case when a^=+b then 1 else 0 end as ne_plus,
+  3        case when a<>-b then 1 else 0 end as ne_angle,
+  4        case when a>=-b then 1 else 0 end as ge_minus,
+  5        case when a<=+b then 1 else 0 end as le_plus
+  6 from bison_operator_sign_tab order by id;
+
+NE_MINUS     NE_PLUS      NE_ANGLE     GE_MINUS     LE_PLUS
+------------ ------------ ------------ ------------ ------------
+1            1            1            1            1
+0            0            0            0            0
+
+2 rows fetched.
+
+SQL> select case when a!=+-b then 1 else 0 end as ne_signs,
+  2        case when a^=+-b then 1 else 0 end as ne_caret_signs,
+  3        a||-b as concat_minus, a||+-b as concat_signs,
+  4        a<<+b as shift_left, a>>-b as shift_right
+  5 from bison_operator_sign_tab order by id;
+
+NE_SIGNS     NE_CARET_SIGNS CONCAT_MINUS                   CONCAT_SIGNS                   SHIFT_LEFT           SHIFT_RIGHT
+------------ -------------- ------------------------------ ------------------------------ -------------------- --------------------
+1            1              1-2                            1-2                            4                    0
+0            0
+
+2 rows fetched.
+
+SQL>
+SQL> -- Comments terminate the operator token before unary signs are processed.
+SQL> select a%/* rhs sign */-b as block_comment from bison_operator_sign_tab order by id;
+
+BLOCK_COMMENT
+--------------------
+1
+
+
+2 rows fetched.
+
+SQL> select a%-/* rhs value */b as after_sign from bison_operator_sign_tab order by id;
+
+AFTER_SIGN
+--------------------
+1
+
+
+2 rows fetched.
+
+SQL> select a%-- the second minus starts a comment
+  2 -b as line_comment from bison_operator_sign_tab order by id;
+
+LINE_COMMENT
+--------------------
+1
+
+
+2 rows fetched.
+
+SQL> select a%-- comment consumes both minus signs
+  2 b as comment_minus from bison_operator_sign_tab order by id;
+
+COMMENT_MINUS
+-------------
+1
+
+
+2 rows fetched.
+
+SQL>
+SQL> -- PL expressions also use the common scanner rules.
+SQL> declare
+  2     result_value integer;
+  3     and_value integer;
+  4 begin
+  5     result_value := 1%-2;
+  6     select a&-b into and_value from bison_operator_sign_tab where id = 1;
+  7     insert into bison_operator_sign_tab(id, a, b) values (3, result_value, and_value);
+  8 end;
+  9 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select a as pl_mod, b as pl_and from bison_operator_sign_tab where id = 3;
+
+PL_MOD       PL_AND
+------------ ------------
+1            0
+
+1 rows fetched.
+
+SQL> delete from bison_operator_sign_tab where id = 3;
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL>
+SQL> -- Unsupported operators and unsigned assignment still fail.
+SQL> select a%%-b from bison_operator_sign_tab;
+
+OG-00601, [1:9]Sql syntax error: invalid operator
+SQL> select a&&-b from bison_operator_sign_tab;
+
+OG-00601, [1:9]Sql syntax error: invalid operator
+SQL> select a|||-b from bison_operator_sign_tab;
+
+OG-00601, [1:9]Sql syntax error: invalid operator
+SQL> select a~-b from bison_operator_sign_tab;
+
+OG-00601, [1:9]Sql syntax error: invalid operator
+SQL> insert into bison_operator_sign_tab(a, b, c) values (-1, -2, -3);
+
+OG-00659, UNSIGNED INTEGER out of range
+SQL> select count(*) as row_count from bison_operator_sign_tab;
+
+ROW_COUNT
+--------------------
+2
+
+1 rows fetched.
+
+SQL>
+SQL> drop table bison_operator_sign_tab purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

@@ -688,19 +688,6 @@ status_t sql_parse_pivot_in_list(pivot_items_t *pivot_items, galist_t *in_list)
     return OG_SUCCESS;
 }
 
-status_t sql_parse_pivot_clause_list(sql_stmt_t *stmt, sql_query_t *query, galist_t *pivot_list)
-{
-    if (pivot_list == NULL) {
-        return OG_SUCCESS;
-    }
-    pivot_items_t *pivot_item = NULL;
-    for (uint32 i = 0; i < pivot_list->count; i++) {
-        pivot_item = (pivot_items_t*)cm_galist_get(pivot_list, i);
-        OG_RETURN_IFERR(sql_create_pivot_sub_select(stmt, NULL, query, pivot_item));
-    }
-    return OG_SUCCESS;
-}
-
 status_t sql_parse_unpivot_in_list(sql_stmt_t *stmt, pivot_items_t *pivot_items, galist_t *in_list)
 {
     uint32 data_count = pivot_items->unpivot_data_rs->count;

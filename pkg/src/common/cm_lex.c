@@ -2257,7 +2257,7 @@ status_t lex_expected_fetch_variant(lex_t *lex, word_t *word)
     return OG_SUCCESS;
 }
 
-status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found)
+status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found, char dbcompatibility)
 {
     if (lex->stack.depth == 0 || CM_IS_EMPTY(lex->curr_text)) {
         OG_SRC_THROW_ERROR(lex->loc, ERR_SQL_SYNTAX_ERROR, "missing datatype");
@@ -2280,7 +2280,7 @@ status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found)
         return OG_ERROR;
     }
 
-    if (lex_try_match_datatype(lex, typword, is_found, '\0') != OG_SUCCESS) {
+    if (lex_try_match_datatype(lex, typword, is_found, dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
     return OG_SUCCESS;

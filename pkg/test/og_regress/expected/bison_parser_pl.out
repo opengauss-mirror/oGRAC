@@ -1719,6 +1719,30 @@ SQL> declare
 PL/SQL procedure successfully completed.
 
 SQL> 
+SQL> -- Position an update on the fetched row of a reference cursor.
+SQL> declare
+  2     rc sys_refcursor;
+  3     n int;
+  4 begin
+  5     open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+  6     fetch rc into n;
+  7     update bison_pl_cursor_attr_t set id = id + n where current of rc;
+  8     close rc;
+  9 end;
+ 10 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select id from bison_pl_cursor_attr_t order by id;
+
+ID
+------------
+1
+4
+
+2 rows fetched.
+
+SQL>
 SQL> create or replace procedure bison_pl_auto_proc is
   2     pragma autonomous_transaction;
   3 begin
@@ -3596,6 +3620,18 @@ SQL>
 SQL> set serveroutput on;
 
 ON
+SQL> declare
+  2     s varchar2(12) := 'xAx';
+  3 begin
+  4     s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+  5     dbe_output.print_line(s);
+  6 end;
+  7 /
+
+Ax|A|xA
+
+PL/SQL procedure successfully completed.
+
 SQL> begin
   2     execute immediate 'declare a int; begin
   3         select :x into a from sys_dummy;
@@ -3618,6 +3654,22 @@ SQL> begin
 17
 40
 40
+
+PL/SQL procedure successfully completed.
+
+SQL> declare
+  2     v int := 6;
+  3 begin
+  4     execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+  5     execute immediate 'begin :n := 1; end;' using out v, out v;
+  6 exception
+  7     when program_error then
+  8         dbe_output.print_line(sql_err_code);
+  9 end;
+ 10 /
+
+14
+908
 
 PL/SQL procedure successfully completed.
 
@@ -4941,6 +4993,29 @@ SQL> declare
 
 PL/SQL procedure successfully completed.
 
+SQL>
+SQL> create or replace view bison_pl_scope_v as
+  2     select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+
+Succeed.
+
+SQL> declare
+  2     fee int := 3;
+  3 begin
+  4     for r in (select total + fee as amount from bison_pl_scope_v) loop
+  5         dbe_output.print_line(r.amount);
+  6     end loop;
+  7 end;
+  8 /
+
+13
+
+PL/SQL procedure successfully completed.
+
+SQL> drop view bison_pl_scope_v;
+
+Succeed.
+
 SQL> set serveroutput off;
 
 OFF
@@ -5011,6 +5086,27 @@ SQL> declare
 24
 
 PL/SQL procedure successfully completed.
+
+SQL> -- Preserve the cursor position and the filter in deferred SQL.
+SQL> declare
+  2     cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+  3 begin
+  4     for r in c loop
+  5         delete from #bison_pl_ltt where current of c and a >= 2;
+  6     end loop;
+  7 end;
+  8 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select a from #bison_pl_ltt order by a;
+
+A
+------------
+1
+21
+
+2 rows fetched.
 
 SQL> drop table if exists #bison_pl_ltt;
 

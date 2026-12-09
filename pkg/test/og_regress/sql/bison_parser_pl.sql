@@ -1298,6 +1298,19 @@ begin
 end;
 /
 
+-- Position an update on the fetched row of a reference cursor.
+declare
+    rc sys_refcursor;
+    n int;
+begin
+    open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+    fetch rc into n;
+    update bison_pl_cursor_attr_t set id = id + n where current of rc;
+    close rc;
+end;
+/
+select id from bison_pl_cursor_attr_t order by id;
+
 create or replace procedure bison_pl_auto_proc is
     pragma autonomous_transaction;
 begin
@@ -2147,6 +2160,13 @@ from (select bison_pl_clob_piece() || bison_pl_clob_piece() || 'tail' as payload
 drop function if exists bison_pl_clob_piece;
 
 set serveroutput on;
+declare
+    s varchar2(12) := 'xAx';
+begin
+    s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+    dbe_output.print_line(s);
+end;
+/
 begin
     execute immediate 'declare a int; begin
         select :x into a from sys_dummy;
@@ -2162,6 +2182,16 @@ begin
         select :x + :y into a from sys_dummy where :x = 17 and :y = 23;
         dbe_output.print_line(a);
     end;' using 17, 23;
+end;
+/
+declare
+    v int := 6;
+begin
+    execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+    execute immediate 'begin :n := 1; end;' using out v, out v;
+exception
+    when program_error then
+        dbe_output.print_line(sql_err_code);
 end;
 /
 set serveroutput off;
@@ -2835,6 +2865,18 @@ begin
     dbe_output.print_line(n);
 end;
 /
+
+create or replace view bison_pl_scope_v as
+    select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+declare
+    fee int := 3;
+begin
+    for r in (select total + fee as amount from bison_pl_scope_v) loop
+        dbe_output.print_line(r.amount);
+    end loop;
+end;
+/
+drop view bison_pl_scope_v;
 set serveroutput off;
 
 -- Local temporary tables are resolved after EXECUTE IMMEDIATE creates them.
@@ -2879,6 +2921,16 @@ begin
     dbe_output.print_line(v_value);
 end;
 /
+-- Preserve the cursor position and the filter in deferred SQL.
+declare
+    cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+begin
+    for r in c loop
+        delete from #bison_pl_ltt where current of c and a >= 2;
+    end loop;
+end;
+/
+select a from #bison_pl_ltt order by a;
 drop table if exists #bison_pl_ltt;
 -- A CTE temp table is created by earlier dynamic SQL, so CREATE PROCEDURE must not resolve it yet.
 create or replace procedure bison_pl_with_ltt_proc as

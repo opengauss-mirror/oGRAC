@@ -1959,9 +1959,17 @@ static inline bool32 cm_dec8_round(dec8_t *dec, int32 precision, int32 scale_inp
 */
 status_t cm_adjust_dec8(dec8_t *dec, int32 precision, int32 scale)
 {
-    /* Unspecified scale means unconstrained floating scale: keep the value unchanged. */
-    if (precision == OG_UNSPECIFIED_NUM_PREC || scale == OG_UNSPECIFIED_NUM_SCALE) {
+    if (precision == OG_UNSPECIFIED_NUM_PREC) {
         return OG_SUCCESS;
+    }
+
+    /* A floating-scale NUMBER still has a significant-digit limit. Derive the
+     * scale for this value and use the scale-only primitive: a carry such as
+     * 9.99 -> 10 is legal here and must not trigger fixed-precision rejection. */
+    if (scale == OG_UNSPECIFIED_NUM_SCALE) {
+        int32 decimal_precision = CmOracleFloatDecimalPrec(precision);
+        int32 significant_scale = decimal_precision - (DEC8_GET_SEXP(dec) + 1);
+        return cm_dec8_scale(dec, significant_scale, ROUND_HALF_UP);
     }
 
     if (!cm_dec8_round(dec, precision, scale, ROUND_HALF_UP)) {
