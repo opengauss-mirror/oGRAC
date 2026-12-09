@@ -1563,7 +1563,7 @@ indirection_el:
             | '.' '*'
                 {
                     expr_tree_t *expr = NULL;
-                    if (sql_create_star_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, @1) != OG_SUCCESS) {
+                    if (sql_create_star_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, @2) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init expr failed");
                     }
                     $$ = expr;
@@ -6887,6 +6887,10 @@ columnref:  ColId opt_orajoin
                     if (sql_create_columnref_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
                         &expr, $1, $2, $3 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init columnref expr failed");
+                    }
+                    if (expr->root->type == EXPR_NODE_STAR) {
+                        /* View expansion replaces the qualifier together with the star. */
+                        expr->star_loc.begin = @1.offset;
                     }
                     if (expr->root->type == EXPR_NODE_PARAM && yychar == YYEMPTY) {
                         yychar = YYLEX;
