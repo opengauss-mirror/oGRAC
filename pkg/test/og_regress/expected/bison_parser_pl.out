@@ -4977,6 +4977,29 @@ SQL> declare
 
 PL/SQL procedure successfully completed.
 
+SQL>
+SQL> create or replace view bison_pl_scope_v as
+  2     select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+
+Succeed.
+
+SQL> declare
+  2     fee int := 3;
+  3 begin
+  4     for r in (select total + fee as amount from bison_pl_scope_v) loop
+  5         dbe_output.print_line(r.amount);
+  6     end loop;
+  7 end;
+  8 /
+
+13
+
+PL/SQL procedure successfully completed.
+
+SQL> drop view bison_pl_scope_v;
+
+Succeed.
+
 SQL> set serveroutput off;
 
 OFF

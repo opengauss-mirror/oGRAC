@@ -2855,6 +2855,18 @@ begin
     dbe_output.print_line(n);
 end;
 /
+
+create or replace view bison_pl_scope_v as
+    select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+declare
+    fee int := 3;
+begin
+    for r in (select total + fee as amount from bison_pl_scope_v) loop
+        dbe_output.print_line(r.amount);
+    end loop;
+end;
+/
+drop view bison_pl_scope_v;
 set serveroutput off;
 
 -- Local temporary tables are resolved after EXECUTE IMMEDIATE creates them.
