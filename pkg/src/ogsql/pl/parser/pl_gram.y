@@ -2371,8 +2371,7 @@ static int yyreport_syntax_error(const yypcontext_t *ctx, core_yyscan_t yyscanne
 
 static void plsql_yyerror(const YYLTYPE *yylloc, core_yyscan_t yyscanner, const char* message)
 {
-    /* YYMALLOC can have already reported the allocation failure. */
-    if (strcmp(message, "memory exhausted") == 0 && cm_get_error_code() != 0) {
+    if (bison_report_stack_exhaustion(message)) {
         return;
     }
     /* A fatal scanner token already owns its diagnostic. */

@@ -18686,8 +18686,7 @@ static int yyreport_syntax_error(const yypcontext_t *ctx, core_yyscan_t yyscanne
 static void
 base_yyerror(YYLTYPE *yylloc, core_yyscan_t yyscanner, const char *msg)
 {
-    /* YYMALLOC can have already reported the allocation failure. */
-    if (strcmp(msg, "memory exhausted") == 0 && cm_get_error_code() != 0) {
+    if (bison_report_stack_exhaustion(msg)) {
         return;
     }
     scanner_yyerror(msg, yyscanner);
