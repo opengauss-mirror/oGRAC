@@ -903,7 +903,8 @@ config_item_t g_parameters[] = {
       PARAM_LOB_REUSE_THRESHOLD, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_lob_reuse_threshold,
       sql_notify_als_lob_reuse_threshold, NULL, NULL },
     { "ENABLE_LOCAL_INFILE", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
-      PARAM_ENABLE_LOCAL_INFILE, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_enable_local_infile, NULL,
+      PARAM_ENABLE_LOCAL_INFILE, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_enable_local_infile,
+      sql_notify_als_bool,
       NULL },
 
     // array datatype
@@ -1305,7 +1306,8 @@ config_item_t g_parameters[] = {
       PARAM_PEER_FLUSH_LSN_TIMEOUT_MS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_peer_flush_lsn_timeout_ms,
       sql_notify_als_peer_flush_lsn_timeout_ms, NULL, NULL },
     { "ENABLE_DUAL_CLUSTER", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
-      PARAM_ENABLE_DUAL_CLUSTER, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, NULL, NULL, NULL },
+      PARAM_ENABLE_DUAL_CLUSTER, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
+      sql_notify_als_bool, NULL },
     /* Oracle-like REMOTE_LISTENER: SCAN VIP:port list for CMS SCAN redirect registration */
     { "REMOTE_LISTENER", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
       PARAM_REMOTE_LISTENER, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
