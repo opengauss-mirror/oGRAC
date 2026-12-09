@@ -115,7 +115,7 @@ static status_t bison_init_rank_sort_items(sql_stmt_t *stmt, expr_node_t *node);
 static status_t column_list_to_column_pairs(sql_stmt_t *stmt, galist_t *colname_list, galist_t **pairs);
 static status_t make_type_word(core_yyscan_t yyscanner, type_word_t **type, char *str,
     galist_t *typemode, source_location_t loc);
-static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int val, source_location_t loc);
+static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int64 val, source_location_t loc);
 static bool check_in_rows_match(galist_t *rows, uint32 cols, expr_tree_t **expr);
 static void bison_set_select_type(sql_select_t *select_ctx, select_type_t type);
 static status_t bison_assign_select_limit(limit_item_t *target, const limit_item_t *source);
@@ -7223,7 +7223,7 @@ Character:  CharacterWithLength opt_charset opt_collate
                 }
         ;
 
-CharacterWithLength:  character '(' ICONST opt_charbyte ')'
+CharacterWithLength:  character '(' SignedIconst opt_charbyte ')'
                 {
                     galist_t *list = NULL;
                     if (make_type_modifiers(yyscanner, &list, $3, @3.loc) != OG_SUCCESS) {
@@ -7236,7 +7236,7 @@ CharacterWithLength:  character '(' ICONST opt_charbyte ')'
                     type->is_char = $4;
                     $$ = type;
                 }
-               | character_national '(' ICONST ')'
+               | character_national '(' SignedIconst ')'
                 {
                     galist_t *list = NULL;
                     if (make_type_modifiers(yyscanner, &list, $3, @3.loc) != OG_SUCCESS) {
@@ -18940,11 +18940,16 @@ static status_t make_type_word(core_yyscan_t yyscanner, type_word_t **type, char
     return OG_SUCCESS;
 }
 
-static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int val, source_location_t loc)
+static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int64 val, source_location_t loc)
 {
+    if (val < OG_MIN_INT32 || val > OG_MAX_INT32) {
+        OG_SRC_THROW_ERROR(loc, ERR_TYPE_OVERFLOW, "INTEGER");
+        return OG_ERROR;
+    }
+
     expr_tree_t *expr = NULL;
     if (sql_create_int_const_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-        &expr, val, loc) != OG_SUCCESS) {
+        &expr, (int32)val, loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
     if (sql_create_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, list) != OG_SUCCESS) {
