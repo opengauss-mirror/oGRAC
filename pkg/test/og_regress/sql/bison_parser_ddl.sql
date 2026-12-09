@@ -65,6 +65,7 @@ create table bison_ddl_pctfree(
 create table bison_ddl_pctfree(id int) pctfree 80;
 drop table bison_ddl_pctfree;
 
+create table bison_ddl_tab(id int, unique(id,id)); --error
 create table bison_ddl_tab(id int, val int);
 create table bison_ddl_type_array_tab (
     i_default_array interval day(4) to second[6],
@@ -623,6 +624,8 @@ create table bison_ddl_issue269_basic(id number, name varchar2(50));
 comment on column bison_ddl_issue269_basic.nonexistent_col is 'desc'; --error
 drop table bison_ddl_issue269_basic;
 
+create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt), trim(trailing from txt)); --error
+create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt));
 drop trigger if exists bison_ddl_trig_stmt;
 drop trigger if exists bison_ddl_trig;
 drop trigger if exists bison_ddl_252_trig;

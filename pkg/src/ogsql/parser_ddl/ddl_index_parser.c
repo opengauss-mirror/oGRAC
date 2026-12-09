@@ -1279,26 +1279,77 @@ status_t sql_parse_create_indexes(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+static status_t bison_index_trim_key(visit_assist_t *va, expr_node_t **expr)
+{
+    expr_node_t *node = *expr;
+    if (node->type != EXPR_NODE_FUNC) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(visit_func_node(va, node, bison_index_trim_key));
+    if (sql_get_func(&node->value.v_func)->builtin_func_id == ID_FUNC_ITEM_TRIM) {
+        va->result0 = OG_TRUE;
+        if (va->result1) {
+            /* Include the direction in the comparison copy's arguments. */
+            expr_tree_t *direction = NULL;
+            OG_RETURN_IFERR(sql_create_int_const_expr(va->stmt, &direction, node->ext_args, node->loc));
+            direction->next = node->argument;
+            node->argument = direction;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t bison_index_comparison_key(sql_stmt_t *stmt, knl_index_col_def_t *column, knl_index_col_def_t **key)
+{
+    visit_assist_t va;
+    sql_init_visit_assist(&va, stmt, NULL);
+    va.excl_flags = VA_EXCL_FUNC;
+    va.result0 = OG_FALSE; /* found TRIM */
+    va.result1 = OG_FALSE; /* comparison copy */
+    OG_RETURN_IFERR(visit_expr_tree(&va, column->func_expr, bison_index_trim_key));
+    if (!va.result0) {
+        return OG_SUCCESS;
+    }
+
+    OG_RETURN_IFERR(sql_stack_alloc(stmt, sizeof(knl_index_col_def_t), (void **)key));
+    **key = *column;
+    expr_tree_t *expr = NULL;
+    OG_RETURN_IFERR(sql_clone_expr_tree(stmt, column->func_expr, &expr, sql_stack_alloc));
+    va.result1 = OG_TRUE;
+    OG_RETURN_IFERR(visit_expr_tree(&va, expr, bison_index_trim_key));
+    (*key)->func_expr = expr;
+    return OG_SUCCESS;
+}
+
 status_t og_parse_column_list(sql_stmt_t *stmt, galist_t *columns, bool32 *is_func, galist_t *column_list)
 {
-    knl_index_col_def_t *column = NULL;
-
     cm_galist_init(columns, stmt->context, sql_alloc_mem);
+    galist_t keys = *columns;
+    bool32 has_comparison_copy = OG_FALSE;
     if (is_func != NULL) {
         *is_func = OG_FALSE;
     }
 
     for (uint32 i = 0; i < column_list->count; i++) {
-        column = (knl_index_col_def_t*)cm_galist_get(column_list, i);
-        OG_RETURN_IFERR(sql_check_duplicate_index_column(stmt, columns, column));
-
-        OG_RETURN_IFERR(cm_galist_insert(columns, column));
-
+        knl_index_col_def_t *column = (knl_index_col_def_t *)cm_galist_get(column_list, i);
+        knl_index_col_def_t *key = column;
         if (is_func != NULL && column->is_func) {
-            *is_func = OG_TRUE;
             OG_RETURN_IFERR(sql_verify_index_column_expr(stmt, column));
+            *is_func = OG_TRUE;
+            if (column_list->count > 1) {
+                OG_RETURN_IFERR(bison_index_comparison_key(stmt, column, &key));
+                has_comparison_copy |= (key != column);
+            }
+        }
+        OG_RETURN_IFERR(sql_check_duplicate_index_column(stmt, &keys, key));
+        OG_RETURN_IFERR(cm_galist_insert(&keys, key));
+    }
+    if (has_comparison_copy) {
+        for (uint32 i = 0; i < keys.count; i++) {
+            cm_galist_set(&keys, i, cm_galist_get(column_list, i));
         }
     }
+    *columns = keys;
     return OG_SUCCESS;
 }
 
