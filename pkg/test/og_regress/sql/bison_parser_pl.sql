@@ -2184,6 +2184,16 @@ begin
     end;' using 17, 23;
 end;
 /
+declare
+    v int := 6;
+begin
+    execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+    execute immediate 'begin :n := 1; end;' using out v, out v;
+exception
+    when program_error then
+        dbe_output.print_line(sql_err_code);
+end;
+/
 set serveroutput off;
 
 -- OPEN FOR static SQL referencing procedure parameters (issue #397).

@@ -3657,6 +3657,22 @@ SQL> begin
 
 PL/SQL procedure successfully completed.
 
+SQL> declare
+  2     v int := 6;
+  3 begin
+  4     execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+  5     execute immediate 'begin :n := 1; end;' using out v, out v;
+  6 exception
+  7     when program_error then
+  8         dbe_output.print_line(sql_err_code);
+  9 end;
+ 10 /
+
+14
+908
+
+PL/SQL procedure successfully completed.
+
 SQL> set serveroutput off;
 
 OFF
