@@ -1719,6 +1719,30 @@ SQL> declare
 PL/SQL procedure successfully completed.
 
 SQL> 
+SQL> -- Position an update on the fetched row of a reference cursor.
+SQL> declare
+  2     rc sys_refcursor;
+  3     n int;
+  4 begin
+  5     open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+  6     fetch rc into n;
+  7     update bison_pl_cursor_attr_t set id = id + n where current of rc;
+  8     close rc;
+  9 end;
+ 10 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select id from bison_pl_cursor_attr_t order by id;
+
+ID
+------------
+1
+4
+
+2 rows fetched.
+
+SQL>
 SQL> create or replace procedure bison_pl_auto_proc is
   2     pragma autonomous_transaction;
   3 begin
@@ -5011,6 +5035,27 @@ SQL> declare
 24
 
 PL/SQL procedure successfully completed.
+
+SQL> -- Preserve the cursor position and the filter in deferred SQL.
+SQL> declare
+  2     cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+  3 begin
+  4     for r in c loop
+  5         delete from #bison_pl_ltt where current of c and a >= 2;
+  6     end loop;
+  7 end;
+  8 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select a from #bison_pl_ltt order by a;
+
+A
+------------
+1
+21
+
+2 rows fetched.
 
 SQL> drop table if exists #bison_pl_ltt;
 

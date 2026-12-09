@@ -147,6 +147,10 @@ static cmp_type_t bison_cmpop_to_cmp_type(const char *op);
 static cond_node_t *bison_make_null_cond(core_yyscan_t yyscanner, expr_tree_t *left, cmp_type_t cmp_type);
 static cond_node_t *bison_make_compare_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *right,
     cmp_type_t cmp_type, source_location_t loc);
+static status_t bison_make_logic_cond(core_yyscan_t yyscanner, cond_node_type_t type, cond_node_t *left,
+    cond_node_t *right, cond_node_t **node);
+static status_t bison_make_current_of_cond(core_yyscan_t yyscanner, lex_location_t start, name_with_owner *cursor,
+    int next_token, cond_node_t **node);
 static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree_t *left, sql_select_t *select_ctx,
     cmp_type_t cmp_type, source_location_t loc);
 static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *expr_list,
@@ -389,8 +393,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <update_ctx> upsert_clause merge_when_update_clause merge_update
 %type <pair> single_set_clause set_target_list
 %type <del_obj> delete_target
-%type <cond_node> cond_node
-%type <cond_tree> where_clause cond_tree_expr having_clause opt_merge_where_condition
+%type <cond_node> cond_node positioned_cond
+%type <cond_tree> where_clause where_or_current_clause cond_tree_expr having_clause opt_merge_where_condition
 %type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength OracleType
                   ConstDatetime ConstInterval JsonType SignedInteger func_type
 %type <type_word> opt_column_type
@@ -2899,27 +2903,11 @@ cond_node:
             }
             | cond_node AND cond_node
             {
-                cond_node_t *node = NULL;
-                sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                if (sql_alloc_mem(stmt->context, sizeof(cond_node_t), (void **)&node) != OG_SUCCESS) {
-                    parser_abort_or_yyerror("alloc cond node failed");
-                }
-                node->type = COND_NODE_AND;
-                node->left = $1;
-                node->right = $3;
-                $$ = node;
+                BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_AND, $1, $3, &$$));
             }
             | cond_node OR cond_node
             {
-                cond_node_t *node = NULL;
-                sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                if (sql_alloc_mem(stmt->context, sizeof(cond_node_t), (void **)&node) != OG_SUCCESS) {
-                    parser_abort_or_yyerror("alloc cond node failed");
-                }
-                node->type = COND_NODE_OR;
-                node->left = $1;
-                node->right = $3;
-                $$ = node;
+                BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_OR, $1, $3, &$$));
             }
             | expr_with_select '=' expr_with_select
             {
@@ -3802,7 +3790,47 @@ where_clause:
             | /*EMPTY*/                         { $$ = NULL; }
         ;
 
-DeleteStmt: DELETE_P hint_string FROM delete_target_list using_clause where_clause opt_sort_clause opt_limit return_clause
+where_or_current_clause:
+            where_clause
+            | WHERE positioned_cond
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    BISON_ABORT_IFERR(sql_create_cond_tree(stmt->context, &$$));
+                    sql_add_cond_node($$, $2);
+                }
+        ;
+
+/* A positioned UPDATE or DELETE can combine one cursor reference with ordinary predicates. */
+positioned_cond:
+            CURRENT_P OF_P any_name
+                {
+                    BISON_ABORT_IFERR(bison_make_current_of_cond(yyscanner, @1, $3, yychar, &$$));
+                }
+            | NOT positioned_cond
+                {
+                    BISON_ABORT_IFERR(sql_conver_not_node(og_yyget_extra(yyscanner)->core_yy_extra.stmt, $2));
+                    $$ = $2;
+                }
+            | positioned_cond AND cond_node
+                {
+                    BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_AND, $1, $3, &$$));
+                }
+            | cond_node AND positioned_cond
+                {
+                    BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_AND, $1, $3, &$$));
+                }
+            | positioned_cond OR cond_node
+                {
+                    BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_OR, $1, $3, &$$));
+                }
+            | cond_node OR positioned_cond
+                {
+                    BISON_ABORT_IFERR(bison_make_logic_cond(yyscanner, COND_NODE_OR, $1, $3, &$$));
+                }
+        ;
+
+DeleteStmt: DELETE_P hint_string FROM delete_target_list using_clause
+            where_or_current_clause opt_sort_clause opt_limit return_clause
             {
                 sql_delete_t *delete_ctx = NULL;
                 sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -3873,7 +3901,8 @@ DeleteStmt: DELETE_P hint_string FROM delete_target_list using_clause where_clau
                 }
                 $$ = delete_ctx;
             }
-            | DELETE_P hint_string delete_target_list from_clause where_clause opt_sort_clause opt_limit return_clause
+            | DELETE_P hint_string delete_target_list from_clause
+              where_or_current_clause opt_sort_clause opt_limit return_clause
             {
                 sql_delete_t *delete_ctx = NULL;
                 sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -7729,7 +7758,7 @@ interval_type:
                 }
         ;
 
-UpdateStmt: UPDATE hint_string from_list SET set_clause_list where_clause return_clause
+UpdateStmt: UPDATE hint_string from_list SET set_clause_list where_or_current_clause return_clause
             {
                 sql_update_t *update_context = NULL;
                 sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -19311,6 +19340,32 @@ static cond_node_t *bison_make_compare_cond(core_yyscan_t yyscanner, expr_tree_t
     return node;
 }
 
+static status_t bison_make_logic_cond(core_yyscan_t yyscanner, cond_node_type_t type, cond_node_t *left,
+    cond_node_t *right, cond_node_t **node)
+{
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(cond_node_t), (void **)node));
+    (*node)->type = type;
+    (*node)->left = left;
+    (*node)->right = right;
+    return OG_SUCCESS;
+}
+
+static status_t bison_make_current_of_cond(core_yyscan_t yyscanner, lex_location_t start, name_with_owner *cursor,
+    int next_token, cond_node_t **node)
+{
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    expr_tree_t *rowid = NULL;
+    expr_tree_t *param = NULL;
+
+    OG_RETURN_IFERR(sql_bison_create_cursor_rowid_param(stmt, cursor, &param));
+    /* Deferred SQL replaces the whole CURRENT OF reference with ROWID = :bind. */
+    OG_RETURN_IFERR(bison_set_pl_param_range(yyscanner, param, start.offset, next_token));
+    OG_RETURN_IFERR(sql_create_reserved_expr(stmt, &rowid, RES_WORD_ROWID, OG_FALSE, start.loc));
+    *node = bison_make_compare_cond(yyscanner, rowid, param, CMP_TYPE_EQUAL, start.loc);
+    return (*node == NULL) ? OG_ERROR : OG_SUCCESS;
+}
+
 static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *expr_list,
     cmp_type_t cmp_type)
 {
@@ -19508,22 +19563,23 @@ static status_t bison_set_pl_param_range(core_yyscan_t yyscanner, expr_tree_t *e
     if (next_token == LEX_ERROR_TOKEN) {
         return OG_ERROR;
     }
-    /* columnref ensures a lookahead token; EOF does not advance the token history. */
-    int last = next_token == 0 ? state->last_returned_token_offset : state->prev_returned_token_offset;
+    /* With no lookahead (or EOF), the last returned token still belongs to the input. */
+    int last = (next_token == YYEMPTY || next_token == 0) ?
+        state->last_returned_token_offset : state->prev_returned_token_offset;
     if (offset < 0 || last < offset || (size_t)last >= state->sourcebuflen) {
         OG_SRC_THROW_ERROR(expr->loc, ERR_SQL_SYNTAX_ERROR, "invalid PL input source range");
         return OG_ERROR;
     }
     int end = last + 1;
     if ((state->sourcebuf[last] != ']' && pl_bison_raw_name_end(state, last, &end) != OG_SUCCESS) ||
-        end <= offset || (size_t)end > state->sourcebuflen) {
+        end <= offset || (size_t)end > state->sourcebuflen || end - offset > OG_MAX_UINT16) {
         OG_SRC_THROW_ERROR(expr->loc, ERR_SQL_SYNTAX_ERROR, "invalid PL input source range");
         return OG_ERROR;
     }
     sql_param_mark_t *mark = (sql_param_mark_t *)cm_galist_get(stmt->context->params,
         VALUE(uint32, &expr->root->value));
     mark->offset = (uint32)offset;
-    mark->len = (uint32)(end - offset);
+    mark->len = (uint16)(end - offset);
     return OG_SUCCESS;
 }
 

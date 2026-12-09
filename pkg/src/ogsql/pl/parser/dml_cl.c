@@ -786,6 +786,15 @@ static status_t pl_bison_param_order(const void *left, const void *right, int32 
     return OG_SUCCESS;
 }
 
+static bool32 pl_bison_is_cursor_rowid_input(expr_node_t *node)
+{
+    if (node->type != EXPR_NODE_V_ADDR || !sql_pair_type_is_plvar(node)) {
+        return OG_FALSE;
+    }
+    var_address_pair_t *pair = sql_get_last_addr_pair(node);
+    return pair->type == UDT_STACK_ADDR && pair->stack->decl->type == PLV_CUR && pair->stack->decl->vid.is_rowid;
+}
+
 static status_t pl_bison_make_dynamic_sql(sql_stmt_t *stmt, text_t *src, pl_bison_static_sql_arg_t *arg)
 {
     pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
@@ -817,12 +826,21 @@ static status_t pl_bison_make_dynamic_sql(sql_stmt_t *stmt, text_t *src, pl_biso
             return OG_ERROR;
         }
         expr_node_t *node = (expr_node_t *)cm_galist_get(arg->input, mark->pnid);
-        OG_RETURN_IFERR(plc_verify_address_expr(compiler, node));
+        bool32 cursor_rowid = pl_bison_is_cursor_rowid_input(node);
+        /* CURRENT OF has already resolved the cursor. Its SQL input is the ROWID string. */
+        if (cursor_rowid) {
+            node->datatype = OG_TYPE_STRING;
+            node->size = OG_MAX_ROWID_BUFLEN;
+        } else {
+            OG_RETURN_IFERR(plc_verify_address_expr(compiler, node));
+        }
         OG_RETURN_IFERR(plc_clone_expr_node(compiler, &node));
         OG_RETURN_IFERR(cm_galist_insert(input, node));
         OG_RETURN_IFERR(plc_make_input_name(input, name_buf, sizeof(name_buf), &name));
         text_t part = { .str = src->str + offset, .len = mark->offset - offset };
-        if (!cm_buf_append_text(&sql, &part) || !cm_buf_append_text(&sql, &name)) {
+        if (!cm_buf_append_text(&sql, &part) ||
+            (cursor_rowid && !cm_buf_append_str(&sql, "ROWID = ")) ||
+            !cm_buf_append_text(&sql, &name)) {
             OG_THROW_ERROR(ERR_BUFFER_OVERFLOW, src->len, sql.max_size);
             return OG_ERROR;
         }

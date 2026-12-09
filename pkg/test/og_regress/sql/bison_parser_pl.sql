@@ -1298,6 +1298,19 @@ begin
 end;
 /
 
+-- Position an update on the fetched row of a reference cursor.
+declare
+    rc sys_refcursor;
+    n int;
+begin
+    open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+    fetch rc into n;
+    update bison_pl_cursor_attr_t set id = id + n where current of rc;
+    close rc;
+end;
+/
+select id from bison_pl_cursor_attr_t order by id;
+
 create or replace procedure bison_pl_auto_proc is
     pragma autonomous_transaction;
 begin
@@ -2879,6 +2892,16 @@ begin
     dbe_output.print_line(v_value);
 end;
 /
+-- Preserve the cursor position and the filter in deferred SQL.
+declare
+    cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+begin
+    for r in c loop
+        delete from #bison_pl_ltt where current of c and a >= 2;
+    end loop;
+end;
+/
+select a from #bison_pl_ltt order by a;
 drop table if exists #bison_pl_ltt;
 -- A CTE temp table is created by earlier dynamic SQL, so CREATE PROCEDURE must not resolve it yet.
 create or replace procedure bison_pl_with_ltt_proc as
