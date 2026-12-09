@@ -6467,10 +6467,6 @@ status_t knl_alter_table_shrink(knl_handle_t session, knl_handle_t stmt, knl_alt
     knl_session_t *se = (knl_session_t *)session;
     bool32 is_canceled = OG_FALSE;
 
-    if (knl_forbid_when_gbp(se, "alter table when GBP is enabled") != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -6887,11 +6883,6 @@ status_t knl_alter_table(knl_handle_t session, knl_handle_t stmt, knl_altable_de
     status_t status;
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
     bool32 need_ddl_latch_x = OG_FALSE;
-
-    if (knl_forbid_when_gbp(se, "alter table when GBP is enabled") != OG_SUCCESS) {
-        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_TABLE, &tv_begin);
-        return OG_ERROR;
-    }
 
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_TABLE, &tv_begin);
