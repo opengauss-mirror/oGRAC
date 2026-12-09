@@ -16,6 +16,7 @@ test: og_colsep_long
 test: og_foreign_key
 test: bison_sys_param_all
 test: bison_parser_ddl
+test: bison_parser_stack
 test: og_create_view_with_read_only
 test: og_pl
 test: SQL/DML/insert/Opengauss_Function_DML_Insert_Case0004

@@ -65,6 +65,7 @@ test: og_rowid_insert
 test: bison_parser_dcl
 test: bison_sys_param_all
 test: bison_parser_ddl
+test: bison_parser_stack
 test: bison_index_errors
 test: bison_parser_explain
 test: bison_parser_pl
