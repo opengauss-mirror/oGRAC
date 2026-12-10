@@ -834,8 +834,11 @@ static status_t sql_make_mtrl_sort_row_inner(sql_stmt_t *stmt, char *pending_buf
         og_type_t col_type = expr->root->datatype;
         // customize the sorting comparison method by decorating sort keys
         if (CM_IS_DATABASE_DATATYPE(item->cmp_type)) {
+            if (OG_IS_LOB_TYPE(value.type)) {
+                OG_RETURN_IFERR(sql_get_lob_value(stmt, &value));
+            }
+            col_type = item->cmp_type;
             if (value.type != item->cmp_type) {
-                col_type = item->cmp_type;
                 CM_INIT_TEXTBUF(&buffer, OG_CONVERT_BUFFER_SIZE, buf);
                 OG_RETURN_IFERR(var_convert(SESSION_NLS(stmt), &value, item->cmp_type, &buffer));
             }

@@ -47,6 +47,7 @@ test: og_extract_timezone
 test: og_cond_reorganise
 test: og_subslct_erase
 test: og_merge_join
+test: og_merge_join_lob
 test: og_pred_down
 test: og_proj_col_eliminate
 test: og_pred_deliver
