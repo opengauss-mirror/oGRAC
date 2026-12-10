@@ -89,6 +89,7 @@ test: og_initcap_nchr_a
 test: og_dialect_a_order_by
 test: bison_parser_toggle
 test: bison_upper_case_names
+test: bison_derived_table_alias
 test: og_fetch_offset_a
 test: og_fetch_offset_a_plan
 test: og_fetch_offset_a_array

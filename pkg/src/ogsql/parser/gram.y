@@ -135,6 +135,8 @@ typedef struct st_bison_pivot_clause {
 
 static status_t bison_apply_pivot_list(sql_stmt_t *stmt, sql_table_t *table, sql_query_t *query,
     galist_t *pivot_list);
+static status_t bison_apply_column_aliases(sql_stmt_t *stmt, sql_table_t *table, galist_t *aliases,
+    source_location_t loc);
 static status_t bison_create_pivot_clause(sql_stmt_t *stmt, source_location_t loc, pivot_type_t type,
     sql_array_t *pending_ssa, bison_pivot_clause_t **clause);
 static status_t bison_apply_table_snapshot(core_yyscan_t yyscanner, int next_token, sql_table_t *table,
@@ -4521,9 +4523,10 @@ table_ref:
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     BISON_ABORT_IFERR(sql_create_join_node(stmt, JOIN_TYPE_NONE, $1, NULL, NULL, NULL, &$$));
                 }
-            | table_source alias_clause
+            | table_source alias_clause opt_view_column_list
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    BISON_ABORT_IFERR(bison_apply_column_aliases(stmt, $1, $3, @3.loc));
                     $1->alias.value.str = $2;
                     $1->alias.value.len = strlen($2);
                     BISON_ABORT_IFERR(sql_create_join_node(stmt, JOIN_TYPE_NONE, $1, NULL, NULL, NULL, &$$));
@@ -19036,6 +19039,40 @@ static status_t bison_parse_native_alter_database(core_yyscan_t yyscanner)
 
     OG_RETURN_IFERR(bison_rewind_native_alter(yyscanner, "DATABASE"));
     return sql_parse_alter_database_lead(stmt);
+}
+
+static status_t bison_apply_column_aliases(sql_stmt_t *stmt, sql_table_t *table, galist_t *aliases,
+    source_location_t loc)
+{
+    if (aliases == NULL) {
+        return OG_SUCCESS;
+    }
+
+    if (table->type != SUBSELECT_AS_TABLE && table->type != WITH_AS_TABLE) {
+        OG_SRC_THROW_ERROR(loc, ERR_SQL_SYNTAX_ERROR, "column alias list requires a derived table");
+        return OG_ERROR;
+    }
+
+    galist_t *columns = table->select_ctx->first_query->columns;
+    if (aliases->count != columns->count) {
+        OG_SRC_THROW_ERROR(loc, ERR_SQL_SYNTAX_ERROR, "column alias count does not match derived table columns");
+        return OG_ERROR;
+    }
+
+    for (uint32 i = 0; i < columns->count; ++i) {
+        query_column_t *column = (query_column_t *)cm_galist_get(columns, i);
+        if (column->exist_alias) {
+            OG_SRC_THROW_ERROR(loc, ERR_SQL_SYNTAX_ERROR, "cloumn already have alias");
+            return OG_ERROR;
+        }
+    }
+
+    for (uint32 i = 0; i < columns->count; ++i) {
+        query_column_t *column = (query_column_t *)cm_galist_get(columns, i);
+        char *alias = (char *)cm_galist_get(aliases, i);
+        OG_RETURN_IFERR(sql_bison_copy_cstr_if_present(stmt, alias, &column->alias));
+    }
+    return OG_SUCCESS;
 }
 
 static status_t bison_prepare_withas_factor(core_yyscan_t yyscanner, char *name, sql_withas_factor_t **factor)

@@ -1,0 +1,46 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_derived_alias_t purge;
+
+Succeed.
+
+SQL> create table bison_derived_alias_t(id int, v int);
+
+Succeed.
+
+SQL> insert into bison_derived_alias_t values(1, 10);
+
+1 rows affected.
+
+SQL> insert into bison_derived_alias_t values(2, 20);
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL>
+SQL> select t.* from (select id, v from bison_derived_alias_t) t(c1, c2) where c1 = 1;
+
+C1           C2
+------------ ------------
+1            10
+
+1 rows fetched.
+
+SQL>
+SQL> drop table if exists bison_derived_alias_t purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>
