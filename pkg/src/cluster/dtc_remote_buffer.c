@@ -24,6 +24,8 @@
 #include "dtc_remote_lock.h"
 #include "knl_ckpt.h"
 #include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
+#include "dtc_ub_fault_harness.h"
 #include "dtc_ub_reclaim.h"
 #include "dtc_database.h"
 #include "dtc_shmem_scn.h"
@@ -33,6 +35,7 @@
 #include "cm_date.h"
 #include "cm_thread.h"
 #include "cm_system.h"
+#include "cm_ub_fault.h"
 #include "cs_ub.h"
 #include "srv_sga.h"
 #include "cm_ubs_mem.h"
@@ -183,7 +186,16 @@ static status_t drc_check_remote_pool_layout(remote_sga_t *remote_sga)
 
 static status_t dtc_mmap_remote_data_buf_inner(remote_sga_t *remote_sga, uint32 node_id)
 {
-    if (!dtc_ub_map_allowed(node_id)) {
+    bool32 sf_remap = dtc_gbp_sf_remap_needed(node_id);
+
+    if (!sf_remap && node_id != g_instance->kernel.id) {
+        /* A rejoined peer owns a new pool; drop the leave-reform tombstone first. */
+        dtc_ub_reclaim_reset_slot(node_id);
+    }
+    if (!dtc_ub_map_allowed(node_id) && !sf_remap) {
+        return DTC_GBP_RETRY;
+    }
+    if (sf_remap && dtc_gbp_sf_prepare_remap(node_id) != OG_SUCCESS) {
         return DTC_GBP_RETRY;
     }
     int ret = OG_ERROR;
@@ -194,6 +206,9 @@ static status_t dtc_mmap_remote_data_buf_inner(remote_sga_t *remote_sga, uint32 
     if ((g_instance->kernel.attr.enable_gbp_rc && node_id >= DTC_UB_POOL_NODES) || pwd == NULL ||
         sprintf_s(data_buf_name, sizeof(data_buf_name), "%s_data_buf_part_%d", pwd->pw_name, node_id) < EOK) {
         OG_LOG_RUN_ERR("[DRC-GBP] sprintf remote data buf name fail, node_id=%u", node_id);
+        if (sf_remap) {
+            dtc_ub_local_unmapped(node_id);
+        }
         return OG_ERROR;
     }
     if (!g_instance->kernel.attr.enable_gbp_rc && remote_sga->map_success[node_id] == OG_TRUE) {
@@ -210,20 +225,63 @@ static status_t dtc_mmap_remote_data_buf_inner(remote_sga_t *remote_sga, uint32 
     if (ret != EOK) {
         OG_LOG_RUN_ERR("[DRC-GBP] Failed to map data buffer %s on node_id %u, return error:%d", data_buf_name, node_id,
                        ret);
+        if (sf_remap) {
+            /* Leave the slot retryable: UNUSED with the down bit still set is
+             * not admitted, but the next mmap must be able to reset it again. */
+            dtc_ub_local_unmapped(node_id);
+        }
         return ret;
     }
 
-    if (g_instance->kernel.attr.enable_gbp_rc) {
-        if (strcpy_s(remote_sga->object_names[node_id], sizeof(remote_sga->object_names[node_id]),
-            data_buf_name) != EOK ||
-            (node_id != g_instance->kernel.id &&
-             dtc_ub_pool_attach_locked(remote_sga, node_id, data_buf_name) != OG_SUCCESS)) {
+    /* object_names is only consumed by the server-fault attach path; keep the
+     * switch-off mmap path byte-for-byte identical to upstream. */
+    if (g_instance->kernel.attr.enable_gbp_rc &&
+        strcpy_s(remote_sga->object_names[node_id], sizeof(remote_sga->object_names[node_id]), data_buf_name) != EOK) {
+        (void)ubsmem_shmem_unmap(remote_sga->remote_buf_addr[node_id], remote_sga->remote_total_pool_size);
+        remote_sga->remote_buf_addr[node_id] = NULL;
+        return OG_ERROR;
+    }
+    if (g_instance->kernel.attr.enable_gbp_rc && node_id != g_instance->kernel.id) {
+        bool32 attach_ok;
+        if (sf_remap) {
+            /* Mapping the retained object of a dead server succeeds while its
+             * header still faults.  Probe the new pool under a guard before the
+             * attach reads it; a fault keeps the node down and retries rejoin. */
+            cm_ub_guard_frame_t *guard = cm_ub_guard_enter((uintptr_t)remote_sga->remote_buf_addr[node_id],
+                (uintptr_t)remote_sga->remote_buf_addr[node_id] + 0x1000);
+            if (guard == NULL) {
+                (void)ubsmem_shmem_unmap(remote_sga->remote_buf_addr[node_id], remote_sga->remote_total_pool_size);
+                remote_sga->remote_buf_addr[node_id] = NULL;
+                dtc_ub_local_unmapped(node_id);
+                return DTC_GBP_RETRY;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                (void)ubsmem_shmem_unmap(remote_sga->remote_buf_addr[node_id], remote_sga->remote_total_pool_size);
+                remote_sga->remote_buf_addr[node_id] = NULL;
+                dtc_ub_local_unmapped(node_id);
+                OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[GBP-SF] rejoined pool node=%u still unreadable; retry", node_id);
+                return DTC_GBP_RETRY;
+            }
+            attach_ok = (dtc_ub_pool_attach_locked(remote_sga, node_id, data_buf_name) == OG_SUCCESS);
+            cm_ub_guard_leave();
+        } else {
+            attach_ok = (dtc_ub_pool_attach_locked(remote_sga, node_id, data_buf_name) == OG_SUCCESS);
+        }
+        if (!attach_ok) {
             (void)ubsmem_shmem_unmap(remote_sga->remote_buf_addr[node_id], remote_sga->remote_total_pool_size);
             remote_sga->remote_buf_addr[node_id] = NULL;
+            if (sf_remap) {
+                dtc_ub_local_unmapped(node_id);
+            }
             return OG_ERROR;
         }
     }
     remote_sga->map_success[node_id] = OG_TRUE;
+    if (sf_remap) {
+        dtc_gbp_sf_on_pool_mapped(node_id);
+    }
     OG_LOG_RUN_INF("[DRC-GBP-BUFFER] Successfully mapped data buffer %s on node_id %u, addr: %p", data_buf_name,
                    node_id, remote_sga->remote_buf_addr[node_id]);
     return OG_SUCCESS;
@@ -236,6 +294,16 @@ status_t dtc_mmap_remote_data_buf(remote_sga_t *remote_sga, uint32 node_id)
     dtc_ub_mapping_end();
     return status;
 }
+
+/*
+ * _ENABLE_GBP_RC: the CMS restarts a crashed node as soon as the cluster view
+ * allows, which can be a few seconds before the survivor's GBP fault cleanup
+ * deallocates that node's previous-incarnation provider pool.  Reuse of the
+ * stale object is forbidden (the old buffers belong to the dead incarnation),
+ * so wait briefly for the survivor to reclaim it instead of failing DRC init
+ * and losing the restart ("already exist (ret=6021)", seen 2026-12-06).
+ */
+#define DRC_STALE_POOL_WAIT_SECONDS 60
 
 static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
 {
@@ -289,6 +357,21 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
     ret = ubsmem_shmem_allocate_with_provider(&provider, data_buf_name,
         remote_sga->remote_total_pool_size, 0600,
         UBSM_FLAG_WR_DELAY_COMP | UBSM_FLAG_ONLY_IMPORT_NONCACHE);
+    if (SECUREC_UNLIKELY(ret == UBSM_ERR_ALREADY_EXIST && g_instance->kernel.attr.enable_gbp_rc)) {
+        for (uint32 waited = 0; waited < DRC_STALE_POOL_WAIT_SECONDS; waited++) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DRC][UBSM-PROVIDER] pool %s still held by the previous incarnation (ret=%d); "
+                "waiting for the survivor to reclaim it (%us/%us)", data_buf_name, ret, waited,
+                (uint32)DRC_STALE_POOL_WAIT_SECONDS);
+            cm_sleep(1000);
+            ret = ubsmem_shmem_allocate_with_provider(&provider, data_buf_name,
+                remote_sga->remote_total_pool_size, 0600,
+                UBSM_FLAG_WR_DELAY_COMP | UBSM_FLAG_ONLY_IMPORT_NONCACHE);
+            if (ret != UBSM_ERR_ALREADY_EXIST) {
+                break;
+            }
+        }
+    }
     if (ret == UBSM_ERR_ALREADY_EXIST) {
         remote_sga->data_buf_fresh = OG_FALSE;
         OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
@@ -789,6 +872,12 @@ status_t drc_init_remote_buffer()
             sga->remote_total_pool_size - sga->remote_pool_reserve_offset : 0);
     }
 
+    /* Test-only: no-op unless OGRAC_UB_FAULT_CMD is set; only meaningful while
+     * the process-crash recovery switch is on. */
+    if (g_instance->kernel.attr.enable_gbp_rc) {
+        dtc_ub_fault_harness_start();
+    }
+
     return OG_SUCCESS;
 }
 
@@ -865,13 +954,14 @@ typedef enum {
     GBP_RELOAD_DECIDE_LEADER = 0,
     GBP_RELOAD_DECIDE_NONE,
     GBP_RELOAD_DECIDE_NEED_WAIT,
+    GBP_RELOAD_DECIDE_FOREIGN_PENDING,
 } gbp_reload_decide_t;
 
 static void dtc_buf_gbp_log_lsn_mismatch_diag(knl_session_t *session, buf_ctrl_t *ctrl,
     remote_page_info_t *shmem_page_meta, uint64 head_lsn, uint64 tail_lsn, const char *phase,
     latch_mode_t mode, bool32 skip_shmem_s_lock, bool32 readonly)
 {
-    uint64 lock_ptr = shmem_page_meta->lock_ptr;
+    uint64 lock_ptr;
     int32 atomic_state = 0;
     int32 x_owner_node = -1;
     int32 write_waiters = 0;
@@ -879,8 +969,20 @@ static void dtc_buf_gbp_log_lsn_mismatch_diag(knl_session_t *session, buf_ctrl_t
     int32 lock_readonly = 0;
     int32 readonly_owner_node = -1;
     int32 readonly_owner_tid = -1;
-    uint64 ckpt_state = gbp_ckpt_get_state(shmem_page_meta);
+    uint64 ckpt_state;
     page_head_t *remote_page = ctrl->shmem_page_addr;
+    uint32 diag_home = dtc_gbp_sf_addr_home(shmem_page_meta);
+
+    if (shmem_page_meta == NULL) {
+        return;
+    }
+    if (diag_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(diag_home)) {
+        OG_LOG_RUN_ERR("[GBP-SF][%u-%u][%s]: head(%llu) tail(%llu) home=%u is down; diagnostic dump skipped",
+            ctrl->page_id.file, ctrl->page_id.page, phase, head_lsn, tail_lsn, diag_home);
+        return;
+    }
+    lock_ptr = shmem_page_meta->lock_ptr;
+    ckpt_state = gbp_ckpt_get_state(shmem_page_meta);
 
     drc_gbp_lock_info_debug_snapshot(lock_ptr, &atomic_state, &x_owner_node, &write_waiters, &owner_tid,
         &lock_readonly, &readonly_owner_node, &readonly_owner_tid);
@@ -917,7 +1019,16 @@ static gbp_reload_decide_t dtc_buf_gbp_reload_decide(knl_session_t *session, buf
     cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
     /* A local atomic operation has not published this image yet. Its page LSN
      * can be reset by formatting, so the older GBP image must not replace it. */
-    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && ctrl->gbp_store_pending) {
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && ctrl->gbp_store_pending) {
+        if (ctrl->gbp_store_owner_sid != (uint16)session->id) {
+            /* Another session owns the unpublished image in this shared ctrl.
+             * Reloading would discard its changes; proceeding would use a body
+             * whose lineage is not ours.  Let the caller yield and retry after
+             * the owner publishes. */
+            *is_load = OG_FALSE;
+            cm_spin_unlock(&bucket->lock);
+            return GBP_RELOAD_DECIDE_FOREIGN_PENDING;
+        }
         *is_load = OG_FALSE;
         cm_spin_unlock(&bucket->lock);
         return GBP_RELOAD_DECIDE_NONE;
@@ -932,7 +1043,14 @@ static gbp_reload_decide_t dtc_buf_gbp_reload_decide(knl_session_t *session, buf
         return GBP_RELOAD_DECIDE_NEED_WAIT;
     }
 
-    if (remote_head_lsn > ctrl->page->lsn) {
+    /*
+     * A LOAD_FAILED ctrl has no usable local body even when its page header
+     * happens to carry the same LSN as the shared image.  It must copy the
+     * shared body once; otherwise check_local_page reports no load, finish
+     * never enters the GBP copy path, and the read retries forever.
+     */
+    if (remote_head_lsn > ctrl->page->lsn ||
+        (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && ctrl->load_status == (uint8)BUF_LOAD_FAILED)) {
         *is_load = OG_TRUE;
         ctrl->gbp_reload_in_progress = 1;
         ctrl->gbp_reload_sid = session->id;
@@ -945,7 +1063,12 @@ static gbp_reload_decide_t dtc_buf_gbp_reload_decide(knl_session_t *session, buf
     return GBP_RELOAD_DECIDE_NONE;
 }
 
-static status_t dtc_buf_gbp_reload_decide_or_wait(knl_session_t *session, buf_ctrl_t *ctrl,
+/*
+ * Switch-off body of the reload decision: the master reads without the
+ * server-fault guards.  Kept as a separate function so the hot GBP-hit path
+ * does not pay for the guard scopes when _ENABLE_GBP_RC is off.
+ */
+static status_t dtc_buf_gbp_reload_decide_or_wait_base(knl_session_t *session, buf_ctrl_t *ctrl,
     remote_page_info_t *shmem_page_meta, bool32 *is_load)
 {
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
@@ -976,6 +1099,104 @@ static status_t dtc_buf_gbp_reload_decide_or_wait(knl_session_t *session, buf_ct
             return ret;
         }
     }
+}
+
+static status_t dtc_buf_gbp_reload_decide_or_wait_rc(knl_session_t *session, buf_ctrl_t *ctrl,
+    remote_page_info_t *shmem_page_meta, bool32 *is_load)
+{
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
+    status_t ret;
+
+    for (;;) {
+        uint64 remote_head_lsn = 0;
+        uint64 remote_tail_lsn = 0;
+        uint32 decide_home = dtc_gbp_sf_addr_home(shmem_page_meta);
+        bool32 decide_guarded = (bool32)(dtc_gbp_sf_enabled() && decide_home < DTC_UB_POOL_NODES &&
+            decide_home != (uint32)DCS_SELF_INSTID(session));
+        gbp_reload_decide_t decide;
+
+        if (decide_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(decide_home)) {
+            return DTC_GBP_RETRY;
+        }
+        {
+            bool32 decide_fault = OG_FALSE;
+            cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+            if (decide_guarded) {
+                guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                    CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+                if (guard == NULL) {
+                    decide_fault = OG_TRUE;
+                } else if (sigsetjmp(guard->jb, 1) != 0) {
+                    cm_ub_guard_leave();
+                    guard = NULL;
+                    decide_fault = OG_TRUE;
+                }
+            }
+            if (decide_fault) {
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(decide_home, "GBP reload decide SIGBUS");
+                return DTC_GBP_RETRY;
+            }
+            remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+        }
+        {
+            bool32 tail_fault = OG_FALSE;
+            cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+            if (decide_guarded) {
+                guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+                    CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+                if (guard == NULL) {
+                    tail_fault = OG_TRUE;
+                } else if (sigsetjmp(guard->jb, 1) != 0) {
+                    cm_ub_guard_leave();
+                    guard = NULL;
+                    tail_fault = OG_TRUE;
+                }
+            }
+            if (tail_fault) {
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(decide_home, "GBP reload tail SIGBUS");
+                return DTC_GBP_RETRY;
+            }
+            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        }
+
+        if (remote_head_lsn != remote_tail_lsn) {
+            OG_LOG_RUN_ERR("[DTC-GBP-CHECK][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu)",
+                ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, remote_tail_lsn);
+            dtc_buf_gbp_log_lsn_mismatch_diag(session, ctrl, shmem_page_meta, remote_head_lsn, remote_tail_lsn,
+                "reload_decide", ctrl->gbp_lock_mode, OG_FALSE,
+                ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)shmem_page_meta->lock_ptr));
+            return (SECUREC_LIKELY(!dtc_gbp_rc_enabled()) ||
+                dtc_buf_session_owns_gbp_store_fence(session, ctrl)) ? OG_ERROR : DTC_GBP_RETRY;
+        }
+
+        decide = dtc_buf_gbp_reload_decide(session, ctrl, remote_head_lsn, is_load);
+        if (decide == GBP_RELOAD_DECIDE_FOREIGN_PENDING) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[GBP-RELOAD-FOREIGN-PENDING][%u-%u] owner=%u self=%u remote=%llu local=%llu",
+                ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_store_owner_sid,
+                (uint32)session->id, remote_head_lsn, (uint64)ctrl->page->lsn);
+            return DTC_GBP_RETRY;
+        }
+        if (decide != GBP_RELOAD_DECIDE_NEED_WAIT) {
+            return OG_SUCCESS;
+        }
+
+        ret = dtc_buf_gbp_wait_reload_done(session, ctrl);
+        if (ret != OG_SUCCESS) {
+            return ret;
+        }
+    }
+}
+
+static status_t dtc_buf_gbp_reload_decide_or_wait(knl_session_t *session, buf_ctrl_t *ctrl,
+    remote_page_info_t *shmem_page_meta, bool32 *is_load)
+{
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        return dtc_buf_gbp_reload_decide_or_wait_base(session, ctrl, shmem_page_meta, is_load);
+    }
+    return dtc_buf_gbp_reload_decide_or_wait_rc(session, ctrl, shmem_page_meta, is_load);
 }
 
 static void dtc_buf_gbp_reload_end(knl_session_t *session, buf_ctrl_t *ctrl, bool32 success)
@@ -1024,6 +1245,52 @@ status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl)
     }
 
     /*
+     * gbp_reload_end() clears the flag and the leader sid together.  A flag
+     * with no leader cannot be completed by anyone (e.g., the leader faulted
+     * out mid-reload); leaving it set makes every reader wait forever.  Drop
+     * the orphaned reload and retry through the normal load path.
+     */
+    if (ctrl->gbp_reload_sid == OG_INVALID_ID16) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP][%u-%u]: clear orphaned gbp reload (in_progress=%u sid=%u)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_reload_in_progress,
+            (uint32)ctrl->gbp_reload_sid);
+        dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+        return DTC_GBP_RETRY;
+    }
+
+    remote_page_info_t *wait_meta = ctrl->shmem_page_meta;
+    uint32 wait_home = dtc_gbp_sf_addr_home(wait_meta);
+    uint16 wait_owner = OG_INVALID_ID16;
+    if (wait_meta != NULL) {
+        bool32 guarded = (bool32)(dtc_gbp_sf_enabled() && wait_home < DTC_UB_POOL_NODES &&
+            wait_home != (uint32)DCS_SELF_INSTID(session));
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (wait_home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(wait_home)) {
+            return DTC_GBP_RETRY;
+        }
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(wait_meta),
+                CM_UB_OBJ_HI(wait_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_RETRY;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(wait_home, "GBP reload wait SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+        wait_owner = wait_meta->xlog_owner_node;
+    }
+
+    /*
      * The leader can legitimately spend up to peer_flush_lsn_timeout_ms in
      * dtc_buf_wait_peer_flush_lsn() when the page's log owner dies.  If this
      * follower gave up earlier, buf_enter_page() would ABORT the whole process
@@ -1044,7 +1311,7 @@ status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl)
 
     while (ctrl->gbp_reload_in_progress) {
         uint64 elapsed_ms = (uint64)((cm_monotonic_now() - wait_start) / 1000);
-        uint16 peer = (ctrl->shmem_page_meta != NULL) ? ctrl->shmem_page_meta->xlog_owner_node : OG_INVALID_ID16;
+        uint16 peer = wait_owner;
 
         if (SECUREC_UNLIKELY(elapsed_ms >= timeout_ms)) {
             return DTC_GBP_RETRY;
@@ -1087,8 +1354,37 @@ static status_t dtc_buf_wait_readonly_clear(knl_session_t *session, ub_rw_lock_t
     uint32 times = 0;
     bool32 gbp_stats = GBP_STATS_ENABLED(session);
     date_t wait_start = gbp_stats ? cm_monotonic_now() : 0;
+    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+    uint32 ro_home = rc_on ? dtc_gbp_sf_addr_home(lock) : DTC_UB_POOL_NODES;
+    bool32 ro_guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && ro_home < DTC_UB_POOL_NODES &&
+        ro_home != (uint32)DCS_SELF_INSTID(session));
 
-    while (ub_rw_lock_get_readonly(lock)) {
+    if (rc_on && ro_home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(ro_home)) {
+        return DTC_GBP_RETRY;
+    }
+    for (;;) {
+        bool32 readonly = OG_FALSE;
+        bool32 ro_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (ro_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(lock), CM_UB_OBJ_HI(lock, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                ro_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                ro_fault = OG_TRUE;
+            }
+        }
+        if (ro_fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(ro_home, "GBP readonly wait SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+        readonly = ub_rw_lock_get_readonly(lock);
+        if (!readonly) {
+            break;
+        }
         times++;
         if (SECUREC_UNLIKELY(times > GBP_READONLY_WAIT_MAX_TIMES)) {
             OG_LOG_RUN_ERR("[DTC-GBP-COPY][%u-%u] wait readonly clear timeout", page_id.file, page_id.page);
@@ -1124,6 +1420,39 @@ static inline void dtc_buf_stat_gbp_raw_copy(knl_session_t *session, uint64 copy
     session->stat->ub_reload_from_gbp_copy_buf_time += copy_us;
 }
 
+/*
+ * Switch-on guarded page copy.  Kept in its own non-inlined function so the
+ * inline hot path carries no sigsetjmp and stays inlinable when
+ * _ENABLE_GBP_RC is off.
+ */
+static __attribute__((noinline)) status_t dcs_copy_page_to_temp_guarded(knl_session_t *session, char *temp_page,
+    char *page, uint32 page_size, errno_t *copy_err)
+{
+    uint32 copy_home = dtc_gbp_sf_addr_home(page);
+    bool32 guarded = (bool32)(copy_home < DTC_UB_POOL_NODES &&
+        copy_home != (uint32)DCS_SELF_INSTID(session));
+    cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+
+    if (copy_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(copy_home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    if (guarded) {
+        guard = cm_ub_guard_enter(CM_UB_PAGE_LO(page), CM_UB_PAGE_HI((uintptr_t)page + page_size - 1));
+        if (guard == NULL) {
+            return DTC_GBP_GUARD_UNAVAILABLE;
+        }
+        if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(copy_home, "GBP page copy SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+    }
+    *copy_err = memcpy_s(temp_page, page_size, page, page_size);
+    return OG_SUCCESS;
+}
+
 static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t *ctrl, char *temp_page,
     uint64 lock_offset)
 {
@@ -1144,7 +1473,15 @@ static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t 
     if (gbp_stats) {
         copy_start = cm_monotonic_now();
     }
-    err = memcpy_s(temp_page, page_size, page, page_size);
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: the master raw copy, no guards. */
+        err = memcpy_s(temp_page, page_size, page, page_size);
+    } else {
+        status_t copy_status = dcs_copy_page_to_temp_guarded(session, temp_page, page, page_size, &err);
+        if (copy_status != OG_SUCCESS) {
+            return copy_status;
+        }
+    }
     if (gbp_stats) {
         dtc_buf_stat_gbp_raw_copy(session, (uint64)(cm_monotonic_now() - copy_start));
     }
@@ -1171,6 +1508,18 @@ static status_t dtc_buf_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctr
         cm_spin_unlock(&bucket->lock);
         return OG_SUCCESS;
     }
+    remote_page_info_t *entry_meta = ctrl->shmem_page_meta;
+    uint16 version_owner;
+    uint64 version_timeline;
+    uint32 version_home;
+    bool32 version_guarded;
+    status_t ret;
+
+    if (entry_meta != NULL && dtc_gbp_sf_addr_down(entry_meta)) {
+        uint32 entry_home = dtc_gbp_sf_addr_home(entry_meta);
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, entry_home, "temp page entry");
+        return DTC_GBP_RETRY;
+    }
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     uint32 page_size = DEFAULT_PAGE_SIZE(session);
     buf_bucket_t *bucket = dtc_buf_get_bucket(session, ctrl);
@@ -1184,7 +1533,45 @@ static status_t dtc_buf_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctr
          * shared version would reintroduce the suffix beyond the aborted node's WAL. */
         return OG_SUCCESS;
     }
-    OG_RETURN_IFERR(dtc_buf_wait_peer_flush_lsn(session, ctrl, ((page_head_t *)temp_page)->lsn));
+    ret = dtc_buf_wait_peer_flush_lsn(session, ctrl, ((page_head_t *)temp_page)->lsn);
+    if (ret != OG_SUCCESS) {
+        return ret;
+    }
+
+    /*
+     * Read the shared provenance BEFORE taking the bucket spinlock: the peer
+     * pool can fault at any time and a longjmp must never cross a held
+     * spinlock.  The version fields describe the same shared image that the
+     * following copy publishes, and the seqlock makes a torn observation
+     * detectable by checkpoint readers.
+     */
+    entry_meta = ctrl->shmem_page_meta;
+    if (entry_meta == NULL) {
+        return DTC_GBP_RETRY;
+    }
+    version_home = dtc_gbp_sf_addr_home(entry_meta);
+    version_guarded = (bool32)(version_home < DTC_UB_POOL_NODES &&
+        version_home != (uint32)DCS_SELF_INSTID(session));
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (version_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(entry_meta),
+                CM_UB_OBJ_HI(entry_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(version_home, "temp page provenance SIGBUS");
+                (void)dtc_gbp_sf_detach_ctrl(session, ctrl, version_home, "temp page provenance");
+                return DTC_GBP_RETRY;
+            }
+        }
+        version_owner = entry_meta->xlog_owner_node;
+        version_timeline = remote_page_info_get_timeline_id(entry_meta);
+    }
 
     cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
     /* Recheck at the actual replacement point as well as at admission. */
@@ -1198,8 +1585,8 @@ static status_t dtc_buf_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctr
     (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
     err = memcpy_s(ctrl->page, page_size, temp_page, page_size);
     knl_securec_check(err);
-    ctrl->gbp_version_owner = ctrl->shmem_page_meta->xlog_owner_node;
-    ctrl->gbp_version_timeline = remote_page_info_get_timeline_id(ctrl->shmem_page_meta);
+    ctrl->gbp_version_owner = version_owner;
+    ctrl->gbp_version_timeline = version_timeline;
     ctrl->gbp_version_lsn = ctrl->page->lsn;
     ctrl->gbp_version_valid = OG_TRUE;
     (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
@@ -1253,8 +1640,60 @@ static status_t dtc_buf_gbp_check_lsn_before_commit(knl_session_t *session, buf_
     bool32 owns_store_fence, const char *phase)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
-    uint64 remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
-    uint64 remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+    uint32 lsn_home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    bool32 lsn_guarded = (bool32)(lsn_home < DTC_UB_POOL_NODES &&
+        lsn_home != (uint32)DCS_SELF_INSTID(session));
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+
+    (void)phase;
+    if (lsn_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(lsn_home)) {
+        return DTC_GBP_RETRY;
+    }
+    {
+        bool32 lsn_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (lsn_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                lsn_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                lsn_fault = OG_TRUE;
+            }
+        }
+        if (!lsn_fault) {
+            remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+        } else {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(lsn_home, "GBP lsn check SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+    }
+    {
+        bool32 tail_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (lsn_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+            if (guard == NULL) {
+                tail_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                tail_fault = OG_TRUE;
+            }
+        }
+        if (!tail_fault) {
+            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        } else {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(lsn_home, "GBP lsn tail SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+    }
 
     if (remote_head_lsn == remote_tail_lsn) {
         return OG_SUCCESS;
@@ -1314,8 +1753,37 @@ static status_t dtc_buf_copy_from_gbp_shmem(knl_session_t *session, buf_ctrl_t *
      * existing wait/recopy behaviour here; the dedicated "do not reload over
      * pending local changes" fix is tracked separately.
      */
-    if (!ub_rw_lock_get_readonly(lock)) {
-        return OG_ERROR;
+    {
+        bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+        uint32 ro_home = rc_on ? dtc_gbp_sf_addr_home(lock) : DTC_UB_POOL_NODES;
+        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && ro_home < DTC_UB_POOL_NODES &&
+            ro_home != (uint32)DCS_SELF_INSTID(session));
+        bool32 fault = OG_FALSE;
+        bool32 readonly = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+
+        if (rc_on && ro_home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(ro_home)) {
+            return DTC_GBP_RETRY;
+        }
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(lock), CM_UB_OBJ_HI(lock, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(ro_home, "GBP copy readonly SIGBUS");
+            return DTC_GBP_RETRY;
+        }
+        readonly = ub_rw_lock_get_readonly(lock);
+        if (!readonly) {
+            return OG_ERROR;
+        }
     }
 
     ret = dtc_buf_wait_readonly_clear(session, lock, ctrl->page_id);
@@ -1348,7 +1816,122 @@ void dtc_buf_gbp_hold(buf_ctrl_t *ctrl, latch_mode_t mode)
     ctrl->gbp_lock_mode = (uint8)mode;
 }
 
-status_t dtc_buf_gbp_unhold(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+static void dtc_buf_gbp_local_unhold(buf_ctrl_t *ctrl, latch_mode_t mode)
+{
+    if (mode == LATCH_MODE_S && cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) > 0) {
+        (void)cm_atomic32_add(&ctrl->gbp_lock_local.s_ref, -1);
+    } else if (mode != LATCH_MODE_S && cm_atomic32_get(&ctrl->gbp_lock_local.ww_ref) > 0) {
+        (void)cm_atomic32_add(&ctrl->gbp_lock_local.ww_ref, -1);
+    }
+    ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+}
+
+static status_t dtc_buf_gbp_unhold_rc(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+{
+    remote_page_info_t *entry_meta = ctrl->shmem_page_meta;
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
+    uint32 home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(entry_meta) : DTC_UB_POOL_NODES;
+    bool32 guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES &&
+        home != (uint32)DCS_SELF_INSTID(session));
+    uint64 lock_ptr = 0;
+    ub_rw_lock_t *lock;
+    ub_location_t lock_location;
+    int ret;
+    const char *lock_type;
+
+    if (SECUREC_UNLIKELY(rc_on) && entry_meta != NULL && home < DTC_UB_POOL_NODES &&
+        dtc_ub_pool_is_down(home)) {
+        /* The remote lock word is unreachable; release only this node's local
+         * bookkeeping and let cleanup detach the binding. */
+        dtc_buf_gbp_local_unhold(ctrl, mode);
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[GBP-SF] local-only unhold page=%u-%u home=%u mode=%u s_ref=%d ww_ref=%d",
+            ctrl->page_id.file, ctrl->page_id.page, home, (uint32)mode,
+            (int32)cm_atomic32_get(&ctrl->gbp_lock_local.s_ref),
+            (int32)cm_atomic32_get(&ctrl->gbp_lock_local.ww_ref));
+        return OG_SUCCESS;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
+    if (entry_meta == NULL) {
+        return OG_SUCCESS;
+    }
+    if (guarded && !cm_ub_guard_available()) {
+        dtc_buf_gbp_local_unhold(ctrl, mode);
+        OG_LOG_RUN_WAR("[GBP-SF] unhold page=%u-%u: no guard frame, local-only", ctrl->page_id.file,
+            ctrl->page_id.page);
+        return OG_SUCCESS;
+    }
+    {
+        bool32 meta_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(entry_meta),
+                CM_UB_OBJ_HI(entry_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                meta_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                meta_fault = OG_TRUE;
+            }
+        }
+        if (meta_fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "GBP unhold meta SIGBUS");
+            dtc_buf_gbp_local_unhold(ctrl, mode);
+            return OG_SUCCESS;
+        }
+        lock_ptr = entry_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        return OG_SUCCESS;
+    }
+
+    lock = (ub_rw_lock_t *)(uintptr_t)lock_ptr;
+    lock_location = ub_make_location((uint8)DCS_SELF_INSTID(session));
+    {
+        bool32 lock_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                lock_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                lock_fault = OG_TRUE;
+            }
+        }
+        if (lock_fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "GBP unhold SIGBUS");
+            dtc_buf_gbp_local_unhold(ctrl, mode);
+            return OG_SUCCESS;
+        }
+        if (mode == LATCH_MODE_S) {
+            ret = ub_rw_lock_s_unlock_local(lock, NULL, &lock_location, &ctrl->gbp_lock_local);
+            lock_type = "shared";
+        } else {
+            ret = ub_rw_lock_x_unlock(lock, NULL, &lock_location);
+            lock_type = "exlcusive";
+        }
+    }
+
+    if (ret != UB_LOCK_SUCCESS) {
+        OG_LOG_RUN_ERR("[DRC-GBP-LOCK] Failed to release %s lock for page (%u-%u):%d", lock_type, ctrl->page_id.file,
+                       ctrl->page_id.page, ret);
+        return OG_ERROR;
+    }
+
+    ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+    return OG_SUCCESS;
+}
+
+/*
+ * Switch-off body: the master GBP unlock, with no guard windows.
+ */
+status_t dtc_buf_gbp_unhold_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
 {
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
@@ -1386,6 +1969,14 @@ status_t dtc_buf_gbp_unhold(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode
     return OG_SUCCESS;
 }
 
+status_t dtc_buf_gbp_unhold(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+{
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        return dtc_buf_gbp_unhold_base(session, ctrl, mode);
+    }
+    return dtc_buf_gbp_unhold_rc(session, ctrl, mode);
+}
+
 static uint32 dtc_buf_gbp_release_session_s_locks(knl_session_t *session, buf_ctrl_t *ctrl, uint32 *saved_indices,
     uint32 max_saved)
 {
@@ -1415,6 +2006,11 @@ static void dtc_buf_gbp_restore_session_s_locks(knl_session_t *session, buf_ctrl
     ub_rw_lock_t *lock = (ub_rw_lock_t *)(uintptr_t)lock_offset;
     ub_location_t lock_location = ub_make_location((uint8)DCS_SELF_INSTID(session));
 
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+        dtc_gbp_sf_addr_down((const void *)(uintptr_t)lock_offset)) {
+        return;
+    }
+
     for (uint32 j = 0; j < saved_count; j++) {
         uint32 i = saved_indices[j];
 
@@ -1436,6 +2032,10 @@ bool32 dtc_buf_session_owns_gbp_store_fence(knl_session_t *session, buf_ctrl_t *
     if (!ctrl->gbp_store_pending) {
         return OG_FALSE;
     }
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+        ctrl->gbp_store_owner_sid != (uint16)session->id) {
+        return OG_FALSE;
+    }
 
     for (uint32 i = 0; i < session->changed_count; i++) {
         if (session->changed_pages[i] == ctrl) {
@@ -1448,7 +2048,9 @@ bool32 dtc_buf_session_owns_gbp_store_fence(knl_session_t *session, buf_ctrl_t *
 static void dtc_buf_gbp_abort_x_after_upgrade(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lock_offset,
     bool32 x_already_held, bool32 did_s_upgrade, const uint32 *saved_indices, uint32 saved_count)
 {
-    if (!x_already_held) {
+    if (!x_already_held &&
+        !(SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+          dtc_gbp_sf_addr_down((const void *)(uintptr_t)lock_offset))) {
         (void)drc_gbp_distribute_unlock(session, lock_offset, ctrl->page_id, LATCH_MODE_X);
     }
     if (did_s_upgrade) {
@@ -1529,6 +2131,16 @@ static status_t dtc_buf_clear_stale_gbp_mapping(knl_session_t *session, buf_ctrl
         return OG_ERROR;
     }
     if (ctrl->in_ckpt) {
+        bool32 dirty = (bool32)(ctrl->is_dirty || ctrl->is_remote_dirty);
+        if (dirty) {
+            if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+                OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[GBP-DROP-STALE-MAP][%u-%u] pop dirty local_lsn=%llu gen=%u in_ckpt=%u",
+                    ctrl->page_id.file, ctrl->page_id.page,
+                    ctrl->page == NULL ? 0 : (uint64)ctrl->page->lsn, ctrl->gbp_slot_generation,
+                    (uint32)ctrl->in_ckpt);
+            }
+        }
         if (ckpt->batch_end == ctrl) {
             ckpt->batch_end = ctrl->ckpt_prev;
         }
@@ -1536,6 +2148,14 @@ static status_t dtc_buf_clear_stale_gbp_mapping(knl_session_t *session, buf_ctrl
     }
     ctrl->is_dirty = 0;
     ctrl->is_remote_dirty = 0;
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        /* The dropped image belonged to the stale peer incarnation; the EDP
+         * marker must go with it, otherwise the follow-up disk load trips
+         * buf_load_page's "!(is_edp || is_dirty)" assertion.  With the switch
+         * off keep the master state exactly as it was. */
+        ctrl->is_edp = 0;
+        ctrl->edp_map = 0;
+    }
     ctrl->shmem_page_meta = NULL;
     ctrl->shmem_page_addr = NULL;
     ctrl->gbp_slot_generation = 0;
@@ -1549,6 +2169,30 @@ static status_t dtc_buf_clear_stale_gbp_mapping(knl_session_t *session, buf_ctrl
     return OG_SUCCESS;
 }
 
+/*
+ * A ctrl can outlive the UB mapping its GBP binding pointed into.  After a
+ * peer crash and rejoin the stale address resolves to no locally mapped pool;
+ * the UB guard cannot be armed for it, so any metadata dereference faults as an
+ * unrecoverable SIGSEGV instead of a recoverable SIGBUS.  Verify the binding is
+ * backed by a currently mapped pool range before reading through it.
+ */
+static bool32 dtc_buf_gbp_meta_reachable(remote_page_info_t *meta)
+{
+    remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
+    uint32 home;
+
+    if (meta == NULL) {
+        return OG_FALSE;
+    }
+    /* The lifecycle range check is the authoritative "inside a mapped pool"
+     * test: it resolves the address against the registered pool mappings. */
+    home = dtc_ub_address_node(meta);
+    if (home >= DTC_UB_POOL_NODES) {
+        return OG_FALSE;
+    }
+    return (bool32)(rsga->map_success[home] == OG_TRUE && rsga->remote_buf_addr[home] != NULL);
+}
+
 static status_t dtc_buf_retire_stale_gbp_mapping(knl_session_t *session, buf_ctrl_t *ctrl, const char *where)
 {
     (void)where;
@@ -1558,7 +2202,32 @@ static status_t dtc_buf_retire_stale_gbp_mapping(knl_session_t *session, buf_ctr
     return OG_ERROR;
 }
 
-status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load)
+/*
+ * A guarded read faulted after the GBP reference was taken.  Keep the local
+ * dirty image, drop the unreachable binding and let dtc_read_page retry
+ * through the local/disk path.  The remote lock is intentionally not released:
+ * its word is unreachable once the pool's server is gone.
+ */
+static status_t dtc_buf_gbp_fault_after_lock(knl_session_t *session, buf_ctrl_t *ctrl, uint32 home,
+    latch_mode_t mode, bool32 skip_shmem_s_lock, const char *reason)
+{
+    dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+    dtc_gbp_sf_mark_down(home, reason);
+    if (!skip_shmem_s_lock) {
+        (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+    }
+    ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+    (void)dtc_gbp_sf_detach_ctrl(session, ctrl, home, reason);
+    return DTC_GBP_RETRY;
+}
+
+/*
+ * Switch-off body of the GBP local-page check: the master implementation,
+ * duplicated so the hot path carries no server-fault guards or sigsetjmp.
+ * Nested OFF-path calls below target the _base entries directly; the public
+ * dispatchers would resolve to the same functions while the switch is off.
+ */
+status_t dtc_buf_check_local_page_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load)
 {
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
@@ -1663,7 +2332,7 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
              * FORCE_S/others via drc_gbp_distribute_lock). dtc_buf_gbp_unhold dispatches on
              * mode itself, so pass the real mode instead of hardcoding LATCH_MODE_S - otherwise
              * a FORCE_S caller's real X lock would never be released (lock leak). */
-            (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+            (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
         }
         ctrl->gbp_lock_mode = DRC_LOCK_NULL;
 
@@ -1697,7 +2366,7 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
             dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
                 s_upgraded_count);
         } else if (!skip_shmem_s_lock) {
-            (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+            (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
         }
         return ret;
     }
@@ -1722,6 +2391,438 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
 
     uint64 remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
     uint64 remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+
+    if (remote_head_lsn != remote_tail_lsn) {
+        OG_LOG_RUN_ERR("[DTC-GBP-CHECK][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, remote_tail_lsn);
+        dtc_buf_gbp_log_lsn_mismatch_diag(session, ctrl, shmem_page_meta, remote_head_lsn, remote_tail_lsn,
+            "check_local", mode, skip_shmem_s_lock, readonly);
+        if (SECUREC_LIKELY(!dtc_gbp_rc_enabled()) || owns_store_fence) {
+            /* Switch-off / store-session re-entry: release and report an error. */
+            if (mode == LATCH_MODE_X) {
+                dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade,
+                    s_upgraded, s_upgraded_count);
+            } else if (!skip_shmem_s_lock) {
+                ret = dtc_buf_gbp_unhold_base(session, ctrl, mode);
+                if (ret != OG_SUCCESS) {
+                    return ret;
+                }
+            }
+            return OG_ERROR;
+        }
+        return dtc_buf_gbp_retry_after_check(session, ctrl, lock_offset, mode, x_already_held, did_s_upgrade,
+            s_upgraded, s_upgraded_count, skip_shmem_s_lock);
+    }
+
+    if (remote_head_lsn < ctrl->page->lsn && readonly == false) {
+        OG_LOG_RUN_ERR("[DTC-GBP-CHECK][%u-%u]: lsn check failed, remote page lsn(%llu), ctrl->page->lsn(%llu), "
+            "readonly:%d tid:%d",
+            ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, ctrl->page->lsn, (int32)readonly,
+            (int32)cm_get_current_thread_id());
+        if (mode == LATCH_MODE_X) {
+            dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
+                s_upgraded_count);
+        } else if (!skip_shmem_s_lock) {
+            ret = dtc_buf_gbp_unhold_base(session, ctrl, mode);
+            if (ret != OG_SUCCESS) {
+                return ret;
+            }
+        }
+        return OG_ERROR;
+    }
+
+    /*
+     * Atomically compare remote/local LSN and mark gbp_reload_in_progress under bucket lock.
+     * Followers wait and retry until leader finishes, eliminating TOCTOU between reload wait and try_begin.
+     */
+    date_t reload_decide_start = 0;
+    if (gbp_stats) {
+        reload_decide_start = cm_monotonic_now();
+    }
+    ret = dtc_buf_gbp_reload_decide_or_wait_base(session, ctrl, shmem_page_meta, is_load);
+    if (gbp_stats) {
+        session->ub_req_reload_wait_us += (uint64)(cm_monotonic_now() - reload_decide_start);
+    }
+    if (ret != OG_SUCCESS) {
+        if (mode == LATCH_MODE_X) {
+            dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
+                s_upgraded_count);
+        } else if (!skip_shmem_s_lock) {
+            /* drc_gbp_distribute_unlock() now rejects S-mode unlocks (it has no access to
+             * ctrl->gbp_lock_local), so it must not be used here. dtc_buf_gbp_unhold() dispatches
+             * on mode itself (S -> s_unlock_local, others -> x_unlock), matching whatever was
+             * actually acquired above. */
+            (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
+        }
+        return ret;
+    }
+    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    OG_LOG_DEBUG_INF(
+        "[DTC-GBP-CHECK][%u-%u]: check local page success, remote page lsn(%llu), local page lsn(%llu), mode: %u, "
+        "skip_shmem_s_lock %d, is_load %d, readonly %d, reload %d, gen %u, tid:%d",
+        ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, ctrl->page->lsn, mode,
+        skip_shmem_s_lock, *is_load, readonly, (int32)ctrl->gbp_reload_in_progress,
+        ctrl->gbp_reload_generation, (int32)cm_get_current_thread_id());
+
+    if (!(mode == LATCH_MODE_X && x_already_held) && !skip_shmem_s_lock) {
+        dtc_buf_gbp_hold(ctrl, mode);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load)
+{
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
+    remote_page_info_t *entry_meta = ctrl->shmem_page_meta;
+    if (SECUREC_UNLIKELY(rc_on) && entry_meta != NULL &&
+        (dtc_gbp_sf_addr_down(entry_meta) || !dtc_buf_gbp_meta_reachable(entry_meta))) {
+        uint32 entry_home = dtc_gbp_sf_addr_home(entry_meta);
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, entry_home, "read entry");
+        return DTC_GBP_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint32 meta_home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(shmem_page_meta) : DTC_UB_POOL_NODES;
+    bool32 meta_guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() &&
+        meta_home < DTC_UB_POOL_NODES && meta_home != (uint32)DCS_SELF_INSTID(session));
+    uint16 meta_owner;
+    uint64 lock_offset;
+    uint64 page_timeline;
+
+    if (SECUREC_UNLIKELY(rc_on) && meta_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(meta_home)) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "read precheck");
+        return DTC_GBP_RETRY;
+    }
+    if (meta_guarded && !cm_ub_guard_available()) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "read guard depth");
+        return DTC_GBP_RETRY;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_RETRY;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(meta_home, "GBP read meta SIGBUS");
+                (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "read meta fault");
+                return DTC_GBP_RETRY;
+            }
+        }
+        meta_owner = shmem_page_meta->xlog_owner_node;
+        lock_offset = shmem_page_meta->lock_ptr;
+        page_timeline = remote_page_info_get_timeline_id(shmem_page_meta);
+    }
+
+    /*
+     * A cached ctrl may still point at the aborted node's pool after the reclaim
+     * cleared its mapping, or at an older incarnation of a peer that has since
+     * restarted.  Such a binding cannot enter the GBP lock/flush path: retire it
+     * here, before any GBP lock is taken, so the retry re-reads the page through
+     * DRC/disk.  Otherwise the flush wait re-maps a pool name that no longer
+     * exists, returns OG_ERROR, and CM_ABORT in buf_enter_page kills the process.
+     * A slot homed in the local pool can also carry the old incarnation's image;
+     * retire it on a positive timeline mismatch too, otherwise the peer-flush
+     * wait compares the stale page timeline with the live incarnation and aborts
+     * the reader.  A missing owner mapping alone is not proof of staleness for a
+     * local slot, so that slot stays usable.
+     */
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled()) && meta_owner < DTC_UB_POOL_NODES &&
+        meta_owner != DCS_SELF_INSTID(session)) {
+        bool32 remote_home = (bool32)(meta_home < DTC_UB_POOL_NODES &&
+            meta_home != DCS_SELF_INSTID(session));
+        remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
+        bool32 mapped = (bool32)(rsga->map_success[meta_owner] == OG_TRUE &&
+                                 rsga->remote_buf_addr[meta_owner] != NULL);
+        bool32 peer_tl_fault = OG_FALSE;
+        uint64 peer_timeline = mapped ? dtc_gbp_sf_peer_timeline(meta_owner, &peer_tl_fault) : 0;
+        /*
+         * A down peer reports a fault instead of a timeline.  That is a durable
+         * state, not a transient read fault: retrying here would spin every read
+         * whose last writer was the dead node (and block recovery cleanup).
+         * Keep the local slot and skip the incarnation comparison.
+         */
+        if (peer_tl_fault && !dtc_gbp_sf_is_down(meta_owner)) {
+            return DTC_GBP_RETRY;
+        }
+
+        bool32 old_incarnation = (bool32)(!peer_tl_fault && page_timeline != 0 &&
+            peer_timeline != 0 && page_timeline != peer_timeline);
+        if (old_incarnation || (remote_home && !mapped)) {
+            return dtc_buf_retire_stale_gbp_mapping(session, ctrl, "peer pool/incarnation changed");
+        }
+    }
+    status_t ret;
+    bool32 x_already_held = OG_FALSE;
+    bool32 did_s_upgrade = OG_FALSE;
+    bool32 owns_store_fence = OG_FALSE;
+    bool32 skip_shmem_s_lock = OG_FALSE;
+    uint32 s_upgraded[KNL_MAX_PAGE_STACK_DEPTH];
+    uint32 s_upgraded_count = 0;
+    bool32 gbp_stats = GBP_STATS_ENABLED(session);
+    date_t gbp_lock_start = gbp_stats ? cm_monotonic_now() : 0;
+
+    /*
+     * Baseline hot hit: take GBP lock first, then validate. Generation check is only an
+     * extra compare under that lock — do not pre-lock retire (that flooded EAGAIN/MES).
+     */
+    bool32 lock_fault = OG_FALSE;
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_offset),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_offset, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "lock guard depth");
+                return DTC_GBP_RETRY;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                lock_fault = OG_TRUE;
+            }
+        }
+        if (!lock_fault) {
+            if (mode == LATCH_MODE_X) {
+                ub_rw_lock_t *lock = (ub_rw_lock_t *)(uintptr_t)lock_offset;
+                x_already_held = ub_rw_lock_is_x_held_by_current_thread(lock, (uint8)DCS_SELF_INSTID(session),
+                    (int32)cm_get_current_thread_id());
+                s_upgraded_count = dtc_buf_gbp_release_session_s_locks(session, ctrl, s_upgraded,
+                    KNL_MAX_PAGE_STACK_DEPTH);
+                did_s_upgrade = (s_upgraded_count > 0);
+            }
+
+            // The same session reenter witch s lock. if like that Conditionallockbufferforcleanup in pg.
+            owns_store_fence = dtc_buf_session_owns_gbp_store_fence(session, ctrl);
+            skip_shmem_s_lock = (bool32)(mode == LATCH_MODE_S && owns_store_fence);
+            if (skip_shmem_s_lock) {
+                ret = OG_SUCCESS;
+            } else if (mode == LATCH_MODE_X && owns_store_fence) {
+                ret = drc_gbp_distribute_lock_reenter(session, lock_offset, ctrl->page_id);
+            } else if (mode == LATCH_MODE_S) {
+                ub_rw_lock_t *s_lock = (ub_rw_lock_t *)(uintptr_t)lock_offset;
+                ub_location_t s_loc = ub_make_location((uint8)DCS_SELF_INSTID(session));
+                int s_ret = ub_rw_lock_s_lock_local(s_lock, NULL, &s_loc, &ctrl->gbp_lock_local);
+                ret = (s_ret == UB_LOCK_SUCCESS) ? OG_SUCCESS : OG_ERROR;
+            } else {
+                ret = drc_gbp_distribute_lock(session, lock_offset, ctrl->page_id, mode);
+            }
+        }
+    }
+    if (lock_fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(meta_home, "GBP lock SIGBUS");
+        ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "lock fault");
+        return DTC_GBP_RETRY;
+    }
+
+    if (gbp_stats && !skip_shmem_s_lock) {
+        session->ub_req_gbp_lock_mode = (uint8)mode;
+        session->ub_req_gbp_lock_us = (uint64)(cm_monotonic_now() - gbp_lock_start);
+    }
+
+    if (ret != OG_SUCCESS) {
+        if (mode == LATCH_MODE_X && did_s_upgrade) {
+            dtc_buf_gbp_restore_session_s_locks(session, ctrl, lock_offset, s_upgraded, s_upgraded_count);
+        }
+        return ret;
+    }
+    if (!skip_shmem_s_lock) {
+        ctrl->gbp_lock_mode = mode;
+    }
+
+    /*
+     * After lock: only true eviction reuse (gen bump / tombstone) retires + EAGAIN remaster.
+     * Same-gen page mismatch (and other non-evict failures) stay baseline OG_ERROR —
+     * no clear mapping, no remaster retry.
+     */
+    bool32 slot_matches;
+    bool32 evict_reuse;
+    bool32 post_fault = OG_FALSE;
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                post_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                post_fault = OG_TRUE;
+            }
+        }
+        if (!post_fault) {
+            slot_matches = (bool32)(dtc_buf_gbp_slot_still_this_hot_page(ctrl) &&
+                shmem_page_meta->file_id == ctrl->page_id.file &&
+                shmem_page_meta->page_id == ctrl->page_id.page);
+            evict_reuse = (bool32)(shmem_page_meta->generation != ctrl->gbp_slot_generation ||
+                gbp_slot_page_is_invalid(shmem_page_meta));
+        }
+    }
+    if (post_fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(meta_home, "GBP post-lock validation SIGBUS");
+        if (!skip_shmem_s_lock) {
+            (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+        }
+        ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "post-lock fault");
+        return DTC_GBP_RETRY;
+    }
+    if (!slot_matches) {
+
+        if (mode == LATCH_MODE_X) {
+            dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
+                s_upgraded_count);
+        } else if (!skip_shmem_s_lock) {
+            /* Must unlock with the mode actually acquired above (S via s_lock_local, X for
+             * FORCE_S/others via drc_gbp_distribute_lock). dtc_buf_gbp_unhold dispatches on
+             * mode itself, so pass the real mode instead of hardcoding LATCH_MODE_S - otherwise
+             * a FORCE_S caller's real X lock would never be released (lock leak). */
+            (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+        }
+        ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+
+        if (evict_reuse) {
+            return dtc_buf_retire_stale_gbp_mapping(session, ctrl, "post_lock");
+        }
+
+        if (shmem_page_meta != NULL &&
+            (shmem_page_meta->file_id != ctrl->page_id.file || shmem_page_meta->page_id != ctrl->page_id.page)) {
+            datafile_t *df = DATAFILE_GET(session, ctrl->page_id.file);
+            OG_LOG_RUN_ERR(
+                "[BUFFER-GBP] page in gbp %u-%u is incorret: local buffer file id %u, page id %u, file name %s",
+                shmem_page_meta->file_id, shmem_page_meta->page_id, ctrl->page_id.file, ctrl->page_id.page,
+                df->ctrl->name);
+        } else {
+            OG_LOG_RUN_ERR("[BUFFER-GBP][%u-%u] gbp slot not usable after lock (non-evict)",
+                ctrl->page_id.file, ctrl->page_id.page);
+        }
+        return OG_ERROR;
+    }
+
+    // LSN Check: Ensure the requester doesn't have a "newer" LSN than the gbp owner
+    bool32 readonly = OG_FALSE;
+    {
+        bool32 ro_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_offset),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_offset, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                ro_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                ro_fault = OG_TRUE;
+            }
+        }
+        if (!ro_fault) {
+            readonly = ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)lock_offset);
+        } else {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(meta_home, "GBP readonly read SIGBUS");
+            if (!skip_shmem_s_lock) {
+                (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+            }
+            ctrl->gbp_lock_mode = DRC_LOCK_NULL;
+            (void)dtc_gbp_sf_detach_ctrl(session, ctrl, meta_home, "readonly fault");
+            return DTC_GBP_RETRY;
+        }
+    }
+    if (ctrl->gbp_reload_in_progress && !dtc_buf_gbp_reload_owned_by_session(session, ctrl)) {
+        ret = dtc_buf_gbp_wait_reload_done(session, ctrl);
+    } else {
+        ret = OG_SUCCESS;
+    }
+    if (ret != OG_SUCCESS) {
+        if (mode == LATCH_MODE_X) {
+            dtc_buf_gbp_abort_x_after_upgrade(session, ctrl, lock_offset, x_already_held, did_s_upgrade, s_upgraded,
+                s_upgraded_count);
+        } else if (!skip_shmem_s_lock) {
+            (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+        }
+        return ret;
+    }
+
+    /*
+     * The two LSN fields checked below are published separately from the 8KB
+     * page body and from page_tail.pcn.  Validate the actual page version
+     * before accepting it; a PCN mismatch is retried.  The fence itself is
+     * not used as a data-completion barrier: the writer may clear it before
+     * the bulk stores are remotely visible, so the read retry (and, longer
+     * term, a full-page generation/completion barrier) is the protection.
+     */
+    bool32 page_pcn_ok = OG_TRUE;
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+    if (meta_guarded) {
+        bool32 pc_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+            CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+        if (guard == NULL) {
+            pc_fault = OG_TRUE;
+        } else if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            pc_fault = OG_TRUE;
+        }
+        if (pc_fault) {
+            return dtc_buf_gbp_fault_after_lock(session, ctrl, meta_home, mode, skip_shmem_s_lock,
+                "GBP page validation SIGBUS");
+        }
+        if (!owns_store_fence) {
+            page_head_t *remote_page = (page_head_t *)ctrl->shmem_page_addr;
+            if (remote_page != NULL && PAGE_SIZE(*remote_page) == DEFAULT_PAGE_SIZE(session) &&
+                !CHECK_PAGE_PCN(remote_page)) {
+                page_pcn_ok = OG_FALSE;
+            }
+        }
+        if (page_pcn_ok) {
+            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        }
+    } else {
+        if (SECUREC_UNLIKELY(rc_on) && !owns_store_fence) {
+            page_head_t *remote_page = (page_head_t *)ctrl->shmem_page_addr;
+            if (remote_page != NULL && PAGE_SIZE(*remote_page) == DEFAULT_PAGE_SIZE(session) &&
+                !CHECK_PAGE_PCN(remote_page)) {
+                page_pcn_ok = OG_FALSE;
+            }
+        }
+        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+    }
+    if (!page_pcn_ok) {
+        return dtc_buf_gbp_retry_after_check(session, ctrl, lock_offset, mode, x_already_held, did_s_upgrade,
+            s_upgraded, s_upgraded_count, skip_shmem_s_lock);
+    }
+    {
+        bool32 head_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                head_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                head_fault = OG_TRUE;
+            }
+        }
+        if (head_fault) {
+            return dtc_buf_gbp_fault_after_lock(session, ctrl, meta_home, mode, skip_shmem_s_lock,
+                "GBP head lsn SIGBUS");
+        }
+        remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    }
 
     if (remote_head_lsn != remote_tail_lsn) {
         OG_LOG_RUN_ERR("[DTC-GBP-CHECK][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu)",
@@ -1787,7 +2888,27 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
         }
         return ret;
     }
-    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    {
+        bool32 final_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                final_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                final_fault = OG_TRUE;
+            }
+        }
+        if (final_fault) {
+            dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+            return dtc_buf_gbp_fault_after_lock(session, ctrl, meta_home, mode, skip_shmem_s_lock,
+                "GBP final lsn SIGBUS");
+        }
+        remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    }
     OG_LOG_DEBUG_INF(
         "[DTC-GBP-CHECK][%u-%u]: check local page success, remote page lsn(%llu), local page lsn(%llu), mode: %u, "
         "skip_shmem_s_lock %d, is_load %d, readonly %d, reload %d, gen %u, tid:%d",
@@ -1801,7 +2922,21 @@ status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latc
     return OG_SUCCESS;
 }
 
-status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load)
+{
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        return dtc_buf_check_local_page_base(session, ctrl, mode, is_load);
+    }
+    return dtc_buf_check_local_page_rc(session, ctrl, mode, is_load);
+}
+
+/*
+ * Switch-off body: the master implementation, duplicated so the hot
+ * path carries no server-fault guards or sigsetjmp.
+ * Nested OFF-path unhold calls use the _base entry directly; the public
+ * dispatcher would resolve to it while the switch is off.
+ */
+status_t dtc_buf_try_load_from_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
 {
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     remote_sga_t *remote_sga = &DRC_RES_CTX->remote_sga;
@@ -1835,13 +2970,240 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
         if (ret != OG_SUCCESS) {
             if (!dtc_gbp_rc_enabled()) {
                 /* The switch-off path released the GBP reference here. */
-                (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+                (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
             }
             /* The caller owns the ctrl latch and the GBP reference on failure. */
             return ret;
         }
 
         remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+        if (remote_head_lsn <= ctrl->page->lsn && CHECK_PAGE_PCN(ctrl->page)) {
+            OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-END][%u-%u]: follower skip reload, gen %u, tid:%d",
+                ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_reload_generation,
+                (int32)cm_get_current_thread_id());
+            return OG_SUCCESS;
+        }
+        /* leader 失败或页仍过期，尝试接任 leader */
+        if (!dtc_buf_gbp_reload_try_begin(session, ctrl)) {
+            OG_LOG_RUN_ERR("[DTC-GBP-RELOAD][%u-%u]: failed to take over reload, tid:%d",
+                ctrl->page_id.file, ctrl->page_id.page, (int32)cm_get_current_thread_id());
+            if (!dtc_gbp_rc_enabled()) {
+                (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
+            }
+            return OG_ERROR;
+        }
+    } else if (!dtc_buf_gbp_reload_try_begin(session, ctrl)) {
+        /* BUF_NEED_LOAD_FROM_GBP 等未经 check try_begin 的路径 */
+        OG_LOG_RUN_ERR("[DTC-GBP-RELOAD][%u-%u]: failed to begin reload, tid:%d",
+            ctrl->page_id.file, ctrl->page_id.page, (int32)cm_get_current_thread_id());
+        if (!dtc_gbp_rc_enabled()) {
+            (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
+        }
+        return OG_ERROR;
+    }
+
+    // OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-BEGIN][%u-%u]: remote lsn(%llu), local lsn(%llu), gen %u, tid:%d",
+    //     ctrl->page_id.file, ctrl->page_id.page,
+    //     *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN), ctrl->page->lsn,
+    //     ctrl->gbp_reload_generation, (int32)cm_get_current_thread_id());
+
+    ret = dtc_buf_copy_from_gbp_shmem(session, ctrl, lock_offset, 2);
+    if (ret != OG_SUCCESS) {
+        dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+        if (!dtc_gbp_rc_enabled()) {
+            /* Switch-off path: release the reference and report a fatal load error. */
+            (void)dtc_buf_gbp_unhold_base(session, ctrl, mode);
+            return OG_ERROR;
+        }
+        if (ret != DTC_GBP_RETRY) {
+            OG_LOG_RUN_WAR("[BUFFER-GBP] copy_from_gbp_shmem fail: local buffer file id %u, page id %u. "
+                "remote file %u, remote page %u",
+                shmem_page_meta->file_id, shmem_page_meta->page_id, ctrl->page_id.file, ctrl->page_id.page);
+        }
+        return ret;
+    }
+
+    heap_page_t *heap_page = (heap_page_t *)ctrl->page;
+    // OG_LOG_DEBUG_INF("[DTC_HEAP_COPY_GBP] page[%u-%u], oid: %d, page addr: %p, page_lsn %llu, page addr by meta: %p, "
+    //                "meta addr: %p.", AS_PAGID(heap_page->head.id).file, AS_PAGID(heap_page->head.id).page,
+    //                heap_page->oid, ctrl->shmem_page_addr, heap_page->head.lsn,
+
+    // check page identifier of remote buf meta with remote page
+    if (shmem_page_meta->file_id != AS_PAGID(heap_page->head.id).file ||
+        shmem_page_meta->page_id != AS_PAGID(heap_page->head.id).page) {
+        datafile_t *df = NULL;
+        df = DATAFILE_GET(session, ctrl->page_id.file);
+        dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+        if (!dtc_gbp_rc_enabled()) {
+            /* Switch-off path: unlock before reporting the invalid page. */
+            ret = dtc_buf_gbp_unhold_base(session, ctrl, mode);
+            if (ret != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[BUFFER-GBP][%u-%u] failed to unlock shmem page.", ctrl->page_id.file,
+                    ctrl->page_id.page);
+                return ret;
+            }
+        }
+        OG_LOG_RUN_ERR("[BUFFER-GBP] page in gbp %u-%u is incorret: local buffer file id %u, page id %u, file name %s",
+                       shmem_page_meta->file_id, shmem_page_meta->page_id, ctrl->page_id.file, ctrl->page_id.page,
+                       df->ctrl->name);
+        return OG_ERROR;
+    }
+    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    uint64 remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+
+    if (remote_head_lsn != remote_tail_lsn) {
+        /* Defensive check: the pre-commit check in dtc_buf_copy_from_gbp_shmem() should have caught this. */
+        OG_LOG_RUN_ERR("[DTC-GBP-COPY][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu), pcn: %u, "
+            "tail pcn: %u", ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, remote_tail_lsn,
+            (ctrl->page)->pcn, PAGE_TAIL(ctrl->page)->pcn);
+        dtc_buf_gbp_log_lsn_mismatch_diag(session, ctrl, shmem_page_meta, remote_head_lsn, remote_tail_lsn,
+            "copy_from_gbp", mode, OG_FALSE,
+            ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)shmem_page_meta->lock_ptr));
+        dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+        if (!dtc_gbp_rc_enabled()) {
+            /* Switch-off path: unlock before returning the mismatch. */
+            ret = dtc_buf_gbp_unhold_base(session, ctrl, mode);
+            if (ret != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[DTC-GBP][%u-%u] failed to unlock shmem page.", ctrl->page_id.file,
+                    ctrl->page_id.page);
+                return ret;
+            }
+        }
+        return OG_ERROR;
+    }
+
+    // to do: dtc_update_lsn(session, remote_head_lsn), need to think how to set.
+    // to do：dtc_update_scn(session, ctrl->scn); need to think how to set.
+    dtc_update_lsn(session, remote_head_lsn);
+
+    /*
+     * lock_mode and transfer_status no need for page in gbp. When gbp page is transfer back to local buffer,
+     * we must consider how to handel ctrl->lock_mode.
+     */
+    ctrl->lock_mode = DRC_LOCK_NULL;
+    ctrl->transfer_status = BUF_TRANS_NONE;
+
+    // ctrl->load_status need to set BUF_IS_LOADED, because commit need to check this status
+    ctrl->load_status = (uint8)BUF_IS_LOADED;
+
+    dtc_buf_gbp_reload_end(session, ctrl, OG_TRUE);
+    OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-END][%u-%u]: reload success, gen %u, pcn_ok 1, tid:%d",
+        ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_reload_generation,
+        (int32)cm_get_current_thread_id());
+    // if (((heap_page_t *)ctrl->page)->head.type == PAGE_TYPE_PCRH_DATA) {
+    // }
+
+    return OG_SUCCESS;
+}
+
+static status_t dtc_buf_try_load_from_gbp_rc(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+{
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
+    remote_page_info_t *entry_meta = ctrl->shmem_page_meta;
+    if (SECUREC_UNLIKELY(rc_on) && entry_meta != NULL &&
+        (dtc_gbp_sf_addr_down(entry_meta) || !dtc_buf_gbp_meta_reachable(entry_meta))) {
+        uint32 entry_home = dtc_gbp_sf_addr_home(entry_meta);
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, entry_home, "reload entry");
+        return DTC_GBP_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
+    remote_sga_t *remote_sga = &DRC_RES_CTX->remote_sga;
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    if (SECUREC_UNLIKELY(rc_on) && !dtc_buf_gbp_meta_reachable(shmem_page_meta)) {
+        /* Re-check after entering the scope: the address must still be backed
+         * by a mapped pool before the metadata is read below. */
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, DTC_UB_POOL_NODES, "reload unreachable meta");
+        return DTC_GBP_RETRY;
+    }
+    uint32 reload_meta_home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(shmem_page_meta) :
+        DTC_UB_POOL_NODES;
+    bool32 reload_guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() &&
+        reload_meta_home < DTC_UB_POOL_NODES && reload_meta_home != (uint32)DCS_SELF_INSTID(session));
+    uint64 lock_offset;
+    uint8 gbp_owner_id;
+    status_t ret;
+    uint64 remote_head_lsn = 0;
+
+    if (SECUREC_UNLIKELY(rc_on) && reload_meta_home < DTC_UB_POOL_NODES &&
+        dtc_gbp_sf_is_down(reload_meta_home)) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "reload precheck");
+        return DTC_GBP_RETRY;
+    }
+    {
+        bool32 meta_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (reload_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                meta_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                meta_fault = OG_TRUE;
+            }
+        }
+        if (meta_fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(reload_meta_home, "GBP reload meta SIGBUS");
+            (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "reload meta fault");
+            return DTC_GBP_RETRY;
+        }
+        lock_offset = shmem_page_meta->lock_ptr;
+        gbp_owner_id = shmem_page_meta->claimed_owner;
+    }
+
+    if (gbp_owner_id != DCS_SELF_INSTID(session)) {
+        if (remote_sga->map_success[gbp_owner_id] != OG_TRUE) {
+            int ret = dtc_mmap_remote_data_buf(remote_sga, gbp_owner_id);
+            if (ret != UBSM_OK) {
+                OG_LOG_RUN_ERR("[DRC]mmap remote data buf on node %u failed, ret: %d", gbp_owner_id, ret);
+            }
+        }
+    }
+
+    if (dtc_buf_gbp_reload_owned_by_session(session, ctrl)) {
+        /* leader: check 里 is_load=1 时已 try_begin */
+    } else if (ctrl->gbp_reload_in_progress) {
+        /* follower: 等 leader 完成 reload */
+        bool32 gbp_stats = GBP_STATS_ENABLED(session);
+        date_t wait_start = gbp_stats ? cm_monotonic_now() : 0;
+        ret = dtc_buf_gbp_wait_reload_done(session, ctrl);
+        if (gbp_stats) {
+            session->stat->ub_reload_from_gbp_wait_reload_count++;
+            session->stat->ub_reload_from_gbp_wait_reload_time += (uint64)(cm_monotonic_now() - wait_start);
+        }
+        if (ret != OG_SUCCESS) {
+            if (!dtc_gbp_rc_enabled()) {
+                /* The switch-off path released the GBP reference here. */
+                (void)dtc_buf_gbp_unhold(session, ctrl, mode);
+            }
+            /* The caller owns the ctrl latch and the GBP reference on failure. */
+            return ret;
+        }
+
+        {
+            bool32 head_fault = OG_FALSE;
+            cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+            if (reload_guarded) {
+                guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                    CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+                if (guard == NULL) {
+                    head_fault = OG_TRUE;
+                } else if (sigsetjmp(guard->jb, 1) != 0) {
+                    cm_ub_guard_leave();
+                    guard = NULL;
+                    head_fault = OG_TRUE;
+                }
+            }
+            if (head_fault) {
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(reload_meta_home, "GBP follower reload SIGBUS");
+                (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "follower reload fault");
+                return DTC_GBP_RETRY;
+            }
+            remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+        }
         if (remote_head_lsn <= ctrl->page->lsn && CHECK_PAGE_PCN(ctrl->page)) {
             OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-END][%u-%u]: follower skip reload, gen %u, tid:%d",
                 ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_reload_generation,
@@ -1894,8 +3256,62 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
     //                heap_page->oid, ctrl->shmem_page_addr, heap_page->head.lsn,
 
     // check page identifier of remote buf meta with remote page
-    if (shmem_page_meta->file_id != AS_PAGID(heap_page->head.id).file ||
-        shmem_page_meta->page_id != AS_PAGID(heap_page->head.id).page) {
+    uint16 meta_file = 0;
+    uint32 meta_page = 0;
+    uint64 remote_tail_lsn = 0;
+    {
+        bool32 post_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (reload_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                post_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                post_fault = OG_TRUE;
+            }
+        }
+        if (!post_fault) {
+            meta_file = shmem_page_meta->file_id;
+            meta_page = shmem_page_meta->page_id;
+            remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+        }
+        if (post_fault) {
+            dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(reload_meta_home, "GBP reload post-copy SIGBUS");
+            (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "reload post-copy fault");
+            return DTC_GBP_RETRY;
+        }
+    }
+    {
+        bool32 tail_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (reload_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+            if (guard == NULL) {
+                tail_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                tail_fault = OG_TRUE;
+            }
+        }
+        if (tail_fault) {
+            dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(reload_meta_home, "GBP reload tail SIGBUS");
+            (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "reload tail fault");
+            return DTC_GBP_RETRY;
+        }
+        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+    }
+
+    if (meta_file != AS_PAGID(heap_page->head.id).file ||
+        meta_page != AS_PAGID(heap_page->head.id).page) {
         datafile_t *df = NULL;
         df = DATAFILE_GET(session, ctrl->page_id.file);
         dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
@@ -1909,12 +3325,10 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
             }
         }
         OG_LOG_RUN_ERR("[BUFFER-GBP] page in gbp %u-%u is incorret: local buffer file id %u, page id %u, file name %s",
-                       shmem_page_meta->file_id, shmem_page_meta->page_id, ctrl->page_id.file, ctrl->page_id.page,
+                       meta_file, meta_page, ctrl->page_id.file, ctrl->page_id.page,
                        df->ctrl->name);
         return OG_ERROR;
     }
-    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
-    uint64 remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
 
     if (remote_head_lsn != remote_tail_lsn) {
         /* Defensive check: the pre-commit check in dtc_buf_copy_from_gbp_shmem() should have caught this. */
@@ -1961,7 +3375,19 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
     return OG_SUCCESS;
 }
 
-status_t dtc_buf_try_store_to_gbp(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn)
+status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode)
+{
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        return dtc_buf_try_load_from_gbp_base(session, ctrl, mode);
+    }
+    return dtc_buf_try_load_from_gbp_rc(session, ctrl, mode);
+}
+
+/*
+ * Switch-off body: the master implementation, duplicated so the hot
+ * path carries no server-fault guards or sigsetjmp.
+ */
+status_t dtc_buf_try_store_to_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn)
 {
     DTC_UB_ADDRESS_SCOPE_OR_RETURN(ctrl->shmem_page_meta, DTC_GBP_RETRY);
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
@@ -2022,4 +3448,188 @@ status_t dtc_buf_try_store_to_gbp(knl_session_t *session, buf_ctrl_t *ctrl, uint
         ctrl_page_lsn, remote_head_lsn, remote_tail_lsn);
 #endif
     return OG_SUCCESS;
+}
+
+static status_t dtc_buf_try_store_to_gbp_rc(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn)
+{
+    DTC_UB_ADDRESS_SCOPE_OR_RETURN(ctrl->shmem_page_meta, DTC_GBP_RETRY);
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    page_head_t *shmem_page_addr = ctrl->shmem_page_addr;
+    uint8 curr_node_id = DCS_SELF_INSTID(session);
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
+    uint32 home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(shmem_page_meta) : DTC_UB_POOL_NODES;
+    bool32 guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES &&
+        home != (uint32)curr_node_id);
+    remote_page_info_t new_shmem_page_meta = {0};
+    char *page_tail_lsn_addr = NULL;
+    uint64 page_tail_lsn = curr_lsn;
+    errno_t err;
+
+    if (shmem_page_meta == NULL || shmem_page_addr == NULL) {
+        return OG_ERROR;
+    }
+    if (SECUREC_UNLIKELY(rc_on) && home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    if (guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_GUARD_UNAVAILABLE;
+    }
+
+    /* Phase 1: validate the shared identity and build the new metadata.  A
+     * peer-home slot is behind a guard; a self-home slot has no dying server
+     * behind it and keeps the direct fast path. */
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        if (shmem_page_meta->generation != ctrl->gbp_slot_generation ||
+            shmem_page_meta->generation == UINT32_MAX ||
+            shmem_page_meta->file_id != ctrl->page_id.file ||
+            shmem_page_meta->page_id != ctrl->page_id.page) {
+            OG_LOG_DEBUG_INF("[DTC-GBP-STORE][%u-%u] skip store, slot=%u-%u gen=%u ctrl_gen=%u",
+                ctrl->page_id.file, ctrl->page_id.page, shmem_page_meta->file_id, shmem_page_meta->page_id,
+                shmem_page_meta->generation, ctrl->gbp_slot_generation);
+            return OG_ERROR;
+        }
+        /* Diagnostic: a store whose base image is older than the version
+         * already published in the slot overwrites another node's updates
+         * (including row locks).  The slot X lock held by the caller makes
+         * this head_lsn stable.  RC only: keep the OFF store path unchanged. */
+        if (SECUREC_UNLIKELY(rc_on)) {
+            uint64 prev_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+            uint64 dml_base_lsn = ctrl->gbp_dml_base_lsn;
+            if (SECUREC_UNLIKELY(prev_head_lsn != 0 && dml_base_lsn != 0 && prev_head_lsn > dml_base_lsn)) {
+                OG_LOG_RUN_WAR("[DTC-GBP-STORE-STALE-BASE][%u-%u] dml_base_lsn=%llu slot_head=%llu "
+                    "prev_owner=%u page_lsn=%llu curr_lsn=%llu pcn=%u slot_gen=%u tid=%d",
+                    ctrl->page_id.file, ctrl->page_id.page, dml_base_lsn, prev_head_lsn,
+                    (uint32)shmem_page_meta->xlog_owner_node, (uint64)ctrl->page->lsn, curr_lsn,
+                    (uint32)ctrl->page->pcn, shmem_page_meta->generation,
+                    (int32)cm_get_current_thread_id());
+            }
+        }
+        new_shmem_page_meta.generation = shmem_page_meta->generation;
+        new_shmem_page_meta.is_hot = shmem_page_meta->is_hot;
+        new_shmem_page_meta.lock_ptr = shmem_page_meta->lock_ptr;
+        new_shmem_page_meta.head_lsn = curr_lsn;
+        new_shmem_page_meta.file_id = ctrl->page_id.file;
+        new_shmem_page_meta.page_id = ctrl->page_id.page;
+        new_shmem_page_meta.claimed_owner = shmem_page_meta->claimed_owner;
+        new_shmem_page_meta.touch_number = shmem_page_meta->touch_number + 1;
+        new_shmem_page_meta.ref_num = 0;
+        new_shmem_page_meta.xlog_owner_node = curr_node_id;
+        remote_page_info_set_timeline_id(&new_shmem_page_meta,
+            session->kernel->db.ctrl.core.instance_timeline_id[curr_node_id]);
+    }
+
+    /* Phase 2: publish the metadata. */
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store meta SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        err = memcpy_s(shmem_page_meta, offsetof(remote_page_info_t, ckpt_flush_state), &new_shmem_page_meta,
+                       offsetof(remote_page_info_t, ckpt_flush_state));
+        knl_securec_check(err);
+    }
+
+    /* Phase 3: copy the page body and its tail LSN. */
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store page SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        /* Diagnostic: a store must not drop an active ITL owned by the peer.
+         * Compare the slot body that is about to be overwritten with the new
+         * body; an active peer ITL that disappears means the peer's row lock
+         * was silently discarded by this page version.  RC only: walks the
+         * whole dir array on every store, keep it off the OFF hot path. */
+        if (SECUREC_UNLIKELY(rc_on)) {
+            page_head_t *old_head = (page_head_t *)shmem_page_addr;
+            heap_page_t *new_page = (heap_page_t *)ctrl->page;
+            if (old_head->type == PAGE_TYPE_PCRH_DATA && new_page->head.type == PAGE_TYPE_PCRH_DATA &&
+                old_head->size_units != 0 && PAGE_SIZE(*old_head) == PAGE_SIZE(new_page->head)) {
+                heap_page_t *old_page = (heap_page_t *)old_head;
+                uint32 old_itls = (uint32)old_page->itls;
+                uint32 new_itls = (uint32)new_page->itls;
+                if (old_itls > 0 && old_itls <= 64 && new_itls > 0 && new_itls <= 64) {
+                    uint32 itl_count = (old_itls < new_itls) ? old_itls : new_itls;
+                    for (uint32 i = 0; i < itl_count; i++) {
+                        pcr_itl_t *oi = pcrh_get_itl(old_page, (uint8)i);
+                        pcr_itl_t *ni = pcrh_get_itl(new_page, (uint8)i);
+                        uint32 old_owner = (uint32)(oi->xid.xmap.seg_id / OG_MAX_UNDO_SEGMENT);
+                        if (oi->is_active && oi->xid.value != 0 && oi->xid.value != ni->xid.value &&
+                            old_owner != (uint32)curr_node_id) {
+                            OG_LOG_RUN_WAR("[DTC-GBP-STORE-ITL-DROP][%u-%u] itl=%u old_xid=%u-%u-%u "
+                                "old_owner=%u new_xid=%u-%u-%u new_active=%u old_lsn=%llu old_pcn=%u "
+                                "new_lsn=%llu new_pcn=%u store_lsn=%llu owner=%u tid=%d",
+                                ctrl->page_id.file, ctrl->page_id.page, i,
+                                (uint32)oi->xid.xmap.seg_id, (uint32)oi->xid.xmap.slot, oi->xid.xnum,
+                                old_owner, (uint32)ni->xid.xmap.seg_id, (uint32)ni->xid.xmap.slot,
+                                ni->xid.xnum, (uint32)ni->is_active, (uint64)old_page->head.lsn,
+                                (uint32)old_page->head.pcn, (uint64)new_page->head.lsn,
+                                (uint32)new_page->head.pcn, curr_lsn, (uint32)curr_node_id,
+                                (int32)cm_get_current_thread_id());
+                        }
+                    }
+                }
+            }
+        }
+        page_tail_lsn_addr = (char *)gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        err = memcpy_s(shmem_page_addr, DEFAULT_PAGE_SIZE(session), ctrl->page, DEFAULT_PAGE_SIZE(session));
+        knl_securec_check(err);
+        err = memcpy_s(page_tail_lsn_addr, sizeof(uint64), &page_tail_lsn, sizeof(uint64));
+        knl_securec_check(err);
+    }
+#ifdef DB_DEBUG_VERSION
+    uint64 ctrl_page_lsn = ctrl->page->lsn;
+    uint64 remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    uint64 remote_tail_lsn = *gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+    // Release global Lock: drc_gbp_distribute_unlock(session, lock_ptr, page_req->page_id, LATCH_MODE_X);
+    OG_LOG_DEBUG_INF("[OG_LOG_DEBUG_INF][%u-%u]: Success to copy page to gbp, current page lsn: %llu, "
+        "remote page lsn head: %llu, remote page lsn tail: %llu", ctrl->page_id.file, ctrl->page_id.page,
+        ctrl_page_lsn, remote_head_lsn, remote_tail_lsn);
+#endif
+    return OG_SUCCESS;
+}
+
+status_t dtc_buf_try_store_to_gbp(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn)
+{
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        return dtc_buf_try_store_to_gbp_base(session, ctrl, curr_lsn);
+    }
+    return dtc_buf_try_store_to_gbp_rc(session, ctrl, curr_lsn);
 }

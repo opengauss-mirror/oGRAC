@@ -54,6 +54,7 @@
 #include "dtc_dls.h"
 #include "dtc_database.h"
 #include "dtc_shmem_scn_sigbus.h"
+#include "cm_ub_fault.h"
 #include "rc_reform.h"
 #include "knl_ckpt.h"
 #include "cm_debug.h"
@@ -2344,6 +2345,14 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
         OG_LOG_RUN_ERR("[SHMEM-SCN] Failed to reinstall SIGBUS handler after blackbox");
         return OG_ERROR;
     }
+
+    /*
+     * The SCN registration above may have replaced SIGBUS with its own
+     * handler.  Keep the generic UB fault dispatcher in front of it so GBP
+     * pool faults are recovered before SCN degrades and chains to blackbox.
+     * With _ENABLE_GBP_RC=FALSE the master handler chain is left untouched.
+     */
+    cm_ub_fault_init(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
 #endif
 
     OG_LOG_RUN_INF("instance started, memory usage(%lu)", cm_print_memory_usage());

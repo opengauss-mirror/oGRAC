@@ -174,7 +174,10 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     page_head_t *page;
     struct st_buf_ctrl *compress_group[PAGE_GROUP_COUNT];
     struct st_buf_rbp_ctrl *rbp_ctrl;
-    uint8 lookup_pad[24];
+    uint8 lookup_pad[23];
+    /* LBP body detached from a crashed peer GBP home: keep it as the local
+     * authority instead of replacing it by a possibly older disk image. */
+    volatile uint8 gbp_sf_detached;
 
     buf_latch_t latch;  // for page operations
     atomic32_t ref_num;
@@ -196,6 +199,8 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     volatile uint8 lock_mode;  // used only in DTC, 0: Null, 1: Shared lock, 2: Exclusive lock
     volatile uint8 gbp_lock_mode;
     volatile uint8 gbp_store_pending; /* leave(changed) raised writeWaiters, cleared after store commit */
+    volatile uint16 gbp_store_owner_sid; /* RC only: session that set gbp_store_pending and must publish/clear it */
+    volatile uint64 gbp_dml_base_lsn; /* page lsn when the pending change left the page (base version) */
     ub_rw_lock_local_t gbp_lock_local; /* node-local S/WW ref counts + edge spinlocks for the GBP lock */
     volatile uint8 gbp_reload_in_progress; /* GBP->LBP reload in progress, readers must wait */
     volatile uint16 gbp_reload_sid; /* session id that owns reload, OG_INVALID_ID16 if none */

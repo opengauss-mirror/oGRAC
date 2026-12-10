@@ -262,6 +262,10 @@ typedef struct st_msg_arch_set_request {
 
 #define DCS_RESEND_MSG_INTERVAL (5)     // unit: ms
 #define DCS_WAIT_MSG_TIMEOUT (3600000)  // unit: ms
+/* _ENABLE_GBP_RC: bounded ask-owner retry so one lost reply cannot block a page
+ * for the full DCS_WAIT_MSG_TIMEOUT while a rejoin MES channel rebuild settles. */
+#define DCS_ASK_OWNER_RETRY_TIMEOUT (3000)  // unit: ms, per attempt
+#define DCS_ASK_OWNER_RETRY_TIMES (10)      // ~30s total before failing
 #define DCS_CR_REQ_TIMEOUT (10000)      // ms
 #define DCS_RESEND_MSG_TIMES (200)      // resend times in 1s
 #define DCS_GET_BITMAP_TIME_INTERVAL (1000)

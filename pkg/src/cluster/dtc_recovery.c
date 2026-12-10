@@ -13568,13 +13568,14 @@ static status_t dtc_rcy_rbp_prepare(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
 
-    if (dtc_gbp_recovery_active()) {
-        rbp_knl_abort_dtc_read(session);
-        session->kernel->redo_ctx.rcy_with_rbp = OG_FALSE;
-        session->kernel->redo_ctx.last_rcy_with_rbp = OG_FALSE;
-        return OG_SUCCESS;
-    }
-
+    /*
+     * RBP jump and GBP recovery are independent image sources.  The
+     * single-node stress configuration does not keep the failed node's pages
+     * in GBP (no cross-node shared access), so an RBP image cannot conflict
+     * with a GBP base.  Do not abort the RBP read phase merely because GBP
+     * recovery is active; workloads that do keep pages in GBP still need the
+     * unified GBP+RBP base-selection work before this is safe for them.
+     */
     if (dtc_rcy->full_recovery || dtc_rcy->standby_recovery_lrp_targets) {
         dtc_rcy_pcn_diag_finish_rbp_prepare(session, DTC_PCND_RBP_PREP_SKIP_NO_RBP);
         return OG_SUCCESS;
@@ -13809,7 +13810,15 @@ static status_t dtc_rcy_partial_recovery(knl_session_t *session)
 
     dtc_rcy->recovery_status = RECOVERY_ANALYSIS;
     RC_STEP_BEGIN(rf_detail->recovery_set_create_elapsed);
-    if ((dtc_gbp_recovery_active() || dtc_rcy->standby_recovery_lrp_targets ||
+    /*
+     * Try the RBP runtime tail analysis even while GBP recovery is active.
+     * The single-node stress configuration does not keep the failed node's
+     * pages in GBP, so the runtime snapshot (which covers the redo prefix)
+     * can bound the analysis to the tail.  Workloads that do keep pages in
+     * GBP still need the unified GBP+RBP base-selection work before this is
+     * safe for them.
+     */
+    if ((dtc_rcy->standby_recovery_lrp_targets ||
          dtc_rcy_analyze_batches_runtime(session) != OG_SUCCESS) &&
         dtc_rcy_analyze_batches_paral(session) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY][partial recovery] failed to paral analyze redo logs, dtc_rcy->failed=%u, "

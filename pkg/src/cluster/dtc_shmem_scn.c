@@ -13,6 +13,9 @@
 #include "dtc_drc.h"
 #include "dtc_shmem_scn.h"
 #include "dtc_remote_buffer.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "ub_pool_lifecycle.h"
 #include "cm_utils.h"
 #include "cm_memory.h"
 #include "knl_context.h"
@@ -451,6 +454,52 @@ bool32 shmem_scn_is_degraded(void)
     return g_shmem_scn_degraded ? OG_TRUE : OG_FALSE;
 }
 
+#if defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
+/*
+ * The SCN slot of a peer lives inside that peer's GBP pool.  The legacy
+ * sigsetjmp below only installs a SIGBUS jump point, while a dead pool (or
+ * the test overlay) raises SIGSEGV.  Route peer-slot accesses through the
+ * generic UB guard as well; a fault degrades SCN and marks the pool down.
+ * op: 0=read, 1=raise, 2=inc.  Returns true when it handled the operation.
+ */
+static bool32 shmem_scn_sf_guarded(volatile uint64 *p, uint64 scn, uint32 op, uint64 *out)
+{
+    cm_ub_guard_frame_t *guard;
+    uint32 node;
+
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled()) || p == NULL ||
+        g_shmem_scn_degraded) {
+        return OG_FALSE;
+    }
+    node = dtc_ub_address_node((const void *)p);
+    if (node >= DTC_UB_POOL_NODES || (g_instance != NULL && node == (uint32)g_instance->kernel.id)) {
+        return OG_FALSE;
+    }
+    guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)p),
+        CM_UB_OBJ_HI((const void *)p, sizeof(*p)));
+    if (guard == NULL) {
+        shmem_scn_handle_ub_fault("scn_no_guard");
+        return OG_TRUE;
+    }
+    if (sigsetjmp(guard->jb, 1) != 0) {
+        cm_ub_guard_leave();
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(node, "SCN slot SIGBUS/SEGV");
+        shmem_scn_handle_ub_fault(op == 0 ? "ub_read_sf" : (op == 1 ? "ub_raise_sf" : "ub_inc_sf"));
+        return OG_TRUE;
+    }
+    if (op == 0) {
+        *out = (uint64)ub_atomic_read_u64(p);
+    } else if (op == 1) {
+        ub_atomic_raise_u64(p, scn);
+    } else {
+        *out = (uint64)ub_atomic_add_fetch_u64(p, 1);
+    }
+    cm_ub_guard_leave();
+    return OG_TRUE;
+}
+#endif
+
 knl_scn_t shmem_scn_ub_atomic_read(volatile uint64 *p)
 {
 #ifdef WIN32
@@ -458,9 +507,13 @@ knl_scn_t shmem_scn_ub_atomic_read(volatile uint64 *p)
     return KNL_INVALID_SCN;
 #elif defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
     int rc;
+    uint64 sf_out = 0;
 
     if (p == NULL || g_shmem_scn_degraded) {
         return KNL_INVALID_SCN;
+    }
+    if (SECUREC_UNLIKELY(dtc_ub_gbp_rc_enabled()) && shmem_scn_sf_guarded(p, 0, 0, &sf_out)) {
+        return (knl_scn_t)sf_out;
     }
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
@@ -491,6 +544,9 @@ void shmem_scn_ub_atomic_raise(volatile uint64 *p, uint64 scn)
     if (p == NULL || g_shmem_scn_degraded) {
         return;
     }
+    if (SECUREC_UNLIKELY(dtc_ub_gbp_rc_enabled()) && shmem_scn_sf_guarded(p, scn, 1, NULL)) {
+        return;
+    }
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
         g_shmem_scn_sigbus_jump_active = OG_TRUE;
@@ -515,9 +571,13 @@ knl_scn_t shmem_scn_ub_atomic_inc(volatile uint64 *p)
     return KNL_INVALID_SCN;
 #elif defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
     int rc;
+    uint64 sf_out = 0;
 
     if (p == NULL || g_shmem_scn_degraded) {
         return KNL_INVALID_SCN;
+    }
+    if (SECUREC_UNLIKELY(dtc_ub_gbp_rc_enabled()) && shmem_scn_sf_guarded(p, 0, 2, &sf_out)) {
+        return (knl_scn_t)sf_out;
     }
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
@@ -718,6 +778,9 @@ static status_t shmem_scn_map_node(uint32 node_id)
      */
     if (g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc && node_id != g_instance->kernel.id) {
         cluster_view_t view;
+        if (dtc_ub_pool_is_down(node_id) && !dtc_gbp_sf_remap_needed(node_id)) {
+            return OG_ERROR;
+        }
         rc_get_cluster_view(&view, OG_FALSE);
         if (!rc_bitmap64_exist(&view.bitmap, node_id)) {
             return OG_ERROR;
@@ -951,6 +1014,10 @@ static void shmem_scn_raise_peer_slot(uint32 node_id, uint64 scn)
     if (node_id >= OG_MAX_INSTANCES || mgr->map_success[node_id] != OG_TRUE || mgr->map_addr[node_id] == NULL) {
         return;
     }
+    if ((g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc) &&
+        node_id != g_instance->kernel.id && dtc_ub_pool_is_down(node_id)) {
+        return;
+    }
 
     slot = (shmem_scn_slot_t *)mgr->map_addr[node_id];
     shmem_scn_ub_atomic_raise(&slot->value, scn);
@@ -992,6 +1059,10 @@ static uint64 shmem_scn_read_mapped(uint32 node_id)
         return 0;
     }
     if (node_id >= OG_MAX_INSTANCES || mgr->map_success[node_id] != OG_TRUE || mgr->map_addr[node_id] == NULL) {
+        return 0;
+    }
+    if ((g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc) &&
+        node_id != g_instance->kernel.id && dtc_ub_pool_is_down(node_id)) {
         return 0;
     }
     slot = (shmem_scn_slot_t *)mgr->map_addr[node_id];

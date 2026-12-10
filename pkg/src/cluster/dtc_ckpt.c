@@ -11,6 +11,7 @@
  */
 #include "knl_cluster_module.h"
 #include "dtc_gbp_recovery.h"
+#include "ub_pool_lifecycle.h"
 #include "knl_temp_space.h"
 #include "dtc_ckpt.h"
 #include "dtc_dcs.h"
@@ -617,8 +618,21 @@ status_t dcs_ckpt_remote_edp_prepare(knl_session_t *session, ckpt_context_t *ogx
 
         if (clean_lsn > ctrl->page->lsn && g_rc_ctx->status >= REFORM_RECOVER_DONE) {
             if (gbp_result == CKPT_GBP_PREPARE_CLAIMED) {
-                (void)gbp_ckpt_cas_state(ctrl->shmem_page_meta, gbp_claimed_state, gbp_old_state);
-                dtc_gbp_ckpt_end(ctrl->shmem_page_meta);
+                /* group->lock is held: never longjmp over it.  With the recovery
+                 * switch on, a pool that died after the claim has an unreachable
+                 * CAS target; release the local ckpt pin and let cleanup detach
+                 * the ctrl.  With the switch off this is the upstream rollback
+                 * (dtc_gbp_ckpt_end is inert when the switch is off). */
+                remote_page_info_t *meta = ctrl->shmem_page_meta;
+                uint32 home = (meta != NULL && session->kernel->attr.enable_gbp_rc) ?
+                    dtc_ub_address_node(meta) : DTC_UB_POOL_NODES;
+                if (session->kernel->attr.enable_gbp_rc && meta != NULL &&
+                    home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(home)) {
+                    dtc_gbp_ckpt_end(meta);
+                } else {
+                    (void)gbp_ckpt_cas_state(meta, gbp_claimed_state, gbp_old_state);
+                    dtc_gbp_ckpt_end(meta);
+                }
             }
             buf_unlatch_page(session, ctrl);
             OG_LOG_RUN_ERR(
@@ -637,8 +651,8 @@ status_t dcs_ckpt_remote_edp_prepare(knl_session_t *session, ckpt_context_t *ogx
         (void)dtc_add_to_edp_group(session, &ogx->remote_edp_clean_group, OG_CKPT_GROUP_SIZE(session), ctrl->page_id,
                                    ctrl->page->lsn);
         knl_panic_log(!ctrl->is_edp, "page_id %u-%u, i %u", ctrl->page_id.file, ctrl->page_id.page, i);
-        knl_panic_log(DCS_BUF_CTRL_IS_OWNER(session, ctrl), "page_id %u-%u, i %u", ctrl->page_id.file,
-            ctrl->page_id.page, i);
+        knl_panic_log(DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ctrl->gbp_sf_detached,
+            "page_id %u-%u, i %u", ctrl->page_id.file, ctrl->page_id.page, i);
         knl_panic_log(CHECK_PAGE_PCN(ctrl->page), "page_id %u-%u, i %u", ctrl->page_id.file, ctrl->page_id.page, i);
         knl_panic_log(IS_SAME_PAGID(ctrl->page_id, AS_PAGID(ctrl->page->id)),
                       "ctrl's page_id and ctrl page's id are not same, panic info: page_id %u-%u type %u, "

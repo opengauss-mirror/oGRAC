@@ -1924,8 +1924,27 @@ allocated:
      * （1) first request page after page move to gbp
      *  (2) invalid page addr for requester after gbp lru victim
      */
-    if (session->kernel->attr.enable_gbp && buf_res->page_hot_stat.is_in_gbp) {
-        if (!dtc_gbp_recovery_readable(session, pagid)) {
+    bool32 hot_in_gbp = (bool32)(session->kernel->attr.enable_gbp && buf_res->page_hot_stat.is_in_gbp);
+    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+    if (rc_on && hot_in_gbp && buf_res->page_hot_stat.shmem_page_meta != NULL) {
+        uint32 hot_home = dtc_ub_address_node(buf_res->page_hot_stat.shmem_page_meta);
+        if (hot_home < DTC_UB_POOL_NODES && hot_home != DCS_SELF_INSTID(session) &&
+            dtc_ub_pool_is_down(hot_home)) {
+            /* Never hand a dead pool address to the requester.  Drop the hot
+             * binding here and let the ordinary owner/disk path re-grant. */
+            reset_page_hot_stat(session, buf_res);
+            buf_res->claimed_owner = OG_INVALID_ID8;
+            buf_res->mode = DRC_LOCK_NULL;
+            buf_res->readonly_copies = 0;
+            buf_res->edp_map = 0;
+            buf_res->latest_edp = OG_INVALID_ID8;
+            buf_res->latest_edp_lsn = 0;
+            buf_res->pending = DRC_RES_INVALID_ACTION;
+            hot_in_gbp = OG_FALSE;
+        }
+    }
+    if (hot_in_gbp) {
+        if (rc_on && !dtc_gbp_recovery_readable(session, pagid)) {
             cm_spin_unlock(&bucket->lock);
             cm_spin_unlock(&g_buf_res->res_part_stat_lock[part_id]);
             return OG_ERROR;
@@ -6738,13 +6757,30 @@ static void drc_update_page_info(drc_buf_res_t *buf_res, page_info_t *page_info,
         buf_res->mode = page_info->lock_mode;
         if (page_info->lock_mode == DRC_LOCK_EXCLUSIVE) {
             if (buf_res->claimed_owner != OG_INVALID_ID8) {
-                OG_LOG_RUN_ERR("buf res claimed_owner[%u] is not NULL, page_id[%u-%u], part id[%u]",
-                               buf_res->claimed_owner, page_info->page_id.file, page_info->page_id.page,
-                               buf_res->part_id);
-                CM_ASSERT(0);
-                return;
+                /*
+                 * A server-fault detach claims the page locally before remaster
+                 * rebuilds ownership from the deposited page information.  The
+                 * departed node's report for the same page is stale: the local
+                 * claim is the only surviving authority, so keep it instead of
+                 * asserting and leaving the recovery resource half-updated.
+                 */
+                bool32 dead_claim = (bool32)(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc &&
+                    inst_id < DTC_UB_POOL_NODES && inst_id != (uint8)g_instance->kernel.id &&
+                    dtc_ub_pool_is_down(inst_id));
+                if (dead_claim && buf_res->claimed_owner == (uint8)g_instance->kernel.id) {
+                    OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                        "[GBP-SF] DRC %u-%u keeps local claimed_owner=%u over recovery claim from dead inst %u",
+                        page_info->page_id.file, page_info->page_id.page, buf_res->claimed_owner, inst_id);
+                } else {
+                    OG_LOG_RUN_ERR("buf res claimed_owner[%u] is not NULL, page_id[%u-%u], part id[%u]",
+                                   buf_res->claimed_owner, page_info->page_id.file, page_info->page_id.page,
+                                   buf_res->part_id);
+                    CM_ASSERT(0);
+                    return;
+                }
+            } else {
+                buf_res->claimed_owner = inst_id;
             }
-            buf_res->claimed_owner = inst_id;
         } else if (page_info->lock_mode == DRC_LOCK_SHARE) {
             drc_bitmap64_set(&buf_res->readonly_copies, inst_id);
         }
@@ -8294,9 +8330,18 @@ status_t drc_rebuild_gbp_page(knl_session_t *session, page_id_t page_id,
     }
     res->claimed_owner = (uint8)session->kernel->id;
     res->mode = DRC_LOCK_NULL;
-    res->page_hot_stat.is_in_gbp = OG_TRUE;
-    res->page_hot_stat.shmem_page_meta = meta;
-    res->page_hot_stat.shmem_page_addr = page;
+    if (meta == NULL || page == NULL) {
+        /* A survivor binding to a dead home has no shared slot to publish.
+         * Claim it as a private local resource so later detach/adopt and the
+         * ordinary DRC request path agree on ownership. */
+        res->page_hot_stat.is_in_gbp = OG_FALSE;
+        res->page_hot_stat.shmem_page_meta = NULL;
+        res->page_hot_stat.shmem_page_addr = NULL;
+    } else {
+        res->page_hot_stat.is_in_gbp = OG_TRUE;
+        res->page_hot_stat.shmem_page_meta = meta;
+        res->page_hot_stat.shmem_page_addr = page;
+    }
     res->readonly_copies = 0;
     res->edp_map = 0;
     res->pending = DRC_RES_INVALID_ACTION;
@@ -8515,7 +8560,8 @@ status_t drc_gbp_demote_clear_hot_stat(knl_session_t *session, page_id_t page_id
                 remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
                 ub_local_state_t state = dtc_ub_local_state(home);
                 bool32 live = (sga->map_success[home] == OG_TRUE && sga->remote_buf_addr[home] != NULL &&
-                    state != UB_LOCAL_UNMAPPED && state != UB_LOCAL_DEALLOCATED && state != UB_LOCAL_UNUSED);
+                    state != UB_LOCAL_UNMAPPED && state != UB_LOCAL_DEALLOCATED && state != UB_LOCAL_UNUSED &&
+                    !dtc_ub_pool_is_down(home));
                 if (live) {
                     /* A healthy peer still owns the slot: local demotion cannot reclaim it. */
                     cm_spin_unlock(&bucket->lock);

@@ -154,6 +154,7 @@ filegroup(
         "cm_thread.c",
         "cm_thread_pool.c",
         "cm_timer.c",
+        "cm_ub_fault.c",
         "cm_timezone.c",
         "cm_util.c",
         "cm_utils.c",

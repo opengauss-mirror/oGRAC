@@ -21,6 +21,8 @@
 #include "rc_reform.h"
 #include "ub_pool_lifecycle.h"
 #include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
 #include "mes_func.h"
 #include "dtc_tran.h"
 
@@ -178,6 +180,46 @@ static inline knl_scn_t hot_load_ow_scn(const hot_layout_t *lay, uint32 seg_id)
     return (knl_scn_t)cm_atomic_get(&hot_ow_scn_vec(lay)[seg_id]);
 }
 
+/*
+ * Peer-pool ow_scn read.  The owner's down bit is published only by the first
+ * fault on that pool, so a reader racing the fault (or the fault-injection
+ * overlay being applied region by region) can still dereference a dead vector.
+ * Guard the leaf read and fall back to the MES path when it faults.
+ */
+static bool32 hot_load_ow_scn_checked(knl_session_t *session, uint32 owner, const hot_layout_t *lay,
+    uint32 seg_id, knl_scn_t *out)
+{
+    atomic_t *cell;
+    bool32 guarded;
+    bool32 fault = OG_FALSE;
+    cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+
+    *out = 0;
+    if (seg_id >= lay->undo_segments) {
+        return OG_TRUE;
+    }
+    cell = &hot_ow_scn_vec(lay)[seg_id];
+    guarded = (bool32)(dtc_gbp_sf_enabled() && owner != (uint32)session->kernel->id);
+    if (guarded) {
+        guard = cm_ub_guard_enter(CM_UB_OBJ_LO(cell), CM_UB_OBJ_HI(cell, sizeof(atomic_t)));
+        if (guard == NULL) {
+            return OG_FALSE;
+        }
+        if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            fault = OG_TRUE;
+        }
+    }
+    if (fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(owner, "txn-hot ow_scn SIGBUS");
+        return OG_FALSE;
+    }
+    *out = (knl_scn_t)cm_atomic_get(cell);
+    return OG_TRUE;
+}
+
 static inline dtc_txn_hot_t *hot_slot_from_layout(const hot_layout_t *lay, uint32 index)
 {
     if (index >= lay->txn_cap) {
@@ -222,23 +264,72 @@ static bool32 hot_header_valid(knl_session_t *session, remote_sga_t *sga, dtc_tx
 static bool32 hot_layout_resolve(knl_session_t *session, remote_sga_t *sga, uint32 inst, hot_layout_t *out)
 {
     dtc_txn_hot_hdr_t *h;
+    uint32 segs = 0;
+    uint32 cap = 0;
+    uint32 txn_cap = 0;
+    bool32 valid = OG_FALSE;
 
     if (inst >= OG_MAX_INSTANCES || sga->remote_buf_addr[inst] == NULL || sga->txn_hot_offset == 0) {
         return OG_FALSE;
     }
-    h = hot_hdr(sga, inst);
-    if (!hot_header_valid(session, sga, h)) {
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+        g_instance != NULL && inst != (uint32)session->kernel->id && dtc_ub_pool_is_down(inst)) {
         hot_layout_clear(inst);
         return OG_FALSE;
     }
-    hot_layout_store(inst, sga->remote_buf_addr[inst], sga->txn_hot_offset, h->undo_segments, h->capacity_per_seg,
-        h->txn_cap_per_inst, hot_prefix_size(h->undo_segments));
+    h = hot_hdr(sga, inst);
+    if (h == NULL) {
+        return OG_FALSE;
+    }
+    /* The header itself lives in the owner's pool: a resolve that races the
+     * owner's failure must not take the process down with it. */
+    {
+        bool32 guarded = (bool32)(SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+            dtc_gbp_sf_enabled() && inst != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(h), CM_UB_OBJ_HI(h, sizeof(dtc_txn_hot_hdr_t)));
+            if (guard == NULL) {
+                hot_layout_clear(inst);
+                return OG_FALSE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(inst, "txn-hot header SIGBUS");
+            hot_layout_clear(inst);
+            return OG_FALSE;
+        }
+        valid = hot_header_valid(session, sga, h);
+        if (valid) {
+            segs = h->undo_segments;
+            cap = h->capacity_per_seg;
+            txn_cap = h->txn_cap_per_inst;
+        }
+    }
+    if (!valid) {
+        hot_layout_clear(inst);
+        return OG_FALSE;
+    }
+    hot_layout_store(inst, sga->remote_buf_addr[inst], sga->txn_hot_offset, segs, cap, txn_cap,
+        hot_prefix_size(segs));
     return hot_layout_hit(inst, out);
 }
 
 /* Cache hit → direct use; resolve only when base still NULL (init/first peer touch). */
 static inline bool32 hot_layout_get(knl_session_t *session, remote_sga_t *sga, uint32 inst, hot_layout_t *out)
 {
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+        g_instance != NULL && inst != (uint32)session->kernel->id && dtc_ub_pool_is_down(inst)) {
+        hot_layout_clear(inst);
+        return OG_FALSE;
+    }
     if (hot_layout_hit(inst, out)) {
         return OG_TRUE;
     }
@@ -495,7 +586,10 @@ typedef struct st_txn_hot_read {
     dtc_txn_hot_t *slot;
 } txn_hot_read_t;
 
-static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
+/*
+ * Switch-off body: the master seqlock read, no guard window.
+ */
+static status_t hot_read_base(dtc_txn_hot_t *slot, txn_hot_read_t *out)
 {
     uint64 s0, s1, pack;
     uint32 retry = 0;
@@ -517,6 +611,65 @@ static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
         }
     } while (++retry <= DTC_TXN_HOT_MAX_RETRY);
     return OG_ERROR;
+}
+
+static status_t hot_read_rc(dtc_txn_hot_t *slot, txn_hot_read_t *out)
+{
+    uint64 s0, s1, pack;
+    uint32 retry = 0;
+    bool32 rc_on = (bool32)(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
+    uint32 home = SECUREC_UNLIKELY(rc_on) ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
+    bool32 guarded = OG_FALSE;
+    bool32 fault = OG_FALSE;
+    cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+
+    if (SECUREC_UNLIKELY(rc_on) && home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(home)) {
+        return OG_ERROR;
+    }
+    guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES &&
+        home != (uint32)g_instance->kernel.id);
+    if (guarded) {
+        guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
+        if (guard == NULL) {
+            return OG_ERROR;
+        }
+        if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            fault = OG_TRUE;
+        }
+    }
+    if (fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(home, "txn-hot slot SIGBUS");
+        return OG_ERROR;
+    }
+    do {
+        s0 = cm_atomic_get(&slot->seq);
+        if (s0 & 1) continue;
+        CM_MFENCE;
+        out->snap.scn = cm_atomic_get(&slot->scn);
+        pack = cm_atomic_get(&slot->pack);
+        out->end_lsn = (uint64)cm_atomic_get(&slot->end_lsn);
+        CM_MFENCE;
+        s1 = cm_atomic_get(&slot->seq);
+        if (s0 == s1) {
+            out->snap.xnum = (uint32)pack;
+            out->snap.rmid = (uint16)(pack >> 32);
+            out->snap.status = (uint8)(pack >> 48);
+            out->snap.in_progress = (uint8)(pack >> 56);
+            return OG_SUCCESS;
+        }
+    } while (++retry <= DTC_TXN_HOT_MAX_RETRY);
+    return OG_ERROR;
+}
+
+static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
+{
+    if (SECUREC_LIKELY(g_instance == NULL || !g_instance->kernel.attr.enable_gbp_rc)) {
+        return hot_read_base(slot, out);
+    }
+    return hot_read_rc(slot, out);
 }
 
 static bool32 hot_need_wait_flush_log(xid_t xid, const txn_snapshot_t *snap, const txn_info_t *info)
@@ -566,7 +719,8 @@ static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 own
     if (!sga->map_success[owner] && dtc_mmap_remote_data_buf(sga, owner) != OG_SUCCESS) {
         return HOT_FLUSH_FAIL;
     }
-    if (!hot_owner_reachable(owner)) {
+    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+    if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner))) {
         return HOT_FLUSH_FAIL;
     }
 
@@ -577,7 +731,7 @@ static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 own
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
-        if (!hot_owner_reachable(owner)) {
+        if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner))) {
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
@@ -596,12 +750,21 @@ static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 own
     }
 
     for (;;) {
-        flush_lsn = drc_get_node_flush_lsn(sga, owner);
+        if (SECUREC_UNLIKELY(rc_on)) {
+            bool32 fl_fault = OG_FALSE;
+            flush_lsn = dtc_gbp_sf_peer_flush_lsn(owner, &fl_fault);
+            if (fl_fault) {
+                knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+                return HOT_FLUSH_FAIL;
+            }
+        } else {
+            flush_lsn = drc_get_node_flush_lsn(sga, owner);
+        }
         if (flush_lsn >= end_lsn) {
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_OK;
         }
-        if (!hot_owner_reachable(owner) ||
+        if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner)) ||
             (uint64)(cm_monotonic_now() - begin) >= (uint64)TXN_REQ_TIMEOUT * MICROSECS_PER_MILLISEC) {
             knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
@@ -687,6 +850,13 @@ static status_t hot_fetch_by_xmap(knl_session_t *session, xmap_t xmap, uint8 own
     if (!dtc_txn_hot_enabled(session) || owner >= OG_MAX_INSTANCES) {
         return OG_ERROR;
     }
+    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+    if (rc_on && owner != (uint8)session->kernel->id && dtc_ub_pool_is_down(owner)) {
+        (void)dtc_gbp_sf_try_remap(session, owner);
+        if (dtc_ub_pool_is_down(owner)) {
+            return OG_ERROR;
+        }
+    }
     (void)shmem_scn_rebind_if_needed();
     if (!sga->map_success[owner] && dtc_mmap_remote_data_buf(sga, owner) != OG_SUCCESS) {
         return OG_ERROR;
@@ -696,8 +866,34 @@ static status_t hot_fetch_by_xmap(knl_session_t *session, xmap_t xmap, uint8 own
         return OG_ERROR;
     }
     slot = hot_slot_from_layout(&lay, id.seg_id * lay.capacity_per_seg + id.item_id);
-    if (slot == NULL || hot_read(slot, out) != OG_SUCCESS) {
+    if (slot == NULL) {
         return OG_ERROR;
+    }
+    {
+        uint32 slot_home = rc_on ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
+        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && slot_home < DTC_UB_POOL_NODES &&
+            slot_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
+            if (guard == NULL) {
+                return OG_ERROR;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(slot_home, "txn-hot read SIGBUS");
+            return OG_ERROR;
+        }
+        if (hot_read(slot, out) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
     }
     out->slot = slot;
     return OG_SUCCESS;
@@ -741,7 +937,17 @@ status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t
         if (!hot_layout_get(session, sga, owner, &lay)) {
             return OG_ERROR;
         }
-        ow_scn = hot_load_ow_scn(&lay, XID_SEG_ID(xid));
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+            owner != (uint8)session->kernel->id && dtc_ub_pool_is_down(owner)) {
+            return OG_ERROR;
+        }
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            if (!hot_load_ow_scn_checked(session, owner, &lay, XID_SEG_ID(xid), &ow_scn)) {
+                return OG_ERROR;
+            }
+        } else {
+            ow_scn = hot_load_ow_scn(&lay, XID_SEG_ID(xid));
+        }
         if (hot_get_info_from_snapshot(session, is_scan, xid, snap, ow_scn, info) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -774,6 +980,13 @@ static dtc_txn_hot_t *hot_slot_by_xid(knl_session_t *session, xid_t xid, uint8 o
 
     if (!dtc_txn_hot_enabled(session) || owner >= OG_MAX_INSTANCES) {
         return NULL;
+    }
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+        owner != (uint8)session->kernel->id && dtc_ub_pool_is_down(owner)) {
+        (void)dtc_gbp_sf_try_remap(session, owner);
+        if (dtc_ub_pool_is_down(owner)) {
+            return NULL;
+        }
     }
     (void)shmem_scn_rebind_if_needed();
     if (!sga->map_success[owner] && dtc_mmap_remote_data_buf(sga, owner) != OG_SUCCESS) {
@@ -842,16 +1055,70 @@ dtc_txn_hot_ub_wait_result_t dtc_txn_hot_ub_wait(knl_session_t *session, xid_t x
         return DTC_TXN_HOT_UB_FALLBACK;
     }
 
-    seq0 = cm_atomic32_get(&slot->wake_seq);
-    hot_wait_mask_or(&slot->wait_mask, my_bit);
-    CM_MFENCE;
+    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
+    if (rc_on && dtc_ub_pool_is_down(owner)) {
+        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
+        return DTC_TXN_HOT_UB_FALLBACK;
+    }
+
+    {
+        uint32 slot_home = rc_on ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
+        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && slot_home < DTC_UB_POOL_NODES &&
+            slot_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(slot_home, "txn-hot wait enroll SIGBUS");
+            dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
+            return DTC_TXN_HOT_UB_FALLBACK;
+        }
+        seq0 = cm_atomic32_get(&slot->wake_seq);
+        hot_wait_mask_or(&slot->wait_mask, my_bit);
+        CM_MFENCE;
+    }
 
     /* Lost-wakeup / already-ended checks after enroll. */
     if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
         dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_UB_WAKE);
         return DTC_TXN_HOT_UB_ENDED;
     }
-    if (cm_atomic32_get(&slot->wake_seq) != seq0) {
+    int32 wake_seq_now;
+    {
+        uint32 slot_home = rc_on ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
+        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && slot_home < DTC_UB_POOL_NODES &&
+            slot_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(slot_home, "txn-hot wait recheck SIGBUS");
+            dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
+            return DTC_TXN_HOT_UB_FALLBACK;
+        }
+        wake_seq_now = cm_atomic32_get(&slot->wake_seq);
+    }
+    if (wake_seq_now != seq0) {
         if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
             dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_UB_WAKE);
             return DTC_TXN_HOT_UB_ENDED;

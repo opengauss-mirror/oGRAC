@@ -15,9 +15,11 @@
 #include "dtc_remote_buffer.h"
 #include "dtc_drc.h"
 #include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
 #include "dtc_shmem_scn.h"
 #include "knl_ckpt.h"
 #include "cm_ubs_mem.h"
+#include "cm_ub_fault.h"
 #include <pthread.h>
 #include <sys/random.h>
 
@@ -84,6 +86,8 @@ status_t dtc_ub_pool_initialize(remote_sga_t *sga, const char *name)
     dtc_ub_control_publish(&header->data_safe_epoch, 0);
     dtc_ub_control_publish(&header->close_epoch, 0);
     dtc_ub_control_publish(&header->ready, DTC_UB_POOL_READY);
+    OG_LOG_RUN_INF("[UB-POOL] initialize node=%u generation=%llu incarnation=%llu name=%s", self, generation,
+        g_ub_incarnation, name);
     return dtc_ub_pool_attach(sga, self, name);
 }
 
@@ -95,19 +99,50 @@ status_t dtc_ub_pool_attach_locked(remote_sga_t *sga, uint32 node, const char *n
     uint32 self = g_instance->kernel.id;
     dtc_ub_local_set_self(self);
     ub_pool_header_t *header = (ub_pool_header_t *)sga->remote_buf_addr[node];
-    if (node >= DTC_UB_POOL_NODES || self >= DTC_UB_POOL_NODES || header == NULL ||
-        dtc_ub_control_load(&header->ready) != DTC_UB_POOL_READY || header->format != DTC_UB_POOL_FORMAT ||
+    if (node >= DTC_UB_POOL_NODES || self >= DTC_UB_POOL_NODES || header == NULL) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[UB-ATTACH] bad args node=%u self=%u header=%p name=%s",
+            node, self, (void *)header, name);
+        return OG_ERROR;
+    }
+    if (dtc_ub_control_load(&header->ready) != DTC_UB_POOL_READY || header->format != DTC_UB_POOL_FORMAT ||
         header->header_bytes != DTC_UB_POOL_HEADER_BYTES || header->owner != node ||
         header->mapping_bytes != sga->remote_total_pool_size || header->generation == 0 ||
         strcmp(header->object_name, name) != 0 || dtc_ub_control_load(&header->close_epoch) != 0) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[UB-ATTACH] header invalid node=%u self=%u ready=%llu format=%llu/%u hbytes=%llu/%u "
+            "owner=%llu/%u map=%llu/%llu generation=%llu object=%s/%s close_epoch=%llu", node, self,
+            (uint64)dtc_ub_control_load(&header->ready), header->format, (uint32)DTC_UB_POOL_FORMAT,
+            header->header_bytes, (uint32)DTC_UB_POOL_HEADER_BYTES, header->owner, node, header->mapping_bytes,
+            sga->remote_total_pool_size, header->generation, header->object_name, name,
+            (uint64)dtc_ub_control_load(&header->close_epoch));
         return OG_ERROR;
     }
     if (g_ub_incarnation == 0 && ub_random_generation(&g_ub_incarnation) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[UB-ATTACH] incarnation generation failed node=%u", node);
         return OG_ERROR;
     }
-    uint64 old = __sync_val_compare_and_swap(&header->slots[self].incarnation, 0, g_ub_incarnation);
-    if ((old != 0 && old != g_ub_incarnation) || dtc_ub_control_load(&header->close_epoch) != 0 ||
+    ub_release_slot_t *slot = &header->slots[self];
+    uint64 old = __sync_val_compare_and_swap(&slot->incarnation, 0, g_ub_incarnation);
+    if (old != 0 && old != g_ub_incarnation) {
+        /* A SIGKILLed predecessor leaves its incarnation in every peer pool
+         * header.  CMS allows a single instance per node, so this process owns
+         * the slot; take it over and clear the stale close/fence epochs of the
+         * previous lifetime. */
+        (void)__sync_lock_test_and_set(&slot->incarnation, g_ub_incarnation);
+        dtc_ub_control_publish(&slot->request_epoch, 0);
+        dtc_ub_control_publish(&slot->quiesced_epoch, 0);
+        dtc_ub_control_publish(&slot->no_access_epoch, 0);
+        dtc_ub_control_publish(&slot->fenced_epoch, 0);
+        dtc_ub_control_publish(&slot->departed_epoch, 0);
+        OG_LOG_RUN_WAR("[UB-ATTACH] node=%u takes over stale incarnation old=%llu new=%llu pool=%s",
+            node, old, g_ub_incarnation, name);
+    }
+    if (dtc_ub_control_load(&header->close_epoch) != 0 ||
         dtc_ub_control_load(&header->ready) != DTC_UB_POOL_READY) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[UB-ATTACH] pool closed after CAS node=%u self=%u generation=%llu close_epoch=%llu ready=%llu", node,
+            self, header->generation, (uint64)dtc_ub_control_load(&header->close_epoch),
+            (uint64)dtc_ub_control_load(&header->ready));
         return OG_ERROR;
     }
     ub_reclaim_task_t *task = &g_ub_tasks[node];
@@ -117,12 +152,20 @@ status_t dtc_ub_pool_attach_locked(remote_sga_t *sga, uint32 node, const char *n
         task->generation = header->generation;
         if (strcpy_s(task->name, sizeof(task->name), name) != EOK ||
             !dtc_ub_local_attach(node, header, task->bytes, task->generation)) {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[UB-ATTACH] local attach failed node=%u self=%u generation=%llu name=%s", node, self,
+                header->generation, name);
             return OG_ERROR;
         }
         task->attached = OG_TRUE;
     }
-    status_t status = task->generation == header->generation ? OG_SUCCESS : OG_ERROR;
-    return status;
+    if (task->generation != header->generation) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[UB-ATTACH] generation mismatch node=%u self=%u task=%llu header=%llu", node, self, task->generation,
+            header->generation);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
 }
 void dtc_ub_mapping_begin(void)
 {
@@ -147,6 +190,41 @@ status_t dtc_ub_pool_attach(remote_sga_t *sga, uint32 node, const char *name)
     status_t status = dtc_ub_pool_attach_locked(sga, node, name);
     dtc_ub_mapping_end();
     return status;
+}
+
+/*
+ * Leave reform unmaps and deallocates the departed node's pool, which leaves a
+ * DEALLOCATED/UNMAPPED tombstone in g_ub_local[].  A rejoined node allocates a
+ * brand-new object; without releasing the tombstone dtc_ub_map_allowed() stays
+ * false forever, the first GBP page owned by that node never maps, and every
+ * reader of that node's pages retries without progress.  Caller holds
+ * g_ub_reclaim_lock.
+ */
+void dtc_ub_reclaim_reset_slot(uint32 node)
+{
+    if (!dtc_gbp_rc_enabled() || node >= DTC_UB_POOL_NODES || node == g_instance->kernel.id) {
+        return;
+    }
+    ub_local_state_t state = dtc_ub_local_state(node);
+    if (state != UB_LOCAL_DEALLOCATED && state != UB_LOCAL_UNMAPPED) {
+        return;
+    }
+    cluster_view_t view;
+    rc_get_cluster_view(&view, OG_FALSE);
+    if (!rc_bitmap64_exist(&view.bitmap, node)) {
+        /* The peer has not rejoined; keep the tombstone of the old generation. */
+        return;
+    }
+    ub_reclaim_task_t *task = &g_ub_tasks[node];
+    if (task->attached && !task->sdk_deleted) {
+        OG_LOG_RUN_WAR("[UB-RECLAIM] node=%u rejoined but old pool %s is not deleted locally, release anyway",
+                       node, task->name);
+    }
+    (void)memset_s(task, sizeof(*task), 0, sizeof(*task));
+    task->collector = OG_INVALID_ID32;
+    dtc_ub_local_reset(node);
+    OG_LOG_RUN_INF("[UB-RECLAIM] node=%u rejoined, released local slot of old state=%u for remap", node,
+                   (uint32)state);
 }
 
 static bool32 ub_task_validate(ub_reclaim_task_t *task, uint32 node, ub_pool_header_t *header)
@@ -240,10 +318,80 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
     }
     task->sdk_deleted = OG_TRUE;
     dtc_ub_local_deleted(node);
+    OG_LOG_RUN_INF("[UB-RECLAIM] deallocated node=%u name=%s generation=%llu", node, task->name, task->generation);
     /* The old epoch's pool object is gone.  Release the recovery quarantine so
      * a later reform (node rejoin / view update) can initialize a fresh epoch;
      * dtc_gbp_recovery_reset() re-checks handoff, retire and teardown itself. */
     dtc_gbp_recovery_reset();
+}
+
+status_t dtc_ub_server_fault_unmap(uint32 node)
+{
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    ub_reclaim_task_t *task;
+    ub_local_state_t state;
+    int ret;
+
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled()) || node >= DTC_UB_POOL_NODES) {
+        return OG_ERROR;
+    }
+    pthread_mutex_lock(&g_ub_reclaim_lock);
+    task = &g_ub_tasks[node];
+    if (!task->attached || task->sdk_unmapped) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        return OG_SUCCESS;
+    }
+    state = dtc_ub_local_state(node);
+    if (state != UB_LOCAL_OPEN && state != UB_LOCAL_DRAINING && state != UB_LOCAL_SEALED) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        OG_LOG_RUN_ERR("[GBP-SF] unmap node=%u: invalid local state %u", node, (uint32)state);
+        return OG_ERROR;
+    }
+    /* Never read task->base here: it is the dead mapping.  ubsmem_shmem_unmap
+     * only removes the local mapping (and retains the object). */
+    ret = ubsmem_shmem_unmap(task->base, task->bytes);
+    if (ret == UBSM_ERR_IN_USING) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        return DTC_GBP_RETRY;
+    }
+    if (ret != UBSM_OK) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        OG_LOG_RUN_ERR("[GBP-SF] unmap node=%u generation=%llu failed ret=%d", node, task->generation, ret);
+        return OG_ERROR;
+    }
+    task->sdk_unmapped = OG_TRUE;
+    sga->map_success[node] = OG_FALSE;
+    sga->remote_buf_addr[node] = NULL;
+    dtc_ub_local_unmapped(node);
+    pthread_mutex_unlock(&g_ub_reclaim_lock);
+    return OG_SUCCESS;
+}
+
+/*
+ * Caller holds g_ub_reclaim_lock (dtc_ub_mapping_begin): the reset must be
+ * atomic with the map+attach of the new pool generation in
+ * dtc_mmap_remote_data_buf.  g_ub_reclaim_lock is a non-recursive pthread
+ * mutex, so this helper must never re-acquire it: a self-deadlock here blocks
+ * the calling MES channel thread (the mmap broadcast is processed inline) and
+ * every other UB mapper/reclaimer, which stalls the rejoined node's page
+ * requests.
+ */
+status_t dtc_ub_server_fault_reset_node_locked(uint32 node)
+{
+    ub_reclaim_task_t *task;
+
+    if (SECUREC_LIKELY(!dtc_gbp_rc_enabled()) || node >= DTC_UB_POOL_NODES) {
+        return OG_ERROR;
+    }
+    task = &g_ub_tasks[node];
+    if ((task->attached && !task->sdk_unmapped) || !dtc_ub_local_reset_quiesced(node)) {
+        return DTC_GBP_RETRY;
+    }
+    /* The old generation's name/base/timeline must not leak into the attach
+     * of the new pool; the new mapping publishes its own values. */
+    (void)memset_s(task, sizeof(*task), 0, sizeof(*task));
+    OG_LOG_RUN_INF("[GBP-SF] node=%u slot reset for a new pool generation", node);
+    return OG_SUCCESS;
 }
 
 void dtc_ub_reclaim_poll(knl_session_t *session)
@@ -257,12 +405,42 @@ void dtc_ub_reclaim_poll(knl_session_t *session)
         if (!task->attached || task->sdk_deleted || task->sdk_blocked) {
             continue;
         }
+        /* A down pool is no longer backed by a live server.  Its task->base
+         * header (and every shared word) may fault; the server-fault cleanup
+         * owns it and only a rejoin may reset/map it again. */
+        if (dtc_ub_pool_is_down(node)) {
+            continue;
+        }
         if (dtc_ub_local_state(node) >= UB_LOCAL_SEALED) {
             ub_reclaim_sdk(task, node); /* Never dereference task->base in this branch. */
             continue;
         }
         ub_pool_header_t *header = (ub_pool_header_t *)task->base;
         uint32 self = session->kernel->id;
+        bool32 hdr_fault = OG_FALSE;
+        cm_ub_guard_frame_t *hdr_guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+
+        /*
+         * The down bit is published by the first guarded fault, so a poll that
+         * races the peer's failure (or a fault-injection overlay being applied
+         * region by region) can still dereference the dead header.  Guard the
+         * whole header; a fault marks the pool down and skips it this round.
+         */
+        hdr_guard = cm_ub_guard_enter(CM_UB_OBJ_LO(header),
+            CM_UB_OBJ_HI(header, sizeof(ub_pool_header_t)));
+        if (hdr_guard == NULL) {
+            continue;
+        }
+        if (sigsetjmp(hdr_guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            hdr_guard = NULL;
+            hdr_fault = OG_TRUE;
+        }
+        if (hdr_fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(node, "UB reclaim header SIGBUS");
+            continue;
+        }
         uint64 epoch = dtc_ub_control_load(&header->close_epoch);
         if (epoch == 0 || !ub_task_validate(task, node, header) ||
             header->collector >= DTC_UB_POOL_NODES ||
@@ -323,7 +501,7 @@ static void ub_reclaim_proc(thread_t *thread)
 
 status_t dtc_ub_reclaim_start(void)
 {
-    if (!dtc_gbp_rc_enabled() || g_ub_reclaim_started || !g_instance->kernel.attr.enable_gbp) {
+    if (!dtc_gbp_rc_enabled() || g_ub_reclaim_started) {
         return OG_SUCCESS;
     }
     OG_RETURN_IFERR(g_knl_callback.alloc_knl_session(OG_TRUE, (knl_handle_t *)&g_ub_reclaim_session));
@@ -397,7 +575,7 @@ status_t dtc_ub_reclaim_last_leave(knl_session_t *session, reform_info_t *info)
 
 void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
 {
-    if (!dtc_gbp_rc_enabled() || !session->kernel->attr.enable_gbp || info->trigger_version == 0 ||
+    if (!dtc_gbp_rc_enabled() || info->trigger_version == 0 ||
         info->master_id != session->kernel->id) {
         return;
     }
@@ -407,6 +585,10 @@ void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
         return;
     }
     pthread_mutex_lock(&g_ub_reclaim_lock);
+    if (dtc_ub_pool_is_down(home)) {
+        pthread_mutex_unlock(&g_ub_reclaim_lock);
+        return;
+    }
     ub_reclaim_task_t *task = &g_ub_tasks[home];
     if (task->attached && !task->requested && dtc_ub_local_state(home) == UB_LOCAL_OPEN) {
         ub_pool_header_t *header = (ub_pool_header_t *)task->base;
@@ -444,7 +626,7 @@ status_t dtc_ub_reclaim_shutdown(knl_session_t *session, bool32 graceful)
         return OG_SUCCESS;
     }
     dtc_ub_reclaim_stop();
-    if (!session->kernel->attr.enable_gbp || !graceful) {
+    if (!graceful) {
         /* Abnormal termination must retain allocations for the survivor. */
         return OG_SUCCESS;
     }

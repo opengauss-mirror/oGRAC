@@ -381,9 +381,36 @@ static bool32 rbp_wait_snapshot_detach_ready(knl_session_t *session, buf_ctrl_t 
 }
 
 /*
+* A GBP page may stay dirty with lock_mode NULL: the distributed GBP X held on
+* the session page stack is the real ownership authority (log_set_page_lsn_one
+* refreshes lock_mode only after the store).  At buf_leave_page the GBP X for
+* this ctrl is still held on the stack; the unhold happens later in the same
+* leave path, so scanning the stack is the reliable enqueue proof.  Do not use
+* remote_page_info_t.xlog_owner_node: it is refreshed only at commit time.
+* The proof belongs to the server-fault recovery feature; with the switch off
+* the upstream lock_mode test is the only admission rule.
+*/
+static bool32 rbp_session_holds_gbp_x(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    if (!session->kernel->attr.enable_gbp || !session->kernel->attr.enable_gbp_rc ||
+        ctrl->shmem_page_meta == NULL) {
+        return OG_FALSE;
+    }
+    for (uint32 i = 0; i < session->page_stack.depth; i++) {
+        if (session->page_stack.pages[i] == ctrl &&
+            session->page_stack.gbp_lock_modes[i] == LATCH_MODE_X) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+/*
 * Multi-writer RBP placement:
 * - In a cluster, each node writes local dirty pages to the peer RBP process.
 * - Queueing and PAGE_WRITE are based on DRC exclusive page ownership, not DB_IS_PRIMARY.
+* - GBP pages may keep lock_mode NULL while dirty; the distributed X held on
+*   the session stack is accepted as the ownership proof.
 * - Non-cluster primary/standby still only lets the primary enqueue RBP writes.
 */
 bool32 rbp_ctrl_may_enqueue(knl_session_t *session, buf_ctrl_t *ctrl)
@@ -395,7 +422,7 @@ bool32 rbp_ctrl_may_enqueue(knl_session_t *session, buf_ctrl_t *ctrl)
         if (OGRAC_REPLAY_NODE(session)) {
             return OG_FALSE;
         }
-        if (ctrl->lock_mode != DRC_LOCK_EXCLUSIVE) {
+        if (ctrl->lock_mode != DRC_LOCK_EXCLUSIVE && !rbp_session_holds_gbp_x(session, ctrl)) {
             return OG_FALSE;
         }
         return OG_TRUE;
@@ -6731,7 +6758,10 @@ void rbp_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl)
     rbp_queue_t *queue = &rbp_ctx->queue[queue_id];
     rbp_queue_item_t *item = NULL;
 
-    if (!ctrl->rbp_ctrl->is_rbpdirty) {
+    /* GBP shared ctrls carry no per-page RBP control.  Skip them only while
+     * the recovery switch is on; with the switch off this is the upstream
+     * condition (and its NULL dereference). */
+    if ((ctrl->rbp_ctrl == NULL && session->kernel->attr.enable_gbp_rc) || !ctrl->rbp_ctrl->is_rbpdirty) {
         return;
     }
 

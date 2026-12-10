@@ -12,6 +12,8 @@
  */
 #include "knl_cluster_module.h"
 #include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
 #include "dtc_ub_reclaim.h"
 #include "dtc_drc.h"
 #include "dtc_context.h"
@@ -81,6 +83,11 @@ typedef struct st_gbp_recovery_context {
     thread_t worker;
     bool32 worker_started;
     bool32 normal_leave;
+    /* The aborted node's shared pool is no longer backed by a live server.
+     * Recovery scans the survivor pool only and finishes with a physical
+     * unmap instead of a retire/handoff. */
+    bool32 server_fault;
+    bool32 timeline_unknown;
     atomic32_t handoff_complete;
     /* Set once every inventory binding of the aborted home is detached and the
      * retired pool object is safe to forget.  Guards the quarantine reset. */
@@ -146,7 +153,13 @@ static uint32 gbp_lock_hash(const ub_rw_lock_t *lock)
 
 static gbp_recovery_page_t *gbp_find(page_id_t id)
 {
-    if (cm_atomic32_get(&g_gbp_rcy.phase) < GBP_RCY_ANALYSIS || g_gbp_rcy.buckets == NULL) {
+    /*
+     * A completed recovery keeps its inventory for later readers even though
+     * the phase has returned to OFF; only the pre-ANALYSIS phases have no
+     * usable inventory to search.
+     */
+    int32 phase = cm_atomic32_get(&g_gbp_rcy.phase);
+    if ((phase != GBP_RCY_OFF && phase < GBP_RCY_ANALYSIS) || g_gbp_rcy.buckets == NULL) {
         return NULL;
     }
     uint32 i = g_gbp_rcy.buckets[gbp_page_hash(id)];
@@ -290,6 +303,10 @@ bool32 dtc_gbp_ckpt_begin(remote_page_info_t *meta)
     DTC_UB_SCOPE_OR_RETURN(OG_FALSE);
     if (meta == NULL) {
         return OG_TRUE;
+    }
+    uint32 home = dtc_ub_address_node(meta);
+    if (home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(home)) {
+        return OG_FALSE;
     }
     (void)cm_atomic32_add(&g_gbp_ckpt_refs, 1);
     int32 phase = cm_atomic32_get(&g_gbp_rcy.phase);
@@ -550,6 +567,176 @@ static status_t gbp_inventory(knl_session_t *session)
     }
     return OG_SUCCESS;
 }
+
+/*
+ * Server-fault recovery never dereferences the aborted pool.  The timeline
+ * that certifies abort-owned images is therefore derived from copies that
+ * already live on the survivor: shared slots of the survivor pool written by
+ * the aborted node, local ctrl version records, or the cached DRC retired
+ * timeline.  Without a trustworthy timeline no abort-owned image is accepted.
+ */
+static uint64 gbp_sf_timeline_from_self_pool(void)
+{
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    char *base = sga->remote_buf_addr[g_gbp_rcy.self];
+    uint64 timeline = 0;
+
+    if (base == NULL || !sga->map_success[g_gbp_rcy.self]) {
+        return 0;
+    }
+    for (uint32 part = 0; part < DRC_GBP_BUF_CTX->buf_set_count; part++) {
+        buf_set_t *set = &DRC_GBP_BUF_CTX->buf_set[part];
+        remote_page_info_t *metas = (remote_page_info_t *)(base + (set->meta_buf - base));
+        for (uint32 slot = 0; slot < set->capacity; slot++) {
+            remote_page_info_t *meta = &metas[slot];
+            uint64 candidate;
+            if (meta->xlog_owner_node != g_gbp_rcy.abort_node) {
+                continue;
+            }
+            candidate = remote_page_info_get_timeline_id(meta) & 0xFFFFFFFFFFFFULL;
+            if (candidate == 0) {
+                continue;
+            }
+            if (timeline != 0 && timeline != candidate) {
+                OG_LOG_RUN_ERR("[GBP-SF] conflicting abort timelines in survivor pool: %llu vs %llu",
+                    timeline, candidate);
+                return 0;
+            }
+            timeline = candidate;
+        }
+    }
+    return timeline;
+}
+
+static uint64 gbp_sf_timeline_from_local(knl_session_t *session)
+{
+    uint64 timeline = 0;
+
+    for (uint32 part = 0; part < session->kernel->buf_ctx.buf_set_count; part++) {
+        buf_set_t *set = &session->kernel->buf_ctx.buf_set[part];
+        for (uint32 slot = 0; slot < set->hwm; slot++) {
+            buf_ctrl_t *ctrl = &set->ctrls[slot];
+            uint64 candidate;
+            if (!ctrl->gbp_version_valid || ctrl->gbp_version_owner != g_gbp_rcy.abort_node) {
+                continue;
+            }
+            candidate = ctrl->gbp_version_timeline & 0xFFFFFFFFFFFFULL;
+            if (candidate == 0) {
+                continue;
+            }
+            if (timeline != 0 && timeline != candidate) {
+                OG_LOG_RUN_ERR("[GBP-SF] conflicting abort timelines in local ctrls: %llu vs %llu",
+                    timeline, candidate);
+                return 0;
+            }
+            timeline = candidate;
+        }
+    }
+    return timeline;
+}
+
+static status_t gbp_sf_capture_abort_timeline(knl_session_t *session, remote_sga_t *sga)
+{
+    uint64 timeline = sga->retired_timeline[g_gbp_rcy.abort_node] & 0xFFFFFFFFFFFFULL;
+    if (timeline == 0) {
+        timeline = gbp_sf_timeline_from_self_pool();
+    }
+    if (timeline == 0) {
+        timeline = gbp_sf_timeline_from_local(session);
+    }
+    g_gbp_rcy.abort_timeline = timeline;
+    g_gbp_rcy.timeline_unknown = (timeline == 0);
+    if (timeline == 0) {
+        OG_LOG_RUN_WAR("[GBP-SF] no trustworthy timeline for aborted node %u; "
+            "abort-owned shared/local images will not be certified", (uint32)g_gbp_rcy.abort_node);
+    } else {
+        OG_LOG_RUN_INF("[GBP-SF] abort timeline=%llu derived without reading the dead pool", timeline);
+    }
+    return OG_SUCCESS;
+}
+
+/*
+ * Survivor-pool-only inventory.  A slot is polluted when the aborted node
+ * still owns a lock/readonly/fence bit or when its payload was last published
+ * by the aborted node.  Abort S/WW presence bits are cleared in place (they
+ * cannot be released by their dead owner); X/fence takeover happens later
+ * through gbp_take_slot().  Slots unrelated to the aborted node are left
+ * untouched and need no recovery entry.
+ */
+static status_t gbp_sf_inventory(knl_session_t *session)
+{
+    remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
+    char *base = sga->remote_buf_addr[g_gbp_rcy.self];
+    char *local_base = base;
+    uint32 abort_bit = 1U << g_gbp_rcy.abort_node;
+
+    if (base == NULL || !sga->map_success[g_gbp_rcy.self]) {
+        OG_LOG_RUN_ERR("[GBP-SF] survivor pool is not mapped");
+        return OG_ERROR;
+    }
+    for (uint32 part = 0; part < DRC_GBP_BUF_CTX->buf_set_count; part++) {
+        buf_set_t *set = &DRC_GBP_BUF_CTX->buf_set[part];
+        remote_page_info_t *metas = (remote_page_info_t *)(base + (set->meta_buf - local_base));
+        buf_ctrl_t *ctrls = (buf_ctrl_t *)(base + ((char *)set->ctrls - local_base));
+        buf_bucket_t *buckets = (buf_bucket_t *)(base + ((char *)set->buckets - local_base));
+        for (uint32 slot = 0; slot < set->capacity; slot++) {
+            remote_page_info_t *meta = &metas[slot];
+            page_head_t *page = (page_head_t *)(base + (set->page_buf - local_base) +
+                (uint64)slot * gbp_page_slot_size(DEFAULT_PAGE_SIZE(session)));
+            uint64 lock_offset = drc_get_dist_lck_offset(sga) + drc_gbp_lock_offset(part, set->capacity, slot);
+            ub_rw_lock_t *lock = (ub_rw_lock_t *)(base + lock_offset);
+            ub_rw_lock_snapshot_t snapshot;
+            buf_ctrl_t *shared = &ctrls[slot];
+            bool32 abort_lock;
+            bool32 published;
+
+            (void)ub_rw_lock_read_snapshot(lock, &snapshot);
+            if (!g_gbp_rcy.normal_leave) {
+                (void)ub_rw_lock_recover_abort_node(lock, g_gbp_rcy.abort_node, UB_RW_RECOVER_S_ONLY);
+            }
+            if (shared->page != page || shared->shmem_page_addr != page ||
+                shared->shmem_page_meta != meta || shared->bucket_id == OG_INVALID_ID32 || !shared->is_hot) {
+                continue;
+            }
+            if (gbp_slot_is_published(shared, ctrls, set->capacity, buckets, set->bucket_num, &published) !=
+                OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[GBP-SF] invalid GBP bucket chain part=%u slot=%u", part, slot);
+                return OG_ERROR;
+            }
+            if (!published) {
+                continue;
+            }
+            abort_lock = ((snapshot.s_bitmap & abort_bit) != 0) || ((snapshot.ww_bitmap & abort_bit) != 0) ||
+                (snapshot.x_held && snapshot.x_node == g_gbp_rcy.abort_node) ||
+                (snapshot.readonly && snapshot.x_node == g_gbp_rcy.abort_node);
+            if (!abort_lock && meta->xlog_owner_node != g_gbp_rcy.abort_node) {
+                continue;
+            }
+            if (IS_INVALID_PAGID(shared->page_id) || g_gbp_rcy.count == g_gbp_rcy.capacity) {
+                return OG_ERROR;
+            }
+            if (page_compress(session, shared->page_id) || DATAFILE_GET(session, shared->page_id.file)->in_memory) {
+                OG_LOG_RUN_ERR("[GBP-SF] compressed/in-memory GBP page is not supported: %u-%u",
+                    shared->page_id.file, shared->page_id.page);
+                return OG_ERROR;
+            }
+            gbp_recovery_page_t *p = &g_gbp_rcy.pages[g_gbp_rcy.count++];
+            p->id = shared->page_id;
+            p->meta = meta;
+            p->page = page;
+            p->lock = lock;
+            p->home = (uint8)g_gbp_rcy.self;
+            p->original = snapshot;
+            p->shared_ctrl = shared;
+            p->suspect = (snapshot.x_held && snapshot.x_node == g_gbp_rcy.abort_node);
+            p->pending = (snapshot.readonly && snapshot.x_node == g_gbp_rcy.abort_node);
+            OG_RETURN_IFERR(gbp_index_page(g_gbp_rcy.count - 1));
+        }
+    }
+    OG_LOG_RUN_INF("[GBP-SF] survivor inventory: epoch=%llu abort=%u entries=%u abort_timeline=%llu",
+        g_gbp_rcy.epoch, (uint32)g_gbp_rcy.abort_node, g_gbp_rcy.count, g_gbp_rcy.abort_timeline);
+    return OG_SUCCESS;
+}
 #endif
 
 #if USE_ATOMIC_LOCK
@@ -562,7 +749,12 @@ static status_t gbp_capture_abort_timeline(knl_session_t *session, remote_sga_t 
     /* The peer publishes its incarnation in its own SGA at startup. This node's
      * cached core control page can predate a peer join/restart. The quarantined,
      * still-accessible peer SGA is authoritative for the pages being recovered. */
-    uint64 timeline = drc_get_node_timeline_id(sga, node);
+    bool32 tl_fault = OG_FALSE;
+    uint64 timeline = dtc_gbp_sf_peer_timeline(node, &tl_fault);
+    if (tl_fault) {
+        OG_LOG_RUN_ERR("[GBP-RCY] aborted pool timeline read faulted; retry as server fault");
+        return OG_ERROR;
+    }
     if (timeline == OG_INVALID_ID64 || (timeline & 0xFFFFFFFFFFFFULL) == 0) {
         OG_LOG_RUN_ERR("[GBP-RCY] aborted node %u has invalid UB timeline %llu", (uint32)node, timeline);
         return OG_ERROR;
@@ -574,7 +766,7 @@ static status_t gbp_capture_abort_timeline(knl_session_t *session, remote_sga_t 
 
 status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
 {
-    if (!session->kernel->attr.enable_gbp || !dtc_gbp_rc_enabled() || info->full_restart) {
+    if (!dtc_gbp_rc_enabled() || info->full_restart) {
         return OG_SUCCESS;
     }
     instance_list_t *leaving = &info->reform_list[REFORM_LIST_LEAVE];
@@ -591,9 +783,45 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
         dtc_gbp_recovery_reset();
     }
     if (dtc_gbp_recovery_active()) {
+        /* A retried reform may arrive before the previous server-fault epoch
+         * reached its cleanup.  There is no retire worker to join and the new
+         * prepare rebuilds the inventory from scratch; drop the unfinished
+         * epoch instead of wedging every later reform behind it. */
+        if (g_gbp_rcy.server_fault) {
+            OG_LOG_RUN_WAR("[GBP-SF] aborting unfinished server-fault epoch %llu for a new reform",
+                g_gbp_rcy.epoch);
+            cm_atomic32_set(&g_gbp_rcy.phase, GBP_RCY_OFF);
+        }
+    }
+    if (dtc_gbp_recovery_active()) {
         OG_LOG_RUN_ERR("[GBP-RCY] old pool epoch %llu is quarantined; a new reform cannot reinitialize it",
             g_gbp_rcy.epoch);
         return OG_ERROR;
+    }
+    /*
+     * A completed epoch's inventory certifies local images only while the failed
+     * node stays departed.  When that node rejoins, its new incarnation publishes
+     * into the same GBP slots with live-certified versions; keeping the old
+     * certificates would make the GBP reload path discard those newer shared
+     * images and republish the stale local lineage over them, dropping the
+     * rejoined node's active ITLs (invalid itl / undo page mismatch).  Retire the
+     * certification before the new view takes effect.
+     */
+    {
+        instance_list_t *joining = &info->reform_list[REFORM_LIST_JOIN];
+        bool32 abort_rejoins = OG_FALSE;
+        for (uint8 i = 0; i < joining->inst_id_count; i++) {
+            if (joining->inst_id_list[i] == g_gbp_rcy.abort_node) {
+                abort_rejoins = OG_TRUE;
+                break;
+            }
+        }
+        if (abort_rejoins && (cm_atomic32_get(&g_gbp_rcy.ctx_ready) || g_gbp_rcy.epoch != 0)) {
+            OG_LOG_RUN_INF("[GBP-RCY] abort node %u rejoins: retire epoch=%llu image certification",
+                (uint32)g_gbp_rcy.abort_node, g_gbp_rcy.epoch);
+            cm_atomic32_set(&g_gbp_rcy.ctx_ready, 0);
+            g_gbp_rcy.epoch = 0;
+        }
     }
     instance_list_t *aborts = &info->reform_list[REFORM_LIST_ABORT];
     bool32 normal_leave = aborts->inst_id_count == 0 &&
@@ -632,6 +860,35 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
             sga->remote_buf_addr[abort_node], (uint32)abort_state);
         return OG_SUCCESS;
     }
+    if (dtc_gbp_sf_was_recovered(abort_node) && !dtc_ub_pool_is_down(abort_node)) {
+        /* The server-fault recovery already completed and the node rejoined with
+         * a new pool generation.  This reform must not quarantine that pool or
+         * treat its empty slots as crash inventory. */
+        OG_LOG_RUN_INF("[GBP-SF] abort node %u rejoined after server-fault recovery; skip GBP recovery",
+            (uint32)abort_node);
+        return OG_SUCCESS;
+    }
+    /*
+     * Distinguish a process crash (shared memory survived) from a server
+     * failure (every access raises SIGBUS).  The probe itself is guarded; an
+     * unreadable or already-down pool selects survivor-only recovery.
+     */
+    bool32 server_fault = dtc_gbp_sf_is_down(abort_node);
+    if (!server_fault) {
+        bool32 readable = OG_FALSE;
+        status_t probe_status = dtc_gbp_sf_probe_pool(session, abort_node, &readable);
+        if (probe_status == DTC_GBP_GUARD_UNAVAILABLE) {
+            OG_LOG_RUN_ERR("[GBP-RCY] no guard frame for the aborted pool probe");
+            return OG_ERROR;
+        }
+        if (probe_status != OG_SUCCESS) {
+            return probe_status;
+        }
+        if (!readable) {
+            dtc_gbp_sf_mark_down(abort_node, "reform probe unreadable");
+            server_fault = OG_TRUE;
+        }
+    }
     /* Unpublish the old epoch before touching any field.  Otherwise a reader that
      * lost the peer between the view update and phase=FREEZING can certify a page
      * with a zero-initialized or half-updated context. */
@@ -645,14 +902,24 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
     g_gbp_rcy.self = (uint8)session->kernel->id;
     g_gbp_rcy.abort_node = aborts->inst_id_list[0];
     g_gbp_rcy.epoch = info->trigger_version;
-    if (!sga->map_success[g_gbp_rcy.abort_node] || sga->remote_buf_addr[g_gbp_rcy.abort_node] == NULL ||
-        cm_atomic_get((atomic_t *)(sga->remote_buf_addr[g_gbp_rcy.abort_node] + sizeof(atomic_t))) !=
-            cm_atomic_get((atomic_t *)(sga->remote_buf_addr[g_gbp_rcy.self] + sizeof(atomic_t))) ||
-        !cm_atomic_cas((atomic_t *)sga->remote_buf_addr[g_gbp_rcy.abort_node], GBP_POOL_NORMAL, GBP_POOL_QUARANTINED)) {
-        OG_LOG_RUN_ERR("[GBP-RCY] aborted UB pool cannot be quarantined");
-        return OG_ERROR;
+    g_gbp_rcy.server_fault = server_fault;
+    g_gbp_rcy.timeline_unknown = OG_FALSE;
+    if (server_fault) {
+        /* Never touch the dead pool: no quarantine word, no timeline read. */
+        OG_LOG_RUN_WAR("[GBP-SF] server-fault recovery: epoch=%llu abort=%u; survivor-only inventory",
+            g_gbp_rcy.epoch, (uint32)g_gbp_rcy.abort_node);
+        OG_RETURN_IFERR(gbp_sf_capture_abort_timeline(session, sga));
+    } else {
+        if (!sga->map_success[g_gbp_rcy.abort_node] || sga->remote_buf_addr[g_gbp_rcy.abort_node] == NULL ||
+            cm_atomic_get((atomic_t *)(sga->remote_buf_addr[g_gbp_rcy.abort_node] + sizeof(atomic_t))) !=
+                cm_atomic_get((atomic_t *)(sga->remote_buf_addr[g_gbp_rcy.self] + sizeof(atomic_t))) ||
+            !cm_atomic_cas((atomic_t *)sga->remote_buf_addr[g_gbp_rcy.abort_node], GBP_POOL_NORMAL,
+                GBP_POOL_QUARANTINED)) {
+            OG_LOG_RUN_ERR("[GBP-RCY] aborted UB pool cannot be quarantined");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(gbp_capture_abort_timeline(session, sga));
     }
-    OG_RETURN_IFERR(gbp_capture_abort_timeline(session, sga));
     cm_atomic32_set(&g_gbp_rcy.phase, GBP_RCY_FREEZING);
     /* Publish the epoch after self/abort/timeline are final.  analysis_end_lsn is
      * finalized by dtc_gbp_recovery_analysis_done, but admit is phase-gated until
@@ -678,7 +945,11 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
         g_gbp_rcy.buckets[i] = OG_INVALID_ID32;
         g_gbp_rcy.lock_buckets[i] = OG_INVALID_ID32;
     }
-    OG_RETURN_IFERR(gbp_inventory(session));
+    if (server_fault) {
+        OG_RETURN_IFERR(gbp_sf_inventory(session));
+    } else {
+        OG_RETURN_IFERR(gbp_inventory(session));
+    }
     /* Drain completions that acquired a pin before the gate was installed. */
     date_t drain_start = cm_monotonic_now();
     while (!dtc_gbp_ckpt_idle()) {
@@ -700,7 +971,12 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
         }
     }
     if (normal_leave) {
-        g_gbp_rcy.analysis_end_lsn = drc_get_node_flush_lsn(sga, g_gbp_rcy.abort_node);
+        bool32 fl_fault = OG_FALSE;
+        g_gbp_rcy.analysis_end_lsn = dtc_gbp_sf_peer_flush_lsn(g_gbp_rcy.abort_node, &fl_fault);
+        if (fl_fault) {
+            OG_LOG_RUN_ERR("[GBP-RCY] aborted pool flush lsn read faulted; retry as server fault");
+            return OG_ERROR;
+        }
         cm_atomic32_set(&g_gbp_rcy.phase, GBP_RCY_READY);
     } else {
         cm_atomic32_set(&g_gbp_rcy.phase, GBP_RCY_ANALYSIS);
@@ -726,7 +1002,15 @@ bool32 dtc_gbp_recovery_log_covered(remote_page_info_t *meta, uint64 lsn)
     if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
         return OG_FALSE;
     }
-    if (meta == NULL || cm_atomic32_get(&g_gbp_rcy.phase) < GBP_RCY_REPLAY) {
+    /*
+     * OFF means the recovery completed: the analysis cursor, abort timeline
+     * and inventory certificates stay valid and must keep covering post-
+     * recovery reads.  Rejecting OFF here made every shared image look
+     * uncertified after recovery and sent readers to wait for the dead peer.
+     */
+    int32 phase = cm_atomic32_get(&g_gbp_rcy.phase);
+    if (meta == NULL || (phase != GBP_RCY_OFF && phase < GBP_RCY_REPLAY) ||
+        !cm_atomic32_get(&g_gbp_rcy.ctx_ready) || g_gbp_rcy.epoch == 0) {
         return OG_FALSE;
     }
     page_id_t id = { .file = meta->file_id, .page = meta->page_id };
@@ -739,6 +1023,11 @@ bool32 dtc_gbp_recovery_log_covered(remote_page_info_t *meta, uint64 lsn)
             remote_page_info_get_timeline_id(meta) == (g_gbp_rcy.epoch & 0xFFFFFFFFFFFFULL);
     }
     if (meta->xlog_owner_node == g_gbp_rcy.abort_node) {
+        /* A server-fault recovery may have no trustworthy abort timeline; an
+         * image owned by that node then has no coverage certificate at all. */
+        if (g_gbp_rcy.abort_timeline == 0) {
+            return OG_FALSE;
+        }
         return remote_page_info_get_timeline_id(meta) == g_gbp_rcy.abort_timeline &&
             lsn <= g_gbp_rcy.analysis_end_lsn;
     }
@@ -801,7 +1090,8 @@ static bool32 gbp_valid_local_origin(knl_session_t *session, gbp_recovery_page_t
     uint16 origin = ctrl->gbp_version_owner;
     uint64 timeline = ctrl->gbp_version_timeline & 0xFFFFFFFFFFFFULL;
     if (origin == g_gbp_rcy.abort_node) {
-        return timeline == g_gbp_rcy.abort_timeline && ctrl->page->lsn <= g_gbp_rcy.analysis_end_lsn;
+        return g_gbp_rcy.abort_timeline != 0 && timeline == g_gbp_rcy.abort_timeline &&
+            ctrl->page->lsn <= g_gbp_rcy.analysis_end_lsn;
     }
     if (origin == g_gbp_rcy.self) {
         return timeline == (session->kernel->db.ctrl.core.instance_timeline_id[g_gbp_rcy.self] &
@@ -853,26 +1143,50 @@ static bool32 gbp_restore_loaded_status(knl_session_t *session, gbp_recovery_pag
 bool32 dtc_gbp_recovery_try_local_image(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     if (session == NULL || SECUREC_LIKELY(!dtc_gbp_rc_enabled()) || ctrl == NULL || ctrl->page == NULL ||
-        ctrl->shmem_page_meta == NULL || !dtc_gbp_recovery_active() ||
-        !cm_atomic32_get(&g_gbp_rcy.ctx_ready) || g_gbp_rcy.epoch == 0) {
+        ctrl->shmem_page_meta == NULL || !cm_atomic32_get(&g_gbp_rcy.ctx_ready) || g_gbp_rcy.epoch == 0) {
         return OG_FALSE;
     }
     /* required_lsn and analysis_end_lsn are only final once ANALYSIS completes.
      * Serving an image before that could accept one that misses redo still in
-     * the failed node's log.  Foreground accesses simply wait for REPLAY. */
-    if (cm_atomic32_get(&g_gbp_rcy.phase) < GBP_RCY_REPLAY) {
+     * the failed node's log.  Foreground accesses simply wait for REPLAY.
+     * OFF means this recovery already completed successfully: the certified
+     * inventory is still the right base and must stay usable, otherwise a
+     * later read of an uncertified shared suffix would wait for a peer that
+     * will never return. */
+    int32 phase = cm_atomic32_get(&g_gbp_rcy.phase);
+    if (phase != GBP_RCY_OFF && phase < GBP_RCY_REPLAY) {
         return OG_FALSE;
     }
-    if (ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress || ctrl->is_readonly) {
+    /*
+     * A reload leader must be able to fall back to the certified local image
+     * for the very attempt that opened the reload; otherwise it bails here,
+     * waits for the departed peer, and the retry opens the same reload again.
+     * Followers still wait for their leader.
+     */
+    if (ctrl->gbp_store_pending ||
+        (ctrl->gbp_reload_in_progress && ctrl->gbp_reload_sid != session->id) || ctrl->is_readonly) {
         return OG_FALSE;
     }
-    if (ctrl->load_status != (uint8)BUF_LOAD_FAILED && ctrl->load_status != (uint8)BUF_NEED_LOAD) {
+    /*
+     * An already-loaded local image can be the certified recovery base too.
+     * An uncertified shared suffix must not replace it just because the GBP
+     * load path was entered; the image/provenance/required_lsn checks below
+     * still decide whether it may be served.
+     */
+    if (ctrl->load_status != (uint8)BUF_LOAD_FAILED && ctrl->load_status != (uint8)BUF_NEED_LOAD &&
+        ctrl->load_status != (uint8)BUF_IS_LOADED) {
         return OG_FALSE;
     }
     gbp_recovery_page_t *p = gbp_find(ctrl->page_id);
     uint32 state = (p != NULL) ? (uint32)cm_atomic32_get(&p->state) : 0;
     if (p == NULL || p->meta != ctrl->shmem_page_meta || p->suspect ||
         (state != GBP_SLOT_LIVE && state != GBP_SLOT_READY && state != GBP_SLOT_REPAIRED)) {
+        return OG_FALSE;
+    }
+    uint32 meta_home = dtc_ub_address_node(p->meta);
+    if (meta_home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(meta_home)) {
+        /* The inventory metadata itself lives in a dead (possibly unmapped)
+         * pool; such bindings must already have been detached by cleanup. */
         return OG_FALSE;
     }
     /*
@@ -973,7 +1287,35 @@ bool32 dtc_gbp_recovery_admit_departed_peer(knl_session_t *session, buf_ctrl_t *
         return OG_FALSE;
     }
     remote_page_info_t *meta = ctrl->shmem_page_meta;
-    if (meta->xlog_owner_node != abort_node) {
+    uint32 depart_home = dtc_ub_address_node(meta);
+    uint16 depart_owner = OG_INVALID_ID16;
+    if (depart_home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(depart_home)) {
+        return OG_FALSE;
+    }
+    {
+        bool32 guarded = (bool32)(depart_home < DTC_UB_POOL_NODES &&
+            depart_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return OG_FALSE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(depart_home, "departed peer admit SIGBUS");
+            return OG_FALSE;
+        }
+        depart_owner = meta->xlog_owner_node;
+    }
+    if (depart_owner != abort_node) {
         return OG_FALSE;
     }
     gbp_recovery_page_t *p = gbp_find(ctrl->page_id);
@@ -1095,7 +1437,8 @@ static bool32 gbp_check_shared_with_s(knl_session_t *session, gbp_recovery_page_
     return valid;
 }
 
-static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl, uint8 options)
+static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl, uint8 options,
+    bool32 honor_disk_floor)
 {
     if (ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress || ctrl->is_readonly || ctrl->is_marked ||
         cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) != 0 ||
@@ -1104,10 +1447,21 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
     }
     if (cm_atomic32_get(&p->state) == GBP_SLOT_PRIVATE) {
         (void)gbp_restore_loaded_status(session, p, ctrl);
+        if (honor_disk_floor && ctrl->disk_expect_lsn != 0 &&
+            ctrl->disk_expect_lsn > (uint64)ctrl->page->lsn) {
+            /* Same server-fault floor as below: never keep a body older than
+             * the durable image the detach proved. */
+            ctrl->gbp_version_valid = OG_FALSE;
+            ctrl->load_status = (uint8)BUF_LOAD_FAILED;
+        }
         if (ctrl->load_status != BUF_IS_LOADED) {
             OG_RETURN_IFERR(buf_load_page_from_disk(session, ctrl, p->id));
             ctrl->load_status = BUF_IS_LOADED;
             ctrl->lock_mode = DRC_LOCK_EXCLUSIVE;
+        }
+        if (honor_disk_floor && ctrl->disk_expect_lsn != 0 &&
+            ctrl->page->lsn >= ctrl->disk_expect_lsn) {
+            ctrl->disk_expect_lsn = 0;
         }
         return OG_SUCCESS;
     }
@@ -1158,6 +1512,32 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
         ctrl->gbp_version_valid = OG_TRUE;
         (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
         local_valid = OG_TRUE;
+    }
+    /*
+     * Server-fault floor: dtc_gbp_sf_detach_ctrl() leaves the durable disk LSN
+     * in disk_expect_lsn when it proves the cached body is older than the disk
+     * image.  Replaying from that body would start at a PCN the redo no longer
+     * matches, so honor the floor here.  Only the replay entrance asks for
+     * this; the retire path keeps its historical image selection.
+     */
+    bool32 disk_floor_forced = OG_FALSE;
+    if (honor_disk_floor && ctrl->disk_expect_lsn != 0) {
+        if (shared_valid && p->page != NULL && p->page->lsn >= ctrl->disk_expect_lsn) {
+            /* The shared image already covers the durable floor. */
+            ctrl->disk_expect_lsn = 0;
+        } else if (ctrl->disk_expect_lsn > (uint64)ctrl->page->lsn) {
+            if (!ctrl->is_dirty && !ctrl->is_remote_dirty) {
+                /* The body below the floor is stale; the disk-load branch
+                 * below replaces it, so its version certificate describes an
+                 * image this base no longer uses. */
+                ctrl->gbp_version_valid = OG_FALSE;
+                local_valid = OG_FALSE;
+                disk_floor_forced = OG_TRUE;
+            }
+        } else {
+            /* The selected body already meets the durable floor. */
+            ctrl->disk_expect_lsn = 0;
+        }
     }
     /* A dirty survivor page cannot be discarded merely because validation failed. */
     if (!local_valid && (ctrl->is_dirty || ctrl->is_remote_dirty)) {
@@ -1212,6 +1592,18 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
             disk_pcn = ctrl->page->pcn;
         }
     }
+    if (disk_floor_forced) {
+        if (loaded_from_disk && ctrl->page->lsn < ctrl->disk_expect_lsn) {
+            uint64 floor = ctrl->disk_expect_lsn;
+            gbp_release_slot(p, session);
+            OG_LOG_RUN_ERR("[GBP-RCY] disk base %u-%u lsn=%llu below server-fault floor %llu",
+                p->id.file, p->id.page, (uint64)ctrl->page->lsn, floor);
+            return OG_ERROR;
+        }
+        /* A base at/above the floor is in place (or the caller asked for a
+         * no-read page, whose content is initialized by the caller). */
+        ctrl->disk_expect_lsn = 0;
+    }
     rcy_set_item_t *item = dtc_rcy_get_item_internal(p->id);
     if (!(options & ENTER_PAGE_NO_READ) && item != NULL && ctrl->page->lsn < item->first_dirty_lsn &&
         ctrl->page->pcn != item->pcn) {
@@ -1257,18 +1649,24 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
             }
         }
         if (!rebased) {
+            remote_page_info_t *fail_meta = p->meta;
+            uint64 fail_state = (fail_meta != NULL && !gbp_meta_home_down(fail_meta)) ?
+                gbp_ckpt_get_state(fail_meta) : 0;
             gbp_release_slot(p, session);
             OG_LOG_RUN_ERR("[GBP-RCY] base for %u-%u precedes available redo: base lsn=%llu pcn=%u "
                 "stale lsn=%llu pcn=%u local lsn=%llu pcn=%u first lsn=%llu pcn=%u shared_valid=%u "
                 "shared_lsn=%llu shared_pcn=%u "
                 "loaded_from_disk=%u disk_lsn=%llu disk_pcn=%u load=%u dirty=%u version_valid=%u "
-                "version_owner=%u version_lsn=%llu", p->id.file, p->id.page,
+                "version_owner=%u version_lsn=%llu in_ckpt=%u trunc_lsn=%llu pending=%u in_gbp=%u hot=%u "
+                "meta_state=%llu", p->id.file, p->id.page,
                 (uint64)ctrl->page->lsn, (uint32)ctrl->page->pcn, stale_lsn, stale_pcn,
                 local_base_lsn, local_base_pcn, item->first_dirty_lsn, item->pcn,
                 (uint32)shared_valid, p->page == NULL ? 0 : (uint64)p->page->lsn,
                 p->page == NULL ? 0 : (uint32)p->page->pcn, (uint32)loaded_from_disk, disk_lsn, disk_pcn,
                 (uint32)ctrl->load_status, (uint32)ctrl->is_dirty, (uint32)ctrl->gbp_version_valid,
-                (uint32)ctrl->gbp_version_owner, ctrl->gbp_version_lsn);
+                (uint32)ctrl->gbp_version_owner, ctrl->gbp_version_lsn, (uint32)ctrl->in_ckpt,
+                (uint64)ctrl->trunc_point.lsn, (uint32)ctrl->gbp_store_pending,
+                (uint32)ctrl->is_in_gbp, (uint32)ctrl->is_hot, (uint64)fail_state);
             return OG_ERROR;
         }
     }
@@ -1343,7 +1741,7 @@ status_t dtc_gbp_recovery_prepare_ctrl(knl_session_t *session, buf_ctrl_t *ctrl,
     *handled = OG_TRUE;
     bool32 worker = g_gbp_recovery_worker;
     g_gbp_recovery_worker = OG_TRUE;
-    status_t status = gbp_prepare_ctrl(session, p, ctrl, options);
+    status_t status = gbp_prepare_ctrl(session, p, ctrl, options, OG_TRUE);
     g_gbp_recovery_worker = worker;
     return status;
 #else
@@ -1474,7 +1872,7 @@ static status_t gbp_finish_page(knl_session_t *session, gbp_recovery_page_t *p)
     if (ctrl == NULL) {
         return DTC_GBP_RETRY;
     }
-    status_t status = gbp_prepare_ctrl(session, p, ctrl, ENTER_PAGE_NORMAL);
+    status_t status = gbp_prepare_ctrl(session, p, ctrl, ENTER_PAGE_NORMAL, OG_FALSE);
     if (status == OG_SUCCESS && !gbp_valid_image(session, ctrl->page, p->id)) {
         buf_unlatch(session, ctrl, OG_TRUE);
         return OG_ERROR;
@@ -1765,9 +2163,64 @@ static void gbp_retire_proc(thread_t *thread)
 }
 #endif
 
+#if USE_ATOMIC_LOCK
+static status_t gbp_sf_finish(knl_session_t *session)
+{
+    uint8 home = g_gbp_rcy.abort_node;
+    date_t begin = cm_monotonic_now();
+
+    for (;;) {
+        int32 phase = cm_atomic32_get(&g_gbp_rcy.phase);
+        status_t status;
+
+        if (phase == GBP_RCY_OFF) {
+            return OG_SUCCESS;
+        }
+        if (cm_atomic32_get(&g_gbp_rcy.failed) || rc_reform_cancled()) {
+            return OG_ERROR;
+        }
+        if (phase != GBP_RCY_READY) {
+            if ((uint64)(cm_monotonic_now() - begin) > GBP_RECOVERY_WAIT_US) {
+                OG_LOG_RUN_ERR("[GBP-SF] recovery wait timed out in phase %d", phase);
+                return OG_ERROR;
+            }
+            cm_sleep(1);
+            continue;
+        }
+        status = dtc_gbp_sf_cleanup(session, home);
+        if (status == OG_SUCCESS) {
+            dtc_gbp_sf_mark_recovered(home);
+            /* No retire/handoff work remains and every binding is detached;
+             * leaving the recovery gate on would only serialize readers. */
+            cm_atomic32_set(&g_gbp_rcy.phase, GBP_RCY_OFF);
+            OG_LOG_RUN_INF("[GBP-SF] server-fault recovery complete: epoch=%llu abort=%u inventory=%u "
+                "timeline=%llu unknown=%u", g_gbp_rcy.epoch, (uint32)home, g_gbp_rcy.count,
+                g_gbp_rcy.abort_timeline, (uint32)g_gbp_rcy.timeline_unknown);
+            return OG_SUCCESS;
+        }
+        if (status != DTC_GBP_RETRY) {
+            OG_LOG_RUN_ERR("[GBP-SF] cleanup failed: status=%d", status);
+            cm_atomic32_set(&g_gbp_rcy.failed, 1);
+            return status;
+        }
+        if ((uint64)(cm_monotonic_now() - begin) > GBP_RECOVERY_WAIT_US) {
+            OG_LOG_RUN_ERR("[GBP-SF] cleanup drain timed out");
+            cm_atomic32_set(&g_gbp_rcy.failed, 1);
+            return OG_ERROR;
+        }
+        cm_sleep(1);
+    }
+}
+#endif
+
 status_t dtc_gbp_recovery_open(void)
 {
     if (!dtc_gbp_recovery_active() || g_gbp_rcy.worker_started) {
+        return OG_SUCCESS;
+    }
+    if (g_gbp_rcy.server_fault) {
+        /* No retire/handoff exists for a dead server: the wait_handoff step
+         * detaches dead bindings and performs the physical unmap. */
         return OG_SUCCESS;
     }
 #if USE_ATOMIC_LOCK
@@ -1790,6 +2243,11 @@ status_t dtc_gbp_recovery_wait_handoff(knl_session_t *session)
     if (!dtc_gbp_recovery_active()) {
         return OG_SUCCESS;
     }
+#if USE_ATOMIC_LOCK
+    if (g_gbp_rcy.server_fault) {
+        return gbp_sf_finish(session);
+    }
+#endif
     while (cm_atomic32_get(&g_gbp_rcy.phase) != GBP_RCY_RETIRED) {
         OG_RETVALUE_IFTRUE(cm_atomic32_get(&g_gbp_rcy.failed) || rc_reform_cancled(), OG_ERROR);
         cm_sleep(10);
