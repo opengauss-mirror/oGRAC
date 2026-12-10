@@ -2554,6 +2554,28 @@ A
 2 rows fetched.
 
 SQL> 
+SQL> select a from bison_t1 where a = 1 for update of a wait 4294967295;
+
+A
+------------
+1
+
+1 rows fetched.
+
+SQL> select a from bison_t1 where a = 1 for update wait 0;
+
+A
+------------
+1
+
+1 rows fetched.
+
+SQL> select a from bison_t1 where a = 1 for update wait 4294967296;
+
+OG-00601, [1:52]Sql syntax error: unsigned integer expected
+SQL> select a from bison_t1 where a = 1 for update wait + 1;
+
+OG-00601, [1:52]Sql syntax error: unsigned integer expected
 SQL> select * from bison_t1 for update;
 
 A           
@@ -2590,7 +2612,7 @@ A
 
 5 rows fetched.
 
-SQL> select * from bison_t1 for update of a wait 10;
+SQL> select * from bison_t1 for update of a wait +10;
 
 A           
 ------------
