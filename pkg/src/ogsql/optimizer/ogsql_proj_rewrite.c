@@ -152,7 +152,7 @@ static status_t handle_column_proj_elimination(visit_assist_t *v_ast, expr_node_
     var_column_t *var_col = &(*exprn)->value.v_col;
     if (var_col->ancestor != 0) {
         v_ast->result0 = OG_FALSE;
-        return OG_ERROR;
+        return OG_SUCCESS;
     }
 
     bool32 is_valid_table = (v_ast->result1 == OG_INVALID_ID32 || v_ast->result1 == var_col->tab);
