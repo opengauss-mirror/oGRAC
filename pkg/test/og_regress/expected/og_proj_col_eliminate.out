@@ -310,6 +310,25 @@ ID           C_INT
 SQL> drop table if exists t_proj_over_limit;
 Succeed.
 
+SQL>
+SQL> -- Projection pruning can skip an outer column while visiting an unused expression.
+SQL> select (select count(*) from (select o.a from sys_dummy) q) as outer_count
+  2 from (select 1 as a from sys_dummy) o;
 
+OUTER_COUNT
+--------------------
+1
 
+1 rows fetched.
 
+SQL>
+SQL> select (select count(*) from (select o.a + i.b from (select 2 as b from sys_dummy) i) q) as mixed_count
+  2 from (select 1 as a from sys_dummy) o;
+
+MIXED_COUNT
+--------------------
+1
+
+1 rows fetched.
+
+SQL>
