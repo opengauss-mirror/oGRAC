@@ -104,6 +104,7 @@ typedef struct st_base_yy_raw_parse_state {
 
     bool32 pending_pl_source;
     bool32 in_view_query;
+    source_location_t for_update_loc;
 
     int pl_object_name_end;
     bool32 pl_object_name_mode;

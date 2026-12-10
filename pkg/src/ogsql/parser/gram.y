@@ -350,7 +350,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 }
 
 %type <res>    stmtblock stmtmulti stored_pl_source ExplainStmt explain_target_stmt explain_dml_stmt InsertStmt SelectStmt simple_select DeleteStmt select_with_parens select_no_parens
-               UpdateStmt select_clause select_clause_tail_head MergeStmt DropStmt merge_insert merge_when_insert_clause ReplaceStmt TruncateStmt
+               UpdateStmt subquery_select subquery_no_parens select_clause select_clause_tail_head MergeStmt DropStmt merge_insert merge_when_insert_clause ReplaceStmt TruncateStmt
                FlashStmt CommentStmt AnalyzeStmt CreatedbStmt CreateUserStmt CreateRoleStmt CreateTenantStmt AlterUserStmt AlterTenantStmt AlterIndexStmt CreateTablespaceStmt
                CreateIndexStmt CreateIndexClusterStmt CreateSequenceStmt CreateViewStmt CreateSynonymStmt CreateProfileStmt CreateDirectoryStmt
                CreateLibraryStmt CreateCtrlfileStmt CreateTableStmt opt_as_select CreateProcedureStmt CreateFunctionStmt
@@ -1040,7 +1040,7 @@ InsertStmt:
             insert_context->ret_columns = $10;
             $$ = insert_context;
         }
-        | INSERT hint_string opt_ignore opt_into insert_target SelectStmt
+        | INSERT hint_string opt_ignore opt_into insert_target subquery_select
         {
             sql_insert_t *insert_context = NULL;
             sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1064,7 +1064,7 @@ InsertStmt:
             }
             $$ = insert_context;
         }
-        | INSERT hint_string opt_ignore opt_into insert_target '(' insert_column_list ')' SelectStmt
+        | INSERT hint_string opt_ignore opt_into insert_target '(' insert_column_list ')' subquery_select
         {
             sql_insert_t *insert_context = NULL;
             sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1161,7 +1161,7 @@ InsertStmt:
             insert_context->ret_columns = $11;
             $$ = insert_context;
         }
-        | INSERT hint_string ALL all_insert_into_list SelectStmt
+        | INSERT hint_string ALL all_insert_into_list subquery_select
         {
             sql_insert_t *insert_context = NULL;
             BISON_ABORT_IFERR(sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context,
@@ -1176,7 +1176,7 @@ InsertStmt:
             insert_context->select_ctx->type = SELECT_AS_VALUES;
             $$ = insert_context;
         }
-        | INSERT hint_string opt_ignore opt_into insert_target SelectStmt upsert_clause return_clause
+        | INSERT hint_string opt_ignore opt_into insert_target subquery_select upsert_clause return_clause
         {
             sql_insert_t *insert_context = NULL;
             sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1205,7 +1205,7 @@ InsertStmt:
             insert_context->ret_columns = $8;
             $$ = insert_context;
         }
-        | INSERT hint_string opt_ignore opt_into insert_target '(' insert_column_list ')' SelectStmt upsert_clause return_clause
+        | INSERT hint_string opt_ignore opt_into insert_target '(' insert_column_list ')' subquery_select upsert_clause return_clause
         {
             sql_insert_t *insert_context = NULL;
             sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1304,7 +1304,7 @@ single_set_clause:
         ;
 
 multiple_set_clause:
-            '(' set_target_list ')' '=' '(' SelectStmt ')'
+            '(' set_target_list ')' '=' '(' subquery_select ')'
                 {
                     galist_t *list = NULL;
                     expr_tree_t *expr = NULL;
@@ -1874,7 +1874,7 @@ cte_list:
         ;
 
 common_table_expr:
-            cte_head SelectStmt ')'
+            cte_head subquery_select ')'
                 {
                     sql_withas_factor_t *factor = $1;
                     bison_set_select_type((sql_select_t *)$2, SELECT_AS_TABLE);
@@ -1903,8 +1903,27 @@ SelectStmt: select_no_parens            %prec UMINUS
             | select_with_parens        %prec UMINUS
         ;
 
+subquery_select:
+            subquery_no_parens          %prec UMINUS
+            | select_with_parens        %prec UMINUS
+        ;
+
+/* A locking clause belongs to the result SELECT, never to an embedded SELECT. */
+subquery_no_parens:
+            select_no_parens %prec UMINUS
+                {
+                    sql_select_t *select_ctx = $1;
+                    if (select_ctx->for_update) {
+                        OG_SRC_THROW_ERROR(og_yyget_extra(yyscanner)->raw_parse.for_update_loc,
+                            ERR_FOR_UPDATE_NOT_ALLOWED);
+                        YYABORT;
+                    }
+                    $$ = select_ctx;
+                }
+        ;
+
 select_with_parens:
-            '(' select_no_parens ')'                { $$ = $2; }
+            '(' subquery_no_parens ')'              { $$ = $2; }
             | '(' select_with_parens ')'            { $$ = $2; }
         ;
 
@@ -2156,6 +2175,7 @@ for_locking_head:
                         OG_SRC_THROW_ERROR(@1.loc, ERR_FOR_UPDATE_NOT_ALLOWED);
                         YYABORT;
                     }
+                    extra->raw_parse.for_update_loc = @1.loc;
                     for_update_clause *for_update = NULL;
                     if (sql_alloc_mem(extra->core_yy_extra.stmt->context,
                         sizeof(for_update_clause), (void **)&for_update) != OG_SUCCESS) {
@@ -8054,7 +8074,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target '(' insert_column_list ')' SelectStmt
+            | REPLACE hint_string INTO insert_target '(' insert_column_list ')' subquery_select
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8106,7 +8126,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target SelectStmt
+            | REPLACE hint_string INTO insert_target subquery_select
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11788,7 +11808,7 @@ view_column_list:
         ;
 
 CreateViewStmt:
-            CREATE opt_or_replace opt_force VIEW any_name opt_view_column_list opt_with_read_only view_query_as SelectStmt
+            CREATE opt_or_replace opt_force VIEW any_name opt_view_column_list opt_with_read_only view_query_as subquery_select
                 {
                     knl_view_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -12830,7 +12850,7 @@ CreateTableStmt:
                     }
                     $$ = def;
                 }
-            | create_table_prefix opt_if_not_exists any_name opt_table_attrs AS SelectStmt
+            | create_table_prefix opt_if_not_exists any_name opt_table_attrs AS subquery_select
                 {
                     knl_table_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -14390,7 +14410,7 @@ opt_default:
         ;
 
 opt_as_select:
-            AS SelectStmt                            { $$ = $2; }
+            AS subquery_select                       { $$ = $2; }
             | /* EMPTY */                            { $$ = NULL; }
         ;
 
