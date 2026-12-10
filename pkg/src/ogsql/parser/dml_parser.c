@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "gramparse.h"
+#include "cm_buddy.h"
 #include "cm_hash.h"
 #include "ogsql_context.h"
 #include "srv_instance.h"
@@ -54,15 +55,64 @@ core_yyscan_t bison_parser_set_alloc_scanner(core_yyscan_t scanner)
     return previous;
 }
 
+#define BISON_BUDDY_MEM_MAGIC_NUMBER 0xb1505ac0
+
+typedef struct st_bison_buddy_mem_header {
+    void *raw;
+    flex_mem_header flex;
+} bison_buddy_mem_header_t;
+
+static void *bison_parser_alloc_large(size_t bytes)
+{
+    const size_t header_size = OFFSET_OF(bison_buddy_mem_header_t, flex) + FLEX_MEM_HEADER_SIZE;
+    const size_t overhead = header_size + 15;
+    void *raw = NULL;
+    if (bytes > OG_MAX_UINT32 - overhead) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)bytes, "Bison parser stack");
+        return NULL;
+    }
+    if (buddy_alloc_mem(&g_instance->sga.buddy_pool, (uint32)(bytes + overhead), &raw) != OG_SUCCESS) {
+        return NULL;
+    }
+
+    /* The Buddy payload does not guarantee the alignment of the Bison stack. */
+    void *ptr = (void *)CM_ALIGN16((uintptr_t)raw + header_size);
+    bison_buddy_mem_header_t *header = (bison_buddy_mem_header_t *)((char *)ptr - header_size);
+    header->raw = raw;
+    header->flex.magic_number = BISON_BUDDY_MEM_MAGIC_NUMBER;
+    header->flex.bytes = bytes;
+    return ptr;
+}
+
 void *bison_parser_alloc(size_t bytes)
 {
     CM_ASSERT(g_bison_alloc_scanner != NULL);
-    return core_yyalloc(bytes, g_bison_alloc_scanner);
+    sql_context_t *context = og_yyget_extra(g_bison_alloc_scanner)->core_yy_extra.stmt->context;
+    size_t page_size = context->ctrl.memory->pool->page_size;
+    if (bytes > page_size || CM_ALIGN8(bytes + FLEX_MEM_HEADER_SIZE) > page_size) {
+        return bison_parser_alloc_large(bytes);
+    }
+
+    void *ptr = core_yyalloc(bytes, g_bison_alloc_scanner);
+    if (ptr == NULL && cm_get_error_code() == 0) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)bytes, "Bison parser stack");
+    }
+    return ptr;
 }
 
 void bison_parser_free(void *ptr)
 {
-    core_yyfree(ptr, g_bison_alloc_scanner);
+    if (ptr == NULL) {
+        return;
+    }
+    flex_mem_header *header = FLEX_MEM_GET_HEADER(ptr);
+    if (header->magic_number == BISON_BUDDY_MEM_MAGIC_NUMBER) {
+        bison_buddy_mem_header_t *buddy_header =
+            (bison_buddy_mem_header_t *)((char *)header - OFFSET_OF(bison_buddy_mem_header_t, flex));
+        gfree(buddy_header->raw);
+    } else {
+        core_yyfree(ptr, g_bison_alloc_scanner);
+    }
 }
 
 void bison_source_map_init(bison_source_map_t *map, sql_stmt_t *stmt, const text_t *source,
