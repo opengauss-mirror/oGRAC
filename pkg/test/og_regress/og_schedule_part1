@@ -21,6 +21,7 @@ test: og_order_by_eliminate
 test: og_exp_imp
 test: bison_parser_1
 test: bison_parenthesized_predicate
+test: bison_alter_index_rebuild
 test: bison_operator_sign
 test: bison_pl_signed_scale
 test: bison_pl_cursor_arg_type

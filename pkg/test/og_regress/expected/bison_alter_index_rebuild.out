@@ -1,0 +1,47 @@
+
+
+SQL> alter system set use_bison_parser = true;
+
+Succeed.
+
+SQL> drop table if exists bison_idx_rebuild_t;
+
+Succeed.
+
+SQL> create table bison_idx_rebuild_t(id int);
+
+Succeed.
+
+SQL> create index bison_idx_rebuild_i on bison_idx_rebuild_t(id);
+
+Succeed.
+
+SQL> alter index bison_idx_rebuild_i rebuild parallel 4;
+
+Succeed.
+
+SQL> alter index bison_idx_rebuild_i rebuild pctfree 20;
+
+Succeed.
+
+SQL> alter index bison_idx_rebuild_i rebuild parallel 4 pctfree 20;
+
+Succeed.
+
+SQL> select pct_free from my_indexes where index_name = 'BISON_IDX_REBUILD_I';
+
+PCT_FREE
+------------
+20
+
+1 rows fetched.
+
+SQL> drop table bison_idx_rebuild_t;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false;
+
+Succeed.
+
+SQL>
