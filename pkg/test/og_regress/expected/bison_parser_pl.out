@@ -3620,6 +3620,60 @@ SQL>
 SQL> set serveroutput on;
 
 ON
+SQL> drop table if exists bison_pl_lob_args purge;
+
+Succeed.
+
+SQL> create table bison_pl_lob_args (c clob, b blob);
+
+Succeed.
+
+SQL> create or replace procedure bison_pl_save_lobs(p_text clob, p_bytes blob) as
+  2 begin
+  3     insert into bison_pl_lob_args values (p_text, p_bytes);
+  4 end;
+  5 /
+
+Succeed.
+
+SQL> declare
+  2     piece varchar(8000) := rpad('A', 8000, 'A');
+  3 begin
+  4     execute immediate 'call bison_pl_save_lobs(''' || piece || 'Z'',''' || piece || piece || ''')';
+  5     execute immediate 'begin dbe_output.print_line(length(''' || piece || 'Z'')); end;';
+  6 end;
+  7 /
+
+8001
+
+PL/SQL procedure successfully completed.
+
+SQL> select length(c) as clob_len, length(b) as blob_len from bison_pl_lob_args;
+
+CLOB_LEN             BLOB_LEN
+-------------------- --------------------
+8001                 8000
+
+1 rows fetched.
+
+SQL> declare
+  2     n int;
+  3 begin
+  4     execute immediate 'select length(''' || rpad('A', 8000, 'A') || 'Z'') from sys_dummy' into n;
+  5     dbe_output.print_line(n);
+  6 end;
+  7 /
+
+OG-00932, [4:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[1:15] OG-00635, Value error: constant string in SQL is too long, can not exceed 8000
+SQL> drop procedure bison_pl_save_lobs;
+
+Succeed.
+
+SQL> drop table bison_pl_lob_args purge;
+
+Succeed.
+
 SQL> declare
   2     s varchar2(12) := 'xAx';
   3 begin

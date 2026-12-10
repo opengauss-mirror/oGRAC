@@ -3613,9 +3613,12 @@ static status_t sql_create_string_const_expr_core(sql_stmt_t *stmt, expr_tree_t 
     }
 
     uint32 len = strlen(val);
-    if (len > OG_MAX_COLUMN_SIZE) {
-        OG_SRC_THROW_ERROR_EX(loc, ERR_VALUE_ERROR, "constant string in SQL is too long, can not exceed %u",
-            OG_MAX_COLUMN_SIZE);
+    /* CALL arguments are compiled as expressions of an anonymous PL block. */
+    bool32 is_anonymous_block = (SQL_TYPE(stmt) == OGSQL_TYPE_ANONYMOUS_BLOCK);
+    uint32 max_len = is_anonymous_block ? sql_pool->memory->page_size : OG_MAX_COLUMN_SIZE;
+    if (len > max_len) {
+        OG_SRC_THROW_ERROR_EX(loc, ERR_VALUE_ERROR, "constant string in %s is too long, can not exceed %u",
+            is_anonymous_block ? "PL/SQL" : "SQL", max_len);
         return OG_ERROR;
     }
 

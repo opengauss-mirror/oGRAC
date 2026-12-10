@@ -2160,6 +2160,30 @@ from (select bison_pl_clob_piece() || bison_pl_clob_piece() || 'tail' as payload
 drop function if exists bison_pl_clob_piece;
 
 set serveroutput on;
+drop table if exists bison_pl_lob_args purge;
+create table bison_pl_lob_args (c clob, b blob);
+create or replace procedure bison_pl_save_lobs(p_text clob, p_bytes blob) as
+begin
+    insert into bison_pl_lob_args values (p_text, p_bytes);
+end;
+/
+declare
+    piece varchar(8000) := rpad('A', 8000, 'A');
+begin
+    execute immediate 'call bison_pl_save_lobs(''' || piece || 'Z'',''' || piece || piece || ''')';
+    execute immediate 'begin dbe_output.print_line(length(''' || piece || 'Z'')); end;';
+end;
+/
+select length(c) as clob_len, length(b) as blob_len from bison_pl_lob_args;
+declare
+    n int;
+begin
+    execute immediate 'select length(''' || rpad('A', 8000, 'A') || 'Z'') from sys_dummy' into n;
+    dbe_output.print_line(n);
+end;
+/
+drop procedure bison_pl_save_lobs;
+drop table bison_pl_lob_args purge;
 declare
     s varchar2(12) := 'xAx';
 begin
