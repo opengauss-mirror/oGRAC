@@ -4148,6 +4148,7 @@ target_alias_keyword:
             | COLUMNS     { $$ = "COLUMNS"; }
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
+            | IP          { $$ = "IP"; }
             | MONTH_P     { $$ = "MONTH"; }
             | DAY_P       { $$ = "DAY"; }
             | HOUR_P      { $$ = "HOUR"; }

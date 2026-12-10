@@ -5480,6 +5480,59 @@ JSONB
 
 1 rows fetched.
 
+SQL> -- IP is a non-reserved keyword and can be used as a bare SELECT alias.
+SQL> select 1 ip;
+
+IP
+------------
+1
+
+1 rows fetched.
+
+SQL> select case when 1 = 1 then 7 end iP;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL>
+SQL> -- Keep the scalar subquery inside CASE and resolve the alias in ORDER BY.
+SQL> select case when t.id = 1 then (select 7 from sys.sys_dummy) end ip
+  2 from (select 1 as id from sys.sys_dummy) t order by ip;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL>
+SQL> select case when 1 = 1 then 7 end as ip;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL> select case when 1 = 1 then 7 end "IP";
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL> select 8 year, 9 time;
+
+YEAR         TIME
+------------ ------------
+8            9
+
+1 rows fetched.
+
 SQL> select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
 
 MONTH        DAY          HOUR         MINUTE       SECOND       VALUE
