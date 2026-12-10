@@ -149,6 +149,41 @@ SQL> DROP TABLE winsort_distinct_t1;
 Succeed.
 
 SQL>
+SQL> CREATE TABLE winsort_first_value_t1 (id INT, f_floor DECIMAL(10,2));
 
+Succeed.
+
+SQL> INSERT INTO winsort_first_value_t1 VALUES (1, 10.2), (2, 20.2);
+
+2 rows affected.
+
+SQL> SELECT id, FIRST_VALUE(CEIL(f_floor)) OVER (ORDER BY f_floor) AS first_floor
+  2 FROM winsort_first_value_t1
+  3 ORDER BY id;
+
+ID           FIRST_FLOOR
+------------ ----------------------------------------
+1            11
+2            11
+
+2 rows fetched.
+
+SQL>
+SQL> SELECT id, SUM(f_floor) OVER (ORDER BY f_floor) AS sum_floor
+  2 FROM winsort_first_value_t1
+  3 ORDER BY id;
+
+ID           SUM_FLOOR
+------------ ----------------------------------------
+1            10.2
+2            30.4
+
+2 rows fetched.
+
+SQL> DROP TABLE winsort_first_value_t1 PURGE;
+
+Succeed.
+
+SQL>
 
 

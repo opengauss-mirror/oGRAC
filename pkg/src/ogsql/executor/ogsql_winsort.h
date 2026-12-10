@@ -192,7 +192,8 @@ static inline status_t sql_copy_aggr(sql_aggr_type_t type, aggr_var_t *src, aggr
             break;
         case AGGR_TYPE_FIRST_VALUE:
             GET_AGGR_VAR_FIR_VAL(dest)->ex_has_val = GET_AGGR_VAR_FIR_VAL(src)->ex_has_val;
-            // don't break
+            MEMS_RETURN_IFERR(memcpy_s(&dest->var, sizeof(variant_t), &src->var, sizeof(variant_t)));
+            break;
         case AGGR_TYPE_SUM:
             MEMS_RETURN_IFERR(memcpy_s(&dest->var, sizeof(variant_t), &src->var, sizeof(variant_t)));
             MEMS_RETURN_IFERR(memcpy_s(get_aggr_var_sum(dest), sizeof(aggr_sum_t), get_aggr_var_sum(src),
