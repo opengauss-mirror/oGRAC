@@ -643,9 +643,13 @@ status_t log_flush_to_disk(knl_session_t *session, log_context_t *ogx, log_batch
         ret = cm_write_device(file->ctrl->type, file->handle, file->head.write_pos, batch, space_size);
     }
     if (ret != OG_SUCCESS) {
+        int32 err_code = 0;
+        const char *err_msg = NULL;
+        cm_get_error(&err_code, &err_msg, NULL);
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
-        OG_LOG_RUN_ERR("[LOG] failed to write %s", file->ctrl->name);
-        cm_close_device(file->ctrl->type, &file->handle);
+        OG_LOG_RUN_ERR("[LOG] failed to write %s, handle %d, write_pos %llu, batch size %u, error %d: %s",
+                       file->ctrl->name, file->handle, file->head.write_pos, space_size, err_code,
+                       (err_msg == NULL) ? "unknown error" : err_msg);
         return OG_ERROR;
     }
 
