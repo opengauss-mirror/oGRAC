@@ -221,6 +221,111 @@ static status_t sql_verify_in(sql_verifier_t *verif, cmp_node_t *node)
     return OG_SUCCESS;
 }
 
+static status_t sql_check_quantified_query(visit_assist_t *va, sql_select_t *select_ctx);
+
+static status_t sql_check_quantified_expr(visit_assist_t *va, expr_node_t **node)
+{
+    if (!va->result0) {
+        return OG_SUCCESS;
+    }
+    expr_node_t *expr = sql_get_origin_ref(*node);
+    if (expr != *node) {
+        return visit_expr_node(va, &expr, sql_check_quantified_expr);
+    }
+    switch (expr->type) {
+        case EXPR_NODE_SELECT:
+            return sql_check_quantified_query(va, (sql_select_t *)expr->value.v_obj.ptr);
+        case EXPR_NODE_COLUMN:
+            va->result0 = (NODE_ANCESTOR(expr) == 0 && !expr->typmod.is_array);
+            break;
+        case EXPR_NODE_PARAM:
+        case EXPR_NODE_CONST:
+            break;
+        default:
+            va->result0 = NODE_IS_RES_NULL(expr);
+            break;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t sql_check_quantified_query(visit_assist_t *va, sql_select_t *select_ctx)
+{
+    OG_RETURN_IFERR(sql_stack_safe(va->stmt));
+    if (select_ctx->has_ancestor != 0 || select_ctx->root->type != SELECT_NODE_QUERY || select_ctx->for_update ||
+        select_ctx->calc_found_rows || select_ctx->limit.count != NULL || select_ctx->limit.offset != NULL ||
+        select_ctx->sort_items->count != 0 || select_ctx->select_sort_items->count != 0) {
+        va->result0 = OG_FALSE;
+        return OG_SUCCESS;
+    }
+
+    sql_query_t *query = select_ctx->first_query;
+    if (query->tables.count != 1 || query->rs_columns->count != 1 || query->aggrs->count != 0 ||
+        query->group_sets->count != 0 || query->winsort_list->count != 0 || query->connect_by_cond != NULL ||
+        query->start_with_cond != NULL || query->having_cond != NULL || query->pivot_items != NULL ||
+        query->limit.count != NULL || query->limit.offset != NULL || query->sort_items->count != 0) {
+        va->result0 = OG_FALSE;
+        return OG_SUCCESS;
+    }
+    sql_table_t *table = (sql_table_t *)sql_array_get(&query->tables, 0);
+    if (table->type != NORMAL_TABLE || table->entry == NULL || table->entry->dc.type != DICT_TYPE_TABLE ||
+        table->remote_type != REMOTE_TYPE_LOCAL || table->version.type != CURR_VERSION) {
+        va->result0 = OG_FALSE;
+        return OG_SUCCESS;
+    }
+
+    rs_column_t *col = (rs_column_t *)cm_galist_get(query->rs_columns, 0);
+    if (col->typmod.is_array || (col->type == RS_COL_COLUMN && col->v_col.ancestor != 0)) {
+        va->result0 = OG_FALSE;
+        return OG_SUCCESS;
+    }
+    if (col->type == RS_COL_CALC) {
+        OG_RETURN_IFERR(visit_expr_tree(va, col->expr, sql_check_quantified_expr));
+    }
+    if (va->result0 && query->cond != NULL) {
+        OG_RETURN_IFERR(visit_cond_node(va, query->cond->root, sql_check_quantified_expr));
+    }
+    if (va->result0 && query->filter_cond != NULL) {
+        OG_RETURN_IFERR(visit_cond_node(va, query->filter_cond->root, sql_check_quantified_expr));
+    }
+    return OG_SUCCESS;
+}
+
+static status_t sql_try_cache_quantified_subquery(sql_verifier_t *verif, cmp_node_t *node, sql_select_t *select_ctx)
+{
+    if (!verif->do_expr_optmz || verif->context->type != OGSQL_TYPE_SELECT || IS_COORDINATOR ||
+        node->left->next != NULL || node->right->next != NULL ||
+        NODE_OPTIMIZE_MODE(node->right->root) != OPTIMIZE_NONE ||
+        verif->context->quantified_subquery_count >= SQL_MAX_QUANTIFIED_SUBQUERIES) {
+        return OG_SUCCESS;
+    }
+    switch (node->type) {
+        case CMP_TYPE_GREAT_ALL:
+        case CMP_TYPE_GREAT_EQUAL_ALL:
+        case CMP_TYPE_LESS_ALL:
+        case CMP_TYPE_LESS_EQUAL_ALL:
+        case CMP_TYPE_NOT_EQUAL_ANY:
+            break;
+        default:
+            return OG_SUCCESS;
+    }
+    if (!sql_quantified_cache_type(TREE_DATATYPE(node->left)) ||
+        !sql_quantified_cache_type(TREE_DATATYPE(node->right))) {
+        return OG_SUCCESS;
+    }
+
+    /* Revisit only deterministic read-only inputs, including expressions inside CASE and subqueries. */
+    visit_assist_t va;
+    sql_init_visit_assist(&va, verif->stmt, NULL);
+    va.excl_flags = VA_EXCL_PRIOR | VA_EXCL_ARRAY | VA_EXCL_FUNC | VA_EXCL_PROC | VA_EXCL_WIN_SORT;
+    va.result0 = OG_TRUE;
+    OG_RETURN_IFERR(sql_check_quantified_query(&va, select_ctx));
+    if (va.result0) {
+        node->right->root->optmz_info.idx = verif->context->quantified_subquery_count++;
+        node->right->root->optmz_info.mode = OPTMZ_QUANTIFIED_SUBQUERY;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t sql_verify_any_all(sql_verifier_t *verif, cmp_node_t *node)
 {
     uint32 left_expr_count;
@@ -245,6 +350,7 @@ static status_t sql_verify_any_all(sql_verifier_t *verif, cmp_node_t *node)
             return OG_ERROR;
         }
         OG_RETURN_IFERR(sql_verify_in_subselect_rs_col(verif, select_ctx));
+        return sql_try_cache_quantified_subquery(verif, node, select_ctx);
     }
     return OG_SUCCESS;
 }

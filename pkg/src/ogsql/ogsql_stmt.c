@@ -421,6 +421,7 @@ static void sql_free_trigger_list(sql_stmt_t *stmt)
 
 void sql_release_resource(sql_stmt_t *stmt, bool32 is_force)
 {
+    stmt->quantified_subqueries = NULL;
     sql_dec_ctx_ref(stmt, stmt->context);
     sql_free_trigger_list(stmt);
     sql_free_pl_ref_dc(stmt);
@@ -6506,6 +6507,7 @@ status_t sql_stmt_clone(sql_stmt_t *src, sql_stmt_t *sql_dest)
     }
 
     sql_dest->hash_views = NULL;
+    sql_dest->quantified_subqueries = NULL;
     sql_dest->fexec_info.fexec_buff_offset = 0;
     sql_dest->fexec_info.first_exec_buf = NULL;
 
@@ -6590,6 +6592,7 @@ static status_t sql_init_context(sql_stmt_t *stmt, sql_context_t *sql_ctx)
     sql_ctx->fexec_vars_cnt = 0;
     sql_ctx->fexec_vars_bytes = 0;
     sql_ctx->hash_optm_count = 0;
+    sql_ctx->quantified_subquery_count = 0;
     sql_ctx->withas_entry = NULL;
     sql_ctx->opt_by_rbo = OG_FALSE;
     sql_ctx->stat.first_load_time = 0;

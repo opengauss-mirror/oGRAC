@@ -403,6 +403,7 @@ typedef struct st_sql_context {
     uint32 fexec_vars_cnt;   /* Record the number of first executable variants */
     uint32 fexec_vars_bytes; /* Record the memory size of first executable variants which return text type  */
     uint32 hash_optm_count;  /* Record the number of in condition list that can be optimized by hash table  */
+    uint32 quantified_subquery_count;
     uint32 dynamic_sampling; // the level of dynamic sampling
     uint32 module_kind;      // the application kind of the currently executing user
     uint32 hash_bucket_size;
