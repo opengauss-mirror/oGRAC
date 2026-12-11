@@ -1147,11 +1147,9 @@ static status_t vw_datafile_fetch(knl_handle_t se, knl_cursor_t *cursor)
     }
     OG_RETURN_IFERR(row_put_int32(&ra, file_hwm));
 #ifndef WIN32
-    struct stat stat_info;
     int64 alloc_size;
 
-    cm_file_get_status(ctrl->name, &stat_info);
-    alloc_size = ((int64)stat_info.st_blocks) * FILE_BLOCK_SIZE_512;
+    OG_RETURN_IFERR(cm_get_device_alloc_size(ctrl->type, ctrl->name, &alloc_size));
     OG_RETURN_IFERR(row_put_int64(&ra, (int64)alloc_size));
 #else
     OG_RETURN_IFERR(row_put_int64(&ra, (int64)(ctrl->size)));
