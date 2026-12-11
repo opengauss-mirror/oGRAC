@@ -1743,13 +1743,17 @@ static void para_log_write_file_head(para_log_context_t *ogx, log_file_t *file)
     char *log_head_buf = ogx->logwr_head_buf;
     int32 size;
     bool32 cached;
+    bool32 release_latch = OG_FALSE;
+    log_file_head_t snap;
 
     if (file->ctrl->type == DEV_TYPE_ULOG) {
         return;
     }
 
-    para_log_stamp_wpos_bound(ogx->session, file);
-    log_calc_head_checksum(ogx->session, &file->head);
+    /* Do not publish a head recycle has already cleared in memory. */
+    if (!log_seal_head_for_flush(ogx->session, file, &snap, OG_TRUE, &release_latch)) {
+        return;
+    }
 
     /* since rebuild ctrlfiles was supported, the log file ctrl info was backup in the first block of log file. in
      * order not to overwrite it, we need to read it before write in flush log file head */
@@ -1757,20 +1761,29 @@ static void para_log_write_file_head(para_log_context_t *ogx, log_file_t *file)
     cached = (bool32)(ogx->head_buf_valid && ogx->head_buf_file == file->ctrl->file_id);
     if (!cached && cm_read_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[LOG] failed to read %s ", file->ctrl->name);
+        if (release_latch) {
+            cm_unlatch(&file->latch, NULL);
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
                  sizeof(log_file_head_t));
     }
 
-    *(log_file_head_t *)log_head_buf = file->head;
+    *(log_file_head_t *)log_head_buf = snap;
 
     size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
     if (cm_write_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
         ogx->head_buf_valid = OG_FALSE;
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
+        if (release_latch) {
+            cm_unlatch(&file->latch, NULL);
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
                  sizeof(log_file_head_t));
     }
     para_log_note_head_flushed(ogx->session, file);
+    if (release_latch) {
+        cm_unlatch(&file->latch, NULL);
+    }
 }
 
 static void para_log_ensure_wpos_bound(para_log_context_t *ogx, log_file_t *file)
@@ -3042,7 +3055,7 @@ status_t para_log_backup_sync(knl_session_t *session)
                 file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
                 continue;
             }
-            if (log_flush_head(session, file) != OG_SUCCESS) {
+            if (log_flush_head_ex(session, file, OG_TRUE) != OG_SUCCESS) {
                 cm_spin_unlock(&home->b_flush_lock.lock);
                 OG_LOG_RUN_ERR("[PARA LOG] backup sync head flush failed group=%u slot=%u", g, i);
                 return OG_ERROR;

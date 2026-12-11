@@ -1507,11 +1507,22 @@ static bool32 rcy_prepare_standby_batch(knl_session_t *session, log_point_t *poi
     /* maxrst_id <= 2^18, cannot oveflow */
     file_id = log_get_id_by_asn(session, (uint32)point->rst_id, point->asn, NULL);
     if (file_id != OG_INVALID_ID32) {
+        uint32 rst_id = (uint32)point->rst_id;
+        uint32 asn = point->asn;
+
         file = session->kernel->redo_ctx.files + file_id;
-        file->head.write_pos = (uint64)point->block_id * file->ctrl->block_size;
-        file->head.rcy_off = 0;
-        log_flush_head(session, file);
+        /*
+         * log_get_id_by_asn returns holding S. log_flush_head takes X on this
+         * latch, and X waits until shared_count drops. Release S first.
+         */
         log_unlatch_file(session, file_id);
+        cm_latch_x(&file->latch, session->id, NULL);
+        if (file->head.rst_id == rst_id && file->head.asn == asn) {
+            file->head.write_pos = (uint64)point->block_id * file->ctrl->block_size;
+            file->head.rcy_off = 0;
+            log_flush_head(session, file);
+        }
+        cm_unlatch(&file->latch, NULL);
     }
 
     rcy_next_file(session, point, need_more_log);

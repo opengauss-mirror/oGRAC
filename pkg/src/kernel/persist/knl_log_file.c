@@ -611,7 +611,7 @@ void print_alter_drop_logfile(log_entry_t *log)
 status_t db_alter_archive_logfile(knl_session_t *session, knl_alterdb_def_t *def)
 {
     knl_device_def_t *device = NULL;
-    log_file_t log;
+    log_file_t log = { 0 };
     log_file_ctrl_t log_ctrl;
     log_file_t *logfile = &log;
     logfile->ctrl = &log_ctrl;

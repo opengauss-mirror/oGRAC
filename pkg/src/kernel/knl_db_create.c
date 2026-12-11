@@ -306,7 +306,7 @@ status_t dbc_build_logfiles(knl_session_t *session, galist_t *logfiles, uint8 no
             DBC_BUILD_LEAVE(&zero_buf, OG_ERROR);
         }
 
-        log_file_t logfile;
+        log_file_t logfile = { 0 };
         logfile.ctrl = (log_file_ctrl_t *)db_get_log_ctrl_item(db->ctrl.pages, i, sizeof(log_file_ctrl_t),
                                                                db->ctrl.log_segment, node_id);
         logfile.ctrl->file_id = (int32)i;

@@ -2264,6 +2264,168 @@ bool32 bak_offline_ctrl_result_has_dss_paths(const bak_offline_ctrl_restore_resu
     return (result != NULL && result->contains_dss_paths == OG_TRUE) ? OG_TRUE : OG_FALSE;
 }
 
+static const char *bak_offline_redo_layout_name(uint8 mode)
+{
+    if (mode == PARA_LOG_DB_MODE_PARA) {
+        return "parallel";
+    }
+    if (mode == PARA_LOG_DB_MODE_SERIAL) {
+        return "serial";
+    }
+    return "unknown";
+}
+
+static status_t bak_offline_read_live_ctrl_layout(const char *path, uint8 *mode, uint8 *groups)
+{
+    device_type_t type = cm_device_type(path);
+    int32 handle = -1;
+    aligned_buf_t page_buf;
+    status_t status;
+
+    if (memset_s(&page_buf, sizeof(page_buf), 0, sizeof(page_buf)) != EOK) {
+        return OG_ERROR;
+    }
+    if (cm_aligned_malloc((int64)OG_DFLT_CTRL_BLOCK_SIZE, "ogbak ctrl", &page_buf) != OG_SUCCESS) {
+        printf("[ogbackup]allocate current control page failed for %s\n", path);
+        return OG_ERROR;
+    }
+    if (cm_open_device(path, type, O_RDONLY | O_BINARY, &handle) != OG_SUCCESS) {
+        cm_aligned_free(&page_buf);
+        printf("[ogbackup]cannot open current control file %s to verify redo layout\n", path);
+        return OG_ERROR;
+    }
+    status = cm_read_device(type, handle, (int64)CORE_CTRL_PAGE_ID * OG_DFLT_CTRL_BLOCK_SIZE,
+        page_buf.aligned_buf, (int32)OG_DFLT_CTRL_BLOCK_SIZE);
+    cm_close_device(type, &handle);
+    if (status != OG_SUCCESS) {
+        cm_aligned_free(&page_buf);
+        printf("[ogbackup]cannot read current control file %s to verify redo layout\n", path);
+        return OG_ERROR;
+    }
+    ctrl_page_t *page = (ctrl_page_t *)page_buf.aligned_buf;
+    /*
+     * A zero checksum is the invalid sentinel. An old control file still has a real checksum;
+     * only its para_log_mode byte is zero. Do not trust the mode from an unverified page.
+     */
+    if (page->tail.checksum == OG_INVALID_CHECKSUM ||
+        !page_verify_checksum((page_head_t *)page, OG_DFLT_CTRL_BLOCK_SIZE)) {
+        cm_aligned_free(&page_buf);
+        printf("[ogbackup]current control file %s core page checksum is missing or mismatched\n", path);
+        return OG_ERROR;
+    }
+    core_ctrl_t *core = (core_ctrl_t *)page->buf;
+    *mode = core->para_log_mode;
+    *groups = core->para_log_groups;
+    cm_aligned_free(&page_buf);
+    return OG_SUCCESS;
+}
+
+/* Read the control files in-place restore is about to overwrite. Their current bytes are the layout on disk. */
+static status_t bak_offline_read_target_redo_layout(const char *control_files, uint8 *mode, uint8 *groups)
+{
+    char copy[OG_MAX_CONFIG_LINE_SIZE];
+    text_t files;
+    bool32 found = OG_FALSE;
+    uint8 seen_mode = PARA_LOG_DB_MODE_UNKNOWN;
+    uint8 seen_groups = 0;
+
+    if (control_files == NULL || control_files[0] == '\0' || strlen(control_files) >= sizeof(copy) ||
+        strcpy_s(copy, sizeof(copy), control_files) != EOK) {
+        printf("[ogbackup]in-place restore cannot verify redo layout: CONTROL_FILES is missing\n");
+        return OG_ERROR;
+    }
+    cm_str2text(copy, &files);
+    while (files.len > 0) {
+        char path[OG_FILE_NAME_BUFFER_SIZE] = {0};
+        uint8 one_mode = PARA_LOG_DB_MODE_UNKNOWN;
+        uint8 one_groups = 0;
+        if (bak_offline_parse_next_control_file(&files, path, sizeof(path)) != OG_SUCCESS) {
+            printf("[ogbackup]in-place restore cannot verify redo layout: CONTROL_FILES is malformed\n");
+            return OG_ERROR;
+        }
+        if (bak_offline_read_live_ctrl_layout(path, &one_mode, &one_groups) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (found == OG_TRUE && (one_mode != seen_mode || one_groups != seen_groups)) {
+            printf("[ogbackup]current control files disagree on redo layout\n");
+            return OG_ERROR;
+        }
+        seen_mode = one_mode;
+        seen_groups = one_groups;
+        found = OG_TRUE;
+    }
+    if (found != OG_TRUE) {
+        printf("[ogbackup]in-place restore cannot verify redo layout: CONTROL_FILES is empty\n");
+        return OG_ERROR;
+    }
+    *mode = seen_mode;
+    *groups = seen_groups;
+    return OG_SUCCESS;
+}
+
+/*
+ * In-place restore replaces the control files listed in CONTROL_FILES. Compare the backup
+ * image with the bytes currently at those paths, before any plan is treated as executable.
+ */
+static status_t bak_offline_ctrl_check_redo_layout(const char *buf, uint32 page_count,
+    const bak_offline_ctrl_restore_opts_t *opts, bak_offline_ctrl_restore_result_t *result)
+{
+    uint8 backup_mode = PARA_LOG_DB_MODE_UNKNOWN;
+    uint8 backup_groups = 0;
+    uint8 target_mode = PARA_LOG_DB_MODE_UNKNOWN;
+    uint8 target_groups = 0;
+
+    if (buf != NULL && page_count > CORE_CTRL_PAGE_ID) {
+        ctrl_page_t *pages = (ctrl_page_t *)buf;
+        core_ctrl_t *core = (core_ctrl_t *)pages[CORE_CTRL_PAGE_ID].buf;
+        backup_mode = core->para_log_mode;
+        backup_groups = core->para_log_groups;
+    }
+    result->para_log_mode = backup_mode;
+    if (opts->reject_redo_layout_mismatch != OG_TRUE) {
+        return OG_SUCCESS;
+    }
+    if (page_count <= CORE_CTRL_PAGE_ID) {
+        printf("[ogbackup]control image has no core page; cannot verify redo layout\n");
+        return OG_ERROR;
+    }
+    /* Old control files leave the mode unknown. Startup accepts that, so restore does too. */
+    if (backup_mode == PARA_LOG_DB_MODE_UNKNOWN) {
+        return OG_SUCCESS;
+    }
+    if (backup_mode != PARA_LOG_DB_MODE_SERIAL && backup_mode != PARA_LOG_DB_MODE_PARA) {
+        printf("[ogbackup]backup control redo layout %u is not serial or parallel; "
+               "cross-mode restore is not supported\n",
+            (uint32)backup_mode);
+        return OG_ERROR;
+    }
+    if (bak_offline_read_target_redo_layout(opts->control_files, &target_mode, &target_groups) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (target_mode == PARA_LOG_DB_MODE_UNKNOWN) {
+        return OG_SUCCESS;
+    }
+    if (target_mode != PARA_LOG_DB_MODE_SERIAL && target_mode != PARA_LOG_DB_MODE_PARA) {
+        printf("[ogbackup]current control file redo layout %u is not serial or parallel; "
+               "cross-mode restore is not supported\n",
+            (uint32)target_mode);
+        return OG_ERROR;
+    }
+    if (backup_mode != target_mode) {
+        printf("[ogbackup]cross-mode restore is not supported: backup redo layout is %s, "
+               "current control file redo layout is %s\n",
+            bak_offline_redo_layout_name(backup_mode), bak_offline_redo_layout_name(target_mode));
+        return OG_ERROR;
+    }
+    if (backup_mode == PARA_LOG_DB_MODE_PARA && backup_groups != target_groups) {
+        printf("[ogbackup]cross-mode restore is not supported: backup parallel redo groups are %u, "
+               "current control file groups are %u\n",
+            (uint32)backup_groups, (uint32)target_groups);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t bak_offline_restore_ctrlfile(const char *src_path, const bak_offline_ctrl_restore_opts_t *opts,
     bak_offline_ctrl_restore_result_t *result)
 {
@@ -2291,6 +2453,10 @@ status_t bak_offline_restore_ctrlfile(const char *src_path, const bak_offline_ct
     result->raw_ctrl_file_size = actual_size;
     result->ctrl_page_count = page_count;
     result->checksum_checked = OG_TRUE;
+    if (bak_offline_ctrl_check_redo_layout(buf, page_count, opts, result) != OG_SUCCESS) {
+        CM_FREE_PTR(buf);
+        return OG_ERROR;
+    }
 
     result->contains_dss_paths = bak_offline_ctrl_buffer_has_dss_path(buf, actual_size);
     if (opts->reject_dss_to_local == OG_TRUE && result->contains_dss_paths == OG_TRUE) {
