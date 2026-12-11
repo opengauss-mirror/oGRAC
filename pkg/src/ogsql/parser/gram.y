@@ -4158,6 +4158,7 @@ target_alias_keyword:
             | JSON        { $$ = "JSON"; }
             | JSONB       { $$ = "JSONB"; }
             | OWNER       { $$ = "OWNER"; }
+            | RESULT      { $$ = "RESULT"; }
             | TIME        { $$ = "TIME"; }
             | YEAR_P      { $$ = "YEAR"; }
         ;

@@ -5525,6 +5525,80 @@ IP
 
 1 rows fetched.
 
+SQL> -- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
+SQL> select 1 result;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> select abs(-7) ReSuLt from sys_dummy order by result desc;
+
+RESULT
+----------------------------------------
+7
+
+1 rows fetched.
+
+SQL> select case when t.id = 1 then (select 4 from sys.sys_dummy) else -1 end RESULT
+  2 from (select 1 as id from sys.sys_dummy union all select 2 from sys.sys_dummy) t order by result desc;
+
+RESULT
+--------------------
+4
+-1
+
+2 rows fetched.
+
+SQL> select 1 as result from sys_dummy;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 "RESULT" from sys_dummy;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> create table bison_result_alias(result int, id int);
+
+Succeed.
+
+SQL> insert into bison_result_alias values (2, 10), (1, 20);
+
+2 rows affected.
+
+SQL> select result from bison_result_alias order by result;
+
+RESULT
+------------
+1
+2
+
+2 rows fetched.
+
+SQL> -- An output alias takes precedence over the source column in ORDER BY.
+SQL> select t.id result, t.result original_result from bison_result_alias t order by result desc;
+
+RESULT       ORIGINAL_RESULT
+------------ ---------------
+20           1
+10           2
+
+2 rows fetched.
+
+SQL> drop table bison_result_alias;
+
+Succeed.
+
 SQL> select 8 year, 9 time;
 
 YEAR         TIME

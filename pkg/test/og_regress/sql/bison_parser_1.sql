@@ -1646,6 +1646,19 @@ from (select 1 as id from sys.sys_dummy) t order by ip;
 
 select case when 1 = 1 then 7 end as ip;
 select case when 1 = 1 then 7 end "IP";
+-- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
+select 1 result;
+select abs(-7) ReSuLt from sys_dummy order by result desc;
+select case when t.id = 1 then (select 4 from sys.sys_dummy) else -1 end RESULT
+from (select 1 as id from sys.sys_dummy union all select 2 from sys.sys_dummy) t order by result desc;
+select 1 as result from sys_dummy;
+select 1 "RESULT" from sys_dummy;
+create table bison_result_alias(result int, id int);
+insert into bison_result_alias values (2, 10), (1, 20);
+select result from bison_result_alias order by result;
+-- An output alias takes precedence over the source column in ORDER BY.
+select t.id result, t.result original_result from bison_result_alias t order by result desc;
+drop table bison_result_alias;
 select 8 year, 9 time;
 select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
 create table bison_alias_print_media(ad_composite blob);
