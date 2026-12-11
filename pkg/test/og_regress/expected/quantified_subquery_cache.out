@@ -1,0 +1,252 @@
+
+
+SQL> -- A cached witness must not hide a later decisive value or an unknown result.
+SQL> CREATE TABLE qsc_l (id INT, n NUMBER);
+
+Succeed.
+
+SQL> CREATE TABLE qsc_r (id INT, n NUMBER);
+
+Succeed.
+
+SQL> INSERT INTO qsc_l VALUES (1, 4), (2, 0), (3, 3), (4, 1), (5, NULL), (6, 4);
+
+6 rows affected.
+
+SQL> INSERT INTO qsc_r VALUES (1, 1), (2, 3), (3, NULL);
+
+3 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL>
+SQL> SELECT id FROM qsc_l WHERE n > ALL (SELECT n FROM qsc_r) ORDER BY id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n > ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+1
+6
+
+2 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n >= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+1
+3
+6
+
+3 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n < ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+2
+
+1 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n <= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+2
+4
+
+2 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n > ALL (SELECT n FROM qsc_r WHERE id < 0) ORDER BY id;
+
+ID
+------------
+1
+2
+3
+4
+5
+6
+
+6 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n != ANY (SELECT n FROM qsc_r WHERE id >= 2) ORDER BY id;
+
+ID
+------------
+1
+2
+4
+6
+
+4 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n != ANY (SELECT n FROM qsc_r WHERE id = 3) ORDER BY id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n != ANY (SELECT n FROM qsc_r WHERE id < 0) ORDER BY id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n != ANY (SELECT n FROM qsc_r) ORDER BY id;
+
+ID
+------------
+1
+2
+3
+4
+6
+
+5 rows fetched.
+
+SQL>
+SQL> -- Evaluate FALSE and UNKNOWN separately under negation.
+SQL> SELECT id FROM qsc_l WHERE NOT (n > ALL (SELECT n FROM qsc_r)) ORDER BY id;
+
+ID
+------------
+2
+3
+4
+
+3 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE NOT (n != ANY (SELECT n FROM qsc_r WHERE id >= 2)) ORDER BY id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL>
+SQL> -- A correlated input cannot share results across the outer rows.
+SQL> SELECT l.id FROM qsc_l l WHERE l.n > ALL (SELECT r.n FROM qsc_r r WHERE r.id = l.id) ORDER BY l.id;
+
+ID
+------------
+1
+4
+5
+6
+
+4 rows fetched.
+
+SQL>
+SQL> -- Re-executing the same SQL after changing its data must start a fresh cache.
+SQL> SELECT id FROM qsc_l WHERE n >= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+1
+3
+6
+
+3 rows fetched.
+
+SQL> UPDATE qsc_r SET n = 4 WHERE id = 1;
+
+1 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> SELECT id FROM qsc_l WHERE n >= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
+
+ID
+------------
+1
+6
+
+2 rows fetched.
+
+SQL>
+SQL> -- Short-circuit before the row whose expression would fail.
+SQL> DELETE FROM qsc_r;
+
+3 rows affected.
+
+SQL> INSERT INTO qsc_r VALUES (1, 1), (2, 0);
+
+2 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> SELECT id FROM qsc_l WHERE n > ALL (SELECT 10/n FROM qsc_r) ORDER BY id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> SELECT id FROM qsc_l WHERE n != ANY (SELECT 10/n FROM qsc_r) ORDER BY id;
+
+ID
+------------
+1
+2
+3
+4
+6
+
+5 rows fetched.
+
+SQL> DROP TABLE qsc_l PURGE;
+
+Succeed.
+
+SQL> DROP TABLE qsc_r PURGE;
+
+Succeed.
+
+SQL>
+SQL> -- The inner ALL fails for every row, leaving the RHS of ANY empty.
+SQL> CREATE TABLE qsc_nested (n NUMBER);
+
+Succeed.
+
+SQL> INSERT INTO qsc_nested
+  2 SELECT (a.n - 1) * 100 + b.n
+  3 FROM (SELECT LEVEL AS n FROM sys_dummy CONNECT BY LEVEL <= 10) a
+  4 CROSS JOIN (SELECT LEVEL AS n FROM sys_dummy CONNECT BY LEVEL <= 100) b;
+
+1000 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> SELECT COUNT(*) FROM qsc_nested
+  2 WHERE n != ANY (
+  3     SELECT n FROM qsc_nested WHERE n < ALL (SELECT n - 1000 FROM qsc_nested)
+  4 );
+
+COUNT(*)
+--------------------
+0
+
+1 rows fetched.
+
+SQL> DROP TABLE qsc_nested PURGE;
+
+Succeed.
+
+SQL>
