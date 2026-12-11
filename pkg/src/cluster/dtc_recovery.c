@@ -16,6 +16,7 @@
 #include "dtc_database.h"
 #include "dtc_dc.h"
 #include "dtc_rbp_rt_aly.h"
+#include "dtc_dcs.h"
 #include "dtc_drc.h"
 #include "dtc_reform.h"
 #include "repl_log_replay.h"
@@ -639,6 +640,20 @@ static status_t wait_for_read_buf_finish_read(uint32 index)
     return OG_SUCCESS;
 }
 
+static void dtc_rcy_rbp_record_ack_skip(rcy_set_item_t *item)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    rbp_partial_context_t *ctx = &dtc_rcy->rbp_partial_ctx;
+    if (!ctx->enabled || !dtc_rcy->in_progress || dtc_rcy->full_recovery || dtc_rcy->phase != PHASE_HANDLE_RCYSET) {
+        return;
+    }
+    /* Analysis has finished and the global item's merge link is no longer used. */
+    cm_spin_lock(&ctx->ack_lock, NULL);
+    item->merge_next = ctx->ack_skipped_head;
+    ctx->ack_skipped_head = item;
+    cm_spin_unlock(&ctx->ack_lock);
+}
+
 status_t dtc_rcy_set_item_update_need_replay(rcy_set_bucket_t *bucket, page_id_t page_id, bool8 need_replay)
 {
     rcy_set_item_t *item = bucket->first;
@@ -664,6 +679,9 @@ status_t dtc_rcy_set_item_update_need_replay(rcy_set_bucket_t *bucket, page_id_t
                 return OG_SUCCESS;
             }
             if (item->last_dirty_lsn <= curr_page_lsn) {
+                if (item->need_replay && !need_replay && KNL_RBP_ENABLE(session->kernel)) {
+                    dtc_rcy_rbp_record_ack_skip(item);
+                }
                 item->need_replay = need_replay;
             }
             return OG_SUCCESS;
@@ -2075,6 +2093,8 @@ status_t dtc_rcy_record_page_into_local(knl_session_t *session, dtc_rcy_local_se
     item->rbp_required = OG_FALSE;
     item->rbp_verified = OG_FALSE;
     item->need_check_leave_changed = OG_FALSE;
+    item->rbp_checkpoint_required = OG_FALSE;
+    item->rbp_checkpoint_covered = OG_FALSE;
     dtc_rcy_analyze_rbp_reset(&item->analyze_rbp);
     DTC_RCY_DIAG_INC(diag, counts, record_new);
     {
@@ -4072,6 +4092,8 @@ static status_t dtc_rcy_record_page(knl_session_t *session, page_id_t page_id, u
     item->rbp_required = OG_FALSE;
     item->rbp_verified = OG_FALSE;
     item->need_check_leave_changed = OG_FALSE;
+    item->rbp_checkpoint_required = OG_FALSE;
+    item->rbp_checkpoint_covered = OG_FALSE;
     dtc_rcy_analyze_rbp_reset(&item->analyze_rbp);
     DTC_RCY_DIAG_INC(diag, counts, record_new);
 
@@ -5004,7 +5026,7 @@ bool32 dtc_page_in_rcyset(knl_session_t *session, page_id_t page_id)
     item = dtc_rcy_get_item(bucket, page_id);
     uint64 curr_page_lsn = OG_INVALID_ID64;
     if (item != NULL && item->need_replay) {
-        if (item->gbp_force_replay || dtc_gbp_recovery_force(page_id)) {
+        if (item->rbp_checkpoint_required || item->gbp_force_replay || dtc_gbp_recovery_force(page_id)) {
             return OG_TRUE;
         }
         buf_bucket_t *buf_bucket = buf_find_bucket(session, page_id);
@@ -13305,6 +13327,230 @@ static void dtc_rcy_rbp_partial_reset_required_cache(rbp_partial_context_t *ctx)
     ctx->direct_selected_count = 0;
 }
 
+typedef enum en_rbp_ack_page_state {
+    RBP_ACK_PAGE_COVERED,
+    RBP_ACK_PAGE_NEEDS_REPLAY,
+    RBP_ACK_PAGE_UNCERTAIN,
+} rbp_ack_page_state_t;
+
+/* Caller holds the buffer bucket lock, as in the ordinary recovery skip path. */
+static void dtc_rcy_checkpoint_local_copy(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    if (!ctrl->is_dirty) {
+        ctrl->is_dirty = OG_TRUE;
+        ckpt_enque_one_page(session, ctrl);
+    }
+}
+
+static rbp_ack_page_state_t dtc_rcy_rbp_checkpoint_ack_page(knl_session_t *session, const rcy_set_item_t *item)
+{
+    page_id_t id = item->page_id;
+    buf_bucket_t *bucket = buf_find_bucket(session, id);
+    rbp_ack_page_state_t state = RBP_ACK_PAGE_NEEDS_REPLAY;
+    cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
+    buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, id);
+    if (ctrl == NULL) {
+        cm_spin_unlock(&bucket->lock);
+        return state;
+    }
+
+    bool32 idle = (bool32)(ctrl->latch.stat == LATCH_STATUS_IDLE && !BUF_IN_USE(ctrl));
+    if (!idle || ctrl->is_readonly || ctrl->is_marked || ctrl->load_status == BUF_NEED_LOAD ||
+        ctrl->force_request || ctrl->transfer_status != BUF_TRANS_NONE) {
+        state = RBP_ACK_PAGE_UNCERTAIN;
+    }
+    if (ctrl->load_status == BUF_IS_LOADED && DCS_BUF_CTRL_IS_OWNER(session, ctrl) && !ctrl->force_request &&
+        ctrl->transfer_status == BUF_TRANS_NONE && ctrl->page != NULL &&
+        IS_SAME_PAGID(AS_PAGID(ctrl->page->id), id) &&
+        !PAGE_IS_HARD_DAMAGE(ctrl->page) && !PAGE_IS_SOFT_DAMAGE(ctrl->page)) {
+        uint64 page_lsn = DB_GET_LSN((atomic_t *)&ctrl->page->lsn);
+        if (page_lsn != OG_INVALID_LSN && item->last_dirty_lsn != 0 && page_lsn >= item->last_dirty_lsn) {
+            dtc_rcy_checkpoint_local_copy(session, ctrl);
+            state = RBP_ACK_PAGE_COVERED;
+        }
+    }
+    cm_spin_unlock(&bucket->lock);
+    return state;
+}
+
+static bool32 dtc_rcy_rbp_ack_page_on_disk(knl_session_t *session, const rcy_set_item_t *item, uint64 *disk_lsn);
+
+static bool32 dtc_rcy_rbp_ack_intersects_plan(dtc_rcy_context_t *dtc_rcy, const rcy_set_item_t *item)
+{
+    const rcy_set_analyze_rbp_t *meta = &item->analyze_rbp;
+    bool32 has_touch = OG_FALSE;
+    if (!meta->touched || meta->touch_overflow || meta->expect_lsn != item->last_dirty_lsn) {
+        return OG_TRUE;
+    }
+    for (uint32 i = 0; i < RBP_PARTIAL_TOUCH_SLOT_COUNT; i++) {
+        const rbp_partial_touch_t *touch = &meta->touches[i];
+        uint32 id = touch->node_id;
+        if (!touch->used) {
+            continue;
+        }
+        if (id >= OG_MAX_INSTANCES) {
+            return OG_TRUE;
+        }
+        has_touch = OG_TRUE;
+        if (dtc_rcy->rbp_read_planned[id] && !dtc_rcy->rbp_partial_jump_disabled[id] &&
+            touch->touch_max_lfn > dtc_rcy->rbp_begin_points[id].lfn &&
+            touch->touch_min_lfn <= dtc_rcy->rbp_rcy_points[id].lfn) {
+            return OG_TRUE;
+        }
+    }
+    return !has_touch;
+}
+
+static bool32 dtc_rcy_rbp_ack_touches_covered(const rcy_set_item_t *item, const rbp_partial_item_t *partial)
+{
+    const rcy_set_analyze_rbp_t *meta = &item->analyze_rbp;
+    bool32 has_touch = OG_FALSE;
+    if (!meta->touched || meta->touch_overflow) {
+        return OG_FALSE;
+    }
+    /* Merge order can change slot order. Compare the recorded node and range, not the slot bytes. */
+    for (uint32 i = 0; i < RBP_PARTIAL_TOUCH_SLOT_COUNT; i++) {
+        const rbp_partial_touch_t *touch = &meta->touches[i];
+        if (!touch->used) {
+            continue;
+        }
+        if (touch->node_id >= OG_MAX_INSTANCES) {
+            return OG_FALSE;
+        }
+        has_touch = OG_TRUE;
+        bool32 covered = OG_FALSE;
+        for (uint32 j = 0; j < RBP_PARTIAL_TOUCH_SLOT_COUNT; j++) {
+            const rbp_partial_touch_t *candidate = &partial->touches[j];
+            if (candidate->used && candidate->node_id == touch->node_id &&
+                candidate->touch_min_lfn <= touch->touch_min_lfn && candidate->touch_max_lfn >= touch->touch_max_lfn) {
+                covered = OG_TRUE;
+                break;
+            }
+        }
+        if (!covered) {
+            return OG_FALSE;
+        }
+    }
+    return has_touch;
+}
+
+static status_t dtc_rcy_rbp_prepare_ack_pages(knl_session_t *session)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    rbp_partial_context_t *ctx = &dtc_rcy->rbp_partial_ctx;
+    if (ctx->ack_skipped_head == NULL) {
+        return OG_SUCCESS;
+    }
+    uint64 local_count = 0;
+    uint64 required_count = 0;
+    uint64 missing_count = 0;
+    uint64 uncertain_count = 0;
+
+    /* Only ACK-revised pages can bypass the ordinary recovery enqueue for this reason. */
+    while (ctx->ack_skipped_head != NULL) {
+        rcy_set_item_t *item = ctx->ack_skipped_head;
+        ctx->ack_skipped_head = item->merge_next;
+        if (item->need_replay || !dtc_rcy_rbp_ack_intersects_plan(dtc_rcy, item)) {
+            continue;
+        }
+        rbp_ack_page_state_t state = dtc_rcy_rbp_checkpoint_ack_page(session, item);
+        if (state == RBP_ACK_PAGE_UNCERTAIN) {
+            uint64 disk_lsn = OG_INVALID_LSN;
+            if (dtc_rcy_rbp_ack_page_on_disk(session, item, &disk_lsn)) {
+                continue;
+            }
+            state = dtc_rcy_rbp_checkpoint_ack_page(session, item);
+        }
+        if (state == RBP_ACK_PAGE_COVERED) {
+            local_count++;
+            continue;
+        }
+        if (state == RBP_ACK_PAGE_UNCERTAIN) {
+            uncertain_count++;
+            continue;
+        }
+        item->rbp_checkpoint_required = OG_TRUE;
+        item->merge_next = ctx->checkpoint_head;
+        ctx->checkpoint_head = item;
+        required_count++;
+
+        rbp_partial_item_t *partial = dtc_rcy_rbp_partial_get_item(item->page_id);
+        if (partial == NULL || partial->rcy_item != item || partial->touch_overflow ||
+            partial->expect_lsn == 0 || partial->expect_lsn != item->last_dirty_lsn ||
+            !dtc_rcy_rbp_ack_touches_covered(item, partial)) {
+            missing_count++;
+        }
+    }
+    OG_LOG_RUN_INF("[DTC RCY][RBP][partial] ACK pages: local=%llu required=%llu missing_metadata=%llu uncertain=%llu",
+        local_count, required_count, missing_count, uncertain_count);
+    return missing_count == 0 && uncertain_count == 0 ? OG_SUCCESS : OG_ERROR;
+}
+
+static uint64 dtc_rcy_rbp_enable_ack_page_redo(rbp_partial_context_t *ctx)
+{
+    /* A selected baseline can be intermediate. Enable its redo before starting replay. */
+    uint64 count = 0;
+    for (rcy_set_item_t *item = ctx->checkpoint_head; item != NULL; item = item->merge_next) {
+        item->need_replay = OG_TRUE;
+        count++;
+    }
+    return count;
+}
+
+static bool32 dtc_rcy_rbp_ack_page_on_disk(knl_session_t *session, const rcy_set_item_t *item, uint64 *disk_lsn)
+{
+    /* Keep the probe separate from the live buffer and its checkpoint state. */
+    char *scratch = (char *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session) + OG_MAX_ALIGN_SIZE_4K);
+    if (scratch == NULL) {
+        return OG_FALSE;
+    }
+    buf_ctrl_t ctrl = { 0 };
+    ctrl.page_id = item->page_id;
+    ctrl.page = (page_head_t *)cm_aligned_buf(scratch);
+    ctrl.page->lsn = OG_INVALID_LSN;
+    status_t status = buf_load_page_from_disk(session, &ctrl, item->page_id);
+    bool32 covered = OG_FALSE;
+    if (status == OG_SUCCESS) {
+        *disk_lsn = PAGE_GET_LSN(ctrl.page);
+        covered = (bool32)(item->last_dirty_lsn != 0 && *disk_lsn != OG_INVALID_LSN && *disk_lsn >= item->last_dirty_lsn &&
+            IS_SAME_PAGID(AS_PAGID(ctrl.page->id), item->page_id) &&
+            !PAGE_IS_HARD_DAMAGE(ctrl.page) && !PAGE_IS_SOFT_DAMAGE(ctrl.page));
+    } else {
+        cm_reset_error();
+    }
+    cm_pop(session->stack);
+    return covered;
+}
+
+static status_t dtc_rcy_rbp_finish_ack_pages(knl_session_t *session)
+{
+    rbp_partial_context_t *ctx = &DTC_RCY_CONTEXT->rbp_partial_ctx;
+    if (ctx->checkpoint_head == NULL) {
+        return OG_SUCCESS;
+    }
+    date_t begin = cm_now();
+    uint64 count = 0;
+    uint64 disk_checks = 0;
+    for (rcy_set_item_t *item = ctx->checkpoint_head; item != NULL; item = item->merge_next) {
+        count++;
+        if (!item->rbp_checkpoint_covered &&
+            dtc_rcy_rbp_checkpoint_ack_page(session, item) != RBP_ACK_PAGE_COVERED) {
+            uint64 disk_lsn = OG_INVALID_LSN;
+            disk_checks++;
+            if (!dtc_rcy_rbp_ack_page_on_disk(session, item, &disk_lsn) &&
+                dtc_rcy_rbp_checkpoint_ack_page(session, item) != RBP_ACK_PAGE_COVERED) {
+                OG_LOG_RUN_WAR("[DTC RCY][RBP][partial] ACK page %u-%u not covered: expect_lsn=%llu disk_lsn=%llu",
+                    item->page_id.file, item->page_id.page, item->last_dirty_lsn, disk_lsn);
+                return OG_ERROR;
+            }
+        }
+        item->rbp_checkpoint_covered = OG_TRUE;
+    }
+    OG_LOG_RUN_INF("[DTC RCY][RBP][partial] ACK checkpoint coverage: pages=%llu disk_checks=%llu elapsed_us=%llu",
+        count, disk_checks, (uint64)(cm_now() - begin));
+    return OG_SUCCESS;
+}
+
 status_t dtc_rcy_rbp_partial_build_required(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -13331,6 +13577,12 @@ status_t dtc_rcy_rbp_partial_build_required(knl_session_t *session)
     }
 
     dtc_rcy_rbp_partial_reset_required_cache(ctx);
+    status_t ack_status = dtc_rcy_rbp_prepare_ack_pages(session);
+    uint64 ack_count = dtc_rcy_rbp_enable_ack_page_redo(ctx);
+    if (ack_status != OG_SUCCESS) {
+        return ack_status;
+    }
+    uint64 ack_required = 0;
 
     for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
         uint32 node_id = (uint32)dtc_rcy->rcy_log_points[i].node_id;
@@ -13388,6 +13640,7 @@ status_t dtc_rcy_rbp_partial_build_required(knl_session_t *session)
                 date_t append_begin = cm_now();
 #endif
                 item->required = OG_TRUE;
+                ack_required += item->rcy_item->rbp_checkpoint_required;
                 item->verified = OG_FALSE;
                 item->best_lsn = 0;
                 item->best_source_node = OG_INVALID_ID32;
@@ -13405,6 +13658,10 @@ status_t dtc_rcy_rbp_partial_build_required(knl_session_t *session)
 #endif
             }
         }
+    }
+    if (ack_required != ack_count) {
+        OG_LOG_RUN_WAR("[DTC RCY][RBP][partial] required covers %llu of %llu ACK pages", ack_required, ack_count);
+        return OG_ERROR;
     }
     ctx->direct_selected_ready = OG_FALSE;
     ctx->direct_selected_node = OG_INVALID_ID32;
@@ -13899,6 +14156,13 @@ static status_t dtc_rcy_partial_recovery(knl_session_t *session)
             rbp_knl_finish_dtc_read(session);
             if (rbp_knl_dtc_fallback_required(session)) {
                 replay_status = OG_ERROR;
+            }
+        }
+
+        if (replay_status == OG_SUCCESS && dtc_rcy_rbp_finish_ack_pages(session) != OG_SUCCESS) {
+            replay_status = OG_ERROR;
+            if (session->kernel->redo_ctx.last_rcy_with_rbp && !dtc_rcy->rbp_redo_fallback_used) {
+                rbp_knl_mark_dtc_fallback(session, OG_INVALID_ID32, RBP_READ_RESULT_ERROR, RBP_DTC_FALLBACK_VERIFY_MISS);
             }
         }
 
@@ -14903,10 +15167,7 @@ status_t dtc_add_dirtypage_for_recovery(knl_session_t *session, page_id_t page_i
         return OG_ERROR;
     }
 
-    if (!ctrl->is_dirty) {
-        ctrl->is_dirty = OG_TRUE;
-        ckpt_enque_one_page(session, ctrl);
-    }
+    dtc_rcy_checkpoint_local_copy(session, ctrl);
     cm_spin_unlock(&bucket->lock);
     return OG_SUCCESS;
 }
