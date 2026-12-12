@@ -295,7 +295,9 @@ static status_t sql_try_find_column_in_subselect(sql_verifier_t *verif, sql_tabl
 
     for (i = 0; i < query->rs_columns->count; i++) {
         rs_col = (rs_column_t *)cm_galist_get(query->rs_columns, i);
-        if (cm_text_equal(&rs_col->name, column)) {
+        text_t *column_name = (table->column_aliases == NULL) ? &rs_col->name
+                                                              : (text_t *)cm_galist_get(table->column_aliases, i);
+        if (cm_text_equal(column_name, column)) {
             if (*is_found) {
                 OG_SRC_THROW_ERROR(node->loc, ERR_SQL_SYNTAX_ERROR, "column ambiguously defined");
                 return OG_ERROR;
@@ -314,7 +316,9 @@ static status_t sql_try_find_column_in_subselect(sql_verifier_t *verif, sql_tabl
             if (table->project_col_array != NULL) {
                 project_col_info_t *project_col_info = sql_get_project_info_col(table->project_col_array, v_col->col);
                 project_col_info->col_name_has_quote = OG_BIT_TEST(rs_col->rs_flag, RS_HAS_QUOTE) ? OG_TRUE : OG_FALSE;
-                project_col_info->col_name = (rs_col->z_alias.len == 0) ? column : &rs_col->z_alias;
+                project_col_info->col_name = (table->column_aliases != NULL)
+                                                 ? column_name
+                                                 : ((rs_col->z_alias.len == 0) ? column : &rs_col->z_alias);
             }
             SQL_SET_QUERY_FIELD_INFO(&query_fld, v_col->datatype, v_col->col, v_col->is_array, v_col->ss_start,
                 v_col->ss_end);
@@ -985,7 +989,8 @@ static status_t sql_extract_subselect_columns(sql_verifier_t *verif, sql_query_t
         }
 
         rs_col->type = RS_COL_COLUMN;
-        rs_col->name = sub_column->name;
+        rs_col->name = (table->column_aliases == NULL) ? sub_column->name
+                                                       : *(text_t *)cm_galist_get(table->column_aliases, i);
         rs_col->z_alias = sub_column->z_alias;
         rs_col->typmod = sub_column->typmod;
         rs_col->v_col.datatype = sub_column->datatype;

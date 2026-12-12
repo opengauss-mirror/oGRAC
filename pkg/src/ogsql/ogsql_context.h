@@ -1228,6 +1228,8 @@ typedef struct st_sql_table {
     sql_text_t user;
     sql_text_t name;
     sql_text_t alias;
+    galist_t *column_aliases;
+    source_location_t column_aliases_loc;
     sql_text_t dblink;
     sql_table_snapshot_t version;
     sql_join_node_t *join_node;
