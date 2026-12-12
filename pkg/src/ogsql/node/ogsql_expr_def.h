@@ -347,6 +347,7 @@ typedef enum en_optmz_mode {
     OPTIMIZE_AS_PARAM,
     OPTIMIZE_AS_CONST,
     OPTMZ_AS_HASH_TABLE,
+    OPTMZ_QUANTIFIED_SUBQUERY,
     OPTMZ_INVAILD = 100
 } optmz_mode_t;
 

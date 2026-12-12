@@ -1332,8 +1332,8 @@ static status_t sql_matched_with_rs(sql_stmt_t *stmt, cmp_node_t *node, cmp_type
     return OG_SUCCESS;
 }
 
-static status_t sql_match_cached_in_subselect(sql_stmt_t *stmt, cmp_node_t *node, cmp_type_t type,
-    variant_t *left_var, cond_result_t *result)
+static status_t sql_match_first_exec_subselect(sql_stmt_t *stmt, cmp_node_t *node, cmp_type_t type,
+    variant_t *left_var, cond_result_t empty_result, cond_result_t *result)
 {
     int32 cmp_result;
     variant_t right_var;
@@ -1342,7 +1342,7 @@ static status_t sql_match_cached_in_subselect(sql_stmt_t *stmt, cmp_node_t *node
 
     // OG_TYPE_LOGIC_TRUE marks an empty cached subquery result.
     if (right_var.type == OG_TYPE_LOGIC_TRUE) {
-        *result = COND_FALSE;
+        *result = empty_result;
         return OG_SUCCESS;
     }
 
@@ -1359,6 +1359,207 @@ static status_t sql_match_cached_in_subselect(sql_stmt_t *stmt, cmp_node_t *node
     OG_RETURN_IFERR(sql_compare_variant(stmt, left_var, &right_var, &cmp_result));
     sql_convert_match_result(type, cmp_result, (bool32 *)result);
     return OG_SUCCESS;
+}
+
+typedef struct st_quantified_subquery_cache {
+    const sql_select_t *select_ctx;
+    variant_t min_value;
+    variant_t max_value;
+    bool8 has_value;
+    bool8 has_null;
+    bool8 complete;
+} quantified_subquery_cache_t;
+
+static status_t sql_quantified_cache_record(sql_stmt_t *stmt, quantified_subquery_cache_t *cache, variant_t *value)
+{
+    int32 cmp;
+    if (value->is_null) {
+        cache->has_null = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    if (!cache->has_value) {
+        cache->min_value = *value;
+        cache->max_value = *value;
+        cache->has_value = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(sql_compare_variant(stmt, value, &cache->min_value, &cmp));
+    if (cmp < 0) {
+        cache->min_value = *value;
+    } else if (cmp > 0) {
+        OG_RETURN_IFERR(sql_compare_variant(stmt, value, &cache->max_value, &cmp));
+        if (cmp > 0) {
+            cache->max_value = *value;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t sql_quantified_cache_probe(sql_stmt_t *stmt, cmp_type_t type, quantified_subquery_cache_t *cache,
+    variant_t *left, bool32 *matched, cond_result_t *result)
+{
+    bool32 any = (type == CMP_TYPE_NOT_EQUAL_ANY);
+    *matched = OG_TRUE;
+    if (left->is_null && (cache->has_value || cache->has_null)) {
+        *result = COND_UNKNOWN;
+        return OG_SUCCESS;
+    }
+    if (cache->has_value) {
+        bool32 use_min = (type == CMP_TYPE_LESS_ALL || type == CMP_TYPE_LESS_EQUAL_ALL || any);
+        int32 cmp;
+        OG_RETURN_IFERR(sql_compare_variant(stmt, left, use_min ? &cache->min_value : &cache->max_value, &cmp));
+        sql_convert_match_result(type, cmp, (bool32 *)result);
+        if (any && *result == COND_FALSE) {
+            OG_RETURN_IFERR(sql_compare_variant(stmt, left, &cache->max_value, &cmp));
+            sql_convert_match_result(type, cmp, (bool32 *)result);
+        }
+        if (*result == (any ? COND_TRUE : COND_FALSE)) {
+            return OG_SUCCESS;
+        }
+    }
+    *matched = cache->complete;
+    if (*matched) {
+        *result = cache->has_null ? COND_UNKNOWN : (any ? COND_FALSE : COND_TRUE);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t sql_get_quantified_cache(sql_stmt_t *stmt, cmp_node_t *node, sql_select_t *select_ctx,
+    variant_t *left, quantified_subquery_cache_t **cache)
+{
+    expr_node_t *r_node = node->right->root;
+    *cache = NULL;
+    if (NODE_OPTIMIZE_MODE(r_node) != OPTMZ_QUANTIFIED_SUBQUERY ||
+        NODE_OPTMZ_IDX(r_node) >= stmt->context->quantified_subquery_count ||
+        (!left->is_null && !sql_quantified_cache_type(left->type)) ||
+        select_ctx->has_ancestor != 0 || select_ctx->parent_refs->count != 0) {
+        return OG_SUCCESS;
+    }
+    if (stmt->quantified_subqueries == NULL) {
+        uint32 size = sizeof(quantified_subquery_cache_t) * stmt->context->quantified_subquery_count;
+        quantified_subquery_cache_t *caches = NULL;
+        OG_RETURN_IFERR(vmc_alloc(&stmt->vmc, size, (void **)&caches));
+        MEMS_RETURN_IFERR(memset_s(caches, size, 0, size));
+        stmt->quantified_subqueries = caches;
+        stmt->resource_inuse = OG_TRUE;
+    }
+    quantified_subquery_cache_t *entry = &stmt->quantified_subqueries[NODE_OPTMZ_IDX(r_node)];
+    if (entry->select_ctx == NULL || entry->select_ctx == select_ctx) {
+        entry->select_ctx = select_ctx;
+        *cache = entry;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t sql_scan_scalar_quantified_subselect(sql_stmt_t *stmt, sql_cursor_t *cursor, cmp_node_t *node,
+    variant_t *left, quantified_subquery_cache_t *cache, cond_result_t stop_on, cond_result_t *result)
+{
+    status_t status;
+    variant_t right;
+    int32 cmp;
+    bool32 has_row = OG_FALSE;
+    bool32 has_null = OG_FALSE;
+    expr_node_t *r_node = node->right->root;
+    variant_t *first_exec = (stop_on == COND_FALSE && NODE_IS_FIRST_EXECUTABLE(r_node) && F_EXEC_VARS(stmt) != NULL)
+        ? F_EXEC_VALUE(stmt, r_node) : NULL;
+
+    OG_RETURN_IFERR(SQL_CURSOR_PUSH(stmt, cursor));
+    OGSQL_SAVE_STACK(stmt);
+    for (;;) {
+        status = sql_fetch_cursor(stmt, cursor, cursor->plan->select_p.next, &cursor->eof);
+        OG_BREAK_IF_ERROR(status);
+        if (cursor->eof) {
+            if (cache != NULL) {
+                cache->complete = OG_TRUE;
+            }
+            if (first_exec != NULL && !has_row) {
+                right.is_null = OG_FALSE;
+                right.type = OG_TYPE_LOGIC_TRUE;
+                sql_copy_first_exec_var(stmt, &right, first_exec);
+            }
+            *result = has_null ? COND_UNKNOWN : g_not_true_table[stop_on];
+            break;
+        }
+
+        status = sql_get_rs_value(stmt, cursor, 0, &right);
+        OG_BREAK_IF_ERROR(status);
+        has_row = OG_TRUE;
+        if (first_exec != NULL) {
+            sql_copy_first_exec_var(stmt, &right, first_exec);
+        }
+        if (cache != NULL) {
+            status = sql_quantified_cache_record(stmt, cache, &right);
+            OG_BREAK_IF_ERROR(status);
+        }
+        if (left->is_null) {
+            *result = COND_UNKNOWN;
+            break;
+        }
+        if (right.is_null) {
+            has_null = OG_TRUE;
+        } else {
+            if (OG_IS_LOB_TYPE(right.type)) {
+                status = sql_get_lob_value(stmt, &right);
+                OG_BREAK_IF_ERROR(status);
+            }
+            status = sql_compare_variant(stmt, left, &right, &cmp);
+            OG_BREAK_IF_ERROR(status);
+            sql_convert_match_result(node->type, cmp, (bool32 *)result);
+            if (*result == stop_on) {
+                break;
+            }
+        }
+        OGSQL_RESTORE_STACK(stmt);
+    }
+    OGSQL_RESTORE_STACK(stmt);
+    SQL_CURSOR_POP(stmt);
+    return status;
+}
+
+static status_t sql_match_scalar_quantified_subselect(sql_stmt_t *stmt, cmp_node_t *node, variant_t *left,
+    bool32 *pending, cond_result_t stop_on, cond_result_t *result)
+{
+    expr_node_t *r_node = node->right->root;
+    var_object_t *v_obj = NODE_VALUE_PTR(var_object_t, r_node);
+    sql_select_t *select_ctx = (sql_select_t *)v_obj->ptr;
+    *result = g_not_true_table[stop_on];
+    if (stop_on == COND_FALSE && NODE_IS_FIRST_EXECUTABLE(r_node) && F_EXEC_VARS(stmt) != NULL &&
+        F_EXEC_VALUE(stmt, r_node)->type != OG_TYPE_UNINITIALIZED) {
+        return sql_match_first_exec_subselect(stmt, node, node->type, left, COND_TRUE, result);
+    }
+
+    sql_cursor_t *parent_cur = OGSQL_CURR_CURSOR(stmt);
+    OG_RETURN_IFERR(sql_check_sub_select_pending(parent_cur, select_ctx, pending));
+    if (*pending) {
+        return OG_SUCCESS;
+    }
+
+    quantified_subquery_cache_t *cache = NULL;
+    OG_RETURN_IFERR(sql_get_quantified_cache(stmt, node, select_ctx, left, &cache));
+    if (cache != NULL) {
+        bool32 matched;
+        OG_RETURN_IFERR(sql_quantified_cache_probe(stmt, node->type, cache, left, &matched, result));
+        if (matched) {
+            return OG_SUCCESS;
+        }
+    }
+
+    /* Cache misses and uncached comparisons use the same short-circuit scan. */
+    sql_cursor_t *cursor = NULL;
+    OG_RETURN_IFERR(sql_get_ssa_cursor(parent_cur, select_ctx, v_obj->id, &cursor));
+    stmt = parent_cur->stmt;
+    status_t status = sql_execute_select_plan(stmt, cursor, cursor->plan->select_p.next);
+    if (status == OG_SUCCESS) {
+        if (cursor->columns->count == 1) {
+            status = sql_scan_scalar_quantified_subselect(stmt, cursor, node, left, cache, stop_on, result);
+        } else {
+            OG_THROW_ERROR((stop_on == COND_TRUE && cursor->columns->count == 0)
+                ? ERR_NOT_ENOUGH_VALUES : ERR_TOO_MANY_VALUES);
+            status = OG_ERROR;
+        }
+    }
+    sql_close_cursor(stmt, cursor);
+    return status;
 }
 
 static status_t sql_match_in_subselect(sql_stmt_t *stmt, cmp_node_t *node, cmp_type_t type, bool32 *pending,
@@ -1402,7 +1603,11 @@ static status_t sql_match_in_subselect(sql_stmt_t *stmt, cmp_node_t *node, cmp_t
     }
 
     if (can_cache && F_EXEC_VALUE(stmt, node->right->root)->type != OG_TYPE_UNINITIALIZED) {
-        return sql_match_cached_in_subselect(stmt, node, type, &left_vars[0], result);
+        return sql_match_first_exec_subselect(stmt, node, type, &left_vars[0], COND_FALSE, result);
+    }
+
+    if (type == CMP_TYPE_NOT_EQUAL_ANY && count == 1 && !can_cache) {
+        return sql_match_scalar_quantified_subselect(stmt, node, &left_vars[0], pending, COND_TRUE, result);
     }
 
     parent_cur = OGSQL_CURR_CURSOR(stmt);
@@ -1581,152 +1786,17 @@ static status_t sql_compare_var_all(sql_stmt_t *stmt, cmp_type_t cmp_type, varia
     return OG_SUCCESS;
 }
 
-static status_t sql_match_subselect(sql_stmt_t *stmt, sql_cursor_t *cursor, cmp_node_t *node, variant_t *l_var,
-    variant_t *r_var, bool32 *exist_null, cond_result_t *result)
-{
-    status_t status = OG_SUCCESS;
-    int32 cmp_result;
-
-    OG_RETURN_IFERR(SQL_CURSOR_PUSH(stmt, cursor));
-    OGSQL_SAVE_STACK(stmt);
-
-    // if sub-select has no record, the result is true
-    r_var->is_null = OG_FALSE;
-    r_var->type = OG_TYPE_LOGIC_TRUE;
-
-    for (;;) {
-        if (sql_fetch_cursor(stmt, cursor, cursor->plan->select_p.next, &cursor->eof) != OG_SUCCESS) {
-            status = OG_ERROR;
-            break;
-        }
-
-        if (cursor->eof) {
-            break;
-        }
-
-        if (sql_get_rs_value(stmt, cursor, 0, r_var) != OG_SUCCESS) {
-            status = OG_ERROR;
-            break;
-        }
-
-        if (NODE_IS_FIRST_EXECUTABLE(node->right->root) && F_EXEC_VARS(stmt) != NULL) {
-            sql_copy_first_exec_var(stmt, r_var, F_EXEC_VALUE(stmt, node->right->root));
-        }
-
-        if (l_var->is_null) {
-            *result = COND_UNKNOWN;
-            break;
-        }
-
-        if (r_var->is_null) {
-            *exist_null = OG_TRUE;
-            continue;
-        }
-        if (OG_IS_LOB_TYPE(r_var->type) && sql_get_lob_value(stmt, r_var) != OG_SUCCESS) {
-            status = OG_ERROR;
-            break;
-        }
-
-        if (sql_compare_variant(stmt, l_var, r_var, &cmp_result) != OG_SUCCESS) {
-            status = OG_ERROR;
-            break;
-        }
-
-        sql_convert_match_result(node->type, cmp_result, (bool32 *)result);
-        if (*result == COND_FALSE) {
-            break;
-        }
-        OGSQL_RESTORE_STACK(stmt);
-    }
-    OGSQL_RESTORE_STACK(stmt);
-    SQL_CURSOR_POP(stmt);
-    return status;
-}
-
-static status_t sql_match_cached_subselect(sql_stmt_t *stmt, cmp_node_t *node, expr_node_t *r_node, variant_t l_var,
-    cond_result_t *result)
-{
-    int32 cmp_result;
-    variant_t r_var;
-    var_copy(F_EXEC_VALUE(stmt, r_node), &r_var);
-    if (r_var.is_null) {
-        *result = COND_UNKNOWN;
-        return OG_SUCCESS;
-    }
-    if (r_var.type == OG_TYPE_LOGIC_TRUE) {
-        *result = COND_TRUE;
-        return OG_SUCCESS;
-    }
-
-    if (l_var.is_null) {
-        *result = COND_UNKNOWN;
-        return OG_SUCCESS;
-    }
-
-    if (sql_compare_variant(stmt, &l_var, &r_var, &cmp_result) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-    sql_convert_match_result(node->type, cmp_result, (bool32 *)result);
-    return OG_SUCCESS;
-}
-
 static status_t sql_match_all_subselect(sql_stmt_t *stmt, cmp_node_t *node, bool32 *pending, cond_result_t *result)
 {
-    bool32 exist_null = OG_FALSE;
-    variant_t l_var;
-    variant_t r_var;
-    sql_cursor_t *cursor = NULL;
-    sql_cursor_t *parent_cur = NULL;
-    expr_node_t *r_node = node->right->root;
-    var_object_t *v_obj = NODE_VALUE_PTR(var_object_t, r_node);
-    sql_select_t *select_ctx = (sql_select_t *)v_obj->ptr;
+    variant_t left;
 
     *result = COND_TRUE;
-
-    // evaluate the variant at the left of ALL
-    SQL_EXEC_CMP_OPERAND_EX(node->left, &l_var, result, pending, stmt);
-
+    SQL_EXEC_CMP_OPERAND_EX(node->left, &left, result, pending, stmt);
     if (*pending) {
         *result = COND_TRUE;
         return OG_SUCCESS;
     }
-    if (NODE_IS_FIRST_EXECUTABLE(r_node) && F_EXEC_VARS(stmt) != NULL &&
-        F_EXEC_VALUE(stmt, r_node)->type != OG_TYPE_UNINITIALIZED) {
-        return sql_match_cached_subselect(stmt, node, r_node, l_var, result);
-    }
-
-    parent_cur = OGSQL_CURR_CURSOR(stmt);
-    OG_RETURN_IFERR(sql_check_sub_select_pending(parent_cur, select_ctx, pending));
-    if (*pending) {
-        *result = COND_TRUE;
-        return OG_SUCCESS;
-    }
-
-    OG_RETURN_IFERR(sql_get_ssa_cursor(parent_cur, select_ctx, v_obj->id, &cursor));
-    stmt = parent_cur->stmt;
-    OG_RETURN_IFERR(sql_execute_select_plan(stmt, cursor, cursor->plan->select_p.next));
-
-    if (cursor->columns->count != 1) {
-        sql_close_cursor(stmt, cursor);
-        OG_THROW_ERROR(ERR_TOO_MANY_VALUES);
-        return OG_ERROR;
-    }
-
-    if (sql_match_subselect(stmt, cursor, node, &l_var, &r_var, &exist_null, result) != OG_SUCCESS) {
-        sql_close_cursor(stmt, cursor);
-        return OG_ERROR;
-    }
-
-    if (exist_null && *result == COND_TRUE) {
-        *result = COND_UNKNOWN;
-    }
-
-    if (NODE_IS_FIRST_EXECUTABLE(r_node) && F_EXEC_VARS(stmt) != NULL && !r_var.is_null &&
-        r_var.type == OG_TYPE_LOGIC_TRUE) {
-        sql_copy_first_exec_var(stmt, &r_var, F_EXEC_VALUE(stmt, r_node));
-    }
-    sql_close_cursor(stmt, cursor);
-    return OG_SUCCESS;
+    return sql_match_scalar_quantified_subselect(stmt, node, &left, pending, COND_FALSE, result);
 }
 
 static status_t sql_optmz_all_list(sql_stmt_t *stmt, cmp_node_t *node, variant_t *l_var, bool32 *pending,
