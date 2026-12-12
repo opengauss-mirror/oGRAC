@@ -40,6 +40,80 @@ SQL> drop table bison_idx_rebuild_t;
 
 Succeed.
 
+SQL>
+SQL> drop table if exists bison_idx_rebuild_part_t;
+
+Succeed.
+
+SQL> create table bison_idx_rebuild_part_t(id int, part_key int)
+  2 partition by range(part_key)(
+  3     partition p1 values less than(10),
+  4     partition p2 values less than(maxvalue)
+  5 );
+
+Succeed.
+
+SQL> create index bison_idx_rebuild_part_i on bison_idx_rebuild_part_t(part_key) local;
+
+Succeed.
+
+SQL> alter index bison_idx_rebuild_part_i rebuild partition p1 pctfree 20;
+
+Succeed.
+
+SQL> select partition_name, pct_free from my_ind_partitions
+  2 where index_name = 'BISON_IDX_REBUILD_PART_I' order by partition_position;
+
+PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ------------
+P1                                                               20
+P2                                                               8
+
+2 rows fetched.
+
+SQL> drop table bison_idx_rebuild_part_t;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_idx_rebuild_subpart_t;
+
+Succeed.
+
+SQL> create table bison_idx_rebuild_subpart_t(id int, part_key int, sub_key int)
+  2 partition by range(part_key) subpartition by range(sub_key)(
+  3     partition p1 values less than(10)(
+  4         subpartition sp1 values less than(10),
+  5         subpartition sp2 values less than(maxvalue)),
+  6     partition p2 values less than(maxvalue)(
+  7         subpartition sp3 values less than(maxvalue))
+  8 );
+
+Succeed.
+
+SQL> create index bison_idx_rebuild_subpart_i on bison_idx_rebuild_subpart_t(part_key) local;
+
+Succeed.
+
+SQL> alter index bison_idx_rebuild_subpart_i rebuild subpartition sp1 pctfree 20;
+
+Succeed.
+
+SQL> select parentpart_name, partition_name, pct_free from my_ind_subpartitions
+  2 where index_name = 'BISON_IDX_REBUILD_SUBPART_I' order by parentpart_name, partition_name;
+
+PARENTPART_NAME                                                  PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ---------------------------------------------------------------- ------------
+P1                                                               SP1                                                              20
+P1                                                               SP2                                                              8
+P2                                                               SP3                                                              8
+
+3 rows fetched.
+
+SQL> drop table bison_idx_rebuild_subpart_t;
+
+Succeed.
+
 SQL> alter system set use_bison_parser = false;
 
 Succeed.

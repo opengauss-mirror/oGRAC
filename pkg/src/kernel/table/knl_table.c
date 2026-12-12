@@ -14566,7 +14566,7 @@ static status_t db_rebuild_index_part_entity(knl_session_t *session, knl_diction
     return status;
 }
 
-static void db_init_new_part_desc(index_part_t *new_part, index_part_t *old_part, uint32 spc_id)
+static void db_init_new_part_desc(index_part_t *new_part, index_part_t *old_part, uint32 spc_id, uint32 pctfree)
 {
     errno_t err = memset_sp(new_part, sizeof(index_part_t), 0, sizeof(index_part_t));
     knl_securec_check(err);
@@ -14575,6 +14575,9 @@ static void db_init_new_part_desc(index_part_t *new_part, index_part_t *old_part
     if (spc_id != OG_INVALID_ID32) {
         new_part->desc.space_id = spc_id;
         new_part->desc.is_stored = OG_TRUE;
+    }
+    if (pctfree != OG_INVALID_ID32) {
+        new_part->desc.pctfree = pctfree;
     }
     new_part->desc.is_invalid = OG_FALSE;
 }
@@ -14675,7 +14678,7 @@ status_t db_alter_index_rebuild_part(knl_session_t *session, knl_alindex_def_t *
             part_loc.subpart_no = OG_INVALID_ID32;
         }
 
-        db_init_new_part_desc(&new_part, old_part, spc_id);
+        db_init_new_part_desc(&new_part, old_part, spc_id, def->rebuild.pctfree);
         return db_rebuild_index_part_entity(session, dc, index, &new_part, part_loc, def);
     } else {
         part_loc.part_no = old_part->part_no;
@@ -14687,7 +14690,7 @@ status_t db_alter_index_rebuild_part(knl_session_t *session, knl_alindex_def_t *
                 continue;
             }
 
-            db_init_new_part_desc(&new_part, subpart, spc_id);
+            db_init_new_part_desc(&new_part, subpart, spc_id, def->rebuild.pctfree);
             if (db_rebuild_index_part_entity(session, dc, index, &new_part, part_loc,
                 def) != OG_SUCCESS) {
                 return OG_ERROR;
