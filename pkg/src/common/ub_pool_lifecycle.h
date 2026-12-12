@@ -68,7 +68,14 @@ typedef struct st_ub_access_scope {
     bool32 entered;
 } ub_access_scope_t;
 
-/* Reboot-only _ENABLE_GBP_RC. FALSE makes every lifetime/scope entry inert. */
+/* Reboot-only _ENABLE_GBP_RC. FALSE makes every lifetime/scope entry inert.
+ * The flag is external so hot-path headers can test it without a cross-TU
+ * call: OFF costs one load and a branch. */
+extern bool32 g_ub_gbp_rc_enabled;
+static inline bool32 dtc_ub_gbp_rc_enabled(void)
+{
+    return __atomic_load_n(&g_ub_gbp_rc_enabled, __ATOMIC_ACQUIRE) != OG_FALSE;
+}
 void dtc_ub_set_gbp_rc(bool32 enabled);
 
 /* Each reader writes only its own local record. Registration/scanning are cold. */
@@ -80,11 +87,13 @@ void dtc_ub_scope_leave(ub_access_scope_t *scope);
 uint32 dtc_ub_scope_pin(void);
 void dtc_ub_scope_unpin(uint32 mask);
 bool32 dtc_ub_local_idle(uint32 node);
+bool32 dtc_ub_local_reset_quiesced(uint32 node);
 bool32 dtc_ub_local_close(uint32 node);
 bool32 dtc_ub_local_attach(uint32 node, void *base, uint64 bytes, uint64 generation);
 void dtc_ub_local_seal(uint32 node);
 void dtc_ub_local_unmapped(uint32 node);
 void dtc_ub_local_deleted(uint32 node);
+void dtc_ub_local_reset(uint32 node);
 ub_local_state_t dtc_ub_local_state(uint32 node);
 uint32 dtc_ub_address_node(const void *address);
 bool32 dtc_ub_map_allowed(uint32 node);
@@ -92,6 +101,17 @@ bool32 dtc_ub_scope_should_retry(void);
 void dtc_ub_local_set_self(uint32 node);
 bool32 dtc_ub_pool_allocation_allowed(void);
 void dtc_ub_local_shutdown(void);
+
+/* A peer pool whose backing server/memory is gone.  Every dereference of the
+ * stale mapping now raises SIGBUS, so admission must be denied by address
+ * range (never by reading the pool) until a rejoin maps a new generation. */
+void dtc_ub_pool_set_down(uint32 node);
+void dtc_ub_pool_clear_down(uint32 node);
+bool32 dtc_ub_pool_is_down(uint32 node);
+/* Retire every reader's admission bit for a down pool.  Depths are kept so
+ * the still-running scopes leave balanced; the closer no longer waits for
+ * those threads because idle is judged from the active mask. */
+void dtc_ub_scope_revoke(uint32 node);
 
 /* Control words use aligned RMW plus system completion, never volatile alone.
  * The PRE-store fence is essential: publishing NO_ACCESS must not overtake

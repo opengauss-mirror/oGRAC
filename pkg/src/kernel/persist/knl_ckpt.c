@@ -47,6 +47,8 @@
 #include "knl_recovery.h"
 #include "dtc_remote_buffer.h"
 #include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
 #include "dtc_remote_lock.h"
 
 /* Only accelerate the physical standby's PP persistence while its switchover
@@ -86,7 +88,12 @@ static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 /* GBP-backed ctrl may have DRC lock_mode NULL after load-from-gbp; still flush local copy. */
 static inline bool32 ckpt_need_check_owner(knl_session_t *session, buf_ctrl_t *ctrl)
 {
-    return (bool32)(!session->kernel->attr.enable_gbp || (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL));
+    /* A page deliberately detached from a crashed GBP home has no owner claim
+     * to prove; its LBP image is the only surviving copy and is flushed as an
+     * ordinary dirty page.  The flag is only meaningful with _ENABLE_GBP_RC. */
+    return (bool32)(!session->kernel->attr.enable_gbp ||
+        (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL &&
+         !(session->kernel->attr.enable_gbp_rc && ctrl->gbp_sf_detached)));
 }
 
 static bool32 ckpt_ctrl_in_buffer_pool(knl_session_t *session, const buf_ctrl_t *ctrl)
@@ -147,15 +154,62 @@ static inline void ckpt_init_sort_item(ckpt_sort_item *item, buf_ctrl_t *ctrl, u
 static bool32 ckpt_gbp_read_stable_lsn(buf_ctrl_t *ctrl, uint64 *remote_lsn)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
-    uint64 remote_head_lsn;
-    uint64 remote_tail_lsn;
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+    uint32 home;
+    bool32 guarded;
 
-    if (shmem_page_meta == NULL) {
+    if (shmem_page_meta == NULL || gbp_meta_home_down(shmem_page_meta) || ctrl->shmem_page_addr == NULL) {
         return OG_FALSE;
     }
-
-    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
-    remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, g_dtc->kernel->attr.page_size);
+    home = dtc_ub_gbp_rc_enabled() ? dtc_ub_address_node(shmem_page_meta) : DTC_UB_POOL_NODES;
+    guarded = (bool32)(dtc_ub_gbp_rc_enabled() && dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES &&
+        g_instance != NULL && home != (uint32)g_instance->kernel.id);
+    if (guarded && !cm_ub_guard_available()) {
+        return OG_FALSE;
+    }
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt stable lsn SIGBUS");
+            return OG_FALSE;
+        }
+        remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    }
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + g_dtc->kernel->attr.page_size - 1));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt stable tail SIGBUS");
+            return OG_FALSE;
+        }
+        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, g_dtc->kernel->attr.page_size);
+    }
     if (remote_head_lsn != remote_tail_lsn) {
         OG_LOG_DEBUG_WAR("[DTC-GBP-CKPT][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu)",
             ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, remote_tail_lsn);
@@ -173,10 +227,72 @@ static void ckpt_gbp_rollback_claim(remote_page_info_t *shmem_page_meta, uint64 
 
 static bool32 ckpt_gbp_store_fence_active(remote_page_info_t *shmem_page_meta)
 {
-    if (shmem_page_meta == NULL || shmem_page_meta->lock_ptr == 0) {
+    uint64 lock_ptr = 0;
+    uint32 home;
+    bool32 guarded;
+    bool32 readonly = OG_FALSE;
+
+    if (shmem_page_meta == NULL) {
         return OG_FALSE;
     }
-    return ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)shmem_page_meta->lock_ptr);
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled())) {
+        /* Switch-off path: the master fence check, no pool walk. */
+        lock_ptr = shmem_page_meta->lock_ptr;
+        return (lock_ptr == 0) ? OG_FALSE :
+            ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)lock_ptr);
+    }
+    if (gbp_meta_home_down(shmem_page_meta)) {
+        return OG_FALSE;
+    }
+    home = dtc_ub_address_node(shmem_page_meta);
+    guarded = (bool32)(home < DTC_UB_POOL_NODES && g_instance != NULL &&
+        home != (uint32)g_instance->kernel.id);
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt fence meta SIGBUS");
+            return OG_FALSE;
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        return OG_FALSE;
+    }
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt fence SIGBUS");
+            return OG_FALSE;
+        }
+        readonly = ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)lock_ptr);
+    }
+    return readonly;
 }
 
 /*
@@ -199,6 +315,14 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_catchup_local_to_remote(knl_session_t 
             "[DTC-GBP-CKPT][%u-%u]: check local page failed before load from gbp, local_lsn(%llu), "
             "remote_lsn(%llu), ret(%d)",
             ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
+        if (session->kernel->attr.enable_gbp_rc &&
+            (ret == DTC_GBP_RETRY || ret == DTC_GBP_HOME_DOWN || ret == DTC_GBP_GUARD_UNAVAILABLE)) {
+            /* Server-fault retry statuses carry no cm error code; classify them as
+             * retryable instead of a permanent error that pins the page forever.
+             * With the recovery switch off the upstream EAGAIN handling below is
+             * the only classifier. */
+            return ctrl->shmem_page_meta == NULL ? CKPT_GBP_PREPARE_SKIP : CKPT_GBP_PREPARE_RETRY;
+        }
         if (cm_get_error_code() == ERR_GBP_MSG_EAGAIN || cm_get_error_code() == ERR_DCS_MSG_EAGAIN) {
             if (ctrl->shmem_page_meta == NULL) {
                 return CKPT_GBP_PREPARE_SKIP;
@@ -219,6 +343,10 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_catchup_local_to_remote(knl_session_t 
             "[DTC-GBP-CKPT][%u-%u]: load from gbp failed before checkpoint flush, local_lsn(%llu), "
             "remote_lsn(%llu), ret(%d)",
             ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
+        if (session->kernel->attr.enable_gbp_rc &&
+            (ret == DTC_GBP_RETRY || ret == DTC_GBP_HOME_DOWN || ret == DTC_GBP_GUARD_UNAVAILABLE)) {
+            return ctrl->shmem_page_meta == NULL ? CKPT_GBP_PREPARE_SKIP : CKPT_GBP_PREPARE_RETRY;
+        }
         if (cm_get_error_code() == ERR_GBP_MSG_EAGAIN || cm_get_error_code() == ERR_DCS_MSG_EAGAIN) {
             if (ctrl->shmem_page_meta == NULL) {
                 return CKPT_GBP_PREPARE_SKIP;
@@ -304,6 +432,18 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_enforce_drc_barrier(knl_session_t *ses
         return CKPT_GBP_PREPARE_FLUSHABLE;
     }
     if (dcs_gbp_get_page_ckpt_guard(session, ctrl->page_id, &barrier_lsn, &page_in_gbp) != OG_SUCCESS) {
+        /*
+         * The guard query talks to the page's DRC master.  During a server
+         * fault that master may be the departed node and every retry fails
+         * until remaster, while remaster itself waits for this checkpoint:
+         * retrying here spins the checkpoint forever.  With the peer pool down
+         * and no shared binding left, no remote owner can hold or flush the
+         * page, so the local dirty image is the only surviving copy; flush it
+         * as an ordinary dirty page instead of waiting for the dead master.
+         */
+        if (dtc_gbp_sf_local_authority(ctrl)) {
+            return CKPT_GBP_PREPARE_FLUSHABLE;
+        }
         OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
             "[DTC-GBP-CKPT][%u-%u]: retry because ckpt guard query failed, local_lsn(%llu)",
             ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn);
@@ -349,16 +489,64 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush_inner(knl_session_t *ses
     }
     if (shmem_page_meta == NULL) {
         if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
-            /* A promoted old owner must bind the shared metadata before its dirty
-             * image can be flushed. It cannot fall back to an unserialized write. */
+            /*
+             * A promoted old owner must bind the shared metadata before its dirty
+             * image can be flushed. It cannot fall back to an unserialized write.
+             * Server fault is the exception: the promoted binding is unreachable
+             * and RETRY here would spin the checkpoint (and block reform) forever;
+             * keep the only surviving copy and flush it as an ordinary dirty page.
+             */
+            bool32 sf_peer_down = OG_FALSE;
+            for (uint32 n = 0; n < DTC_UB_POOL_NODES; n++) {
+                if (n != (uint32)session->kernel->id && dtc_ub_pool_is_down(n)) {
+                    sf_peer_down = OG_TRUE;
+                }
+            }
+            if (ctrl->is_in_gbp && sf_peer_down) {
+                ctrl->is_in_gbp = OG_FALSE;
+                ctrl->is_hot = OG_FALSE;
+                ctrl->force_request = 1;
+                return CKPT_GBP_PREPARE_FLUSHABLE;
+            }
             return ctrl->is_in_gbp ? CKPT_GBP_PREPARE_RETRY : CKPT_GBP_PREPARE_FLUSHABLE;
         }
         /* meta==NULL: only leftover asks DRC (promote or post-evict). Ordinary dirty → 18a6dbac. */
         return ckpt_gbp_enforce_drc_barrier(session, ogx, ctrl, OG_FALSE);
     }
 
-    if (shmem_page_meta->file_id != ctrl->page_id.file || shmem_page_meta->page_id != ctrl->page_id.page ||
-        shmem_page_meta->generation != ctrl->gbp_slot_generation) {
+    bool32 identity_match;
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        uint32 id_home = dtc_ub_address_node(shmem_page_meta);
+        bool32 id_guarded = (bool32)(dtc_gbp_sf_enabled() && id_home < DTC_UB_POOL_NODES &&
+            id_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (id_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(id_home, "ckpt identity SIGBUS");
+            return CKPT_GBP_PREPARE_RETRY;
+        }
+        identity_match = (bool32)(shmem_page_meta->file_id == ctrl->page_id.file &&
+            shmem_page_meta->page_id == ctrl->page_id.page &&
+            shmem_page_meta->generation == ctrl->gbp_slot_generation);
+    } else {
+        /* Switch-off path: the master identity compare, no pool walk. */
+        identity_match = (bool32)(shmem_page_meta->file_id == ctrl->page_id.file &&
+            shmem_page_meta->page_id == ctrl->page_id.page &&
+            shmem_page_meta->generation == ctrl->gbp_slot_generation);
+    }
+    if (!identity_match) {
         ckpt_drop_retired_gbp_ctrl(session, ogx, ctrl);
         return CKPT_GBP_PREPARE_SKIP;
     }
@@ -474,8 +662,29 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush_inner(knl_session_t *ses
 ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
     uint64 *gbp_ckpt_lsn, uint64 *gbp_claimed_state, uint64 *gbp_old_state)
 {
-    DTC_UB_SCOPE_OR_RETURN(CKPT_GBP_PREPARE_RETRY);
     remote_page_info_t *meta = ctrl->shmem_page_meta;
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: the master prepare flow, without the recovery pin. */
+        return ckpt_gbp_prepare_flush_inner(session, ogx, ctrl, gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
+    }
+    /*
+     * Resolve the dead-home state before any dereference.  A ctrl still bound
+     * to the dead peer pool must detach below instead of reading the pool.
+     */
+    bool32 home_down = (bool32)(meta != NULL && gbp_meta_home_down(meta));
+    if (home_down) {
+        /*
+         * Server fault: the shared home is gone, so its flush/claim protocol
+         * can never complete.  Keeping the local image and flushing it as an
+         * ordinary dirty page is the only durable path; returning RETRY here
+         * only spins the checkpoint (and blocks reform) forever.  Do this
+         * before entering the UB scope: a dead pool must not gate the detach.
+         */
+        status_t status = dtc_gbp_sf_detach_ctrl(session, ctrl, dtc_ub_address_node(meta),
+            "checkpoint home down");
+        return (status == OG_SUCCESS) ? CKPT_GBP_PREPARE_FLUSHABLE : CKPT_GBP_PREPARE_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(CKPT_GBP_PREPARE_RETRY);
     if (!dtc_gbp_ckpt_begin(meta)) {
         return CKPT_GBP_PREPARE_RETRY;
     }
@@ -515,6 +724,14 @@ static void ckpt_gbp_finish_remote_flush(knl_session_t *session, ckpt_sort_item 
     } else {
         shmem_page_meta = item->gbp_ckpt_meta;
         if (shmem_page_meta == NULL) {
+            return;
+        }
+        if (gbp_meta_home_down(shmem_page_meta)) {
+            /* The pool died while the I/O was in flight; the claim mark is gone
+             * with it and cannot be cleared.  Release the local pin only. */
+            item->gbp_ckpt_mark = OG_FALSE;
+            item->gbp_ckpt_meta = NULL;
+            dtc_gbp_ckpt_end(shmem_page_meta);
             return;
         }
     }
@@ -2623,7 +2840,8 @@ static void ckpt_log_pcn_abnormal_diag(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     DTC_UB_SCOPE_OR_RETURN();
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
-    uint64 lock_ptr = (shmem_page_meta != NULL) ? shmem_page_meta->lock_ptr : 0;
+    bool32 meta_down = (bool32)(shmem_page_meta != NULL && gbp_meta_home_down(shmem_page_meta));
+    uint64 lock_ptr = (shmem_page_meta != NULL && !meta_down) ? shmem_page_meta->lock_ptr : 0;
     int32 atomic_state = 0;
     int32 x_owner_node = -1;
     int32 write_waiters = 0;
@@ -2642,7 +2860,7 @@ static void ckpt_log_pcn_abnormal_diag(knl_session_t *session, buf_ctrl_t *ctrl)
         tail_pcn = (uint32)PAGE_TAIL(ctrl->page)->pcn;
     }
 
-    if (shmem_page_meta != NULL) {
+    if (shmem_page_meta != NULL && !meta_down) {
         remote_head_lsn = shmem_page_meta->head_lsn;
         if (ctrl->shmem_page_addr != NULL) {
             remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
@@ -2671,8 +2889,8 @@ static void ckpt_log_pcn_abnormal_diag(knl_session_t *session, buf_ctrl_t *ctrl)
         (uint32)ctrl->gbp_store_pending, (uint32)ctrl->gbp_reload_in_progress,
         (uint32)ctrl->gbp_reload_sid, ctrl->gbp_reload_generation,
         (ctrl->page != NULL) ? (uint64)ctrl->page->lsn : 0ULL,
-        (shmem_page_meta != NULL) ? (uint32)shmem_page_meta->file_id : 0U,
-        (shmem_page_meta != NULL) ? shmem_page_meta->page_id : 0U,
+        (shmem_page_meta != NULL && !meta_down) ? (uint32)shmem_page_meta->file_id : 0U,
+        (shmem_page_meta != NULL && !meta_down) ? shmem_page_meta->page_id : 0U,
         remote_head_lsn, remote_tail_lsn,
         (uint32)gbp_ckpt_state_is_marked(ckpt_state), (uint64)gbp_ckpt_state_lsn(ckpt_state),
         ckpt_state, lock_ptr, atomic_state, x_owner_node, write_waiters, owner_tid,
@@ -2726,6 +2944,7 @@ static void ckpt_log_group_pcn_diag(knl_session_t *session, ckpt_context_t *ogx,
 {
     page_head_t *page = (page_head_t *)(group->buf + (uint64)DEFAULT_PAGE_SIZE(session) * idx);
     remote_page_info_t *meta = (src != NULL) ? src->shmem_page_meta : NULL;
+    bool32 meta_down = (bool32)(meta != NULL && gbp_meta_home_down(meta));
 
     OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
         "[CKPT-PCN][%s] group page %u-%u type:%u size_units:%u lsn:%llu head_pcn:%u tail_pcn:%u "
@@ -2758,8 +2977,8 @@ static void ckpt_log_group_pcn_diag(knl_session_t *session, ckpt_context_t *ogx,
         (uint32)src->gbp_reload_sid, src->gbp_reload_generation,
         (uint32)src->gbp_version_valid, (uint32)src->gbp_version_owner,
         src->gbp_version_timeline, src->gbp_version_lsn,
-        (meta != NULL) ? (uint32)meta->xlog_owner_node : 0U,
-        (meta != NULL) ? meta->head_lsn : 0ULL,
+        (meta != NULL && !meta_down) ? (uint32)meta->xlog_owner_node : 0U,
+        (meta != NULL && !meta_down) ? meta->head_lsn : 0ULL,
         (meta != NULL) ? gbp_ckpt_get_state(meta) : 0ULL,
         (uint32)src->latch.stat, (uint32)src->latch.sid, (uint32)src->latch.shared_count,
         (uint32)src->ref_num, (uint32)session->id, (int32)cm_get_current_thread_id());
@@ -4205,6 +4424,37 @@ void ckpt_enque_page(knl_session_t *session)
     }
 
     cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
+
+    /*
+     * A dirty page preserved by the server-fault detach keeps the checkpoint
+     * queue entry it had before the fault.  Recovery replay may still modify
+     * that page and add it to this batch; enqueueing it twice breaks the
+     * queue and trips the assertion below.  The existing entry already
+     * guarantees the dirty image is flushed, so drop the duplicates under the
+     * queue lock (one-page enqueue uses the same lock to set in_ckpt).
+     */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && OGRAC_SESSION_IN_RECOVERY(session)) {
+        uint32 keep = 0;
+        for (i = 0; i < session->dirty_count; i++) {
+            buf_ctrl_t *ctrl = session->dirty_pages[i];
+            if (ctrl->in_ckpt) {
+                continue;
+            }
+            session->dirty_pages[keep] = ctrl;
+            ctrl->ckpt_prev = (keep == 0) ? NULL : session->dirty_pages[keep - 1];
+            if (keep > 0) {
+                session->dirty_pages[keep - 1]->ckpt_next = ctrl;
+            }
+            keep++;
+        }
+        if (keep == 0) {
+            cm_spin_unlock(&queue->lock);
+            session->dirty_count = 0;
+            return;
+        }
+        session->dirty_pages[keep - 1]->ckpt_next = NULL;
+        session->dirty_count = keep;
+    }
 
     if (queue->count == 0) {
         queue->first = session->dirty_pages[0];

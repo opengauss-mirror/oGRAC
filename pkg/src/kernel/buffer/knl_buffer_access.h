@@ -130,6 +130,15 @@ static inline void buf_pin_gbp_changed_page(knl_session_t *session, buf_ctrl_t *
     /* Called while the page-stack pin/latch still protects the binding. Leaving
      * the page does not finish its changed_pages store at log_atomic_op_end. */
     ub_access_scope_t pin = dtc_ub_scope_address(ctrl->shmem_page_meta);
+    if (!pin.entered) {
+        uint32 home = dtc_ub_address_node(ctrl->shmem_page_meta);
+        if (home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(home)) {
+            /* The peer pool is gone: its store will be abandoned and the
+             * binding detached by log_set_page_lsn_one.  There is no shared
+             * page to pin until then, and no UB scope can be admitted. */
+            return;
+        }
+    }
     knl_panic_log(pin.entered, "GBP changed page has no admitted UB scope: %u-%u",
         ctrl->page_id.file, ctrl->page_id.page);
     buf_retain_gbp_changed_scope(session, &pin);

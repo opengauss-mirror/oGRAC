@@ -28,6 +28,7 @@
 
 #include "cm_defs.h"
 #include "cm_atomic.h"
+#include "ub_pool_lifecycle.h"
 #include <limits.h>
 #include "dtc_drc_util.h"
 #include "knl_session.h"
@@ -180,18 +181,37 @@ static inline uint64 gbp_ckpt_state_lsn(uint64 state)
     return (state & GBP_CKPT_LSN_MASK);
 }
 
+static inline bool32 gbp_meta_home_down(const remote_page_info_t *page_info)
+{
+    uint32 node;
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled()) || page_info == NULL) {
+        return OG_FALSE;
+    }
+    node = dtc_ub_address_node(page_info);
+    return (bool32)(node < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(node));
+}
+
 static inline uint64 gbp_ckpt_get_state(remote_page_info_t *page_info)
 {
+    if (gbp_meta_home_down(page_info)) {
+        return 0;
+    }
     return (uint64)cm_atomic_get((atomic_t *)&page_info->ckpt_flush_state);
 }
 
 static inline bool32 gbp_ckpt_cas_state(remote_page_info_t *page_info, uint64 old_state, uint64 new_state)
 {
+    if (gbp_meta_home_down(page_info)) {
+        return OG_FALSE;
+    }
     return cm_atomic_cas((atomic_t *)&page_info->ckpt_flush_state, (int64)old_state, (int64)new_state);
 }
 
 static inline void gbp_ckpt_set_state(remote_page_info_t *page_info, uint64 state)
 {
+    if (gbp_meta_home_down(page_info)) {
+        return;
+    }
     (void)cm_atomic_set((atomic_t *)&page_info->ckpt_flush_state, (int64)state);
 }
 
@@ -414,6 +434,16 @@ void dtc_buf_free_gbp_copy_temp(knl_session_t *session);
 status_t dtc_buf_try_store_to_gbp(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn);
 status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load);
 status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl);
+/*
+ * Master (switch-off) bodies.  OFF-path callers use these directly so they do
+ * not re-enter the public dispatchers and repeat the enable_gbp_rc check for
+ * every nested page operation.  Never call these when _ENABLE_GBP_RC is on.
+ */
+status_t dtc_buf_try_load_from_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode);
+status_t dtc_buf_try_store_to_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn);
+status_t dtc_buf_gbp_unhold_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode);
+status_t dtc_buf_check_local_page_base(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode,
+    bool32 *is_load);
 static inline bool32 dtc_buf_gbp_reload_owned_by_session(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     return (bool32)(ctrl->gbp_reload_in_progress && ctrl->gbp_reload_sid == session->id);

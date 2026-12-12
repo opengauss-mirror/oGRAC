@@ -14,6 +14,7 @@
 #include "dtc_database.h"
 #include "dtc_reform.h"
 #include "dtc_txn_hot.h"
+#include "dtc_gbp_server_fault.h"
 
 static latch_t g_standby_txn_latch = { 0 };
 
@@ -417,6 +418,18 @@ void dtc_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_inf
         if (curr_id == session->kernel->id) {
             if (rc_instance_accessible(inst_id)) {
                 tx_get_info(session, is_scan, xid, txn_info);
+            } else if (dtc_gbp_sf_enabled() && dtc_gbp_sf_is_down(inst_id)) {
+                /*
+                 * Survivor-only server-fault recovery: the origin instance is
+                 * gone for this epoch and never becomes accessible again.  Do
+                 * not spin while the caller holds a page latch (redo replay
+                 * needs that latch); report the transaction as still active so
+                 * its ITL is neither reused nor treated as committed.
+                 */
+                txn_info->scn = 0;
+                txn_info->is_owscn = OG_FALSE;
+                txn_info->status = (uint8)XACT_BEGIN;
+                txn_info->xid = xid;
             } else {
                 cm_sleep(MES_MSG_RETRY_TIME);
                 continue;

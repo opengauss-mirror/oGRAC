@@ -969,6 +969,23 @@ void dtc_process_broadcast_data(void *sess, mes_message_t * msg)
 
     if (!DC_IS_READY(session)) {
         OG_LOG_RUN_INF("[DTC] process broadcast data, dc not ready, status=%d", DB_STATUS(session));
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && bcast->type == HEAP_EXTEND_STATUS) {
+            /*
+             * A peer whose DB is not open yet cannot be extending a heap.  Answer
+             * the typed status request instead of a generic ack so the survivor
+             * is not stuck retrying this node during its rejoin DB open.
+             */
+            msg_heap_extend_status_t status_msg;
+            mes_init_ack_head(msg->head, &status_msg.head, MES_CMD_BROADCAST_DATA_ACK,
+                              sizeof(msg_heap_extend_status_t), session->id);
+            status_msg.is_extending = OG_FALSE;
+            status_msg.extend_owner = OG_INVALID_ID8;
+            mes_release_message_buf(msg->buffer);
+            if (mes_send_data(&status_msg) != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[DTC] failed to send heap extend status while dc not ready");
+            }
+            return;
+        }
         dtc_broadcast_data_send_ack(session, msg, ret);
         return;
     }

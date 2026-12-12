@@ -22,6 +22,9 @@
 #include "dtc_database.h"
 #include "knl_rbp.h"
 #include "dtc_remote_lock.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "ub_pool_lifecycle.h"
 #include "knl_recovery.h"
 
 static inline void buf_free_iocb(knl_aio_iocbs_t *buf_iocbs, buf_iocb_t *buf_iocb);
@@ -1206,6 +1209,10 @@ status_t buf_load_page(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t page_
     } else {
         ctrl->load_status = (uint8)BUF_IS_LOADED;
         ctrl->force_request = 0;
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            /* The preserved LBP image has been replaced by a fresh load. */
+            ctrl->gbp_sf_detached = OG_FALSE;
+        }
     }
 
     return status;
@@ -2048,15 +2055,88 @@ void buf_calc_checksum(knl_session_t *session, buf_ctrl_t *ctrl)
     page_calc_checksum(ctrl->page, PAGE_SIZE(*ctrl->page));
 }
 
+/*
+ * Switch-on GBP store-fence handling on page leave.  Outlined so the hot
+ * switch-off path of buf_leave_page carries no sigsetjmp or guard scopes.
+ */
+static __attribute__((noinline)) void dtc_gbp_sf_leave_page_store(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint32 leave_home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    bool32 leave_guarded = (bool32)(leave_home < DTC_UB_POOL_NODES &&
+        leave_home != (uint32)DCS_SELF_INSTID(session));
+    uint64 leave_lock_ptr = 0;
+    bool32 leave_fault = OG_FALSE;
+
+    if (leave_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(leave_home)) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, leave_home, "leave page");
+        if (session->page_stack.depth > 0) {
+            session->page_stack.gbp_lock_modes[session->page_stack.depth - 1] = DRC_LOCK_NULL;
+        }
+        return;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (leave_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                leave_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                leave_fault = OG_TRUE;
+            }
+        }
+        if (!leave_fault) {
+            leave_lock_ptr = shmem_page_meta->lock_ptr;
+        }
+    }
+    if (!leave_fault) {
+        cm_ub_guard_frame_t *lock_guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (leave_guarded) {
+            lock_guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)leave_lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)leave_lock_ptr, UB_RW_LOCK_SIZE));
+            if (lock_guard == NULL) {
+                leave_fault = OG_TRUE;
+            } else if (sigsetjmp(lock_guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                lock_guard = NULL;
+                leave_fault = OG_TRUE;
+            }
+        }
+        if (!leave_fault && !ctrl->gbp_store_pending) {
+            drc_gbp_begin_page_store(session, leave_lock_ptr);
+            /* Tag the fence owner; later leavers just add their
+             * changes and must not publish/clear this fence. */
+            ctrl->gbp_dml_base_lsn = ctrl->page->lsn;
+            ctrl->gbp_store_owner_sid = (uint16)session->id;
+            ctrl->gbp_store_pending = 1;
+        } else if (!leave_fault) {
+            ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)leave_lock_ptr, OG_TRUE,
+                "leave_reenter_fence");
+        }
+    }
+    if (leave_fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(leave_home, "GBP leave-page fence SIGBUS");
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, leave_home, "leave fence fault");
+        if (session->page_stack.depth > 0) {
+            session->page_stack.gbp_lock_modes[session->page_stack.depth - 1] = DRC_LOCK_NULL;
+        }
+    }
+}
+
 void buf_leave_page(knl_session_t *session, bool32 changed)
 {
     buf_ctrl_t *ctrl = buf_curr_page(session);
-    remote_page_info_t *shmem_page_meta = NULL;
 
     if (SECUREC_UNLIKELY(ctrl == NULL)) {
         buf_pop_page(session);
         return;
     }
+
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
 
     /* if page is allocated without initialized, then page->size_units=0 */
     if (DB_TO_RECOVERY(session) && ctrl->page->size_units != 0) {
@@ -2067,9 +2147,6 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 #ifdef LOG_DIAG
     buf_validate_page(session, ctrl, changed);
 #endif
-    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
-        shmem_page_meta = ctrl->shmem_page_meta;
-    }
     if (changed && !PAGE_IS_HARD_DAMAGE_ZERO(ctrl->page)) {
         knl_panic_log(PAGE_SIZE(*ctrl->page) != 0, "the page size is abnormal, panic info: page %u-%u type %u size %u",
                       ctrl->page_id.file, ctrl->page_id.page, ctrl->page->type, PAGE_SIZE(*ctrl->page));
@@ -2126,7 +2203,10 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             }
         }
 
-        if (SECUREC_UNLIKELY(buf_rbp_should_mark_dirty(session))) {
+        /* GBP shared ctrls have no per-page RBP control; skip them only while
+         * the recovery switch is on (OFF keeps the upstream condition). */
+        if (SECUREC_UNLIKELY(buf_rbp_should_mark_dirty(session) &&
+            (ctrl->rbp_ctrl != NULL || !rc_on))) {
             bool32 was_rbpdirty = ctrl->rbp_ctrl->is_rbpdirty;
             bool32 enqueue_allowed = was_rbpdirty ? OG_FALSE : rbp_ctrl_may_enqueue(session, ctrl);
             bool32 will_enqueue = (bool32)(!was_rbpdirty && enqueue_allowed);
@@ -2143,16 +2223,18 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
         }
 
         if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
-            if (!ctrl->gbp_store_pending) {
-                drc_gbp_begin_page_store(session, shmem_page_meta->lock_ptr);
-                ctrl->gbp_store_pending = 1;
+            if (SECUREC_LIKELY(!rc_on)) {
+                /* Switch-off path: the master store fence protocol, unchanged. */
+                if (!ctrl->gbp_store_pending) {
+                    drc_gbp_begin_page_store(session, ctrl->shmem_page_meta->lock_ptr);
+                    ctrl->gbp_store_pending = 1;
+                } else {
+                    ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)ctrl->shmem_page_meta->lock_ptr, OG_TRUE,
+                        "leave_reenter_fence");
+                }
             } else {
-                ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)shmem_page_meta->lock_ptr, OG_TRUE,
-                    "leave_reenter_fence");
+                dtc_gbp_sf_leave_page_store(session, ctrl);
             }
-
-            OG_LOG_DEBUG_INF("[GBP-BUF][%u-%u]begin page store fence, gbp_lock %d", ctrl->page_id.file,
-                           ctrl->page_id.page, ctrl->gbp_lock_mode);
         }
 
         if (SECUREC_UNLIKELY(DB_NOT_READY(session))) {
@@ -2176,7 +2258,9 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 
         if (gbp_lock_mode != DRC_LOCK_NULL) {
             if (dtc_buf_gbp_should_unlock_on_leave(session, ctrl, stack_idx, (latch_mode_t)gbp_lock_mode)) {
-                status_t ret = dtc_buf_gbp_unhold(session, ctrl, (latch_mode_t)gbp_lock_mode);
+                status_t ret = rc_on ?
+                    dtc_buf_gbp_unhold(session, ctrl, (latch_mode_t)gbp_lock_mode) :
+                    dtc_buf_gbp_unhold_base(session, ctrl, (latch_mode_t)gbp_lock_mode);
                 if (ret != OG_SUCCESS) {
                     OG_LOG_RUN_ERR("[GBP-LEAVE-BUF][%u-%u] failed to unlock shmem page, gbp_lock %d",
                         ctrl->page_id.file, ctrl->page_id.page, gbp_lock_mode);

@@ -35,19 +35,17 @@ typedef struct st_ub_local_pool {
 
 static ub_local_pool_t g_ub_local[DTC_UB_POOL_NODES];
 static uint32 g_ub_self = DTC_UB_POOL_NODES;
+static uint32 g_ub_down;
 /* Reboot-only _ENABLE_GBP_RC. When FALSE the whole UB lifetime machinery is
- * inert so the common code follows the switch-off paths. */
-static bool32 g_ub_gbp_rc_enabled = OG_FALSE;
+ * inert so the common code follows the switch-off paths.  Non-static so the
+ * inline accessor in ub_pool_lifecycle.h can test it without a cross-TU call. */
+bool32 g_ub_gbp_rc_enabled = OG_FALSE;
 
 void dtc_ub_set_gbp_rc(bool32 enabled)
 {
     __atomic_store_n(&g_ub_gbp_rc_enabled, enabled, __ATOMIC_RELEASE);
 }
 
-static inline bool32 dtc_ub_gbp_rc_enabled(void)
-{
-    return __atomic_load_n(&g_ub_gbp_rc_enabled, __ATOMIC_ACQUIRE);
-}
 void dtc_ub_local_set_self(uint32 node) { __atomic_store_n(&g_ub_self, node, __ATOMIC_RELEASE); }
 static pthread_mutex_t g_ub_readers_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_ub_reader_key_once = PTHREAD_ONCE_INIT;
@@ -117,7 +115,72 @@ bool32 dtc_ub_map_allowed(uint32 node)
         return OG_TRUE;
     }
     ub_local_state_t state = dtc_ub_local_state(node);
-    return (state == UB_LOCAL_UNUSED && dtc_ub_pool_allocation_allowed()) || state == UB_LOCAL_OPEN;
+    return !dtc_ub_pool_is_down(node) &&
+        ((state == UB_LOCAL_UNUSED && dtc_ub_pool_allocation_allowed()) || state == UB_LOCAL_OPEN);
+}
+
+void dtc_ub_pool_set_down(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled())) {
+        return;
+    }
+    if (node < DTC_UB_POOL_NODES) {
+        (void)__atomic_fetch_or(&g_ub_down, 1U << node, __ATOMIC_SEQ_CST);
+    }
+}
+
+void dtc_ub_pool_clear_down(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled())) {
+        return;
+    }
+    if (node < DTC_UB_POOL_NODES) {
+        (void)__atomic_fetch_and(&g_ub_down, ~(1U << node), __ATOMIC_SEQ_CST);
+    }
+}
+
+bool32 dtc_ub_pool_is_down(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled())) {
+        return OG_FALSE;
+    }
+    return node < DTC_UB_POOL_NODES &&
+        (__atomic_load_n(&g_ub_down, __ATOMIC_SEQ_CST) & (1U << node)) != 0;
+}
+
+void dtc_ub_scope_revoke(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled()) || node >= DTC_UB_POOL_NODES) {
+        return;
+    }
+    pthread_mutex_lock(&g_ub_readers_lock);
+    for (ub_reader_record_t *record = g_ub_readers; record != NULL; record = record->next) {
+        (void)__atomic_fetch_and(&record->active, ~(1U << node), __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_unlock(&g_ub_readers_lock);
+}
+
+bool32 dtc_ub_local_reset_quiesced(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled()) || node >= DTC_UB_POOL_NODES) {
+        return OG_FALSE;
+    }
+    ub_local_state_t state = dtc_ub_local_state(node);
+    if (state != UB_LOCAL_UNMAPPED && state != UB_LOCAL_DEALLOCATED) {
+        return OG_FALSE;
+    }
+    /* A reset ends the old generation.  Quiescence is required before the
+     * range disappears, because address->home resolution must keep working
+     * for every reader that is still inside a scope. */
+    if (!dtc_ub_local_idle(node)) {
+        return OG_FALSE;
+    }
+    g_ub_local[node].base = 0;
+    g_ub_local[node].bytes = 0;
+    g_ub_local[node].generation = 0;
+    uint32 expected = (uint32)state;
+    return __atomic_compare_exchange_n(&g_ub_local[node].state, &expected, UB_LOCAL_UNUSED,
+        OG_FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 ub_access_scope_t dtc_ub_scope_enter(uint32 mask)
@@ -131,10 +194,18 @@ ub_access_scope_t dtc_ub_scope_enter(uint32 mask)
         result.entered = OG_FALSE;
         return result;
     }
+    uint32 down = __atomic_load_n(&g_ub_down, __ATOMIC_SEQ_CST);
     for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
         uint32 bit = 1U << node;
         if ((mask & bit) == 0) {
             continue;
+        }
+        /* A down pool keeps its old base range until reset, so its bit must be
+         * denied before any state test: the mapping is no longer backed. */
+        if ((down & bit) != 0) {
+            dtc_ub_scope_leave(&result);
+            result.entered = OG_FALSE;
+            return result;
         }
         if (reader->depth[node] == 0) {
             /* Publish BEFORE testing admission. The closer uses the opposite order. */
@@ -162,14 +233,21 @@ ub_access_scope_t dtc_ub_scope_all(void)
     uint32 mask = 0;
     uint32 unused = 0;
     uint32 self = __atomic_load_n(&g_ub_self, __ATOMIC_ACQUIRE);
+    uint32 down = __atomic_load_n(&g_ub_down, __ATOMIC_SEQ_CST);
     for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
+        uint32 bit = 1U << node;
+        if ((down & bit) != 0) {
+            /* A dead pool cannot be drained; including it would deny every
+             * all-pools operation until its physical unmap completes. */
+            continue;
+        }
         ub_local_state_t state = dtc_ub_local_state(node);
         if (state == UB_LOCAL_UNUSED) {
-            unused |= 1U << node;
+            unused |= bit;
         }
         if (state == UB_LOCAL_OPEN || state == UB_LOCAL_DRAINING ||
             (node == self && state >= UB_LOCAL_SEALED)) {
-            mask |= 1U << node;
+            mask |= bit;
         }
     }
     /* A guarded operation can lazily map a previously unused peer. Publish its
@@ -198,6 +276,10 @@ ub_access_scope_t dtc_ub_scope_address(const void *address)
     }
     uint32 node = dtc_ub_address_node(address);
     if (node < DTC_UB_POOL_NODES) {
+        if (dtc_ub_pool_is_down(node)) {
+            ub_access_scope_t denied = {0, OG_FALSE};
+            return denied;
+        }
         /* Closed allocations keep their local address range, so stale pointers
          * still reach the closed gate without reading the old mapping. */
         return dtc_ub_scope_enter(1U << node);
@@ -252,6 +334,12 @@ bool32 dtc_ub_scope_should_retry(void)
      * reads must finish: their caller still owns an admitted parent page. */
     ub_reader_record_t *reader = g_ub_reader;
     for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
+        /* A down pool has already been scope-revoked; its DRAINING state waits
+         * for physical unmap, not for readers.  Retrying on it would spin every
+         * top-level read until the (possibly stuck) cleanup finishes. */
+        if (dtc_ub_pool_is_down(node)) {
+            continue;
+        }
         if (dtc_ub_local_state(node) == UB_LOCAL_DRAINING && reader != NULL && reader->depth[node] == 1) {
             return OG_TRUE;
         }
@@ -322,6 +410,23 @@ void dtc_ub_local_unmapped(uint32 node)
 void dtc_ub_local_deleted(uint32 node)
 {
     __atomic_store_n(&g_ub_local[node].state, UB_LOCAL_DEALLOCATED, __ATOMIC_SEQ_CST);
+}
+
+/*
+ * A node that rejoined allocates a brand-new pool object, but this process may
+ * still hold the tombstone of the previous generation (UNMAPPED/DEALLOCATED).
+ * Reset the slot so the lazy mmap path can attach the new pool; the caller must
+ * have dropped every page binding and must hold the reclaim lock.
+ */
+void dtc_ub_local_reset(uint32 node)
+{
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled()) || node >= DTC_UB_POOL_NODES) {
+        return;
+    }
+    g_ub_local[node].base = 0;
+    g_ub_local[node].bytes = 0;
+    g_ub_local[node].generation = 0;
+    __atomic_store_n(&g_ub_local[node].state, UB_LOCAL_UNUSED, __ATOMIC_SEQ_CST);
 }
 
 static uint32 g_ub_local_shutdown;

@@ -474,7 +474,15 @@ static void buf_init_ctrl(knl_session_t *session, buf_set_t *set, buf_ctrl_t *it
 {
     page_head_t *page = item->page;
 
-    if (SECUREC_UNLIKELY(KNL_RBP_ENABLE(session->kernel))) {
+    /*
+     * Only local buffer ctrls carry a per-page RBP control.  The GBP shared
+     * sets built by drc_init_remote_buf_struct have no rbp_ctrls region and
+     * buf_alloc_hwm_shmem() leaves rbp_ctrl NULL.  With the recovery switch on,
+     * skip the RBP branch for such ctrls; with the switch off this is the
+     * upstream condition and the upstream NULL dereference is preserved.
+     */
+    if (SECUREC_UNLIKELY(KNL_RBP_ENABLE(session->kernel) &&
+        (item->rbp_ctrl != NULL || !session->kernel->attr.enable_gbp_rc))) {
         buf_ctrl_t init_ctrl_with_rbp = g_init_buf_ctrl;
 
         init_ctrl_with_rbp.rbp_ctrl = item->rbp_ctrl;
@@ -1505,6 +1513,10 @@ static buf_ctrl_t *buf_gbp_recycle_shmem(knl_session_t *session, buf_set_t *shme
     (void)drc_gbp_distribute_unlock(session, lock_ptr, victim_page, LATCH_MODE_X);
     item->gbp_lock_mode = DRC_LOCK_NULL;
     item->gbp_store_pending = 0;
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        item->gbp_dml_base_lsn = 0;
+        item->gbp_store_owner_sid = 0;
+    }
 
     return item;
 }
@@ -1979,8 +1991,17 @@ buf_ctrl_t *buf_try_latch_gbp_recovery(knl_session_t *session, page_id_t page_id
         cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
         buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, page_id);
         if (ctrl != NULL) {
-            if (ctrl->latch.stat != LATCH_STATUS_IDLE || ctrl->is_readonly || ctrl->is_marked ||
-                ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress) {
+            /*
+             * A replay session may re-enter a page it left changed in the same
+             * replay group: buf_leave_page sets is_readonly and the pin is
+             * reset only at group end (log_set_page_lsn).  The ordinary
+             * X-latch wait allows exactly this self-held readonly case
+             * (latch.xsid == session->id); mirror it here or replay spins on
+             * its own pin until the 60s page-wait panic.
+             */
+            bool32 self_readonly = (bool32)(ctrl->is_readonly && ctrl->latch.xsid == session->id);
+            if (ctrl->latch.stat != LATCH_STATUS_IDLE || (ctrl->is_readonly && !self_readonly) ||
+                ctrl->is_marked || ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress) {
                 cm_spin_unlock(&bucket->lock);
                 ctrl = NULL;
             } else {

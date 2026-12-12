@@ -25,6 +25,7 @@
 #include "srv_instance.h"
 #include "srv_blackbox.h"
 #include "ogsql_func.h"
+#include "cm_ub_fault.h"
 
 const char *g_hook_func_desc[HOOK_FUNC_TAIL] = {
     "sql",
@@ -771,6 +772,11 @@ status_t sigcap_handle_reg()
      * sent to the application, causing the database process to be killed. So SIGHUP should not captured here.
      */
     (void)signal(SIGINT, SIG_DFL);
+
+    /* Keep the generic UB fault dispatcher in front of the fatal blackbox
+     * handler, but only for the process-crash recovery feature; with the
+     * switch off the master handlers stay untouched. */
+    cm_ub_fault_init(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
 
     return OG_SUCCESS;
 }

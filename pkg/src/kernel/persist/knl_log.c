@@ -33,6 +33,9 @@
 #include "dtc_context.h"
 #include "dtc_recovery.h"
 #include "dtc_remote_lock.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "ub_pool_lifecycle.h"
 #include "dtc_shmem_scn.h"
 
 extern bool32 g_crc_verify;
@@ -1289,12 +1292,72 @@ static inline void log_calc_checksum(knl_session_t *session, page_head_t *page, 
 static status_t log_gbp_lock_before_store(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint64 lock_ptr;
+    uint32 home;
+    bool32 guarded;
+    status_t ret;
 
     if (shmem_page_meta == NULL) {
         return OG_SUCCESS;
     }
-
-    status_t ret = drc_gbp_distribute_lock_for_store(session, shmem_page_meta->lock_ptr, ctrl->page_id);
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: the master lock acquisition, no guards. */
+        ret = drc_gbp_distribute_lock_for_store(session, shmem_page_meta->lock_ptr, ctrl->page_id);
+        if (ret != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to lock shmem page before store",
+                ctrl->page_id.file, ctrl->page_id.page);
+        }
+        return ret;
+    }
+    home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    guarded = (bool32)(dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES && home != (uint32)DCS_SELF_INSTID(session));
+    if (guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_GUARD_UNAVAILABLE;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store lock meta SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] null shmem page lock before store",
+            ctrl->page_id.file, ctrl->page_id.page);
+        return OG_ERROR;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store lock SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        ret = drc_gbp_distribute_lock_for_store(session, lock_ptr, ctrl->page_id);
+    }
     if (ret != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to lock shmem page before store",
             ctrl->page_id.file, ctrl->page_id.page);
@@ -1306,6 +1369,9 @@ static status_t log_gbp_lock_before_store(knl_session_t *session, buf_ctrl_t *ct
 static status_t log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint64 lock_ptr;
+    uint32 home;
+    bool32 guarded;
 
     if (shmem_page_meta == NULL) {
         return OG_SUCCESS;
@@ -1327,6 +1393,35 @@ static status_t log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *c
         return OG_SUCCESS;
     }
 
+    home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    guarded = (bool32)(dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES && home != (uint32)DCS_SELF_INSTID(session));
+    if (guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_GUARD_UNAVAILABLE;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP unlock meta SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        return OG_ERROR;
+    }
     /*
      * Clear the store fence while X is still held.  If X is released first,
      * a peer can observe (x_held=false, readonly=true), acquire S and copy a
@@ -1336,21 +1431,182 @@ static status_t log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *c
      * no window in which a reader can enter during the fence.
      */
     if (ctrl->gbp_store_pending) {
-        drc_gbp_end_page_store(session, shmem_page_meta->lock_ptr);
-        ctrl->gbp_store_pending = 0;
-        // OG_LOG_DEBUG_INF("[GBP-BUF][%u-%u]end page store fence, gbp_lock %d", ctrl->page_id.file,
-        //                    ctrl->page_id.page, ctrl->gbp_lock_mode);
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+            SECUREC_UNLIKELY(ctrl->gbp_store_owner_sid != (uint16)session->id)) {
+            /*
+             * Another session owns the pending publish.  Its store fence must
+             * have blocked ours; if we still got here, do not touch its state.
+             */
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[GBP-STORE-FENCE-FOREIGN] %u-%u owner=%u self=%u flush_lsn=%llu",
+                ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_store_owner_sid,
+                (uint32)session->id, (uint64)ctrl->page->lsn);
+        } else {
+            {
+                cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+                if (guarded) {
+                    guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                        CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+                    if (guard == NULL) {
+                        return DTC_GBP_GUARD_UNAVAILABLE;
+                    }
+                    if (sigsetjmp(guard->jb, 1) != 0) {
+                        cm_ub_guard_leave();
+                        guard = NULL;
+                        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                        dtc_gbp_sf_mark_down(home, "GBP store fence SIGBUS");
+                        return DTC_GBP_STORE_ABANDONED;
+                    }
+                }
+                drc_gbp_end_page_store(session, lock_ptr);
+            }
+            ctrl->gbp_store_pending = 0;
+            if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+                ctrl->gbp_dml_base_lsn = 0;
+                ctrl->gbp_store_owner_sid = 0;
+            }
+        }
     }
-
-    if (drc_gbp_distribute_unlock(session, shmem_page_meta->lock_ptr, ctrl->page_id, LATCH_MODE_X) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to unlock shmem page after store, gbp_lock %d, "
-                       "gbp_store_pending %d, page_lsn %llu",
-            ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_lock_mode, (int32)ctrl->gbp_store_pending,
-            (uint64)ctrl->page->lsn);
-        return OG_ERROR;
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP unlock SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        if (drc_gbp_distribute_unlock(session, lock_ptr, ctrl->page_id, LATCH_MODE_X) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to unlock shmem page after store, gbp_lock %d, "
+                           "gbp_store_pending %d, page_lsn %llu",
+                ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_lock_mode, (int32)ctrl->gbp_store_pending,
+                (uint64)ctrl->page->lsn);
+            return OG_ERROR;
+        }
     }
-
     return OG_SUCCESS;
+}
+
+/*
+ * A store into a peer pool whose server is gone cannot be completed.  The
+ * local page stays dirty (and is checkpointed from the local image); the
+ * binding is detached so the next reader does not retry a dead slot.  Never
+ * abort the instance for a shared-memory fault that the page layer can absorb.
+ */
+static void log_gbp_store_abandon(knl_session_t *session, buf_ctrl_t *ctrl, uint32 home, status_t status,
+    const char *where)
+{
+    (void)status;
+
+    if (home < DTC_UB_POOL_NODES && ctrl->shmem_page_meta != NULL &&
+        dtc_ub_address_node(ctrl->shmem_page_meta) == home) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, home, where);
+    }
+}
+
+/*
+ * Switch-on owner publication.  Outlined so log_set_page_lsn_one carries no
+ * sigsetjmp or guard scopes on its switch-off path.
+ */
+static __attribute__((noinline)) void log_gbp_sf_publish_owner(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    remote_page_info_t *meta = ctrl->shmem_page_meta;
+    uint32 home = dtc_gbp_sf_addr_home(meta);
+    bool32 guarded = (bool32)(home < DTC_UB_POOL_NODES && home != (uint32)session->kernel->id);
+
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "store precheck");
+        return;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        bool32 faulted = OG_FALSE;
+        bool32 guard_missing = OG_FALSE;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                guard_missing = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                faulted = OG_TRUE;
+            }
+        }
+        if (!faulted && !guard_missing) {
+            meta->xlog_owner_node = session->kernel->id;
+            remote_page_info_set_timeline_id(meta,
+                session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+        } else if (faulted) {
+            dtc_gbp_sf_mark_down(home, "GBP store meta owner SIGBUS");
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_STORE_ABANDONED, "store meta owner guard");
+        } else {
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_GUARD_UNAVAILABLE, "store meta owner guard depth");
+        }
+    }
+}
+
+/*
+ * Switch-on GBP store at commit.  Outlined for the same reason as above.
+ */
+static __attribute__((noinline)) void log_gbp_sf_store_page(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn)
+{
+    uint32 home;
+    status_t store_status = OG_SUCCESS;
+
+    if (SECUREC_UNLIKELY(ctrl->gbp_store_pending &&
+        ctrl->gbp_store_owner_sid != (uint16)session->id)) {
+        /*
+         * Another session's pending store publishes the shared page body,
+         * which already contains this session's changes.  Publishing it
+         * again here would clear that owner's fence/base and could push a
+         * staler lineage over the slot.  Leave the publication to the owner.
+         */
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[GBP-STORE-FENCE-FOREIGN] %u-%u skip publish owner=%u self=%u page_lsn=%llu",
+            ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_store_owner_sid,
+            (uint32)session->id, (uint64)ctrl->page->lsn);
+        return;
+    }
+    home = dtc_gbp_sf_addr_home(ctrl->shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "store begin");
+        return;
+    }
+    {
+        /* Hold the actual pool through lock, copy, unlock and fence removal.
+         * A peer pool closing must not reject a store into the surviving pool. */
+        ub_access_scope_t store_scope __attribute__((cleanup(dtc_ub_scope_leave))) =
+            dtc_ub_scope_address(ctrl->shmem_page_meta);
+        if (!store_scope.entered) {
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "no admitted UB scope");
+            return;
+        }
+        store_status = log_gbp_lock_before_store(session, ctrl);
+        if (store_status == OG_SUCCESS) {
+            store_status = dtc_buf_try_store_to_gbp(session, ctrl, lsn);
+        }
+        if (store_status == OG_SUCCESS) {
+            store_status = log_gbp_unlock_after_store(session, ctrl);
+        }
+        if (store_status == DTC_GBP_STORE_ABANDONED || store_status == DTC_GBP_HOME_DOWN ||
+            store_status == DTC_GBP_GUARD_UNAVAILABLE) {
+            if (home >= DTC_UB_POOL_NODES && ctrl->shmem_page_meta != NULL) {
+                home = dtc_gbp_sf_addr_home(ctrl->shmem_page_meta);
+            }
+            log_gbp_store_abandon(session, ctrl, home, store_status, "store path");
+        } else if (store_status != OG_SUCCESS) {
+            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to store shmem page %u-%u status=%d",
+                ctrl->page_id.file, ctrl->page_id.page, store_status);
+        }
+    }
 }
 
 /*
@@ -1368,9 +1624,15 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
         return;
     }
     if (!DB_CLUSTER_NO_CMS) {
-        /* GBP pages may keep lock_mode NULL while dirty; skip owner check when mapped to GBP. */
+        /* GBP pages may keep lock_mode NULL while dirty; skip owner check when mapped to GBP.
+         * A page detached from a dead peer pool during a server fault has no
+         * shared owner to consult: the local image is the only authority. */
         bool32 ub_page = session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL;
-        bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
+        bool32 sf_local = OG_FALSE;
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            sf_local = dtc_gbp_sf_local_authority(ctrl);
+        }
+        bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page || sf_local;
         if (!is_owner) {
             OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u ctrl=%p page=%p "
                            "ctrl_page=%u-%u lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u "
@@ -1398,10 +1660,14 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
         ctrl->gbp_version_valid = OG_TRUE;
         (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
     }
-    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
+        SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: publish the owner directly, as the master did. */
         ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
         remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
             session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+    } else if (ctrl->shmem_page_meta != NULL) {
+        log_gbp_sf_publish_owner(session, ctrl);
     }
     /* Shared writer/timeline metadata is also published by the store while GBP X is held. */
     log_calc_checksum(session, ctrl->page, g_cks_level);
@@ -1419,7 +1685,8 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
         if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
             /* A GBP page is stored under its distributed lock below. */
         } else {
-            knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
+            knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) ||
+                dtc_gbp_sf_local_authority(ctrl));
         }
     }
 
@@ -1431,30 +1698,11 @@ void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, 
             CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
                      ctrl->page_id.file, ctrl->page_id.page);
         }
-        dtc_buf_try_store_to_gbp(session, ctrl, lsn);
+        dtc_buf_try_store_to_gbp_base(session, ctrl, lsn);
         log_gbp_unlock_after_store(session, ctrl);
     } else if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && session->kernel->attr.enable_gbp &&
         ctrl->shmem_page_meta != NULL) {
-        /* Hold the actual pool through lock, copy, unlock and fence removal.
-         * A peer pool closing must not reject a store into the surviving pool. */
-        ub_access_scope_t store_scope __attribute__((cleanup(dtc_ub_scope_leave))) =
-            dtc_ub_scope_address(ctrl->shmem_page_meta);
-        if (!store_scope.entered) {
-            CM_ABORT(0, "[GBP-BUF] ABORT INFO: no admitted UB scope for store %u-%u",
-                ctrl->page_id.file, ctrl->page_id.page);
-        }
-        if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
-            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
-                     ctrl->page_id.file, ctrl->page_id.page);
-        }
-        if (dtc_buf_try_store_to_gbp(session, ctrl, lsn) != OG_SUCCESS) {
-            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to store shmem page %u-%u",
-                ctrl->page_id.file, ctrl->page_id.page);
-        }
-        if (log_gbp_unlock_after_store(session, ctrl) != OG_SUCCESS) {
-            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to unlock shmem page after store %u-%u",
-                ctrl->page_id.file, ctrl->page_id.page);
-        }
+        log_gbp_sf_store_page(session, ctrl, lsn);
     }
 
     log_reset_readonly(session, ctrl);
