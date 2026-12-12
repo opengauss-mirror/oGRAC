@@ -221,7 +221,7 @@ void dtc_log_flush_head(knl_session_t *session, log_file_t *file)
 
     *(log_file_head_t *)logwr_head_buf = file->head;
 
-    if (cm_open_device(file->ctrl->name, file->ctrl->type, knl_io_flag(session), &handle) != OG_SUCCESS) {
+    if (cm_open_device(file->ctrl->name, file->ctrl->type, knl_redo_io_flag(session), &handle) != OG_SUCCESS) {
         free(logwr_head_buf);
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
             sizeof(log_file_head_t));

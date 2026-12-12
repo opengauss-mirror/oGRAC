@@ -123,6 +123,7 @@ static int opened = -1;
 static int written = -1;
 static int closed = -1;
 static int aborted;
+static int open_flags;
 #define OG_LOG_RUN_INF(...) ((void)0)
 #define OG_LOG_DEBUG_INF(...) ((void)0)
 #define OG_LOG_RUN_WAR(...) ((void)0)
@@ -133,6 +134,7 @@ static void log_calc_head_checksum(knl_session_t *session, log_file_head_t *head
     (void)head;
 }
 static int knl_io_flag(knl_session_t *session) { (void)session; return 0; }
+static int knl_redo_io_flag(knl_session_t *session) { (void)session; return 0x20; }
 static errno_t memset_sp(void *dest, size_t size, int value, size_t count)
 {
     assert(count <= size);
@@ -147,6 +149,7 @@ static status_t cm_open_device(const char *name, int type, int flags, int32 *han
     (void)flags;
     *handle = 9;
     opened = 9;
+    open_flags = flags;
     return OG_SUCCESS;
 }
 static status_t cm_write_device(int type, int32 handle, int64 offset, const void *buf, int32 size)
@@ -170,9 +173,11 @@ int main(void)
     log_file_ctrl_t ctrl = {.type = 0, .block_size = 512, .name = "redo001.dat"};
     log_file_t file = {.ctrl = &ctrl, .handle = 77};
     knl_session_t session = {0};
+    (void)knl_io_flag;
+    (void)knl_redo_io_flag;
     dtc_log_flush_head(&session, &file);
     assert(!aborted && opened == 9 && written == 9 && closed == 9);
-    assert(file.handle == 77);
+    assert(file.handle == 77 && open_flags == 0x20);
     puts("PASS: remote resetlogs head flush preserves the resident redo handle");
     return 0;
 }
