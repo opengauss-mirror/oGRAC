@@ -1,0 +1,143 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> drop table if exists bison_paren_t;
+
+Succeed.
+
+SQL> create table bison_paren_t(a varchar(10));
+
+Succeed.
+
+SQL> insert into bison_paren_t values ('abcdef');
+
+1 rows affected.
+
+SQL> insert into bison_paren_t values ('abcdef%');
+
+1 rows affected.
+
+SQL> select count(*) as paren_in_literal from sys_dummy where (1) in (1);
+
+PAREN_IN_LITERAL
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_literal from sys_dummy where (1) not in (1);
+
+PAREN_NOT_IN_LITERAL
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_nested from sys_dummy where ((1 + 1)) in (2);
+
+PAREN_IN_NESTED
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_column from bison_paren_t where (length(a)) in (6, 7);
+
+PAREN_IN_COLUMN
+--------------------
+2
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_column_expr from bison_paren_t where (length(a) + 1) not in (7, 8);
+
+PAREN_NOT_IN_COLUMN_EXPR
+------------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as paren_like_literal from sys_dummy where (1) like '1';
+
+PAREN_LIKE_LITERAL
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_like_literal from sys_dummy where (1) not like '1';
+
+PAREN_NOT_LIKE_LITERAL
+----------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as paren_like_nested from sys_dummy where ((1 + 1)) like '2';
+
+PAREN_LIKE_NESTED
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_like_escape from sys_dummy where ('abc%' || '') like '%\%' escape '\';
+
+PAREN_LIKE_ESCAPE
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_like_column from bison_paren_t where (a) like 'abc%';
+
+PAREN_LIKE_COLUMN
+--------------------
+2
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_like_column from bison_paren_t where (a || '') not like 'xyz%';
+
+PAREN_NOT_LIKE_COLUMN
+---------------------
+2
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
+
+PAREN_IN_SUBQUERY
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_between from sys_dummy where (1) between 1 and 2;
+
+PAREN_BETWEEN
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as paren_comparison from sys_dummy where (1) > 0;
+
+PAREN_COMPARISON
+--------------------
+1
+
+1 rows fetched.
+
+SQL> drop table bison_paren_t;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

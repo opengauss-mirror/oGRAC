@@ -3480,6 +3480,24 @@ cond_node:
                 fix_type_for_select_node(node->cmp->right, SELECT_AS_VARIANT);
                 $$ = node;
             }
+            | parenthesized_oper_expr LIKE expr_with_select opt_escape
+            {
+                cond_node_t *node = bison_make_compare_cond(yyscanner, $1, $3, CMP_TYPE_LIKE, @2.loc);
+                if (node == NULL) {
+                    parser_abort_or_yyerror("init like cond failed");
+                }
+                node->cmp->right->next = $4;
+                $$ = node;
+            }
+            | parenthesized_oper_expr NOT LIKE expr_with_select opt_escape
+            {
+                cond_node_t *node = bison_make_compare_cond(yyscanner, $1, $4, CMP_TYPE_NOT_LIKE, @3.loc);
+                if (node == NULL) {
+                    parser_abort_or_yyerror("init not like cond failed");
+                }
+                node->cmp->right->next = $5;
+                $$ = node;
+            }
             | expr_with_select REGEXP expr_with_select
             {
                 cond_node_t *node = NULL;
