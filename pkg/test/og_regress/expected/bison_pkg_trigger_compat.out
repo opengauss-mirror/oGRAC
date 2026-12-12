@@ -1,0 +1,160 @@
+
+
+SQL> -- A two-part name resolves to a package function when no local column matches.
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE PUBLIC SYNONYM bpt_out FOR DBE_OUTPUT;
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE PACKAGE bpt_pkg IS
+  2     FUNCTION f() RETURN NUMBER;
+  3 END;
+  4 /
+
+Succeed.
+
+SQL> CREATE OR REPLACE PACKAGE BODY bpt_pkg IS
+  2     FUNCTION f() RETURN NUMBER AS
+  3     BEGIN
+  4         bpt_out.PRINT_LINE('jsadfjadfj');
+  5         RETURN 1;
+  6     END f;
+  7 END bpt_pkg;
+  8 /
+
+Succeed.
+
+SQL>
+SQL> CREATE TABLE bpt_as_tab (a NUMBER);
+
+Succeed.
+
+SQL> CREATE TABLE bpt_is_tab (a NUMBER);
+
+Succeed.
+
+SQL>
+SQL> SELECT bpt_pkg.f AS pkg_result FROM SYS_DUMMY;
+
+PKG_RESULT
+----------------------------------------
+1
+
+1 rows fetched.
+
+jsadfjadfj
+
+SQL> SELECT bpt_pkg.f() AS explicit_result FROM SYS_DUMMY;
+
+EXPLICIT_RESULT
+----------------------------------------
+1
+
+1 rows fetched.
+
+jsadfjadfj
+
+SQL> SELECT SYS.bpt_pkg.f AS qualified_result FROM SYS_DUMMY;
+
+QUALIFIED_RESULT
+----------------------------------------
+1
+
+1 rows fetched.
+
+jsadfjadfj
+
+SQL> SELECT bpt_pkg.f AS column_result FROM (SELECT 9 AS f FROM SYS_DUMMY) bpt_pkg;
+
+COLUMN_RESULT
+-------------
+9
+
+1 rows fetched.
+
+SQL>
+SQL> CREATE OR REPLACE TRIGGER bpt_tr_as AFTER INSERT ON bpt_as_tab AS
+  2     job_no NUMBER;
+  3 BEGIN
+  4     job_no := 7;
+  5     bpt_out.PRINT_LINE('AS trigger ' || job_no);
+  6 END;
+  7 /
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE TRIGGER bpt_tr_is AFTER INSERT ON bpt_is_tab FOR EACH ROW IS
+  2     job_no NUMBER;
+  3 BEGIN
+  4     job_no := :NEW.a;
+  5     bpt_out.PRINT_LINE('IS trigger ' || job_no);
+  6 END;
+  7 /
+
+Succeed.
+
+SQL>
+SQL> INSERT INTO bpt_as_tab VALUES (1);
+
+AS trigger 7
+
+1 rows affected.
+
+SQL> INSERT INTO bpt_is_tab VALUES (1);
+
+IS trigger 1
+
+1 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> SELECT COUNT(*) AS AS_COUNT FROM bpt_as_tab;
+
+AS_COUNT
+--------------------
+1
+
+1 rows fetched.
+
+SQL> SELECT COUNT(*) AS IS_COUNT FROM bpt_is_tab;
+
+IS_COUNT
+--------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> DROP TABLE IF EXISTS bpt_as_tab PURGE;
+
+Succeed.
+
+SQL> DROP TABLE IF EXISTS bpt_is_tab PURGE;
+
+Succeed.
+
+SQL> DROP PACKAGE IF EXISTS bpt_pkg;
+
+Succeed.
+
+SQL> DROP PUBLIC SYNONYM IF EXISTS bpt_out;
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

@@ -15895,6 +15895,11 @@ pl_trigger_block:
             DECLARE subprogram_body                     { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
             | BEGIN_P subprogram_body                   { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
             | BEGIN_NON_ANOYBLOCK subprogram_body       { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
+            | as_is subprogram_body
+                {
+                    pl_trim_statement_terminator($2);
+                    $$ = $2;
+                }
         ;
 
 compileFunctionSource:
