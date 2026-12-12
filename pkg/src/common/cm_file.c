@@ -766,24 +766,38 @@ status_t cm_pwrite_file(int32 file, const char *buf, int32 size, int64 offset)
     }
 #else
     int32 write_size;
+    int32 total_size = 0;
     int32 try_times = 0;
+    int32 saved_errno;
 
-    while (try_times < OG_WRITE_TRY_TIMES) {
-        write_size = pwrite64(file, buf, size, offset);
-        if (write_size == 0) {
-            cm_sleep(5);
-            try_times++;
+    while (total_size < size) {
+        write_size = pwrite64(file, buf + total_size, size - total_size, offset + total_size);
+        if (write_size > 0) {
+            total_size += write_size;
+            try_times = 0;
             continue;
-        } else if (write_size == -1) {
-            OG_THROW_ERROR(ERR_WRITE_FILE, errno);
-            return OG_ERROR;
-        } else {
-            break;
         }
+        if (write_size == 0) {
+            try_times++;
+            if (try_times >= OG_WRITE_TRY_TIMES) {
+                break;
+            }
+            cm_sleep(5);
+            continue;
+        }
+
+        saved_errno = errno;
+        if (saved_errno == EINTR) {
+            continue;
+        }
+        OG_THROW_ERROR(ERR_WRITE_FILE, saved_errno);
+        OG_LOG_RUN_ERR("pwrite64 failed: file %d, offset %lld, size %d, written %d, errno %d(%s)", file,
+                       (long long)(offset + total_size), size, total_size, saved_errno, strerror(saved_errno));
+        return OG_ERROR;
     }
 
-    if (write_size != size) {
-        OG_THROW_ERROR(ERR_WRITE_FILE_PART_FINISH, write_size, size);
+    if (total_size != size) {
+        OG_THROW_ERROR(ERR_WRITE_FILE_PART_FINISH, total_size, size);
         return OG_ERROR;
     }
 #endif
