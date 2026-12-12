@@ -2256,6 +2256,14 @@ static uint64 rbp_get_partial_verify_lsn(knl_session_t *session, rbp_partial_ite
         if (buf_load_page_from_disk(session, ctrl, item->page_id) != OG_SUCCESS) {
             OG_LOG_RUN_WAR("[RBP] partial verify failed to load local page %u-%u from disk",
                            item->page_id.file, item->page_id.page);
+            if (item->rcy_item->rbp_checkpoint_required) {
+                buf_leave_page(session, OG_FALSE);
+                return 0;
+            }
+        } else if (item->rcy_item->rbp_checkpoint_required && PAGE_GET_LSN(ctrl->page) != OG_INVALID_LSN &&
+                   PAGE_GET_LSN(ctrl->page) >= verify_lsn && !PAGE_IS_HARD_DAMAGE(ctrl->page) &&
+                   !PAGE_IS_SOFT_DAMAGE(ctrl->page)) {
+            item->rcy_item->rbp_checkpoint_covered = OG_TRUE;
         }
     }
 
@@ -2581,6 +2589,10 @@ static rbp_page_status_e rbp_partial_selected_baseline_apply(knl_session_t *sess
             step_begin = cm_now();
         }
         rbp_replace_local_page(session, ctrl, rbp_page, diag);
+        if (item->rcy_item->rbp_checkpoint_required && rbp_page_lsn >= item->rcy_item->last_dirty_lsn &&
+            ctrl->is_dirty && ctrl->in_ckpt) {
+            item->rcy_item->rbp_checkpoint_covered = OG_TRUE;
+        }
         replaced = OG_TRUE;
         if (diag != NULL) {
             diag->replace_us += (uint64)(cm_now() - step_begin);

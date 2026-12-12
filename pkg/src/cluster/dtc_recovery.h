@@ -120,6 +120,8 @@ typedef struct st_rcy_set_item {
     bool8 rbp_required;
     bool8 rbp_verified;
     bool8 need_check_leave_changed;
+    bool8 rbp_checkpoint_required;
+    bool8 rbp_checkpoint_covered;
     rcy_set_analyze_rbp_t analyze_rbp;
     struct st_rcy_set_item *next_item;
     struct st_rcy_set_item *merge_next;
@@ -331,6 +333,9 @@ typedef struct st_rbp_partial_item_pool {
 
 typedef struct st_rbp_partial_context {
     spinlock_t lock;
+    spinlock_t ack_lock;
+    rcy_set_item_t *ack_skipped_head;
+    rcy_set_item_t *checkpoint_head;
     bool8 enabled;
     bool8 required_built;
     uint16 reserved;
