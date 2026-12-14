@@ -2614,6 +2614,21 @@ A
 
 5 rows fetched.
 
+SQL> select a from (select a from bison_t1 for update of a) s for update;
+
+OG-01361, [1:39]FOR UPDATE is not allowed in this query expression
+SQL> select a from bison_t1 where a in (select c from bison_t2 for update);
+
+OG-01361, [1:59]FOR UPDATE is not allowed in this query expression
+SQL> insert into bison_t2(c) select a from bison_t1 where a = 1 for update nowait;
+
+OG-01361, [1:60]FOR UPDATE is not allowed in this query expression
+SQL> with locked_rows as (select a from bison_t1 for update) select a from locked_rows;
+
+OG-01361, [1:45]FOR UPDATE is not allowed in this query expression
+SQL> (select a from bison_t1 for update);
+
+OG-01361, [1:25]FOR UPDATE is not allowed in this query expression
 SQL> select a from bison_t1 union select c from bison_t2 order by a for update;
 
 A           

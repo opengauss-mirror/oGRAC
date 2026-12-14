@@ -853,6 +853,11 @@ select * from bison_t1 for update of a;
 select * from bison_t1 for update of a nowait;
 select * from bison_t1 for update of a wait 10;
 select * from bison_t1 for update of a skip locked;
+select a from (select a from bison_t1 for update of a) s for update;
+select a from bison_t1 where a in (select c from bison_t2 for update);
+insert into bison_t2(c) select a from bison_t1 where a = 1 for update nowait;
+with locked_rows as (select a from bison_t1 for update) select a from locked_rows;
+(select a from bison_t1 for update);
 select a from bison_t1 union select c from bison_t2 order by a for update;
 select a from bison_t1 for update union select c from bison_t2 order by a;
 
