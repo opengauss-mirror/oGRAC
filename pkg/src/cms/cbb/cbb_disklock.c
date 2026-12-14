@@ -29,6 +29,18 @@
 #define CM_DL_PROC_VER (1)
 #define CM_MAX_RETRY_WAIT_TIME_MS (200)
 
+/*
+ * Disk lock timestamps are shared between CMS and DSS, whose g_timer()
+ * host_tz_offset may differ (CMS may be UTC+8 while DSS writes UTC).  Use
+ * UTC for every timestamp persisted to the lock device or compared across
+ * processes; cm_now() must not be used here because it adds the local
+ * process's timezone offset.
+ */
+static inline date_t cm_dl_shared_now(void)
+{
+    return cm_utc_now();
+}
+
 typedef enum e_lockstatus { LS_NO_LOCK = 0, LS_PRE_LOCK = 1, LS_LOCKED = 2 } lockstatus_t;
 typedef enum e_locktype { LT_NORMAL = 0, LT_LEASE = 1} locktype_t;
 typedef enum e_checkperiod {CP_PRE_CHECK = 0, CP_CONFIRM = 1} checkperiod_t;
@@ -238,17 +250,17 @@ static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
             LOG("DL:lock_time=%lld,peer_lock_time=%lld,lock_id:%u.", lock_stat->lock_time, hb->peer_lock_time, lock_id);
             if (lock_stat->lock_time != hb->peer_lock_time) {
                 hb->peer_lock_time = lock_stat->lock_time;
-                hb->lock_hb_time = cm_now();
+                hb->lock_hb_time = cm_monotonic_now();
                 LOG("DL:update hb:peer_lock_time=%lld,lock_hb_time=%lld,lock_id:%u.",
                     hb->peer_lock_time, hb->lock_hb_time, lock_id);
             }
 
-            LOG("DL:now=%lld,lock_hb_time=%lld,lease_ns=%lld.", 
-                cm_now(),
-                hb->lock_hb_time, 
+            LOG("DL:now=%lld,lock_hb_time=%lld,lease_ns=%lld.",
+                cm_monotonic_now(),
+                hb->lock_hb_time,
                 lock_info->lease_sec * MICROSECS_PER_SECOND);
 
-            if (cm_now() - hb->lock_hb_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
+            if (cm_monotonic_now() - hb->lock_hb_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
                 LOG("DL:release lock,inst_id=%llu,lock_id:%u.", inst_id, lock_id);
                 cm_dl_unlock_inner(lock_id, inst_id);
             } else {
@@ -276,7 +288,7 @@ static int cm_dl_lock_inner(unsigned int lock_id)
     lock_stat->magic = CM_DL_MAGIC;
     lock_stat->proc_ver = CM_DL_PROC_VER;
     lock_stat->inst_id = lock_info->inst_id;
-    lock_stat->lock_time = cm_now();
+    lock_stat->lock_time = cm_dl_shared_now();
     lock_stat->locked = LS_PRE_LOCK;
     MEMS_RETURN_IFERR(memcpy_s(lock_stat->data, DISK_LOCK_BODY_LEN, lock_info->data, DISK_LOCK_BODY_LEN));
     ssize_t size = pwrite(
@@ -321,14 +333,14 @@ int cm_dl_lock(unsigned int lock_id, int timeout_ms)
         return CM_DL_ERR_INVALID_LOCK_ID;
     }
 
-    unsigned long long start = cm_now();
+    unsigned long long start = cm_monotonic_now();
     do {
         ret = cm_dl_lock_inner(lock_id);
         if (ret != CM_DL_ERR_OCCUPIED) {
             break;
         }
 
-        unsigned long long now = cm_now();
+        unsigned long long now = cm_monotonic_now();
         if (timeout_ms >= 0) {
             if (now - start > (unsigned long long)timeout_ms * MICROSECS_PER_MILLISEC) {
                 LOG("DL:lock timeout lock_id:%u, start:%llu, end:%llu.", lock_id, start, now);
@@ -360,7 +372,7 @@ static int cm_dl_unlock_inner(unsigned int lock_id, unsigned long long inst_id)
     lock_stat->magic = CM_DL_MAGIC;
     lock_stat->proc_ver = CM_DL_PROC_VER;
     lock_stat->inst_id = inst_id;
-    lock_stat->unlock_time = cm_now();
+    lock_stat->unlock_time = cm_dl_shared_now();
     lock_stat->locked = LS_NO_LOCK;
 
     ssize_t size = 
@@ -436,7 +448,7 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
              * fault; treat an expired slot as unlocked here.
              */
             if (lock_info->type == LT_LEASE) {
-                unsigned long long now = cm_now();
+                unsigned long long now = cm_dl_shared_now();
                 unsigned long long lock_time = lock_stat_x[x_inst_id + 1].lock_time;
                 if (now > lock_time &&
                     now - lock_time > (unsigned long long)lock_info->lease_sec * MICROSECS_PER_SECOND) {
@@ -497,7 +509,7 @@ int cm_dl_get_data(unsigned int lock_id, char* data, uint32 size)
         return OG_SUCCESS;
     }
     cm_dl_t *lock_info = &g_dl_ctx.lock_info[lock_id];
-    unsigned long long now = cm_now();
+    unsigned long long now = cm_dl_shared_now();
     if (lock_info->type == LT_LEASE) {
         if (now > lock_stat->lock_time && now - lock_stat->lock_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
             LOG("DL:Get lock data, the lock is timeout, lock_time:%llu, now:%llu, release_sec:%u, lock_id:%u.",
