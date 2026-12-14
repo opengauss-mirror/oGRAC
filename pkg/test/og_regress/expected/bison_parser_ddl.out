@@ -961,7 +961,7 @@ SQL> create trigger bison_ddl_252_lac_trig
 Succeed.
 Warning:
 PL/SQL(SYS.BISON_DDL_252_LAC_TRIG) terminated with compiling errors
-[3:1] PLC-00601 Sql syntax error: BEGIN or DECLARE expected but SELECT found
+[3:1] PLC-00601 Sql syntax error: AS or BEGIN or DECLARE or IS expected but SELECT found
 
 
 SQL> select object_name, object_type, status
