@@ -848,10 +848,14 @@ select a from bison_t1 union select c from bison_t2 order by a;
 select a from bison_t1 limit 1 union select c from bison_t2; -- error
 (select a from bison_t1 limit 1) union select c from bison_t2;
 
+select a from bison_t1 where a = 1 for update of a wait 4294967295;
+select a from bison_t1 where a = 1 for update wait 0;
+select a from bison_t1 where a = 1 for update wait 4294967296;
+select a from bison_t1 where a = 1 for update wait + 1;
 select * from bison_t1 for update;
 select * from bison_t1 for update of a;
 select * from bison_t1 for update of a nowait;
-select * from bison_t1 for update of a wait 10;
+select * from bison_t1 for update of a wait +10;
 select * from bison_t1 for update of a skip locked;
 select a from (select a from bison_t1 for update of a) s for update;
 select a from bison_t1 where a in (select c from bison_t2 for update);

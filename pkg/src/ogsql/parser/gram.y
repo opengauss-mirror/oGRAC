@@ -445,6 +445,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
              opt_partition_store_in_clause tablespaceList opt_interval_tablespaceList func_args_with_defaults_list
              func_args_with_defaults proc_args grantee_list sys_priv_list obj_priv_list revokee_list
 %type <ival64> num_size opt_blocksize next_size max_size extents_clause BigintOnly SignedIconst opt_punch_size opt_segments
+%type <ival64> wait_integer wait_seconds
 %type <ival64> auto_increment_start
 %type <uval64> Uint64Only
 %type <dev_def> logfile datafile ctrlfile_file
@@ -481,7 +482,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 
 %type <sys_param_value> alter_system_param_value alter_system_arch_param_value alter_value
 
-%type <ival> opt_asc_desc opt_nulls_order opt_ckpt_type opt_charset opt_collate opt_wait opt_wait_time opt_truncate_options truncate_option truncate_options
+%type <ival> opt_asc_desc opt_nulls_order opt_ckpt_type opt_charset opt_collate opt_wait_time opt_truncate_options truncate_option truncate_options
              year_month_unit day_hour_minute_unit opt_year_month_unit row_or_page opt_compress_for opt_drop_tbsp no_arg_func_name_id delete_or_perserve
              opt_foreign_action partition_type grant_objtype sys_priv_spec obj_priv_spec user_priv_spec
              directory_priv_spec arg_class opt_compress_level compress_algo lock_mode opt_set_scope opt_arch_set_type create_table_prefix
@@ -2131,7 +2132,32 @@ select_no_parens:
                 }
         ;
 
-opt_wait:   WAIT ICONST                         { $$ = $2; }
+wait_integer:
+            ICONST                              { $$ = $1; }
+            | I64CONST                          { $$ = $1; }
+        ;
+
+wait_seconds:
+            wait_integer
+            | '+' wait_integer
+                {
+                    if (@2.offset != @1.offset + 1) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "unsigned integer expected");
+                        YYABORT;
+                    }
+                    $$ = $2;
+                }
+            | invalid_wait_number
+                {
+                    OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "unsigned integer expected");
+                    YYABORT;
+                }
+        ;
+
+/* FCONST also represents integer literals too large for I64CONST. */
+invalid_wait_number:
+            FCONST
+            | '+' FCONST
         ;
 
 opt_nowait_or_skip:
@@ -2187,10 +2213,14 @@ for_locking_head:
         ;
 
 for_locking_clause:
-            for_locking_head opt_wait
+            for_locking_head WAIT wait_seconds
                 {
+                    if ($3 > OG_MAX_UINT32) {
+                        OG_SRC_THROW_ERROR(@3.loc, ERR_SQL_SYNTAX_ERROR, "unsigned integer expected");
+                        YYABORT;
+                    }
                     $1->for_update_params.type = ROWMARK_WAIT_SECOND;
-                    $1->for_update_params.wait_seconds = $2;
+                    $1->for_update_params.wait_seconds = (uint32)$3;
                     $$ = $1;
                 }
             | for_locking_head opt_nowait_or_skip

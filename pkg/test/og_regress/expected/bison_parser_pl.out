@@ -4766,7 +4766,7 @@ SQL>
 SQL> -- Verify custom expected-token diagnostics and same-session recovery.
 SQL> SELECT 1 FROM sys_dummy FOR UPDATE WAIT;
 
-OG-00601, [1:40]Sql syntax error: number expected but end of input found
+OG-00601, [1:40]Sql syntax error: number or '+' expected but end of input found
 SQL> SELECT 1 + NULLS FIRST FROM sys_dummy;
 
 OG-00601, [1:12]Sql syntax error: unexpected NULLS FIRST
