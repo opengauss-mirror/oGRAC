@@ -25,6 +25,7 @@ extern "C" {
 status_t bak_offline_join_path(const char *dir, const char *name, char *path, uint32 path_size);
 status_t bak_offline_resolve_target_path(const char *target_dir, const char *target, char *path, uint32 path_size);
 status_t bak_offline_check_target_dir(const char *target_dir, bool32 force, bool32 dry_run);
+/* Directory symlinks are allowed. A symlink that does not resolve to a directory is refused. */
 status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exist);
 status_t bak_offline_write_marker(const char *target_dir, const char *name, const char *content);
 status_t bak_offline_copy_file_stream(const char *src, const char *dst);

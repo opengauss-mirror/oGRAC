@@ -53,6 +53,13 @@ typedef struct st_cmp_node {
     bool8 unused;
 } cmp_node_t;
 
+#define SQL_MAX_QUANTIFIED_SUBQUERIES 64
+
+static inline bool32 sql_quantified_cache_type(og_type_t type)
+{
+    return OG_IS_INTEGER_TYPE(type) || type == OG_TYPE_NUMBER || type == OG_TYPE_DECIMAL;
+}
+
 typedef struct st_join_symbol_cmp {
     cmp_node_t *cmp_node; /* t1.f1 = t3.f1(+) */
     uint32 right_tab;     /* t1 */

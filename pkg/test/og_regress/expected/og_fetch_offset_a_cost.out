@@ -1,0 +1,370 @@
+
+
+SQL> CREATE TABLE og_fetch_offset_cost_t (n INT, k INT);
+
+Succeed.
+
+SQL> INSERT INTO og_fetch_offset_cost_t SELECT LEVEL, CEIL(LEVEL/3) FROM SYS.SYS_DUMMY CONNECT BY LEVEL <= 100;
+
+100 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> ANALYZE TABLE og_fetch_offset_cost_t COMPUTE STATISTICS;
+
+Succeed.
+
+SQL>
+SQL> -- PERCENT estimates the output, but must consume all input before returning rows.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t FETCH FIRST 10 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 10   | 19   | 19        |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 10   | 19   | 19        |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY n FETCH FIRST 10 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 10   | 38   | 38        |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 10   | 38   | 38        |       |        |
+| 2  |     QUERY SORT ORDER BY    |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t OFFSET 90 ROWS FETCH FIRST 20 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 10   | 20   | 20        |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 10   | 20   | 20        |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL>
+SQL> -- Literal NULL/zero are empty; FOUND_ROWS still consumes the input for counting.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t FETCH FIRST NULL PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 0    | 0    | 0         |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 0    | 0    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t OFFSET NULL ROWS FETCH FIRST 10 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 0    | 0    | 0         |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 0    | 0    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t FETCH FIRST 0 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 0    | 0    | 0         |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 0    | 0    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT SQL_CALC_FOUND_ROWS n FROM og_fetch_offset_cost_t FETCH FIRST 0 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 0    | 2    | 2         |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 0    | 2    | 2         |       |        |
+| 2  |       TABLE ACCESS FULL    | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL>
+SQL> -- Peer cardinality is conservatively estimated; set-level limits use the same costing.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY k FETCH FIRST 10 PERCENT ROWS WITH TIES;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------------
+| Id | Operation                       | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+--------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                |       |                        | 100  | 38   | 38        |       |        |
+| 1  |   FETCH PERCENT WITH TIES SPOOL |       |                        | 100  | 38   | 38        |       |        |
+| 2  |     QUERY SORT ORDER BY         |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL       | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+--------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t UNION ALL SELECT n FROM og_fetch_offset_cost_t FETCH FIRST 10 PERCENT ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------
+| Id | Operation                  | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+---------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT           |       |                        | 20   | 23   | 23        |       |        |
+| 1  |   FETCH PERCENT ONLY SPOOL |       |                        | 20   | 23   | 23        |       |        |
+| 2  |     UNION ALL              |       |                        | 200  | 5    | 0         |       |        |
+| 3  |         TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+| 4  |         TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+---------------------------------------------------------------------------------------------------------------
+
+9 rows fetched.
+
+SQL>
+SQL> -- Runtime quantities do not use the cost estimate.
+SQL> SELECT COUNT(*) FROM (SELECT n FROM og_fetch_offset_cost_t FETCH FIRST 10 PERCENT ROWS ONLY) t;
+
+COUNT(*)
+--------------------
+10
+
+1 rows fetched.
+
+SQL> SELECT COUNT(*) FROM (SELECT n FROM og_fetch_offset_cost_t OFFSET 90 ROWS FETCH FIRST 20 PERCENT ROWS ONLY) t;
+
+COUNT(*)
+--------------------
+10
+
+1 rows fetched.
+
+SQL> SELECT COUNT(*) FROM (SELECT n FROM og_fetch_offset_cost_t ORDER BY k FETCH FIRST 10 PERCENT ROWS WITH TIES) t;
+
+COUNT(*)
+--------------------
+12
+
+1 rows fetched.
+
+SQL>
+SQL> -- ROWS ONLY estimates the bounded output and early-stoppable scan cost.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------
+| Id | Operation                | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT         |       |                        | 2    | 0    | 0         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM |       |                        | 2    | 0    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t OFFSET 98 ROWS;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------
+| Id | Operation               | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT        |       |                        | 2    | 2    | 2         |       |        |
+| 1  |   OFFSET STREAM         |       |                        | 2    | 2    | 2         |       |        |
+| 2  |       TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL>
+SQL> -- Top-N still prepares all input; its preparation cost is not scaled by FETCH rows.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY n OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                      | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT               |       |                        | 2    | 38   | 38        |       |        |
+| 1  |   FETCH ROWS ONLY STREAM       |       |                        | 2    | 38   | 38        |       |        |
+| 2  |     QUERY SORT ORDER BY ROWNUM |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY n FETCH FIRST 0 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                      | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT               |       |                        | 0    | 0    | 0         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM       |       |                        | 0    | 0    | 0         |       |        |
+| 2  |     QUERY SORT ORDER BY ROWNUM |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t FETCH FIRST NULL ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------
+| Id | Operation                | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT         |       |                        | 0    | 0    | 0         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM |       |                        | 0    | 0    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL>
+SQL> -- TIES retains the remaining-input estimate, even for signed zero/negative counts.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY k OFFSET 1 ROW FETCH NEXT 2 ROWS WITH TIES;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                        | 99   | 38   | 38        |       |        |
+| 1  |   FETCH ROWS WITH TIES STREAM |       |                        | 99   | 38   | 38        |       |        |
+| 2  |     QUERY SORT ORDER BY       |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL     | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY k OFFSET 2 ROWS FETCH NEXT -1 ROWS WITH TIES;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------
+| Id | Operation                     | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT              |       |                        | 98   | 38   | 38        |       |        |
+| 1  |   FETCH ROWS WITH TIES STREAM |       |                        | 98   | 38   | 38        |       |        |
+| 2  |     QUERY SORT ORDER BY       |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL     | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> SELECT COUNT(*) FROM (SELECT n FROM og_fetch_offset_cost_t ORDER BY k OFFSET 2 ROWS FETCH NEXT -1 ROWS WITH TIES) t;
+
+COUNT(*)
+--------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> -- SELECT-level estimates and FOUND_ROWS must account for input still consumed.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t UNION ALL SELECT n FROM og_fetch_offset_cost_t OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------
+| Id | Operation                 | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+--------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT          |       |                        | 2    | 5    | 5         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM  |       |                        | 2    | 5    | 5         |       |        |
+| 2  |     UNION ALL             |       |                        | 200  | 5    | 0         |       |        |
+| 3  |         TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+| 4  |         TABLE ACCESS FULL | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+--------------------------------------------------------------------------------------------------------------
+
+9 rows fetched.
+
+SQL> EXPLAIN SELECT SQL_CALC_FOUND_ROWS n FROM og_fetch_offset_cost_t OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------
+| Id | Operation                | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT         |       |                        | 2    | 2    | 0         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM |       |                        | 2    | 2    | 0         |       |        |
+| 2  |       TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL> EXPLAIN SELECT SQL_CALC_FOUND_ROWS n FROM og_fetch_offset_cost_t FETCH FIRST 0 ROWS ONLY;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------
+| Id | Operation                | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT         |       |                        | 0    | 2    | 2         |       |        |
+| 1  |   FETCH ROWS ONLY STREAM |       |                        | 0    | 2    | 2         |       |        |
+| 2  |       TABLE ACCESS FULL  | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------
+
+7 rows fetched.
+
+SQL>
+SQL> -- The legacy LIMIT formula is not changed by the new ROWS estimator.
+SQL> EXPLAIN SELECT n FROM og_fetch_offset_cost_t ORDER BY n OFFSET 1 LIMIT 2;
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------
+| Id | Operation                      | Owner | Name                   | Rows | Cost | StartCost | Bytes | Remark |
+-------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT               |       |                        | 2    | 2    | 1         |       |        |
+| 1  |   QUERY LIMIT                  |       |                        | 2    | 2    | 1         |       |        |
+| 2  |     QUERY SORT ORDER BY ROWNUM |       |                        | 100  | 38   | 1         |       |        |
+| 3  |         TABLE ACCESS FULL      | SYS   | OG_FETCH_OFFSET_COST_T | 100  | 2    | 0         |       |        |
+-------------------------------------------------------------------------------------------------------------------
+
+8 rows fetched.
+
+SQL> DROP TABLE og_fetch_offset_cost_t PURGE;
+
+Succeed.
+
+SQL>
+SQL> -- Restore the default parser after the OFFSET/FETCH cases.
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

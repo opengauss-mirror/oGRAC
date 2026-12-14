@@ -214,10 +214,13 @@ static inline status_t sql_word_as_func(sql_stmt_t *stmt, word_t *word, var_word
     return OG_SUCCESS;
 }
 
-static inline status_t sql_copy_bison_func_name_loc(sql_context_t *context, sql_text_t *src, sql_text_t *dst)
+static inline status_t sql_expr_copy_func_name(sql_stmt_t *stmt, expr_tree_t *list_expr,
+    sql_text_t *sql_text, sql_text_t *dst)
 {
-    dst->loc = src->loc;
-    return sql_copy_text(context, &src->value, &dst->value);
+    sql_text->value = list_expr->root->value.v_text;
+    sql_text->loc = list_expr->root->loc;
+    dst->loc = sql_text->loc;
+    return sql_copy_text(stmt->context, &sql_text->value, &dst->value);
 }
 
 static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, var_word_t *var_word)
@@ -229,8 +232,7 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     sql_text.value = list_expr->root->value.v_text;
     sql_text.loc = list_expr->root->loc;
     if (list->count == 1) {
-        OG_RETURN_IFERR(
-            sql_copy_bison_func_name_loc(stmt->context, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -242,13 +244,10 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     } else if (list->count == 2) {
         /* The first component may be a package or a schema: preserve the package
          * candidate and normalize only the schema candidate as a user name. */
-        OG_RETURN_IFERR(sql_copy_bison_func_name_loc(stmt->context, &sql_text, &var_word->func.org_user));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.org_user));
         OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
-        OG_RETURN_IFERR(
-            sql_copy_bison_func_name_loc(stmt->context, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -258,15 +257,9 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     } else if (list->count == 3) {
         OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
-        OG_RETURN_IFERR(
-            sql_copy_bison_func_name_loc(stmt->context, &sql_text, &var_word->func.pack));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.pack));
         list_expr = cm_galist_get(list, 2);
-        sql_text.value = list_expr->root->value.v_text;
-        sql_text.loc = list_expr->root->loc;
-        OG_RETURN_IFERR(
-            sql_copy_bison_func_name_loc(stmt->context, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -314,6 +307,8 @@ status_t sql_create_datetime_const_expr(sql_stmt_t *stmt, expr_tree_t **expr, co
     source_location_t loc);
 status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const char* val, galist_t *list,
     expr_node_type_t type, source_location_t loc);
+status_t sql_bind_static_pl_collection_expr(sql_stmt_t *stmt, expr_tree_t *expr, int32 begin, int32 end);
+status_t sql_bison_create_cursor_rowid_param(sql_stmt_t *stmt, name_with_owner *cursor, expr_tree_t **expr);
 status_t sql_create_pl_attr_expr(sql_stmt_t *stmt, expr_tree_t **expr, const text_t *name, const text_t *attr_name,
     source_location_t loc, bool32 *matched);
 status_t sql_create_indices_expr(sql_stmt_t *stmt, expr_tree_t **expr, int32 start, int32 end, source_location_t loc);

@@ -34,6 +34,7 @@ extern "C" {
 #endif
 
 #define DTC_SQL_SESSION_NUM (2)
+#define DTC_BACKGROUND_SESSION_NUM (2) // DMON and reform coordinator.
 #define DTC_KNL_SESSION_NUM (OG_DTC_MAX_TASK_NUM + OG_MES_MAX_CHANNEL_NUM) // OG_MES_MAX_CHANNEL_NUM is used for message receive thread session.
 
 typedef struct st_dtc_session_pool {

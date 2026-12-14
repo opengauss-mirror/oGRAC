@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * og_miner.c
- *
- *
- * IDENTIFICATION
- * src/ogbox/og_miner.c
- *
- * -------------------------------------------------------------------------
  */
 #include <string.h>
 #include "og_tbox_module.h"
@@ -695,6 +682,9 @@ void miner_calc_ctrlfile_checksum(database_ctrl_t *ctrl)
     uint32 max_pages = ctrl->core.clustered ? CTRL_MAX_PAGES_CLUSTERED : CTRL_MAX_PAGES_NONCLUSTERED;
 
     for (i = 1; i < max_pages; i++) {
+        if (ctrl->core.clustered && i >= CTRL_REDO_MAILBOX_BEGIN) {
+            continue;
+        }
         page_calc_checksum((page_head_t *)&pages[i], OG_DFLT_CTRL_BLOCK_SIZE);
     }
 }
@@ -708,6 +698,9 @@ status_t miner_verify_ctrlfile(database_ctrl_t *ctrl, bool32 is_checksum)
         return OG_SUCCESS;
     }
     for (i = 0; i < max_pages; i++) {
+        if (i == 0 || (ctrl->core.clustered && i >= CTRL_REDO_MAILBOX_BEGIN)) {
+            continue;
+        }
         bool8 had_error = OG_FALSE;
         if (pages[i].head.pcn != pages[i].tail.pcn) {
             had_error = OG_TRUE;

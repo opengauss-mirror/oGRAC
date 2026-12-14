@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * srv_param.c
- *
- *
- * IDENTIFICATION
- * src/server/params/srv_param.c
- *
- * -------------------------------------------------------------------------
  */
 #include "srv_module.h"
 #include "ogsql_stmt.h"
@@ -33,6 +20,7 @@
 #include "cbo_base.h"
 #include "srv_device_adpt.h"
 #include "srv_params_raft_and_log.h"
+#include "load_others.h"
 #include "ddl_parser.h"
 #include "dtc_rbp_rt_aly.h"
 
@@ -177,6 +165,30 @@ config_item_t g_parameters[] = {
     { "_RCY_CHECK_PCN", OG_TRUE, ATTR_NONE, "TRUE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
       PARAM__RCY_CHECK_PCN, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_rcy_check_pcn,
       sql_notify_als_bool, NULL },
+    { "_RCY_CHECK_GROUP_PAGES", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-",
+      "0:off, 1:report page outside declared group page set, 2:1+probe in-set accesses, 3:2+self test", "OG_TYPE_INTEGER", NULL,
+      PARAM__RCY_CHECK_GROUP_PAGES, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_uint32,
+      sql_notify_als_rcy_check_group_pages, NULL, NULL },
+    { "_RCY_PAGE_PARALLEL", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-",
+      "0:off, 1:page level parallel replay on standby (restart required; read service is refused while on)",
+      "OG_TYPE_INTEGER", NULL,
+      PARAM__RCY_PAGE_PARALLEL, EFFECT_REBOOT, CFG_INS, sql_verify_als_uint32, NULL, NULL, NULL },
+    { "_RCY_PP_PARSERS", OG_TRUE, ATTR_NONE, "2", NULL, NULL, "-",
+      "[1,16]: page-parallel parser thread count (applies at next PP prepare)", "OG_TYPE_INTEGER", NULL,
+      PARAM__RCY_PP_PARSERS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_uint32,
+      sql_notify_als_rcy_pp_parsers, NULL, NULL },
+    { "_RCY_PP_BATCH_RING_DEPTH", OG_TRUE, ATTR_NONE, "8192", NULL, NULL, "-",
+      "power-of-two [8,8192]: page-parallel in-flight batch metadata ceiling (applies at next PP prepare)",
+      "OG_TYPE_INTEGER", NULL, PARAM__RCY_PP_BATCH_RING_DEPTH, EFFECT_IMMEDIATELY, CFG_INS,
+      sql_verify_als_uint32, sql_notify_als_rcy_pp_batch_ring_depth, NULL, NULL },
+    { "_RCY_PP_BUF_RING_MB", OG_TRUE, ATTR_NONE, "512", NULL, NULL, "-",
+      "[64,4096]: page-parallel redo byte ring size in MB (1MB units, applies at next PP prepare)",
+      "OG_TYPE_INTEGER", NULL, PARAM__RCY_PP_BUF_RING_MB, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_uint32,
+      sql_notify_als_rcy_pp_buf_ring_mb, NULL, NULL },
+    { "_RCY_PP_BATCH_END_N", OG_TRUE, ATTR_NONE, "128", NULL, NULL, "-",
+      "[1,4096]: publish kernel LSN/SCN every N batches (logic/DDL batches always fence)",
+      "OG_TYPE_INTEGER", NULL, PARAM__RCY_PP_BATCH_END_N, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_uint32,
+      sql_notify_als_rcy_pp_batch_end_n, NULL, NULL },
     { "_SGA_CORE_DUMP_CONFIG", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-", "[0,65535]", "OG_TYPE_INTEGER", NULL,
       PARAM__SGA_CORE_DUMP_CONFIG, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_sga_core_dump_config,
       sql_notify_als_sga_core_dump_config, NULL, NULL },
@@ -194,20 +206,32 @@ config_item_t g_parameters[] = {
     { "_TEMPTABLE_SUPPORT_BATCH_INSERT", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN",
       NULL, PARAM__TEMPTABLE_SUPPORT_BATCH_INSERT, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool,
       sql_notify_als_temptable_support_batch, sql_notify_als_bool, NULL },
-    { "_ENABLE_REMOTE_DISTRIBUTE_LOCK", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN",
-      NULL, PARAM__ENABLE_REMOTE_DISTRIBUTE_LOCK, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool,
-      sql_notify_als_enable_remote_distribute_lock, sql_notify_als_bool, NULL },
-    { "_ENABLE_UBSMEM", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
-      PARAM__ENABLE_UBSMEM, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_enable_ubsmem,
+    { "_ENABLE_GBP", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
+      PARAM__ENABLE_GBP, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_enable_gbp,
       sql_notify_als_bool, NULL },
-    { "_UB_PAGE_HOT_THRESHOLD", OG_TRUE, ATTR_NONE, "100", NULL, NULL, "-", "[1,10000]", "OG_TYPE_INTEGER", NULL,
-      PARAM__UB_PAGE_HOT_THRESHOLD, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_ub_page_hot_threshold,
-      sql_notify_als_ub_page_hot_threshold, NULL, NULL },
-    { "_UB_PAGE_HOT_TIMEOUT", OG_TRUE, ATTR_NONE, "2", NULL, NULL, "-", "[1,1000]", "OG_TYPE_INTEGER", NULL,
-      PARAM__UB_PAGE_HOT_TIMEOUT, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_ub_page_hot_timeout,
-      sql_notify_als_ub_page_hot_timeout, NULL, NULL },
-    { "UBS_CLUSTER_HOSTS", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
-      PARAM_UBS_CLUSTER_HOSTS, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    { "_ENABLE_GBP_RC", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
+      PARAM__ENABLE_GBP_RC, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
+      sql_notify_als_bool, NULL },
+    { "_ENABLE_SCN_UBSMEM", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
+      PARAM__ENABLE_SCN_UBSMEM, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
+      sql_notify_als_bool, NULL },
+    { "_ENABLE_GBP_STATS", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
+      PARAM__ENABLE_GBP_STATS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_enable_gbp_stats,
+      sql_notify_als_bool, NULL },
+    { "_GBP_PAGE_HOT_THRESHOLD", OG_TRUE, ATTR_NONE, "100", NULL, NULL, "-", "[1,10000]", "OG_TYPE_INTEGER", NULL,
+      PARAM__GBP_PAGE_HOT_THRESHOLD, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_gbp_page_hot_threshold,
+      sql_notify_als_gbp_page_hot_threshold, NULL, NULL },
+    { "_GBP_PAGE_HOT_TIMEOUT", OG_TRUE, ATTR_NONE, "2", NULL, NULL, "-", "[1,1000]", "OG_TYPE_INTEGER", NULL,
+      PARAM__GBP_PAGE_HOT_TIMEOUT, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_gbp_page_hot_timeout,
+      sql_notify_als_gbp_page_hot_timeout, NULL, NULL },
+    { "_GBP_RECYCLE_SCAN_BUDGET", OG_TRUE, ATTR_NONE, "128", NULL, NULL, "-", "[1,100000]", "OG_TYPE_INTEGER", NULL,
+      PARAM__GBP_RECYCLE_SCAN_BUDGET, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_gbp_recycle_scan_budget,
+      sql_notify_als_gbp_recycle_scan_budget, NULL, NULL },
+    { "_GBP_RECYCLE_NEED_CKPT_EARLY", OG_TRUE, ATTR_NONE, "16", NULL, NULL, "-", "[1,100000]", "OG_TYPE_INTEGER", NULL,
+      PARAM__GBP_RECYCLE_NEED_CKPT_EARLY, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_gbp_recycle_need_ckpt_early,
+      sql_notify_als_gbp_recycle_need_ckpt_early, NULL, NULL },
+    { "GBP_UBS_CLUSTER_HOSTS", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_GBP_UBS_CLUSTER_HOSTS, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
     /* *************************************************************************
     agent parameters,
     private area size = (_AGENT_STACK_SIZE
@@ -305,34 +329,44 @@ config_item_t g_parameters[] = {
       sql_notify_als_archive_dest_n, NULL, "LOG_ARCHIVE_DEST_10" },
     { "ARCHIVE_DEST_STATE_1", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_1, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_1" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_1" },
     { "ARCHIVE_DEST_STATE_2", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_2, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_2" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_2" },
     { "ARCHIVE_DEST_STATE_3", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_3, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_3" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_3" },
     { "ARCHIVE_DEST_STATE_4", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_4, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_4" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_4" },
     { "ARCHIVE_DEST_STATE_5", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_5, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_5" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_5" },
     { "ARCHIVE_DEST_STATE_6", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_6, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_6" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_6" },
     { "ARCHIVE_DEST_STATE_7", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_7, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_7" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_7" },
     { "ARCHIVE_DEST_STATE_8", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_8, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_8" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_8" },
     { "ARCHIVE_DEST_STATE_9", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_9, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_9" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_9" },
     { "ARCHIVE_DEST_STATE_10", OG_TRUE, ATTR_NONE, "ENABLE", NULL, NULL, "-", "ENABLE,DEFER,ALTERNATE",
       "OG_TYPE_VARCHAR", NULL, PARAM_LOG_ARCHIVE_DEST_STATE_10, EFFECT_IMMEDIATELY, CFG_INS,
-      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n, NULL, "LOG_ARCHIVE_DEST_STATE_10" },
+      sql_verify_als_log_archive_dest_state_n, sql_notify_als_archive_dest_state_n,
+      srv_notify_archive_dest_state_pfile, "LOG_ARCHIVE_DEST_STATE_10" },
     { "ARCHIVE_FORMAT", OG_TRUE, ATTR_NONE, "arch_%t_%r_%s.arc", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
       PARAM_LOG_ARCHIVE_FORMAT, EFFECT_REBOOT, CFG_INS, sql_verify_als_comm, sql_notify_als_archive_format, NULL,
       "LOG_ARCHIVE_FORMAT" },
@@ -367,10 +401,11 @@ config_item_t g_parameters[] = {
       PARAM__CHECKPOINT_MERGE_IO, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_ckpt_merge_io,
       sql_notify_als_bool, NULL },
     { "CHECKPOINT_GROUP_SIZE", OG_TRUE, ATTR_NONE, "4096", NULL, NULL, "-", "[1,8192]", "OG_TYPE_INTEGER", NULL,
-      PARAM_CHECKPOINT_GROUP_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_als_ckpt_group_size, NULL, NULL, NULL },
-    { "LOG_REPLAY_PROCESSES", OG_TRUE, ATTR_NONE, "1", NULL, NULL, "-", "[1,128]", "OG_TYPE_INTEGER", NULL,
+      PARAM_CHECKPOINT_GROUP_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_als_ckpt_group_size,
+      NULL, NULL, NULL },
+    { "LOG_REPLAY_PROCESSES", OG_TRUE, ATTR_NONE, "1", NULL, NULL, "-", "[1,512]", "OG_TYPE_INTEGER", NULL,
       PARAM_LOG_REPLAY_PROCESSES, EFFECT_REBOOT, CFG_INS, sql_verify_als_rcy_params, NULL, NULL, NULL },
-    { "REPLAY_PRELOAD_PROCESSES", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-", "[0,128]", "OG_TYPE_INTEGER", NULL,
+    { "REPLAY_PRELOAD_PROCESSES", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-", "[0,512]", "OG_TYPE_INTEGER", NULL,
       PARAM_REPLAY_PRELOAD_PROCESSES, EFFECT_REBOOT, CFG_INS, sql_verify_als_rcy_preload_process, NULL, NULL, NULL },
     { "_RCY_SLEEP_INTERVAL", OG_TRUE, ATTR_NONE, "32", NULL, NULL, "-", "[1,1024]", "OG_TYPE_INTEGER", NULL,
       PARAM__RCY_SLEEP_INTERVAL, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_rcy_sleep_interval,
@@ -393,6 +428,8 @@ config_item_t g_parameters[] = {
       EFFECT_REBOOT, CFG_INS, sql_verify_als_ip, NULL, NULL, NULL },
     { "REPL_PORT", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-", "0,[1024,65535]", "OG_TYPE_INTEGER", NULL, PARAM_REPL_PORT,
       EFFECT_REBOOT, CFG_INS, sql_verify_als_repl_port, NULL, NULL, NULL },
+    { "PRIMARY_REPL_ADDR", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_PRIMARY_REPL_ADDR, EFFECT_REBOOT, CFG_INS, sql_verify_als_primary_repl_addr, NULL, NULL, NULL },
     { "REPL_TRUST_HOST", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL, PARAM_REPL_TRUST_HOST,
       EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_ip, sql_notify_als_repl_host, NULL, NULL },
     { "REPL_AUTH", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL, PARAM_REPL_AUTH,
@@ -769,6 +806,8 @@ config_item_t g_parameters[] = {
     { "_LNS_WAIT_TIME", OG_TRUE, ATTR_NONE, "3", NULL, NULL, "-", "[0,4294967295]", "OG_TYPE_INTEGER", NULL,
       PARAM__LSND_WAIT_TIME, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_uint32, sql_notify_als_lsnd_wait_time, NULL,
       NULL },
+    { "_LSND_SEND_SLOT_NUM", OG_TRUE, ATTR_NONE, "32", NULL, NULL, "_", "[1,63]", "OG_TYPE_INTEGER", NULL,
+      PARAM__LSND_SEND_SLOT_NUM, EFFECT_REBOOT, CFG_INS, sql_verify_als_lsnd_send_slot_num, NULL, NULL, NULL },
     { "_PRIVATE_KEY_LOCKS", OG_TRUE, ATTR_NONE, "8", NULL, NULL, "_", "[8, 128]", "OG_TYPE_INTEGER", NULL,
       PARAM_PRIVATE_KEY_LOCKS, EFFECT_REBOOT, CFG_INS, sql_verify_als_private_key_locks,
       sql_notify_als_private_key_locks, NULL, NULL },
@@ -864,7 +903,8 @@ config_item_t g_parameters[] = {
       PARAM_LOB_REUSE_THRESHOLD, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_lob_reuse_threshold,
       sql_notify_als_lob_reuse_threshold, NULL, NULL },
     { "ENABLE_LOCAL_INFILE", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
-      PARAM_ENABLE_LOCAL_INFILE, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_enable_local_infile, NULL,
+      PARAM_ENABLE_LOCAL_INFILE, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_enable_local_infile,
+      sql_notify_als_bool,
       NULL },
 
     // array datatype
@@ -1122,9 +1162,9 @@ config_item_t g_parameters[] = {
       PARAM_DTC_TXN_INFO_TASK_RATIO, EFFECT_REBOOT, CFG_INS, sql_verify_als_mes_task_ratio, NULL, NULL, NULL },
     { "RCY_NODE_READ_BUF_SIZE", OG_TRUE, ATTR_NONE, "4", NULL, NULL, "-", "[2,10]", "OG_TYPE_INTEGER", NULL,
       PARAM_RCY_NODE_READ_BUF_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_rcy_read_buf_size, NULL, NULL, NULL },
-    { "DTC_RCY_PARAL_BUF_LIST_SIZE", OG_TRUE, ATTR_NONE, "256", NULL, NULL, "-", "[2,256]", "OG_TYPE_INTEGER", NULL,
-      PARAM_DTC_RCY_PARAL_BUF_LIST_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_dtc_rcy_paral_buf_list_size, NULL, NULL,
-      NULL },
+    { "DTC_RCY_PARAL_BUF_LIST_SIZE", OG_TRUE, ATTR_NONE, "256", NULL, NULL, "-", "[2,8192]", "OG_TYPE_INTEGER", NULL,
+      PARAM_DTC_RCY_PARAL_BUF_LIST_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_dtc_rcy_paral_buf_list_size, NULL,
+      NULL, NULL },
     { "DTC_REMOTE_DATA_BUF_SIZE", OG_TRUE, ATTR_NONE, "128M", NULL, NULL, "-", "[64M, 32T]", "OG_TYPE_INTEGER", NULL,
       PARAM_DTC_REMOTE_DATA_BUF_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_als_data_buffer_size, NULL, NULL, NULL },
     { "DTC_REMOTE_BUF_POOL_NUM", OG_TRUE, ATTR_NONE, "1", NULL, NULL, "-", "[1, 128]", "OG_TYPE_INTEGER", NULL,
@@ -1265,6 +1305,19 @@ config_item_t g_parameters[] = {
     { "PEER_FLUSH_LSN_TIMEOUT_MS", OG_TRUE, ATTR_NONE, "5000", NULL, NULL, "-", "[1,4294967295]", "OG_TYPE_INTEGER", NULL,
       PARAM_PEER_FLUSH_LSN_TIMEOUT_MS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_peer_flush_lsn_timeout_ms,
       sql_notify_als_peer_flush_lsn_timeout_ms, NULL, NULL },
+    { "ENABLE_DUAL_CLUSTER", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
+      PARAM_ENABLE_DUAL_CLUSTER, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
+      sql_notify_als_bool, NULL },
+    /* Oracle-like REMOTE_LISTENER: SCAN VIP:port list for CMS SCAN redirect registration */
+    { "REMOTE_LISTENER", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_REMOTE_LISTENER, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    /* SCAN redirect landing IP: derived from CMS vip.conf VIP_MAP[INSTANCE_ID] (no LOCAL_LISTENER). */
+    /* SCAN registry service name is fixed to ogdb (not configurable). */
+    /* SHORT|LONG|THROUGHPUT|SERVICE_TIME — load metric for REG */
+    /* Oracle default CLB_GOAL=LONG (session count); SHORT=resp_ms; THROUGHPUT=tps */
+    { "SCAN_LOAD_MODE", OG_TRUE, ATTR_NONE, "LONG", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_SCAN_LOAD_MODE, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    /* SCAN_REG_INTERVAL_MS removed: REG heartbeat fixed at 1000ms in srv_scan_register.c */
 };
 
 void srv_get_config_info(config_item_t **params, uint32 *count)
@@ -1845,6 +1898,12 @@ static status_t sql_bison_extra_als_plan_display_format(SQL_BISON_VERIFY_ARGS)
     return OG_SUCCESS;
 }
 
+static status_t sql_bison_verify_replay_process_range(SQL_BISON_VERIFY_ARGS)
+{
+    uint32 limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
+    return sql_bison_verify_uint32_range(se, source, def, min_value, (int64)limit);
+}
+
 #define SQL_BISON_PARAM(name, verifier) \
     { name, verifier, 0, 0 }
 #define SQL_BISON_PARAM_RANGE(name, verifier, min_value, max_value) \
@@ -2054,7 +2113,7 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
         OG_MIN_LOG_BUFFER_SIZE, OG_MAX_LOG_BUFFER_SIZE),
     SQL_BISON_PARAM("LOG_FILE_NAME_CONVERT", sql_bison_extra_als_convert),
     SQL_BISON_PARAM("LOG_HOME", sql_bison_extra_als_file_dir),
-    SQL_BISON_PARAM_RANGE("LOG_REPLAY_PROCESSES", sql_bison_verify_uint32_range,
+    SQL_BISON_PARAM_RANGE("LOG_REPLAY_PROCESSES", sql_bison_verify_replay_process_range,
         OG_DEFAULT_PARAL_RCY, OG_MAX_PARAL_RCY),
     SQL_BISON_PARAM("LSNR_ADDR", sql_bison_extra_als_ip),
     SQL_BISON_PARAM_RANGE("LSNR_PORT", sql_bison_verify_uint32_range,
@@ -2166,7 +2225,7 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
         0, OG_INVALID_ID32),
     SQL_BISON_PARAM("RECYCLEBIN", sql_bison_verify_bool),
     SQL_BISON_PARAM("REPLACE_PASSWORD_VERIFY", sql_bison_verify_bool),
-    SQL_BISON_PARAM_RANGE("REPLAY_PRELOAD_PROCESSES", sql_bison_verify_uint32_range,
+    SQL_BISON_PARAM_RANGE("REPLAY_PRELOAD_PROCESSES", sql_bison_verify_replay_process_range,
         0, OG_MAX_PARAL_RCY),
     SQL_BISON_PARAM("REPL_ADDR", sql_bison_extra_als_ip),
     SQL_BISON_PARAM("REPL_AUTH", sql_bison_verify_bool),

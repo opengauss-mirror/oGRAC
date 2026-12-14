@@ -1,16 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
- * -------------------------------------------------------------------------
- *
- * bak_storage_adapter.c
- *
- * IDENTIFICATION
- * src/kernel/backup/bak_storage_adapter.c
- *
- * -------------------------------------------------------------------------
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
  */
 
 #include <dirent.h>
@@ -27,6 +24,7 @@
 #include "cm_error.h"
 #include "cm_file.h"
 #include "srv_device_adpt.h"
+#include "ogbackup_log.h"
 
 #define BAK_OFFLINE_COPY_BUFFER_SIZE SIZE_M(1)
 #define BAK_OFFLINE_DSS_CONN_PREFIX "UDS:"
@@ -182,6 +180,12 @@ status_t bak_offline_resolve_target_path(const char *target_dir, const char *tar
     return bak_offline_check_no_symlink(path, OG_TRUE);
 }
 
+/*
+ * oGRAC publishes its data directory through a directory symlink, and CONTROL_FILES
+ * keeps that path. Follow a symlink only when it resolves to a directory. A symlink
+ * to a file, or a dangling symlink, is refused so open(O_TRUNC) cannot overwrite
+ * an unrelated file.
+ */
 status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exist)
 {
     if (path == NULL || path[0] == '\0' || strlen(path) >= OG_MAX_FILE_PATH_LENGH) {
@@ -226,8 +230,11 @@ status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exis
             return OG_ERROR;
         }
         if (S_ISLNK(st.st_mode)) {
-            printf("[ogbackup]offline restore refuses symlink path component: %s\n", partial);
-            return OG_ERROR;
+            struct stat followed;
+            if (stat(partial, &followed) != 0 || S_ISDIR(followed.st_mode) == 0) {
+                printf("[ogbackup]offline restore refuses symlink path component: %s\n", partial);
+                return OG_ERROR;
+            }
         }
         token = strtok_r(NULL, "/", &save_ptr);
     }

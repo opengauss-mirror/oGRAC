@@ -245,6 +245,9 @@ status_t cm_split_host_ip(char host[][CM_MAX_IP_LEN], const char *value);
 status_t cm_split_host_port(uint16 ports[], const char *port_addr);
 bool32 cm_check_user(white_context_t *ogx, const char *ip_str, const char *user, bool32 *hostssl);
 status_t cm_domain_to_ip(const char *hostname, char *hostip);
+/* Resolve hostname to all A/AAAA (deduped). Literal IP -> single entry. SCAN typically 1~3. */
+#define CM_MAX_DNS_ADDRS 8
+status_t cm_domain_to_ips(const char *hostname, char ips[][CM_MAX_IP_LEN], uint32 max_cnt, uint32 *out_cnt);
 #ifdef __cplusplus
 }
 #endif

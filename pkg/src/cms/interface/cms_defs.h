@@ -73,6 +73,8 @@
 #define CMS_MAX_NODE_COUNT              64
 #define CMS_MAX_RESOURCE_GRP_COUNT      32
 #define CMS_MAX_RESOURCE_COUNT          64
+/* VIP home/run node: not bound / unknown */
+#define CMS_RES_INVALID_NODE_ID         ((uint32)0xFFFFFFFF)
 #define CMS_MAX_UDS_CLI_COUNT           64
 #define CMS_MAX_UDS_SESSION_COUNT       (CMS_MAX_RESOURCE_COUNT + CMS_MAX_UDS_CLI_COUNT)
 

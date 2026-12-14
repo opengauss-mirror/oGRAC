@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co., Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_xact_log.c
- *
- *
- * IDENTIFICATION
- * src/kernel/xact/knl_xact_log.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_xact_module.h"
 #include "dtc_txn_hot.h"
@@ -270,7 +257,9 @@ void rd_tx_begin(knl_session_t *session, log_entry_t *log)
     }
     tx_id_t tx_id = tx_xmap_get_txid(session, xid->xmap);
     undo_t *undo = &session->kernel->undo_ctx.undos[tx_id.seg_id];
-    tx_item_t *tx_item = &undo->items[tx_id.item_id];
+    /* Recovery can replay a transaction page before its in-memory item array is built. */
+    tx_item_t *tx_item = (session->kernel->attr.enable_gbp_rc && undo->items == NULL) ? NULL :
+        &undo->items[tx_id.item_id];
     if (!DB_IS_PRIMARY(&session->kernel->db) && !DB_NOT_READY(session) && dtc_rcy->full_recovery) {
         tx_area_t *area = &session->kernel->tran_ctx;
         cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
@@ -325,7 +314,9 @@ void rd_tx_end(knl_session_t *session, log_entry_t *log)
     tx_id_t tx_id = tx_xmap_get_txid(session, redo->xmap);
     undo_set_t *undo_set = UNDO_SET(session, XMAP_INST_ID(redo->xmap));
     undo_t *undo = &undo_set->undos[tx_id.seg_id];
-    tx_item_t *tx_item = &undo->items[tx_id.item_id];
+    /* A remote undo set need not have an item array until rollback/deposit initialization. */
+    tx_item_t *tx_item = (session->kernel->attr.enable_gbp_rc && undo->items == NULL) ? NULL :
+        &undo->items[tx_id.item_id];
     bool32 is_skip = session->page_stack.is_skip[session->page_stack.depth - 1];
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
     if (session->log_diag) {
@@ -336,6 +327,7 @@ void rd_tx_end(knl_session_t *session, log_entry_t *log)
     if (!redo->is_auton && txn->scn > undo->ow_scn && !SESSION_IS_LOG_ANALYZE(session) &&
         txn->status != (uint8)XACT_PHASE1) {
         KNL_SET_SCN(&undo->ow_scn, txn->scn);
+        dtc_txn_hot_raise_ow_scn(session, tx_id.seg_id, undo->ow_scn);
     }
 
     if (!is_skip) {
@@ -406,7 +398,8 @@ void rd_xa_phase1(knl_session_t *session, log_entry_t *log)
     tx_id_t tx_id = tx_xmap_get_txid(session, redo->xmap);
     undo_set_t *undo_set = UNDO_SET(session, XMAP_INST_ID(redo->xmap));
     undo_t *undo = &undo_set->undos[tx_id.seg_id];
-    tx_item_t *tx_item = &undo->items[tx_id.item_id];
+    tx_item_t *tx_item = (session->kernel->attr.enable_gbp_rc && undo->items == NULL) ? NULL :
+        &undo->items[tx_id.item_id];
     bool32 is_skip = session->page_stack.is_skip[session->page_stack.depth - 1];
 
     if (session->log_diag) {
@@ -417,6 +410,7 @@ void rd_xa_phase1(knl_session_t *session, log_entry_t *log)
 
     if (txn->scn > undo->ow_scn && !SESSION_IS_LOG_ANALYZE(session)) {
         KNL_SET_SCN(&undo->ow_scn, txn->scn);
+        dtc_txn_hot_raise_ow_scn(session, tx_id.seg_id, undo->ow_scn);
     }
 
     if (!is_skip) {
@@ -452,7 +446,8 @@ void rd_xa_rollback_phase2(knl_session_t *session, log_entry_t *log)
     tx_id_t tx_id = tx_xmap_get_txid(session, *xmap);
     undo_set_t *undo_set = UNDO_SET(session, XMAP_INST_ID(*xmap));
     undo_t *undo = &undo_set->undos[tx_id.seg_id];
-    tx_item_t *tx_item = &undo->items[tx_id.item_id];
+    tx_item_t *tx_item = (session->kernel->attr.enable_gbp_rc && undo->items == NULL) ? NULL :
+        &undo->items[tx_id.item_id];
 
     txn->status = (uint8)XACT_PHASE2;
 

@@ -62,6 +62,12 @@ extern "C" {
 #define PARA_LOG_SPACE_WAKE_COUNT ((uint32)1024)
 
 #define PARA_LOG_FLUSH_BATCH_SIZE SIZE_K(512)
+/*
+ * Lgwr republishes the redo-file head after this much new payload. Recovery may
+ * read this far past the published write_pos, plus one staging buffer (stored
+ * with the magic). A head without the magic is not a scan limit.
+ */
+#define PARA_LOG_HEAD_FLUSH_GAP SIZE_M(32)
 #define PARA_LOG_COMMIT_WAIT_SLICE_MS ((uint32)50)
 /*
  * Recovery may see curr_lsn retreat vs file offset inside this generation (reserve then
@@ -135,6 +141,62 @@ static inline bool32 para_log_lrc_reached(int32 flushed, int32 target)
     return (bool32)(((flushed - target) & 0x7FFFFFFF) < 0x40000000);
 }
 
+/* LRC immediately after a flushed prefix. flushed < 0 means nothing on this lane has been flushed. */
+static inline int32 para_log_lrc_next(int32 flushed)
+{
+    if (flushed < 0) {
+        return 0;
+    }
+    return (flushed + 1) & 0x7FFFFFFF;
+}
+
+static inline bool32 para_log_lrc_is_next(int32 flushed, int32 lrc)
+{
+    return (bool32)(lrc == para_log_lrc_next(flushed));
+}
+
+/*
+ * lane_oldest[i] == 0 means that lane has no unflushed group and is not an upper bound.
+ * Assigned curr_lsn values start at 1. When every lane is caught up, the prefix is max_assigned.
+ */
+static inline uint64 para_log_calc_durable_prefix(const uint64 *lane_oldest, uint32 lane_count, uint64 max_assigned)
+{
+    uint64 min_unflushed = OG_INVALID_ID64;
+    uint32 i;
+
+    if (lane_oldest == NULL || lane_count == 0) {
+        return max_assigned;
+    }
+    for (i = 0; i < lane_count; i++) {
+        if (lane_oldest[i] == 0 || lane_oldest[i] >= min_unflushed) {
+            continue;
+        }
+        min_unflushed = lane_oldest[i];
+    }
+    if (min_unflushed == OG_INVALID_ID64) {
+        return max_assigned;
+    }
+    return min_unflushed - 1;
+}
+
+static inline void para_log_fill_curr_lsn_point(uint32 rst_id, uint64 curr_lsn, log_point_t *point)
+{
+    point->rst_id = rst_id;
+    point->asn = 0;
+    point->block_id = 0;
+    point->lfn = curr_lsn;
+    point->lsn = curr_lsn;
+}
+
+/* A window end past the real redo tail is not a recovery point. */
+static inline uint64 para_rbp_clamp_end_lsn(uint64 analysis_end, uint64 window_end, uint64 replayed_end, bool32 jumped)
+{
+    if (jumped && analysis_end > 0 && analysis_end < window_end) {
+        return analysis_end;
+    }
+    return replayed_end;
+}
+
 typedef union un_para_log_buf_ctl {
     struct {
         uint64 curr_byte_pos;
@@ -150,6 +212,10 @@ typedef struct st_para_log_buf_ctx {
     para_log_buf_ctl_t ctl;
     para_log_ins_status_ent_t *status_table;
     uint64 status_tbl_size;
+    /* Per status slot: foreign-lane LRC that must be flushed before this group. -1 = none. */
+    int32 *page_dep_lrc;
+    uint32 page_dep_groups;
+    uint64 page_dep_bytes;
     uint8 pad[CACHE_LINESIZE];
 } para_log_buf_ctx_t;
 
@@ -270,6 +336,35 @@ typedef struct __attribute__((aligned(128))) st_para_log_context {
     log_point_t curr_point;
     log_stat_t stat;
     para_log_dfx_t dfx;
+    /*
+     * Min curr_lsn assigned on this lane and not yet flushed. 0 means no assigned unflushed group
+     * and does not bound the RBP prefix. LRC order is not curr_lsn order. Commit does not read this.
+     */
+    volatile uint64 oldest_unflushed_lsn;
+    atomic32_t oldest_unflushed_lrc; /* lrc that owns oldest_unflushed_lsn; -1 when the lsn is 0 */
+    atomic32_t oldest_pub_seq;       /* even: the pair above is stable */
+    /*
+     * DFX flush samples for this writer's redo files. Written by its lgwr only while
+     * ENABLE_PARA_LOG_DFX is on. The pad keeps this word off oldest_unflushed_*.
+     * 0 until the first sample. Samples stay with the file until its asn changes.
+     * The value is a pointer stored with cm_atomic_set_u64 / cm_atomic_barrier_read.
+     */
+    uint8 stat_mark_pad[CACHE_LINESIZE];
+    volatile uint64 stat_file_tab;
+    uint32 stat_file_cap;
+    uint32 stat_alloc_warned;
+    /*
+     * Cached first block of head_buf_file, so the 32MB write_pos publish does not
+     * re-read the ctrl backup. Invalid after the current file changes.
+     * head_flushed_wpos is the write_pos last stored in that current file's head.
+     */
+    bool32 head_buf_valid;
+    int32 head_buf_file;
+    uint64 head_flushed_wpos;
+    /* Archive thread asks this group's lgwr to switch; only lgwr consumes it. */
+    atomic32_t archive_force_switch;
+    /* Epoch of the force-archive round that already switched this group once. */
+    uint32 archive_force_epoch;
 } para_log_context_t;
 
 typedef char para_log_files_slot_assert
@@ -317,12 +412,36 @@ static inline int32 get_log_buf_next_lrc(int32 lrc, uint32 power)
     return (lrc + get_log_buf_ring_size(power)) & 0x7FFFFFFF;
 }
 
+/* Class 0 keeps the old path: replay loads the group body. PAGE_ONE is a structural hint only. */
+#define PARA_LOG_RCY_REPLAY_LOAD 0u
+#define PARA_LOG_RCY_REPLAY_PAGE_ONE 1u
+
 typedef struct st_para_log_rcy_idx_ent {
     uint64 lsn; /* group->lsn (curr_lsn) */
     int64 offset;
     uint32 file_idx;
     uint32 disk_size;
+    uint32 page; /* set together with replay_class PAGE_ONE */
+    uint16 file;
+    uint8 replay_class;
+    uint8 reserved;
 } para_log_rcy_idx_ent_t;
+
+/*
+ * Called while the index scan already holds the group body. The pointer is copied onto the
+ * stream at create, so a later create does not see it. NULL leaves every entry as REPLAY_LOAD.
+ */
+typedef status_t (*para_log_rcy_group_visit_t)(knl_session_t *session, uint8 node_id, uint32 lane,
+                                               log_group_t *group, para_log_rcy_idx_ent_t *ent);
+
+typedef struct st_para_arch_rcy_slot {
+    log_file_t file;
+    log_file_ctrl_t ctrl;
+    int32 handle;
+    uint64 end_lsn;
+    uint32 asn;
+    uint32 rst_id;
+} para_arch_rcy_slot_t;
 
 typedef struct st_para_log_rcy_cursor {
     uint32 group_id;
@@ -347,11 +466,28 @@ typedef struct st_para_log_rcy_cursor {
     bool32 has_group;
     bool32 eof;
     bool32 garbage_skip;   /* just skipped padding/CRC misalignment; leftover fragments are not end-of-file */
-    bool32 seen_post_ckpt; /* this file has already accepted groups with lsn > rcy_lsn; later <= rcy means leftover */
+    /*
+     * Where this writer keeps appending after replay. tail_file and tail_max_lsn follow
+     * groups with lsn > rcy only. A later lsn <= rcy group extends tail_end only inside
+     * that same file: ring order is not ASN order, and an older full redo must not become
+     * curr_file. tail_ready means the scan finished; tail_file is OG_INVALID_ID32 when
+     * no post-checkpoint group exists.
+     */
+    bool32 tail_ready;
+    uint32 tail_file;
+    int64 tail_end;
+    uint64 tail_max_lsn;
     para_log_rcy_idx_ent_t *idx; /* when non-NULL idx_cap is allocated count; when NULL cap/count must be 0 */
     uint32 idx_count;
     uint32 idx_cap;
     uint32 idx_pos;
+    /* Archive phase is consumed before the online ring. Slots are not online files[]. */
+    log_file_t *read_file;
+    int32 read_handle;
+    bool32 arch_phase;
+    uint32 arch_count;
+    uint32 arch_pos;
+    para_arch_rcy_slot_t *arch_slots;
 } para_log_rcy_cursor_t;
 
 typedef struct st_para_log_rcy_stream {
@@ -363,6 +499,9 @@ typedef struct st_para_log_rcy_stream {
     uint32 writer_count;
     int32 peeked_writer;
     bool32 done;
+    bool32 idx_ready; /* index and tail high-water are complete for rcy_lsn */
+    para_log_rcy_group_visit_t group_visit; /* copied at create; NULL unless this build should parse */
+    uint32 visit_gen;
     para_log_rcy_cursor_t cursors[CPU_SEG_MAX_NUM];
 } para_log_rcy_stream_t;
 
@@ -379,28 +518,121 @@ bool32 para_log_need_flush(knl_session_t *session);
 status_t para_log_init(knl_session_t *session);
 status_t para_log_check_db_mode(knl_session_t *session);
 status_t para_log_check_unsupported(knl_session_t *session);
+status_t para_log_reject_time_pitr(knl_session_t *session);
+status_t para_log_request_archive_switch(knl_session_t *session, para_log_context_t *ogx);
+status_t para_log_switch_logfile(knl_session_t *session);
+/* Drain copied redo and write file heads so backup can read a stable last_lsn. */
+status_t para_log_backup_sync(knl_session_t *session);
 status_t para_log_file_load(knl_session_t *session);
 void para_log_close(knl_session_t *session);
 status_t para_log_self_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, uint64 *lsn);
 status_t para_log_flush_by_numa(knl_session_t *session, uint32 numa_id);
 void para_log_proc(thread_t *thread);
 void para_log_write(knl_session_t *session, uint32 total_size, log_group_t *group, uint32 ori_group_size);
+/* Page-redo phase. Cross-thread updates use the helpers below. */
+#define PARA_PAGE_REDO_IDLE 0u
+#define PARA_PAGE_REDO_COPY 1u
+#define PARA_PAGE_REDO_DROP 2u
+
+static inline uint8 para_log_page_redo_phase(knl_session_t *session)
+{
+    return __atomic_load_n(&session->para_page_redo_phase, __ATOMIC_ACQUIRE);
+}
+
+static inline void para_log_set_page_redo_phase(knl_session_t *session, uint8 phase)
+{
+    __atomic_store_n(&session->para_page_redo_phase, phase, __ATOMIC_RELEASE);
+}
+
+static inline bool32 para_log_cas_page_redo_phase(knl_session_t *session, uint8 expect, uint8 desire)
+{
+    return (bool32)__atomic_compare_exchange_n(&session->para_page_redo_phase, &expect, desire, 0, __ATOMIC_ACQ_REL,
+                                               __ATOMIC_ACQUIRE);
+}
+
+/* Called under the page latch, before unlatch. Not on the commit wait path. */
+void para_log_note_page_redo(knl_session_t *session, struct st_buf_ctrl *ctrl);
+/* Restore snapped page redo when this atomic op copies no WAL group. */
+void para_log_abort_page_redo(knl_session_t *session);
+/* Drop a copied page-redo mark once that LRC is already on disk. */
+void para_log_retire_page_redo(knl_session_t *session, struct st_buf_ctrl *ctrl);
+/* True when this page's published lane LRC is durable. Zero is retired. PENDING is not. */
+bool32 para_log_page_redo_covered(uint64 pub, const int32 *flushed_lrc, uint32 group_count);
+/* Own-lane LRC plus each cross-lane dependency. dep_need[i] < 0 means that lane has no dependency. */
+static inline bool32 para_log_page_image_durable(uint64 pub, const int32 *flushed_lrc, uint32 group_count,
+                                                 const int32 *dep_need)
+{
+    uint32 i;
+
+    if (!para_log_page_redo_covered(pub, flushed_lrc, group_count)) {
+        return OG_FALSE;
+    }
+    if (dep_need == NULL) {
+        return OG_TRUE;
+    }
+    for (i = 0; i < group_count; i++) {
+        if (dep_need[i] < 0) {
+            continue;
+        }
+        if (flushed_lrc == NULL || !para_log_lrc_reached(flushed_lrc[i], dep_need[i])) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+/* Wait until this page's latest redo lane has flushed. */
+status_t para_log_flush_page_redo(knl_session_t *session, struct st_buf_ctrl *ctrl);
+bool32 para_log_ctrl_image_durable(knl_session_t *session, struct st_buf_ctrl *ctrl);
+uint64 para_log_load_durable_prefix(knl_session_t *session);
+void para_log_publish_rbp_prefix(knl_session_t *session);
 status_t para_log_fredosync(device_type_t type, int32 handle);
 /* commit waits for this LRC flushed and all lanes' reserved COPIED prefix flushed; not the global flushed_lsn */
 status_t para_log_commit_flush(knl_session_t *session);
 status_t para_log_check_asn(knl_session_t *session);
 void para_log_recycle_file(knl_session_t *session, uint32 group_id, log_point_t *point);
 void para_log_ckpt_flush_rcy_off(knl_session_t *session);
+/* Mark or clear the on-disk write_pos bound. Checksum must be calculated after this. */
+void para_log_stamp_wpos_bound(knl_session_t *session, log_file_t *file);
+/* log_flush_head filled this lgwr's head buffer; keep the cache with that file. */
+void para_log_note_head_flushed(knl_session_t *session, log_file_t *file);
+/* Bytes from this node's ckpt rcy_point to each writer's latest flushed offset. */
+uint64 para_log_stat_pending_bytes(knl_session_t *session);
+uint64 para_log_stat_flushed_bytes(knl_session_t *session);
 
+typedef struct st_para_log_writer_flush {
+    uint32 group_id;
+    uint32 slot;
+    uint32 asn;
+    uint64 flushed_pos; /* current redo file offset after the latest successful flush */
+    uint64 first_lsn;
+    uint64 last_lsn; /* lsn of that flush */
+    uint64 rcy_lsn;
+    uint64 pending_bytes; /* this writer's redo from rcy_lsn to flushed_pos */
+    bool32 dfx_on;
+    bool32 pending_sampled; /* 1: every straddling file had a sample at or before rcy */
+    char file_name[OG_FILE_NAME_BUFFER_SIZE];
+} para_log_writer_flush_t;
+
+bool32 para_log_writer_flush_stat(knl_session_t *session, uint32 group_id, para_log_writer_flush_t *out);
+
+/* Bumps the generation. Create copies the current function and generation onto the stream. */
+void para_log_rcy_set_group_visit(para_log_rcy_group_visit_t visit);
+uint32 para_log_rcy_group_visit_gen(void);
+bool32 para_log_rcy_stream_visit_matches(const para_log_rcy_stream_t *stream, uint32 gen);
 status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint64 rcy_lsn, const int32 *handles,
                                     para_log_rcy_stream_t **stream);
 void para_log_rcy_stream_close(para_log_rcy_stream_t *stream);
 status_t para_log_rcy_stream_reset(para_log_rcy_stream_t *stream);
+bool32 para_log_rcy_stream_reusable(const para_log_rcy_stream_t *stream, uint64 rcy_lsn);
 status_t para_log_rcy_stream_peek(para_log_rcy_stream_t *stream, log_group_t **group);
+/* Next index entry in LSN order. Does not read the group body and does not set stream->done. */
+status_t para_log_rcy_stream_peek_idx(para_log_rcy_stream_t *stream, para_log_rcy_idx_ent_t *ent, int32 *writer);
+/* Advance one index entry that was not loaded. recovered_end follows lsn. */
+void para_log_rcy_stream_skip_idx(para_log_rcy_stream_t *stream, int32 writer, uint64 lsn);
 void para_log_rcy_stream_consume(para_log_rcy_stream_t *stream);
 uint64 para_log_rcy_stream_recovered_end(const para_log_rcy_stream_t *stream);
 status_t para_log_rcy_apply_reset(knl_session_t *session, uint8 node_id, uint64 recovered_end, uint64 last_curr_lsn,
-                                  const int32 *handles);
+                                  const int32 *handles, para_log_rcy_stream_t *stream);
 status_t para_log_recover(knl_session_t *session);
 
 #ifdef __cplusplus

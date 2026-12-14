@@ -26,6 +26,7 @@
 #define __KNL_BUFFER_ACCESS_H__
 
 #include "knl_buffer.h"
+#include "ub_pool_lifecycle.h"
 #include "knl_interface.h"
 #ifdef __PROTECT_BUF__
 #include  <sys/mman.h>
@@ -112,12 +113,46 @@ static inline void buf_enter_prefetch_page_num(knl_session_t *session, page_id_t
     }
 }
 
+static inline void buf_retain_gbp_changed_scope(knl_session_t *session, ub_access_scope_t *pin)
+{
+    if (session->gbp_changed_ub_mask & pin->mask) {
+        dtc_ub_scope_leave(pin);
+    } else {
+        session->gbp_changed_ub_mask |= pin->mask;
+    }
+}
+
+static inline void buf_pin_gbp_changed_page(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    if (ctrl->shmem_page_meta == NULL) {
+        return;
+    }
+    /* Called while the page-stack pin/latch still protects the binding. Leaving
+     * the page does not finish its changed_pages store at log_atomic_op_end. */
+    ub_access_scope_t pin = dtc_ub_scope_address(ctrl->shmem_page_meta);
+    if (!pin.entered) {
+        uint32 home = dtc_ub_address_node(ctrl->shmem_page_meta);
+        if (home < DTC_UB_POOL_NODES && dtc_ub_pool_is_down(home)) {
+            /* The peer pool is gone: its store will be abandoned and the
+             * binding detached by log_set_page_lsn_one.  There is no shared
+             * page to pin until then, and no UB scope can be admitted. */
+            return;
+        }
+    }
+    knl_panic_log(pin.entered, "GBP changed page has no admitted UB scope: %u-%u",
+        ctrl->page_id.file, ctrl->page_id.page);
+    buf_retain_gbp_changed_scope(session, &pin);
+}
+
 static inline void buf_push_page(knl_session_t *session, buf_ctrl_t *page, latch_mode_t mode)
 {
     knl_panic(session->page_stack.depth < KNL_MAX_PAGE_STACK_DEPTH);
     session->page_stack.pages[session->page_stack.depth] = page;
     session->page_stack.latch_modes[session->page_stack.depth] = mode;
     session->page_stack.gbp_lock_modes[session->page_stack.depth] = 0;
+    uint32 ub_mask = page == NULL ? 0 : dtc_ub_scope_pin();
+    knl_panic_log(ub_mask != UINT32_MAX, "UB page pushed without an admitted read scope");
+    session->page_stack.ub_scope_masks[session->page_stack.depth] = ub_mask;
     session->page_stack.depth++;
 }
 
@@ -133,6 +168,8 @@ static inline void buf_pop_page(knl_session_t *session)
 
     knl_panic(session->page_stack.depth > 0);
     session->page_stack.depth--;
+    dtc_ub_scope_unpin(session->page_stack.ub_scope_masks[session->page_stack.depth]);
+    session->page_stack.ub_scope_masks[session->page_stack.depth] = 0;
 
     if (session->page_stack.depth > 0) {
         ctrl = buf_curr_page(session);

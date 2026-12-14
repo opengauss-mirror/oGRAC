@@ -214,6 +214,7 @@ typedef struct st_reform_ctx {
     bool8 started;
     volatile bool8 is_blocked;  // blocked at first init from joinning 2 joined
     volatile bool8 in_view_sync;
+    bool32 standby_follower_ckpt_held;  // Protected by the instance checkpoint disable lock.
 
     void *session;
     thread_t thread;

@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
+/*
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- *
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_xalarm.c
- *
- *
- * IDENTIFICATION
- * src/cms/cms/cms_xalarm.c
- *
- * -------------------------------------------------------------------------
  */
 #include <ctype.h>
 #include <errno.h>
@@ -48,13 +35,12 @@
 #include <xalarm/register_xalarm.h>
 #include "cms_xalarm_compat.h"
 
-#define CMS_XALARM_REBOOT_EVENT_ID         1003
+#define CMS_XALARM_REBOOT_EVENT_ID         CMS_XALARM_STOP_UB_EVENT_ID
 #define CMS_XALARM_REBOOT_ACK_EVENT_ID     1004
 #define CMS_XALARM_OOM_EVENT_ID            1005
 #define CMS_XALARM_OOM_ACK_EVENT_ID        1006
-#define CMS_XALARM_PANIC_EVENT_ID          1007
+/* CMS_XALARM_PANIC_EVENT_ID / CMS_XALARM_KERNEL_REBOOT_EVENT_ID: from cms_client.h */
 #define CMS_XALARM_PANIC_ACK_EVENT_ID      1008
-#define CMS_XALARM_KERNEL_REBOOT_EVENT_ID  1009
 #define CMS_XALARM_KERNEL_REBOOT_ACK_EVENT_ID 1010
 #define CMS_XALARM_UBUS_MEM_EVENT_ID       1013
 #define CMS_XALARM_NODE_MAP_MAX            CMS_MAX_NODE_COUNT

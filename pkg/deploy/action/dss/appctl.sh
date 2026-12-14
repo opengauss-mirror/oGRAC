@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 ################################################################################
 # DSS 部署入口（重构版）
 #
@@ -22,6 +32,10 @@ if ! eval "$(python3 "${CURRENT_PATH}/config.py" --shell-env)"; then
     echo "Failed to resolve DSS environment from config_params_lun.json/module_config." >&2
     exit 1
 fi
+
+# dssserver dynamically loads libdsslock.so (built by the main oGRAC build)
+# and its dependencies such as libogcommon.so.  Ensure they are on the loader path.
+export LD_LIBRARY_PATH="${OGRAC_HOME}/ograc/server/lib:${DSS_HOME}/lib:${LD_LIBRARY_PATH:-}"
 
 LOG_FILE="${DSS_LOG_DIR}/dss_deploy.log"
 

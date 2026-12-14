@@ -136,7 +136,11 @@ typedef struct st_clt_options {
     char *server_path; /* unix domain socket server path, due to simplified url */
     char *client_path; /* unix domain socket client path, due to simplified url */
     int16 app_kind;
-    uint8 reserverd[2]; // 4 bytes align
+    /* SCAN redirect (Oracle Net–like); -1 = unset → built-in default (no env) */
+    int8 scan_enable_redirect; /* -1 unset, 0 off, 1 on; default off */
+    int8 scan_load_balance;    /* -1 unset, 0 off, 1 on; default on (when enable on) */
+    int8 scan_failover;        /* -1 unset, 0 off, 1 on; default on */
+    int16 scan_retry_count;    /* -1 unset; default 0, max 16 */
 } clt_options_t;
 
 typedef struct st_clt_packet {
@@ -256,6 +260,7 @@ typedef struct st_clt_conn {
     uint16 has_auth : 1;
     uint8 shd_rw_split; // flag of CN rw split, 0:not split,1:on master,2:on slave,3:on master or slave
     uint8 autotrace;    // flag of autotrace type, 0:OFF, 1:ON, 2:TRACEONLY
+    void (*dcl_output)(const char *message);
     source_location_t loc;
     int32 error_code;
     char message[OG_MESSAGE_BUFFER_SIZE];

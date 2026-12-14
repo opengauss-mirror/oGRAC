@@ -1,32 +1,48 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_tran.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_tran.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_cluster_module.h"
 #include "dtc_tran.h"
 #include "dtc_database.h"
 #include "dtc_reform.h"
 #include "dtc_txn_hot.h"
+#include "dtc_gbp_server_fault.h"
+
+static latch_t g_standby_txn_latch = { 0 };
+
+void dtc_standby_set_txn_ready(knl_session_t *session, bool32 ready)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        g_rc_ctx->info.standby_get_txn = ready;
+        return;
+    }
+    /* Revoking readiness drains existing readers before any area is freed.
+     * Do not hold this latch while loading pages: MES/DCS must keep running. */
+    cm_latch_x(&g_standby_txn_latch, session->id, NULL);
+    g_rc_ctx->info.standby_get_txn = ready;
+    cm_unlatch(&g_standby_txn_latch, NULL);
+}
+
+/* The remaster deposit route is published before the local transaction area is
+ * prepared. Waiters must not read the area until this flag is set, otherwise
+ * they can see an uninitialized undo/transaction area. */
+static atomic32_t g_deposit_area_ready[OG_MAX_INSTANCES];
+
+bool32 dtc_deposit_area_ready(uint8 inst_id)
+{
+    if (inst_id >= OG_MAX_INSTANCES) {
+        return OG_FALSE;
+    }
+    return cm_atomic32_get(&g_deposit_area_ready[inst_id]) != 0;
+}
 
 status_t dtc_get_remote_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, uint8 dst_id, txn_info_t *txn_info)
 {
@@ -94,17 +110,17 @@ void dtc_flush_log(knl_session_t *session, page_id_t page_id)
     buf_bucket_t *bucket = buf_find_bucket(session, page_id);
     cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
     buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, page_id);
-    bool32 need_flush = (ctrl != NULL) && (ctrl->is_dirty || ctrl->is_marked) && OGRAC_NEED_FLUSH_LOG(session, ctrl);
+    bool32 need_flush = (ctrl != NULL) && (ctrl->is_dirty || ctrl->is_marked);
     cm_spin_unlock(&bucket->lock);
 
     if (need_flush) {
-        if (log_flush(session, NULL, NULL, NULL, NULL) != OG_SUCCESS) {
+        if (log_flush_for_page(session, ctrl) != OG_SUCCESS) {
             CM_ABORT(0, "[DTC][%u-%u]: ABORT INFO: flush redo log failed", page_id.file, page_id.page);
         }
     }
 }
 
-void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
+static void dtc_process_txn_info_req_core(void *sess, mes_message_t *msg)
 {
     knl_session_t *session = (knl_session_t *)sess;
     if (sizeof(msg_txn_info_t) != msg->head->size) {
@@ -188,6 +204,32 @@ void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
     }
 }
 
+static void dtc_process_txn_request(void *sess, mes_message_t *msg,
+                                  void (*process)(void *, mes_message_t *))
+{
+    knl_session_t *session = (knl_session_t *)sess;
+    if (!db_dual_cluster_enabled(session)) {
+        process(sess, msg);
+        return;
+    }
+    cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() && !g_rc_ctx->info.standby_get_txn) {
+        cm_unlatch(&g_standby_txn_latch, NULL);
+        /* The requester retries; do not block a MES worker during page load. */
+        mes_send_error_msg(msg->head);
+        mes_release_message_buf(msg->buffer);
+        return;
+    }
+    /* Keep transaction-page lookup and log flushing inside the reader scope. */
+    process(sess, msg);
+    cm_unlatch(&g_standby_txn_latch, NULL);
+}
+
+void dtc_process_txn_info_req(void *sess, mes_message_t *msg)
+{
+    dtc_process_txn_request(sess, msg, dtc_process_txn_info_req_core);
+}
+
 status_t dtc_get_remote_txn_snapshot(knl_session_t *session, xmap_t xmap, uint32 dst_id, txn_snapshot_t *snapshot)
 {
     msg_txn_snapshot_t request;
@@ -238,7 +280,7 @@ status_t dtc_get_remote_txn_snapshot(knl_session_t *session, xmap_t xmap, uint32
     }
 }
 
-void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
+static void dtc_process_txn_snapshot_req_core(void *sess, mes_message_t *msg)
 {
     knl_session_t *session = (knl_session_t *)sess;
     if (sizeof(msg_txn_snapshot_t) != msg->head->size) {
@@ -297,14 +339,47 @@ void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
     }
 }
 
+void dtc_process_txn_snapshot_req(void *sess, mes_message_t *msg)
+{
+    dtc_process_txn_request(sess, msg, dtc_process_txn_snapshot_req_core);
+}
+
+status_t dtc_get_local_deposit_txn_snapshot(knl_session_t *session, xmap_t xmap, txn_snapshot_t *snapshot)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        tx_get_local_snapshot(session, xmap, snapshot);
+        return OG_SUCCESS;
+    }
+    /* The caller has already resolved the owner to this node. Protect only
+     * the local deposit read; remote requests keep their original routing. */
+    cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() && !g_rc_ctx->info.standby_get_txn) {
+        cm_unlatch(&g_standby_txn_latch, NULL);
+        return OG_ERROR;
+    }
+    tx_get_local_snapshot(session, xmap, snapshot);
+    cm_unlatch(&g_standby_txn_latch, NULL);
+    return OG_SUCCESS;
+}
+
 static status_t dtc_standby_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_info_t *txn_info)
 {
     if (rc_is_master()) {
+        bool32 is_dual_cluster = db_dual_cluster_enabled(session);
+        if (is_dual_cluster) {
+            cm_latch_s(&g_standby_txn_latch, session->id, OG_FALSE, NULL);
+        }
         if (session->kernel->db.status >= DB_STATUS_INIT_PHASE2 && g_rc_ctx->info.standby_get_txn) {
             tx_get_info(session, is_scan, xid, txn_info);
         } else {
+            if (is_dual_cluster) {
+                cm_unlatch(&g_standby_txn_latch, NULL);
+            }
             cm_sleep(MES_MSG_RETRY_TIME);
             return OG_ERROR;
+        }
+        if (is_dual_cluster) {
+            cm_unlatch(&g_standby_txn_latch, NULL);
         }
     } else {
         while (OG_INVALID_ID8 == g_rc_ctx->info.master_id) {
@@ -343,6 +418,18 @@ void dtc_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_inf
         if (curr_id == session->kernel->id) {
             if (rc_instance_accessible(inst_id)) {
                 tx_get_info(session, is_scan, xid, txn_info);
+            } else if (dtc_gbp_sf_enabled() && dtc_gbp_sf_is_down(inst_id)) {
+                /*
+                 * Survivor-only server-fault recovery: the origin instance is
+                 * gone for this epoch and never becomes accessible again.  Do
+                 * not spin while the caller holds a page latch (redo replay
+                 * needs that latch); report the transaction as still active so
+                 * its ITL is neither reused nor treated as committed.
+                 */
+                txn_info->scn = 0;
+                txn_info->is_owscn = OG_FALSE;
+                txn_info->status = (uint8)XACT_BEGIN;
+                txn_info->xid = xid;
             } else {
                 cm_sleep(MES_MSG_RETRY_TIME);
                 continue;
@@ -369,10 +456,10 @@ void dtc_get_txn_info(knl_session_t *session, bool32 is_scan, xid_t xid, txn_inf
     }
 }
 
-void dtc_undo_init(knl_session_t *session, uint8 inst_id)
+status_t dtc_undo_init(knl_session_t *session, uint8 inst_id)
 {
     if (inst_id == session->kernel->id) {
-        return;
+        return OG_SUCCESS;
     }
 
     OG_LOG_RUN_INF("[RC] init deposit undo for instance %u", inst_id);
@@ -383,7 +470,7 @@ void dtc_undo_init(knl_session_t *session, uint8 inst_id)
 
     undo_set->space = space;
     undo_set->inst_id = inst_id;
-    undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments);
+    return undo_init_impl(session, undo_set, 0, core_ctrl->undo_segments);
 }
 
 status_t dtc_tx_area_init(knl_session_t *session, uint8 inst_id)
@@ -524,7 +611,9 @@ status_t dtc_tx_area_load_partial(knl_session_t *session, uint8 inst_id)
 
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
     tx_area_deposit_prepare(session, undo_set);
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 1);
     if (dtc_tx_rollback_start(session, inst_id) != OG_SUCCESS) {
+        cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
         OG_LOG_RUN_ERR("[RC] failed to start partial dtc_tx_rollback");
         return OG_ERROR;
     }
@@ -543,6 +632,7 @@ status_t dtc_tx_area_load(knl_session_t *session, uint8 inst_id)
 
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
     tx_area_release(session, undo_set);
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
     if (dtc_tx_rollback_start(session, inst_id) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[RC] failed to start dtc_tx_rollback");
         return OG_ERROR;
@@ -585,6 +675,7 @@ void dtc_rollback_close(knl_session_t *session, uint8 inst_id)
         return;
     }
 
+    cm_atomic32_set(&g_deposit_area_ready[inst_id], 0);
     OG_LOG_RUN_INF("[RC] release deposit transaction area for instance %u", inst_id);
 
     dtc_tx_rollback_close(session, inst_id);

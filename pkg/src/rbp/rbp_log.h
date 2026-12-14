@@ -248,6 +248,13 @@ inline int log_point_cmp(const log_point_t& left, const log_point_t& right, bool
     if (left.block_id < right.block_id) {
         return -1;
     }
+    /*
+     * Parallel points are all asn 0 / block 0, with curr_lsn stored in lfn.
+     * Serial points keep the file-position order above.
+     */
+    if (left.asn == 0 && right.asn == 0 && left.block_id == 0) {
+        return log_point_lfn_cmp(left, right);
+    }
     return 0;
 }
 

@@ -158,10 +158,76 @@ typedef struct st_scan_plan {
     galist_t *sort_items;
 } scan_plan_t;
 
+typedef enum en_row_limit_level {
+    ROW_LIMIT_LEVEL_QUERY,
+    ROW_LIMIT_LEVEL_SELECT
+} row_limit_level_t;
+
+typedef enum en_row_limit_exec_mode {
+    ROW_LIMIT_EXEC_STREAM,
+    ROW_LIMIT_EXEC_SPOOL
+} row_limit_exec_mode_t;
+
+typedef enum en_row_limit_store_kind {
+    ROW_LIMIT_STORE_NONE,
+    ROW_LIMIT_STORE_ROWS,
+    ROW_LIMIT_STORE_DEPS,
+    ROW_LIMIT_STORE_KEYS
+} row_limit_store_kind_t;
+
+typedef struct st_row_limit_slot {
+    row_limit_store_kind_t kind;
+    uint32 column_id;
+} row_limit_slot_t;
+
+typedef struct st_row_limit_value_map {
+    typmode_t typmod;
+    row_limit_slot_t owned_slot;
+} row_limit_value_map_t;
+
+typedef enum en_row_limit_output_mode {
+    ROW_LIMIT_OUTPUT_SAVED,
+    ROW_LIMIT_OUTPUT_DEFERRED
+} row_limit_output_mode_t;
+
+typedef struct st_row_limit_output_desc {
+    const rs_column_t *column;
+    row_limit_output_mode_t mode;
+    row_limit_value_map_t value;
+} row_limit_output_desc_t;
+
+typedef struct st_row_limit_key_desc {
+    row_limit_value_map_t value;
+    og_type_t cmp_type;
+    order_mode_t sort_mode;
+} row_limit_key_desc_t;
+
+typedef struct st_row_limit_dependency_desc {
+    const expr_node_t *ref;
+    const expr_node_t *capture_ref; /* Owning-level source, without deferred numeric unary conversion. */
+    row_limit_value_map_t value;
+} row_limit_dependency_desc_t;
+
+typedef struct st_row_limit_plan {
+    row_limit_level_t level;
+    const limit_item_t *item;
+    sql_select_t *select_ctx;
+    sql_query_t *query;
+    galist_t *rs_columns;
+    row_limit_exec_mode_t exec_mode;
+    uint32 output_count;
+    const row_limit_output_desc_t *outputs;
+    uint32 key_count;
+    const row_limit_key_desc_t *keys;
+    uint32 dependency_count;
+    const row_limit_dependency_desc_t *dependencies;
+} row_limit_plan_t;
+
 typedef struct st_limit_plan {
     limit_item_t item;
     struct st_plan_node *next;
     bool32 calc_found_rows; /* only the limit plan affected by "SQL_CALC_FOUND_ROWS" */
+    const row_limit_plan_t *row_limit;
 } limit_plan_t;
 
 typedef struct st_for_update_plan {

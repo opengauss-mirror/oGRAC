@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 CURRENT_PATH=$(dirname $(readlink -f $0))
 SCRIPT_NAME=${PARENT_DIR_NAME}/$(basename $0)
@@ -16,6 +26,16 @@ upgrade_module_correct=false
 
 source ${CURRENT_PATH}/log4sh.sh
 source ${CURRENT_PATH}/env.sh
+
+function get_nologin_shell() {
+    if [ -x /usr/sbin/nologin ]; then
+        echo /usr/sbin/nologin
+    elif [ -x /sbin/nologin ]; then
+        echo /sbin/nologin
+    else
+        echo /bin/false
+    fi
+}
 
 # 输入参数预处理，适配离线升级
 function input_params_check() {
@@ -44,7 +64,7 @@ function input_params_check() {
 # 修改用户用户组
 function initUserAndGroup()
 {
-    useradd ${ograc_user} -s /sbin/nologin -u 6000 > /dev/null 2>&1
+    useradd ${ograc_user} -s $(get_nologin_shell) -u 6000 > /dev/null 2>&1
     usermod -a -G ogracgroup ogmgruser
     usermod -a -G ogracgroup ${ograc_user}
     usermod -a -G ${deploy_group} ${ograc_user}
@@ -138,7 +158,7 @@ function call_each_pre_upgrade() {
     for module_name in "${PRE_UPGRADE_ORDER[@]}";
     do
         logAndEchoInfo "begin to execute ${module_name} pre_upgrade"
-        sh ${CURRENT_PATH}/${module_name}/appctl.sh pre_upgrade
+        bash ${CURRENT_PATH}/${module_name}/appctl.sh pre_upgrade
         if [ $? -ne 0 ]; then
             logAndEchoError "call ${module_name} pre_upgrade failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
             logAndEchoError "For details, see the /opt/ograc/log/${module_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"

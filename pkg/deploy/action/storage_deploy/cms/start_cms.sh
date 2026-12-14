@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 
 CURRENT_PATH=$(dirname $(readlink -f $0))
@@ -163,6 +173,8 @@ function set_cms() {
     if [ -x "${rbps_script}" ] && ! ${CMS_INSTALL_PATH}/bin/cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^rbps$"; then
       ${CMS_INSTALL_PATH}/bin/cms res -add rbps -type rbps -attr "script=${rbps_script}"
     fi
+    # Node/SCAN VIP: conf/scripts prepared by cms_startup; cms res -add deferred to
+    # each node's start (vipN on that node; scanvip* on node0) — see cms_start2.sh.
     if [[ ${DEPLOY_MODE} == "dbstor" || ${DEPLOY_MODE} == "combined" ]] && [[ ! -f /opt/ograc/youmai_demo ]]; then
       ${CMS_INSTALL_PATH}/bin/cms gccmark -create
     fi
@@ -211,6 +223,7 @@ function start_cms() {
   set -e
 
   ${CMS_INSTALL_PATH}/bin/cms stat -server
+  # vip_failoverd starts after local vipN is registered (cms_start2 / deploy vip step)
   log "=========== finished start cms ${NODE_ID} ================"
 }
 

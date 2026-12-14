@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_interface.c
- *
- *
- * IDENTIFICATION
- * src/kernel/knl_interface.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_common_module.h"
 #include "knl_interface.h"
@@ -55,6 +42,7 @@
 #include "knl_map.h"
 #include "knl_tran.h"
 #include "knl_database.h"
+#include "knl_recovery.h"
 #include "knl_datafile.h"
 #include "knl_space_manage.h"
 #include "knl_temp_space.h"
@@ -108,6 +96,8 @@ const undo_rowid_t g_invalid_undo_rowid = { .page_id.file = INVALID_FILE_ID, .pa
                                             .slot = OG_INVALID_ID16, .aligned = 0 };
 
 knl_callback_t g_knl_callback = { NULL, NULL, NULL, NULL, NULL };
+static status_t knl_forbid_when_gbp(knl_session_t *session, const char *op);
+
 #define HIGH_PRIO_ACT(act) ((act) == MAXIMIZE_STANDBY_DB || (act) == SWITCHOVER_STANDBY || (act) == FAILOVER_STANDBY)
 #define COLUMN_DATATYPE_LEN_0 0
 #define COLUMN_DATATYPE_LEN_4 4
@@ -533,7 +523,6 @@ void knl_set_replica(knl_handle_t session, uint16 replica_port, bool32 is_start)
 {
     knl_session_t *se = (knl_session_t *)session;
     arch_context_t *arch_ctx = &se->kernel->arch_ctx;
-    lrcv_context_t *lrcv = &se->kernel->lrcv_ctx;
     se->kernel->attr.repl_port = replica_port;
 
     if (is_start) {
@@ -554,7 +543,7 @@ void knl_set_replica(knl_handle_t session, uint16 replica_port, bool32 is_start)
         return;
     }
 
-    if (lrcv->session == NULL) {
+    if (!lrcv_has_active_session(se)) {
         return;
     }
 
@@ -616,7 +605,7 @@ void knl_set_repl_timeout(knl_handle_t handle, uint32 val)
     knl_session_t *session = (knl_session_t *)handle;
 
     session->kernel->attr.repl_wait_timeout = val;
-    session->kernel->lrcv_ctx.timeout = val;
+    lrcv_set_timeout(session, val);
 
     for (uint32 i = 0; i < OG_MAX_PHYSICAL_STANDBY; i++) {
         if (session->kernel->lsnd_ctx.lsnd[i] != NULL) {
@@ -938,6 +927,9 @@ void knl_init_session(knl_handle_t kernel, knl_handle_t knl_session, uint32 uid,
     session->ssn = 0;
     session->curr_lsn = DB_CURR_LSN(session);
     session->ddl_lsn_pitr = session->curr_lsn;
+    session->rcy_group_guard = NULL;
+    session->rcy_pp_worker_id = RCY_PP_NO_WORKER;
+    session->rcy_pp_guard_active = 0;
     session->commit_batch = (bool8)ogx->attr.commit_batch;
     session->commit_nowait = (bool8)ogx->attr.commit_nowait;
     session->lock_wait_timeout = ogx->attr.lock_wait_timeout;
@@ -5289,6 +5281,11 @@ status_t knl_alter_space(knl_handle_t session, knl_handle_t stmt, knl_altspace_d
     status_t status = OG_ERROR;
     uint32 space_id;
 
+    if (knl_forbid_when_gbp(se, "alter tablespace when GBP is enabled") != OG_SUCCESS) {
+        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_SPACE, &tv_begin);
+        return OG_ERROR;
+    }
+
     if (DB_IS_READONLY(se)) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "operation on read only mode");
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_ALTER_SPACE, &tv_begin);
@@ -6450,6 +6447,15 @@ static status_t knl_check_shrinkable(knl_handle_t session, knl_dictionary_t *dc,
     return OG_SUCCESS;
 }
 
+static status_t knl_forbid_when_gbp(knl_session_t *session, const char *op)
+{
+    if (session->kernel->attr.enable_gbp) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, op);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 /*
  * shrink table space online
  * @param kernel session, alter table definition
@@ -6988,6 +6994,10 @@ status_t knl_alter_index_coalesce(knl_handle_t session, knl_alindex_def_t *def)
     knl_session_t *se = (knl_session_t *)session;
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
 
+    if (knl_forbid_when_gbp(se, "alter index when GBP is enabled") != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -7151,6 +7161,10 @@ status_t knl_alter_index(knl_handle_t session, knl_handle_t stmt, knl_alindex_de
     index_t *index = NULL;
     knl_session_t *se = (knl_session_t *)session;
     drlatch_t *ddl_latch = &se->kernel->db.ddl_latch;
+    if (knl_forbid_when_gbp(se, "alter index when GBP is enabled") != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -7830,6 +7844,11 @@ status_t knl_truncate_table(knl_handle_t session, knl_handle_t stmt, knl_trunc_d
     knl_session_t *se = (knl_session_t *)session;
     bool32 no_segment = OG_FALSE;
 
+    if (knl_forbid_when_gbp(se, "truncate table when GBP is enabled") != OG_SUCCESS) {
+        oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_TRUNCATE_TABLE, &tv_begin);
+        return OG_ERROR;
+    }
+
     if (knl_ddl_enabled(session, OG_TRUE) != OG_SUCCESS) {
         oGRAC_record_io_stat_end(IO_RECORD_EVENT_KNL_TRUNCATE_TABLE, &tv_begin);
         return OG_ERROR;
@@ -8232,6 +8251,11 @@ status_t knl_alter_database(knl_handle_t session, knl_alterdb_def_t *def)
 
     if (!BAK_NOT_WORK(ogx) && !HIGH_PRIO_ACT(def->action)) {
         OG_THROW_ERROR(ERR_FORBID_ALTER_DATABASE);
+        return OG_ERROR;
+    }
+
+    if (def->action != STARTUP_DATABASE_MOUNT && def->action != STARTUP_DATABASE_OPEN &&
+        knl_forbid_when_gbp(se, "alter database when GBP is enabled") != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -12136,10 +12160,12 @@ bool32 knl_failover_triggered(knl_handle_t knl_handle)
 {
     knl_instance_t *kernel = (knl_instance_t *)knl_handle;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
+    knl_session_t *session = kernel->sessions[SESSION_ID_KERNEL];
 
     if (!DB_IS_RAFT_ENABLED(kernel)) {
         return (ctrl->request == SWITCH_REQ_FAILOVER_PROMOTE ||
-                (ctrl->request == SWITCH_REQ_FORCE_FAILOVER_PROMOTE && kernel->lrcv_ctx.session == NULL));
+                (ctrl->request == SWITCH_REQ_FORCE_FAILOVER_PROMOTE &&
+                 (session == NULL || !lrcv_has_active_session(session))));
     } else {
         return (ctrl->request == SWITCH_REQ_RAFT_PROMOTE);
     }

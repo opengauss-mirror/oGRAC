@@ -84,7 +84,7 @@ static inline void buf_latch_x(knl_session_t *session, buf_bucket_t *bucket, buf
     }
 
     /* Check shared-memory re-entry while holding the bucket lock. */
-    if (session->kernel->attr.enable_ubsmem && latch->stat == LATCH_STATUS_X && latch->sid == session->id) {
+    if (session->kernel->attr.enable_gbp && latch->stat == LATCH_STATUS_X && latch->sid == session->id) {
         cm_spin_unlock(&bucket->lock);
         return;
     }

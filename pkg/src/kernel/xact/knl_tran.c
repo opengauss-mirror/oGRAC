@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co., Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_tran.c
- *
- *
- * IDENTIFICATION
- * src/kernel/xact/knl_tran.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_xact_module.h"
 #include "knl_tran.h"
@@ -491,7 +478,6 @@ void tx_area_deposit_prepare(knl_session_t *session, undo_set_t *undoSet)
 
 void tx_area_release_impl(knl_session_t *session, uint32 lseg_no, uint32 rseg_no, uint32 inst_id)
 {
-    undo_context_t *ogx = &session->kernel->undo_ctx;
     tx_item_t *item = NULL;
     undo_t *undo = NULL;
     txn_t *txn = NULL;
@@ -501,7 +487,7 @@ void tx_area_release_impl(knl_session_t *session, uint32 lseg_no, uint32 rseg_no
     undo_set_t *undo_set = UNDO_SET(session, inst_id);
 
     for (seg_no = lseg_no; seg_no < rseg_no; seg_no++) {
-        undo = &ogx->undos[seg_no];
+        undo = &undo_set->undos[seg_no];
 
         for (i = 0; i < undo->capacity; i++) {
             item = &undo->items[i];
@@ -786,14 +772,27 @@ knl_scn_t tx_inc_scn(knl_session_t *session, uint32 seg_id, txn_t *txn, knl_scn_
 
     cm_spin_lock(&area->scn_lock, &session->stat->spin_stat.stat_inc_scn);
 
-    if (xa_scn != OG_INVALID_ID64) {
-        scn = xa_scn;
-        // if (scn > KNL_GET_SCN(&session->kernel->scn)) {
-        //     KNL_SET_SCN(&session->kernel->scn, scn);
-        // }
-        DB_SET_CURR_SCN(session, scn);
+    /*
+     * Allocate commit SCN locally and fan out after publishing END/PHASE1.
+     * Callers also invalidate HOT under item->lock BEFORE entering here: other
+     * SCN publishers may overtake us before our own fan-out.
+     */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        if (xa_scn != OG_INVALID_ID64) {
+            scn = xa_scn;
+            KNL_SET_UB_SCN_LOCAL(DB_CURR_SCN_PTR(session), scn);
+        } else {
+            scn = knl_inc_scn_local(DB_CURR_SCN_PTR(session), init_time, &now, seq,
+                                    session->kernel->attr.systime_inc_threshold);
+        }
     } else {
-        scn = knl_inc_scn(DB_CURR_SCN_PTR(session), init_time, &now, seq, session->kernel->attr.systime_inc_threshold);
+        if (xa_scn != OG_INVALID_ID64) {
+            scn = xa_scn;
+            DB_SET_CURR_SCN(session, scn);
+        } else {
+            scn = knl_inc_scn(DB_CURR_SCN_PTR(session), init_time, &now, seq,
+                              session->kernel->attr.systime_inc_threshold);
+        }
     }
 
     if (undo->ow_scn < txn->scn && txn->status != (uint8)XACT_PHASE1) {
@@ -801,6 +800,7 @@ knl_scn_t tx_inc_scn(knl_session_t *session, uint32 seg_id, txn_t *txn, knl_scn_
     }
 
     cm_spin_unlock(&area->scn_lock);
+    dtc_txn_hot_raise_ow_scn(session, seg_id, undo->ow_scn);
 
     return scn;
 }
@@ -851,7 +851,7 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
     tx_end_stat(session, txn, tx_item);
 
     /* from now on, we are entering transaction end progress */
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
         tx_item->in_progress = OG_TRUE;
         dtc_txn_hot_publish_item_locked(session, tx_item, txn, 0);
@@ -869,12 +869,19 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
     buf_enter_page(session, PAGID_U2N(page_id), LATCH_MODE_X, ENTER_PAGE_RESIDENT);
 
     cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        dtc_txn_hot_invalidate_item_locked(session, tx_item);
+    }
     txn->scn = tx_inc_scn(session, rm->tx_id.seg_id, txn, xa_scn);
     tx_item->rmid = OG_INVALID_ID16;
     txn->status = (uint8)XACT_END;
     /* publish T2: END + in_progress=1, align UB with owner before unlock */
     dtc_txn_hot_publish_item_locked(session, tx_item, txn, 0);
     cm_spin_unlock(&tx_item->lock);
+    /* HOT END is visible; now publish commit SCN into shared single-owner slot. */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        KNL_SET_UB_SCN(DB_CURR_SCN_PTR(session), txn->scn);
+    }
     cm_atomic_set(&session->kernel->commit_scn, (int64)txn->scn);
 
     redo.scn = txn->scn;
@@ -911,7 +918,7 @@ static void tx_end(knl_session_t *session, bool32 is_commit, knl_scn_t xa_scn, b
         cm_spin_unlock(&area->seri_lock);
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
         tx_item->in_progress = OG_FALSE;
         dtc_txn_hot_publish_item_locked(session, tx_item, txn, session->curr_lsn);
@@ -984,7 +991,7 @@ void tx_commit(knl_session_t *session, knl_scn_t xa_scn)
 
     tx_end(session, OG_TRUE, xa_scn, has_logic);
     log_commit(session);
-    
+
     if (has_logic) {
         SYNC_POINT_GLOBAL_START(OGRAC_DDL_BEFORE_SYNC_DDL_ABORT, NULL, 0);
         SYNC_POINT_GLOBAL_END;
@@ -1747,7 +1754,10 @@ inline void tx_get_snapshot(knl_session_t *session, xmap_t xmap, txn_snapshot_t 
         curr_id = xmap_get_inst_id(session, xmap);
         if (curr_id == session->kernel->id) {
             if (rc_instance_accessible(inst_id)) {
-                tx_get_local_snapshot(session, xmap, snapshot);
+                if (dtc_get_local_deposit_txn_snapshot(session, xmap, snapshot) != OG_SUCCESS) {
+                    cm_sleep(MES_MSG_RETRY_TIME);
+                    continue;
+                }
             } else {
                 cm_sleep(MES_MSG_RETRY_TIME);
                 continue;
@@ -1826,12 +1836,13 @@ void tx_rollback_proc(thread_t *thread)
 
         OG_LOG_RUN_INF("[tx_rollback_proc] undo_set->active_workers=%lld, undo_ctx->active_workers=%lld",
             undo_set->active_workers, ogx->active_workers);
-        if (!rb_ctx->deposit_rollback && undo_set->active_workers > 0) {
-            (void)cm_atomic_dec(&ogx->active_workers);
-            (void)cm_atomic_dec(&undo_set->active_workers);
-            OG_LOG_RUN_INF("[tx_rollback_proc] dec active_workers in undo ogx, undo_set->active_workers=%lld, "
-                "undo_ctx->active_workers=%lld", undo_set->active_workers, ogx->active_workers);
-        }
+    }
+    /* Retire local workers on both normal completion and shutdown. */
+    if (!rb_ctx->deposit_rollback && undo_set->active_workers > 0) {
+        (void)cm_atomic_dec(&undo_set->active_workers);
+        (void)cm_atomic_dec(&ogx->active_workers);
+        OG_LOG_RUN_INF("[tx_rollback_proc] dec active_workers, undo_set->active_workers=%lld, "
+            "undo_ctx->active_workers=%lld", undo_set->active_workers, ogx->active_workers);
     }
     if (rb_ctx->deposit_rollback && rb_ctx->active) {
         if (undo_set->active_workers > 0) {
@@ -1855,20 +1866,20 @@ status_t tx_rollback_start(knl_session_t *session)
     knl_instance_t *kernel = session->kernel;
     undo_set_t *undo_set = MY_UNDO_SET(session);
     uint32 i;
-    // undoset and rb_ctx in undo_set is allocated in tx_area_init just before recovery
 
     for (i = 0; i < session->kernel->attr.tx_rollback_proc_num; i++) {
+        thread_t *thread = &kernel->tran_ctx.rollback_proc[i];
         undo_set->rb_ctx[i].session = kernel->sessions[SESSION_ID_ROLLBACK + i];
         undo_set->rb_ctx[i].inst_id = session->kernel->id;
         undo_set->rb_ctx[i].worker_id = i;
         undo_set->rb_ctx[i].deposit_rollback = OG_FALSE;
         undo_set->rb_ctx[i].active = OG_TRUE;
         undo_set->rb_ctx[i].rcy_item_count = 0;
-        if (cm_create_thread(tx_rollback_proc, 0, &undo_set->rb_ctx[i], &kernel->tran_ctx.rollback_proc[i]) !=
-            OG_SUCCESS) {
+        if (cm_create_thread(tx_rollback_proc, 0, &undo_set->rb_ctx[i], thread) != OG_SUCCESS) {
+            thread->id = 0;
             return OG_ERROR;
         }
-        undo_set->rb_ctx[i].thread = kernel->tran_ctx.rollback_proc[i];
+        undo_set->rb_ctx[i].thread = *thread;
     }
 
     return OG_SUCCESS;
@@ -1880,9 +1891,14 @@ void tx_rollback_close(knl_session_t *session)
     tx_area_t *ogx = &kernel->tran_ctx;
     undo_set_t *undo_set = MY_UNDO_SET(session);
 
-    for (uint32 i = 0; i < session->kernel->attr.tx_rollback_proc_num; i++) {
+    for (uint32 i = 0; i < OG_MAX_ROLLBACK_PROC; i++) {
+        thread_t *thread = &ogx->rollback_proc[i];
+        if (thread->id == 0) {
+            continue;
+        }
         knl_panic(undo_set->rb_ctx[i].session == kernel->sessions[SESSION_ID_ROLLBACK + i]);
-        cm_close_thread(&ogx->rollback_proc[i]);
+        cm_close_thread(thread);
+        thread->id = 0;
     }
 
     /* Consistent with dtc_rollback_close: leftover set count must not block shutdown */
@@ -1940,15 +1956,10 @@ void tx_shutdown(knl_session_t *session)
 {
     for (uint8 id = 0; id < OG_MAX_INSTANCES; id++) {
         undo_set_t *undo_set = UNDO_SET(session, id);
-        if (undo_set->assign_workers == 0) {
-            continue;
-        }
-
         if (id == session->kernel->id) {
-            /* release local transaction area */
+            /* Local rollback threads start before tx_area_init sets assign_workers. */
             tx_rollback_close(session);
-        } else {
-            /* release deposit transaction area */
+        } else if (undo_set->assign_workers != 0) {
             dtc_rollback_close(session, id);
         }
     }

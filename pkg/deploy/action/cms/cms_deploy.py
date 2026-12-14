@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """CMS deployment orchestrator."""
 
 import os
@@ -127,6 +137,24 @@ class CmsDeploy:
         LOGGER.info("Copying CMS scripts from %s to %s", CUR_DIR, dst)
         copy_tree(CUR_DIR, dst, replace=True, skip_names={"__pycache__"})
 
+    def _setup_vip_sudoers(self):
+        """Allow deploy user to bind/unbind VIP via sudo -n ip/arping."""
+        try:
+            from ograc_common.vip_utils import validate_vip_params, write_vip_sudoers
+        except ImportError:
+            LOGGER.warning("vip_utils unavailable, skip VIP sudoers")
+            return
+        raw = getattr(self.deploy, "raw_params", None) or {}
+        try:
+            if validate_vip_params(raw) is None:
+                return
+        except Exception:
+            return
+        try:
+            write_vip_sudoers(self.ograc_user)
+            LOGGER.info("wrote VIP sudoers for user %s", self.ograc_user)
+        except Exception as exc:
+            LOGGER.warning("VIP sudoers setup failed (need root): %s", exc)
 
     def _read_link_type(self):
         """Read link_type from deploy_param.json."""
@@ -363,6 +391,8 @@ class CmsDeploy:
             self._run_cms_ctl("setup_gcc")
         else:
             self._run_cms_ctl("install")
+
+        self._setup_vip_sudoers()
 
         if install_type == "reserve":
             update_cfg = os.path.join(CUR_DIR, "..", "compat", "update_config.py")

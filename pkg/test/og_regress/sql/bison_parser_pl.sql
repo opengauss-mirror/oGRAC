@@ -751,6 +751,11 @@ begin
 end;
 /
 
+create or replace function bison_pl_current_user(current_user int) return int as begin return current_user + 1; end;
+/
+select bison_pl_current_user(1) as result from sys_dummy;
+drop function bison_pl_current_user;
+
 create or replace function bison_pl_func(p_id in int) return int as
 begin
     return p_id + 1;
@@ -1292,6 +1297,19 @@ begin
     close rc;
 end;
 /
+
+-- Position an update on the fetched row of a reference cursor.
+declare
+    rc sys_refcursor;
+    n int;
+begin
+    open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+    fetch rc into n;
+    update bison_pl_cursor_attr_t set id = id + n where current of rc;
+    close rc;
+end;
+/
+select id from bison_pl_cursor_attr_t order by id;
 
 create or replace procedure bison_pl_auto_proc is
     pragma autonomous_transaction;
@@ -2142,6 +2160,37 @@ from (select bison_pl_clob_piece() || bison_pl_clob_piece() || 'tail' as payload
 drop function if exists bison_pl_clob_piece;
 
 set serveroutput on;
+drop table if exists bison_pl_lob_args purge;
+create table bison_pl_lob_args (c clob, b blob);
+create or replace procedure bison_pl_save_lobs(p_text clob, p_bytes blob) as
+begin
+    insert into bison_pl_lob_args values (p_text, p_bytes);
+end;
+/
+declare
+    piece varchar(8000) := rpad('A', 8000, 'A');
+begin
+    execute immediate 'call bison_pl_save_lobs(''' || piece || 'Z'',''' || piece || piece || ''')';
+    execute immediate 'begin dbe_output.print_line(length(''' || piece || 'Z'')); end;';
+end;
+/
+select length(c) as clob_len, length(b) as blob_len from bison_pl_lob_args;
+declare
+    n int;
+begin
+    execute immediate 'select length(''' || rpad('A', 8000, 'A') || 'Z'') from sys_dummy' into n;
+    dbe_output.print_line(n);
+end;
+/
+drop procedure bison_pl_save_lobs;
+drop table bison_pl_lob_args purge;
+declare
+    s varchar2(12) := 'xAx';
+begin
+    s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+    dbe_output.print_line(s);
+end;
+/
 begin
     execute immediate 'declare a int; begin
         select :x into a from sys_dummy;
@@ -2157,6 +2206,16 @@ begin
         select :x + :y into a from sys_dummy where :x = 17 and :y = 23;
         dbe_output.print_line(a);
     end;' using 17, 23;
+end;
+/
+declare
+    v int := 6;
+begin
+    execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+    execute immediate 'begin :n := 1; end;' using out v, out v;
+exception
+    when program_error then
+        dbe_output.print_line(sql_err_code);
 end;
 /
 set serveroutput off;
@@ -2401,6 +2460,38 @@ BEGIN
     END IF;
 END;
 /
+
+CREATE OR REPLACE PROCEDURE BISON_DIAG_LEAF AS n INT;
+BEGIN
+    SELECT COUNT(*) INTO n FROM qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq;
+END;
+/
+CREATE OR REPLACE PROCEDURE BISON_DIAG_CALLER AS
+BEGIN
+    BISON_DIAG_LEAF();
+END;
+/
+CALL BISON_DIAG_CALLER();
+DROP PROCEDURE BISON_DIAG_CALLER;
+DROP PROCEDURE BISON_DIAG_LEAF;
+
+CREATE OR REPLACE PACKAGE BISON_DIAG_PKG AS
+    PROCEDURE p;
+END;
+/
+CREATE OR REPLACE PACKAGE BODY BISON_DIAG_PKG AS
+    PROCEDURE p AS n INT;
+    BEGIN
+        SELECT COUNT(*) INTO n FROM BISON_DIAG_PKG_T;
+    END;
+END;
+/
+CALL BISON_DIAG_PKG.p();
+CREATE TABLE BISON_DIAG_PKG_T(n INT);
+CALL BISON_DIAG_PKG.p();
+DROP PACKAGE BODY BISON_DIAG_PKG;
+DROP PACKAGE BISON_DIAG_PKG;
+DROP TABLE BISON_DIAG_PKG_T;
 
 -- Exercise Bison source locations and parameter mappings with isolated objects.
 drop trigger if exists BISON_LOC_P2_TRG_EXPR;
@@ -2759,6 +2850,158 @@ drop trigger if exists BISON_LOC_P2_TRG_EXPR;
 drop trigger if exists BISON_LOC_P2_TRG_SQL;
 drop procedure if exists BISON_LOC_P2_PROC;
 drop table if exists BISON_LOC_P2_T;
+-- OPEN FOR (SELECT ...) is static SQL. One parenthesis pair is not part of the query.
+set serveroutput on;
+declare
+    c sys_refcursor;
+    n int;
+    sql_text varchar2(200);
+begin
+    open c for (select /*+partition_parallel(partition,4,16)*/ 41 as n from sys_dummy);
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    open c for (select abs(7) + count(*) from (select 1 as n from sys_dummy) s);
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    open c for select 42 as n from sys_dummy;
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    sql_text := 'select 43 as n from sys_dummy';
+    open c for sql_text;
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    open c for (sql_text);
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    open c for 'select :1 as n from sys_dummy' using 45;
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+    sql_text := 'select :1 as n from sys_dummy';
+    open c for (sql_text) using 46;
+    fetch c into n;
+    close c;
+    dbe_output.print_line(n);
+end;
+/
+
+create or replace view bison_pl_scope_v as
+    select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+declare
+    fee int := 3;
+begin
+    for r in (select total + fee as amount from bison_pl_scope_v) loop
+        dbe_output.print_line(r.amount);
+    end loop;
+end;
+/
+drop view bison_pl_scope_v;
 set serveroutput off;
+
+-- Local temporary tables are resolved after EXECUTE IMMEDIATE creates them.
+alter system set local_temporary_table_enabled = true scope = memory;
+set serveroutput on;
+declare
+    v_value int;
+begin
+    for i in 1..3 loop
+        execute immediate 'drop table if exists #bison_pl_ltt';
+        execute immediate 'create temporary table #bison_pl_ltt(a int)';
+        insert into #bison_pl_ltt values(i);
+        update #bison_pl_ltt set a = a + i returning a into v_value;
+        dbe_output.print_line(v_value);
+        select a into v_value from #bison_pl_ltt;
+        dbe_output.print_line(v_value);
+    end loop;
+end;
+/
+drop table if exists #bison_pl_ltt;
+-- Keep Bison token spelling and bind repeated variables in source order.
+declare
+    type id_tab_t is table of int index by binary_integer;
+    v_ids id_tab_t;
+    a int := 7;
+    v_value int;
+    v_note varchar(80);
+begin
+    execute immediate 'create temporary table #bison_pl_ltt(a int)';
+    insert into #bison_pl_ltt(a) values(a::integer + a);
+    update #bison_pl_ltt t set a = t.a + a
+        returning t.a, 'into from # literal' into v_value, v_note;
+    dbe_output.print_line(v_value || ':' || v_note);
+    select t.a + a, 'quote'' into from' into v_value, v_note
+        from U&"\0023BISON_PL_LTT" t;
+    dbe_output.print_line(v_value || ':' || v_note);
+    v_ids(1) := 1;
+    v_ids(2) := 2;
+    forall i in 1..2
+        insert into #bison_pl_ltt values(v_ids(i));
+    select sum(t.a) into v_value from #bison_pl_ltt t;
+    dbe_output.print_line(v_value);
+end;
+/
+-- Preserve the cursor position and the filter in deferred SQL.
+declare
+    cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+begin
+    for r in c loop
+        delete from #bison_pl_ltt where current of c and a >= 2;
+    end loop;
+end;
+/
+select a from #bison_pl_ltt order by a;
+drop table if exists #bison_pl_ltt;
+-- A CTE temp table is created by earlier dynamic SQL, so CREATE PROCEDURE must not resolve it yet.
+create or replace procedure bison_pl_with_ltt_proc as
+    v int;
+begin
+    execute immediate 'drop table if exists #bison_pl_with_t';
+    execute immediate 'create temporary table #bison_pl_with_t(a int)';
+    execute immediate 'insert into #bison_pl_with_t values(9)';
+    with q as (select a from #bison_pl_with_t) select a into v from q;
+    dbe_output.print_line(v);
+end;
+/
+call bison_pl_with_ltt_proc;
+drop procedure bison_pl_with_ltt_proc;
+drop table if exists #bison_pl_with_t;
+
+create or replace function bison_pl_fetch_field_f(num int) return clob
+is
+    v_lang clob := '';
+begin
+    for i in 1 .. num loop
+        v_lang := v_lang || 'e';
+    end loop;
+    return v_lang;
+end;
+/
+
+declare
+    type type_name is record(id int, c_clob clob not null default bison_pl_fetch_field_f(20));
+    rd type_name;
+    c2 sys_refcursor;
+    cursor c is select 7 from sys_dummy;
+begin
+    open c2 for select 10 from sys_dummy;
+    fetch c2 into rd.id;
+    close c2;
+    dbe_output.print_line('result is ' || rd.id);
+    dbe_output.print_line('result is ' || rd.c_clob);
+    open c;
+    fetch c into rd.id;
+    close c;
+    dbe_output.print_line('cursor is ' || rd.id);
+end;
+/
+
+drop function bison_pl_fetch_field_f;
+set serveroutput off;
+alter system set local_temporary_table_enabled = false scope = memory;
 
 alter system set use_bison_parser = false;

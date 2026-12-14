@@ -632,7 +632,12 @@ U04_F_LITERAL
 
 SQL> select binary_float_infinity as u13_predefined_constant;
 
-OG-00601, [1:8]Sql syntax error: invalid column name 'BINARY_FLOAT_INFINITY'
+U13_PREDEFINED_CONSTANT
+-----------------------
+inf                    
+
+1 rows fetched.
+
 SQL> 
 SQL> -- Companion A-only conversion function; detailed coverage is in og_to_binary_double_real.sql.
 SQL> select to_binary_double('1.25') as u14_to_binary_double;

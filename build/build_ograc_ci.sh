@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 
 set -e
 
@@ -56,7 +66,7 @@ function buildDssPackage() {
     wget --no-check-certificate https://opengauss.obs.cn-south-1.myhuaweicloud.com/latest/binarylibs/gcc10.3/openGauss-third_party_binarylibs_Centos7.6_x86_64.tar.gz
     tar -zxf openGauss-third_party_binarylibs_Centos7.6_x86_64.tar.gz
   fi
-  sh "${CURRENT_PATH}"/build_dss.sh ${BUILD_TYPE}
+  bash "${CURRENT_PATH}"/build_dss.sh ${BUILD_TYPE}
 }
 
 function newPackageTarget() {
@@ -127,7 +137,7 @@ function newPackageTarget() {
 
 function seperateSymbol() {
   so_path=$1
-  sh "${CURRENT_PATH}"/seperate_dbg_symbol.sh ${so_path}
+  bash "${CURRENT_PATH}"/seperate_dbg_symbol.sh ${so_path}
 }
 
 function prepare_path() {
@@ -145,28 +155,28 @@ function prepare() {
     if [[ ${BUILD_TYPE} == "debug" ]]; then
       if [[ ${COMPILE_TYPE} == "ASAN" ]]; then
         echo "compiling multiple process asan"
-        sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE} asan=1"
+        bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE} asan=1"
       else
         echo "compiling multiple process debug"
-        sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
+        bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
       fi
     else
       echo "compiling multiple process release"
-      sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
+      bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
     fi
   elif [[ ${BUILD_MODE} == "single" ]]; then
     echo "compiling single process"
     if [[ ${BUILD_TYPE} == "debug" ]]; then
       if [[ ${COMPILE_TYPE} == "ASAN" ]]; then
         echo "compiling single process asan"
-        sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE} asan=1"
+        bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE} asan=1"
       else
         echo "compiling single process debug"
-        sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
+        bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
       fi
     else
       echo "compiling single process release"
-      sh "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
+      bash "${CURRENT_PATH}"/Makefile_ci.sh "${OG_BUILD_TYPE}"
     fi
   else
     echo "unsupported build mode"

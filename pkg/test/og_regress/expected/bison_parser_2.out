@@ -129,6 +129,21 @@ SQL> create table bison_idx_option_t (id int, part_key int, constraint bison_idx
 
 Succeed.
 
+SQL> create index bison_idx_pct_i on bison_idx_option_t(part_key) local
+  2 (partition pct_inherit, partition pct_zero pctfree 0) pctfree 13;
+
+Succeed.
+
+SQL> select partition_name, pct_free from my_ind_partitions
+  2 where index_name = 'BISON_IDX_PCT_I' order by partition_position;
+
+PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ------------
+PCT_INHERIT                                                      13
+PCT_ZERO                                                         0
+
+2 rows fetched.
+
 SQL> drop table if exists bison_idx_option_t purge;
 
 Succeed.
@@ -185,6 +200,18 @@ SQL> create index bison_part_t1_idx1 on bison_part_t1(f1) local (
   4 partition p2 (subpartition p21, subpartition p22));
 
 Succeed.
+
+SQL> select partition_name, pct_free from my_ind_subpartitions
+  2 where index_name = 'BISON_PART_T1_IDX1' order by parentpart_name, partition_position;
+
+PARTITION_NAME                                                   PCT_FREE
+---------------------------------------------------------------- ------------
+P11                                                              8
+P12                                                              8
+P21                                                              8
+P22                                                              8
+
+4 rows fetched.
 
 SQL> 
 SQL> -- ============================================
@@ -536,9 +563,17 @@ SQL> create view view_replace as select 1 as col1;
 
 Succeed.
 
-SQL> create or replace view view_replace as select 2 as col1;
+SQL> create or replace view view_replace as select src . * from (select 2 as col1, 3 as col2) src;
 
 Succeed.
+
+SQL> select col1, col2 from view_replace;
+
+COL1         COL2
+------------ ------------
+2            3
+
+1 rows fetched.
 
 SQL> drop view if exists view_replace;
 
@@ -576,6 +611,55 @@ SQL> drop view if exists view_complex;
 Succeed.
 
 SQL> create view view_complex as select id, name from t_view2 where age > 18;
+
+Succeed.
+
+SQL> insert into t_view2(id,age) values (12,21);
+
+1 rows affected.
+
+SQL> create view view_lock_direct as select id from t_view2 for update;
+
+OG-01361, [1:56]FOR UPDATE is not allowed in this query expression
+SQL> create or replace force view view_complex(id) as select id+1 from t_view2 for update of id wait 1;
+
+OG-01361, [1:75]FOR UPDATE is not allowed in this query expression
+SQL> create view view_lock_nested as select id from (select id from t_view2 for update nowait) s;
+
+OG-01361, [1:72]FOR UPDATE is not allowed in this query expression
+SQL> select count(*) as created_views from my_views where view_name in ('VIEW_LOCK_DIRECT','VIEW_LOCK_NESTED');
+
+CREATED_VIEWS
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select id from view_complex;
+
+ID
+------------
+12
+
+1 rows fetched.
+
+SQL> select id from t_view2 for update skip locked;
+
+ID
+------------
+12
+
+1 rows fetched.
+
+SQL> rollback;
+
+Succeed.
+
+SQL> drop view if exists view_lock_nested;
+
+Succeed.
+
+SQL> drop view if exists view_lock_direct;
 
 Succeed.
 
@@ -885,6 +969,32 @@ SQL> create table bison_t2 (a int auto_increment, b int references bison_t1(b) o
 
 Succeed.
 
+SQL>
+SQL> create table bison_cons_opt (a int, b int,
+  2      constraint bison_rev_before unique(a) reverse using index pctfree 17,
+  3      constraint bison_rev_after unique(b) using index pctfree 17 reverse);
+
+Succeed.
+
+SQL> select count(*) as reversed_indexes from my_indexes
+  2  where table_name = 'BISON_CONS_OPT' and is_reversed = 'Y' and pct_free = 17;
+
+REVERSED_INDEXES
+--------------------
+2
+
+1 rows fetched.
+
+SQL> drop table bison_cons_opt;
+
+Succeed.
+
+SQL> create table bison_dup_rev (a int, constraint bison_dr unique(a) reverse using index reverse);
+
+OG-00601, [1:86]Sql syntax error: duplicate reverse specification
+SQL> create table bison_dup_par (a int, constraint bison_dp unique(a) parallel 2 using index parallel 3);
+
+OG-00601, [1:89]Sql syntax error: duplicate parallel specification
 SQL> 
 SQL> alter system set LOCAL_TEMPORARY_TABLE_ENABLED = true;
 

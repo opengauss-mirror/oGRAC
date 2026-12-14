@@ -1,30 +1,18 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * pl_compiler.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/pl/parser/pl_compiler.c
- *
- * -------------------------------------------------------------------------
  */
 #include "pl_compiler.h"
 #include "srv_instance.h"
 #include "pl_ddl_parser.h"
+#include "dml_parser.h"
 #include "ogsql_dependency.h"
 #include "pl_memory.h"
 #include "pl_common.h"
@@ -1540,7 +1528,7 @@ status_t plc_bison_compile_type(pl_compiler_t *compiler, pmode_t pmod, typmode_t
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
-    if (lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
+    if (lex_try_match_datatype_bison(&typword, compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -1932,8 +1920,10 @@ status_t plc_bison_compile(sql_stmt_t *stmt, plc_desc_t *desc, galist_t *args, t
         }
     }
 
-    set_inter_plc_cnt();
-    plc_set_tls_plc_error();
+    if (!pl_bison_take_stored_error_frame(stmt)) {
+        set_inter_plc_cnt();
+        plc_set_tls_plc_error();
+    }
 
     switch (desc->type) {
         case PL_FUNCTION:
@@ -1954,10 +1944,11 @@ status_t plc_bison_compile(sql_stmt_t *stmt, plc_desc_t *desc, galist_t *args, t
             break;
     }
 
+    if (status == OG_SUCCESS) {
+        status = sql_append_references(&entity->ref_list, stmt->context);
+    }
     if (status != OG_SUCCESS) {
         plc_set_compiling_errors(stmt, obj);
-    } else {
-        status = sql_append_references(&entity->ref_list, stmt->context);
     }
 
     if (compiler.obj != NULL) {

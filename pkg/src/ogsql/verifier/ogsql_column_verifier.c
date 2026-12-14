@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_column_verifier.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/verifier/ogsql_column_verifier.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_select_verifier.h"
 #include "ogsql_table_verifier.h"
@@ -553,11 +540,13 @@ static status_t sql_search_column_parent(sql_verifier_t *verif, expr_node_t *nod
     return OG_SUCCESS;
 }
 
-static status_t sql_search_column(sql_verifier_t *verif, expr_node_t *node, text_t *user, text_t *column)
+static status_t sql_search_column(sql_verifier_t *verif, expr_node_t *node, text_t *user, text_t *column,
+                                  bool32 *not_found)
 {
     uint32 level = 0;
     bool32 is_found = OG_FALSE;
     var_column_t *v_col = VALUE_PTR(var_column_t, &node->value);
+    *not_found = OG_FALSE;
 
     do {
         if (verif->table != NULL || verif->tables != NULL) {
@@ -581,6 +570,7 @@ static status_t sql_search_column(sql_verifier_t *verif, expr_node_t *node, text
         OG_RETURN_IFERR(sql_search_column_parent(verif, node, user, column, &is_found, &level));
 
         if (!is_found) {
+            *not_found = OG_TRUE;
             OG_SRC_THROW_ERROR_EX(node->loc, ERR_SQL_SYNTAX_ERROR, "invalid column name '%s'", T2S(column));
             return OG_ERROR;
         }
@@ -778,12 +768,13 @@ static status_t sql_verify_sequence_in_right_place(sql_verifier_t *verif, expr_n
     return OG_SUCCESS;
 }
 
-static status_t sql_try_verify_column(sql_verifier_t *verif, expr_node_t *node)
+static status_t sql_try_verify_column(sql_verifier_t *verif, expr_node_t *node, bool32 *not_found)
 {
     bool32 result = OG_FALSE;
     sql_text_t *user = NULL;
     sql_text_t *table = NULL;
     column_word_t *col = NULL;
+    *not_found = OG_FALSE;
 
     if ((verif->excl_flags & SQL_EXCL_COLUMN) != 0) {
         OG_RETURN_IFERR(sql_try_verify_noarg_func(verif, node, &result));
@@ -806,9 +797,48 @@ static status_t sql_try_verify_column(sql_verifier_t *verif, expr_node_t *node)
     if (table->len > 0) {
         OG_RETURN_IFERR(sql_search_column_with_table(verif, node, &user->value, &table->value, &col->name.value));
     } else {
-        OG_RETURN_IFERR(sql_search_column(verif, node, &user->value, &col->name.value));
+        OG_RETURN_IFERR(sql_search_column(verif, node, &user->value, &col->name.value, not_found));
     }
 
+    return OG_SUCCESS;
+}
+
+/* Oracle predefined BINARY_FLOAT/BINARY_DOUBLE special values (dialect A).
+ * Reached only after normal column resolution failed, so a real column with
+ * the same name always wins; a bare unresolvable reference becomes the constant. */
+static status_t sql_try_verify_binary_float_special(sql_verifier_t *verif, expr_node_t *node, bool32 *result)
+{
+    static const struct {
+        const char *name;
+        const char *val;
+    } specials[] = {
+        { "binary_float_infinity", "inf" },
+        { "binary_float_nan", "nan" },
+        { "binary_double_infinity", "inf" },
+        { "binary_double_nan", "nan" },
+    };
+    column_word_t *col = &node->word.column;
+    *result = OG_FALSE;
+
+    if (col->user.value.len != 0 || col->table.value.len != 0 || verif->stmt->session == NULL ||
+        verif->stmt->session->dbcompatibility != 'A') {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
+        if (cm_text_str_equal_ins(&col->name.value, specials[i].name)) {
+            cm_reset_error();
+            node->type = EXPR_NODE_CONST;
+            node->value.type = OG_TYPE_REAL;
+            node->value.is_null = OG_FALSE;
+            node->datatype = OG_TYPE_REAL;
+            node->size = sizeof(double);
+            if (cm_str2real(specials[i].val, &node->value.v_real) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            *result = OG_TRUE;
+            return OG_SUCCESS;
+        }
+    }
     return OG_SUCCESS;
 }
 
@@ -816,6 +846,7 @@ status_t sql_verify_column_expr(sql_verifier_t *verif, expr_node_t *node)
 {
     column_word_t *col = NULL;
     bool32 result = OG_FALSE;
+    bool32 column_not_found = OG_FALSE;
 
     /* verify dbms const, such as DBE_STATS.AUTO_SAMPLE_SIZE */
     OG_RETURN_IFERR(sql_try_verify_dbmsconst(verif, node, &result));
@@ -843,7 +874,16 @@ status_t sql_verify_column_expr(sql_verifier_t *verif, expr_node_t *node)
         return OG_SUCCESS;
     }
 
-    OG_RETURN_IFERR(sql_try_verify_column(verif, node));
+    if (sql_try_verify_column(verif, node, &column_not_found) != OG_SUCCESS) {
+        if (!column_not_found) {
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(sql_try_verify_binary_float_special(verif, node, &result));
+        if (result) {
+            return OG_SUCCESS;
+        }
+        return OG_ERROR;
+    }
 
     col = &node->word.column;
     if (verif->merge_insert_status != SQL_MERGE_INSERT_NONE && node->type != EXPR_NODE_USER_FUNC &&

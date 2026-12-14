@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co., Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_stat.c
- *
- *
- * IDENTIFICATION
- * src/cms/cms/cms_stat.c
- *
- * -------------------------------------------------------------------------
  */
 
 #include <ctype.h>
@@ -43,6 +30,8 @@
 #include "cm_file.h"
 #include "cms_comm.h"
 #include "cms_socket.h"
+#include "cms_scan_listener.h"
+#include "cms_vip.h"
 #include "cm_malloc.h"
 #include "cms_vote.h"
 #include "cms_log.h"
@@ -1044,21 +1033,69 @@ bool32 cms_res_name_type_is_rbps(const char *name, const char *type)
         (type != NULL && cm_strcmpi(type, CMS_RES_TYPE_RBPS) == 0));
 }
 
+static bool32 cms_res_name_type_is_vip(const char *name, const char *type)
+{
+    /* type=vip, or name vip0/vip1/... (exclude scanvip*) */
+    if (type != NULL && cm_strcmpi(type, CMS_RES_TYPE_VIP) == 0) {
+        return OG_TRUE;
+    }
+    if (name != NULL && cm_strcmpni(name, "vip", 3) == 0 && cm_strcmpni(name, "scanvip", 7) != 0) {
+        return OG_TRUE;
+    }
+    return OG_FALSE;
+}
+
+static bool32 cms_res_name_type_is_scanvip(const char *name, const char *type)
+{
+    if (type != NULL && cm_strcmpi(type, CMS_RES_TYPE_SCANVIP) == 0) {
+        return OG_TRUE;
+    }
+    if (name != NULL && cm_strcmpni(name, "scanvip", 7) == 0) {
+        return OG_TRUE;
+    }
+    return OG_FALSE;
+}
+
 bool32 cms_res_is_script_detect_res(const cms_res_t *res)
 {
     return (cm_strcmpi(res->name, CMS_RES_TYPE_DSS) == 0 || cm_strcmpi(res->type, CMS_RES_TYPE_DSS) == 0 ||
-        cms_res_name_type_is_rbps(res->name, res->type));
+        cms_res_name_type_is_rbps(res->name, res->type) ||
+        cms_res_name_type_is_vip(res->name, res->type) ||
+        cms_res_name_type_is_scanvip(res->name, res->type));
 }
 
 bool32 cms_res_is_no_fence_res(const cms_res_t *res)
 {
     return (cm_strcmpi(res->type, CMS_RES_TYPE_DSS) == 0 || cm_strcmpi(res->name, CMS_RES_TYPE_DSS) == 0 ||
-        cms_res_name_type_is_rbps(res->name, res->type));
+        cms_res_name_type_is_rbps(res->name, res->type) ||
+        cms_res_name_type_is_vip(res->name, res->type) ||
+        cms_res_name_type_is_scanvip(res->name, res->type));
 }
 
 bool32 cms_res_is_rbps_res(const cms_res_t *res)
 {
     return cms_res_name_type_is_rbps(res->name, res->type);
+}
+
+bool32 cms_res_is_vip_res(const cms_res_t *res)
+{
+    return cms_res_name_type_is_vip(res->name, res->type);
+}
+
+bool32 cms_res_is_scanvip_res(const cms_res_t *res)
+{
+    return cms_res_name_type_is_scanvip(res->name, res->type);
+}
+
+bool32 cms_res_is_float_ip_res(const cms_res_t *res)
+{
+    return (cms_res_is_vip_res(res) || cms_res_is_scanvip_res(res));
+}
+
+/* Built-in C bind path only when no script= (DSS-like script mode preferred). */
+static bool32 cms_res_use_builtin_vip(const cms_res_t *res)
+{
+    return (cms_res_is_float_ip_res(res) && res != NULL && res->script[0] == '\0');
 }
 
 static char *cms_trim_rbp_conf_token(char *str)
@@ -1248,11 +1285,30 @@ static status_t wait_for_node_joined(uint32 res_id, uint32 timeout_ms)
 
 status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
 {
+    cms_res_t res;
+
     if (cms_res_started(res_id) != OG_SUCCESS) {
         CMS_LOG_ERR("cms update res target stat online failed");
         return OG_ERROR;
     }
     CMS_LOG_INF("cms update res target stat online succeed");
+
+    /*
+     * Float-IP (vip/scanvip) has no DB join handshake. After bind succeeds, mark
+     * ONLINE+JOINED immediately — waiting for wait_for_node_joined often times out
+     * (detect race) and leaves IP bound while CMS still reports start failed.
+     */
+    if (cms_get_res_by_id(res_id, &res) == OG_SUCCESS && cms_res_is_float_ip_res(&res)) {
+        if (cms_res_detect_online(res_id, NULL) != OG_SUCCESS) {
+            CMS_LOG_WAR("float-IP detect_online after start failed, res_id=%u name=%s", res_id, res.name);
+        }
+        if (cms_clear_restart_count(res_id) != OG_SUCCESS) {
+            CMS_LOG_WAR("float-IP clear restart count failed, res_id=%u", res_id);
+        }
+        CMS_LOG_INF("float-IP start marked online without join wait, res_id=%u name=%s", res_id, res.name);
+        return OG_SUCCESS;
+    }
+
     return wait_for_node_joined(res_id, timeout_ms);
 }
 
@@ -1385,8 +1441,23 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
     }
     get_cur_res_stat(res_id, &res_stat);
     if (res_stat.cur_stat == CMS_RES_ONLINE) {
-        CMS_LOG_ERR("resource is ONLINE, no need to start, res_name=%s, res_id=%u", res.name, res_id);
-        return OG_SUCCESS;
+        /*
+         * Float-IP: STAT can stay ONLINE on a peer after cluster stop (no local IP,
+         * stop skipped). Verify address presence; if absent, fall through and bind.
+         */
+        if (cms_res_is_float_ip_res(&res)) {
+            status_t chk = OG_ERROR;
+            if (cms_res_check(res_id, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
+                res_stat.target_stat == CMS_RES_ONLINE) {
+                CMS_LOG_INF("float-IP already ONLINE and present, skip start, res_name=%s", res.name);
+                return OG_SUCCESS;
+            }
+            CMS_LOG_WAR("float-IP STAT ONLINE but absent/TARGET not ONLINE, force start, res_name=%s",
+                res.name);
+        } else {
+            CMS_LOG_ERR("resource is ONLINE, no need to start, res_name=%s, res_id=%u", res.name, res_id);
+            return OG_SUCCESS;
+        }
     }
 
     ret = cms_start_db_check_dss(res_id, &res);
@@ -1407,9 +1478,20 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
 
     get_cur_res_stat(res_id, &res_stat);
     if (res_stat.cur_stat == CMS_RES_ONLINE) {
-        CMS_LOG_ERR("resource is ONLINE, no need to start, res_name=%s, res_id=%u", res.name, res_id);
-        cms_release_res_start_lock(res_id);
-        return OG_SUCCESS;
+        if (cms_res_is_float_ip_res(&res)) {
+            status_t chk = OG_ERROR;
+            if (cms_res_check(res_id, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
+                res_stat.target_stat == CMS_RES_ONLINE) {
+                CMS_LOG_INF("float-IP already ONLINE and present (locked), skip start, res_name=%s", res.name);
+                cms_release_res_start_lock(res_id);
+                return OG_SUCCESS;
+            }
+            CMS_LOG_WAR("float-IP STAT ONLINE but absent under lock, force start, res_name=%s", res.name);
+        } else {
+            CMS_LOG_ERR("resource is ONLINE, no need to start, res_name=%s, res_id=%u", res.name, res_id);
+            cms_release_res_start_lock(res_id);
+            return OG_SUCCESS;
+        }
     }
 
     ret = cms_start_db_check_dss(res_id, &res);
@@ -1432,25 +1514,39 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
         return OG_ERROR;
     }
     CMS_LOG_INF("cms cluster reform done");
-    if (!cms_res_is_rbps_res(&res) && cms_check_res_running(res_id) != OG_SUCCESS) {
+    /* VIP/SCANVIP may already be bound (idempotent); do not treat -check success as "already running". */
+    if (!cms_res_is_rbps_res(&res) && !cms_res_is_float_ip_res(&res) &&
+        cms_check_res_running(res_id) != OG_SUCCESS) {
         cms_release_res_start_lock(res_id);
         return OG_ERROR;
     }
 
-    CMS_LOG_INF("begin to exec start script, res_id=%u", res_id);
-    ret = cms_exec_res_script(res.script, "-start", res.start_timeout, &result);
+    if (cms_res_use_builtin_vip(&res)) {
+        CMS_LOG_INF("begin built-in VIP start, res_id=%u name=%s", res_id, res.name);
+        result = cms_vip_do_start(&res);
+        ret = OG_SUCCESS;
+    } else {
+        CMS_LOG_INF("begin to exec start script, res_id=%u script=%s", res_id, res.script);
+        ret = cms_exec_res_script(res.script, "-start", res.start_timeout, &result);
+    }
     if (ret == OG_SUCCESS) {
         if (result == OG_SUCCESS) {
-            CMS_LOG_INF("exec start script succeed, script=%s, res_id=%u", res.script, res_id);
+            CMS_LOG_INF("exec start succeed, script=%s, res_id=%u", res.script, res_id);
+            if (cms_res_is_float_ip_res(&res)) {
+                (void)cms_set_res_run_node(res_id, g_cms_param->node_id);
+                if (cms_res_is_scanvip_res(&res)) {
+                    cms_scan_listener_refresh();
+                }
+            }
             ret = cms_wait_res_started(res_id, timeout_ms);
         } else {
-            CMS_LOG_ERR("exec start script succeed, but result %u is failed, script=%s, res_id=%u", result, res.script,
+            CMS_LOG_ERR("exec start succeed, but result %u is failed, script=%s, res_id=%u", result, res.script,
                 res_id);
             cms_release_res_start_lock(res_id);
             return result;
         }
     } else {
-        CMS_LOG_ERR("exec start script failed, script=%s, res_id=%u", res.script, res_id);
+        CMS_LOG_ERR("exec start failed, script=%s, res_id=%u", res.script, res_id);
     }
 
     cms_release_res_start_lock(res_id);
@@ -1468,19 +1564,31 @@ status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
 
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
 
-    ret = cms_exec_res_script(res.script, "-stop_force", res.stop_timeout, &result);
+    if (cms_res_use_builtin_vip(&res)) {
+        CMS_LOG_INF("begin built-in VIP stop_force, res_id=%u name=%s", res_id, res.name);
+        result = cms_vip_do_stop(&res);
+        ret = OG_SUCCESS;
+    } else {
+        ret = cms_exec_res_script(res.script, "-stop_force", res.stop_timeout, &result);
+    }
     if (ret == OG_SUCCESS) {
         if (result == OG_SUCCESS) {
-            CMS_LOG_INF("exec stop by force script succeed, script=%s, res_id=%u", res.script, res_id);
+            CMS_LOG_INF("exec stop by force succeed, script=%s, res_id=%u", res.script, res_id);
+            if (cms_res_is_float_ip_res(&res) && res.run_node == g_cms_param->node_id) {
+                (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
+                if (cms_res_is_scanvip_res(&res)) {
+                    cms_scan_listener_refresh();
+                }
+            }
             if (need_write_disk == OG_TRUE) {
                 ret = cms_res_stopped(res_id);
             }
         } else {
-            CMS_LOG_ERR("exec stop by force script succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
+            CMS_LOG_ERR("exec stop by force succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
             return result;
         }
     } else {
-        CMS_LOG_ERR("exec stop by force script failed, script=%s", res.script);
+        CMS_LOG_ERR("exec stop by force failed, script=%s", res.script);
     }
     CMS_LOG_INF("end exec res stop by force succeed, res_id=%u, ret=%d", res_id, ret);
     return ret;
@@ -1495,19 +1603,31 @@ status_t cms_res_stop(uint32 res_id, uint8 need_write_disk)
 
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
 
-    ret = cms_exec_res_script(res.script, "-stop", res.stop_timeout, &result);
+    if (cms_res_use_builtin_vip(&res)) {
+        CMS_LOG_INF("begin built-in VIP stop, res_id=%u name=%s", res_id, res.name);
+        result = cms_vip_do_stop(&res);
+        ret = OG_SUCCESS;
+    } else {
+        ret = cms_exec_res_script(res.script, "-stop", res.stop_timeout, &result);
+    }
     if (ret == OG_SUCCESS) {
         if (result == OG_SUCCESS) {
-            CMS_LOG_INF("exec stop script succeed, script=%s, res_id=%u", res.script, res_id);
+            CMS_LOG_INF("exec stop succeed, script=%s, res_id=%u", res.script, res_id);
+            if (cms_res_is_float_ip_res(&res) && res.run_node == g_cms_param->node_id) {
+                (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
+                if (cms_res_is_scanvip_res(&res)) {
+                    cms_scan_listener_refresh();
+                }
+            }
             if (need_write_disk == OG_TRUE) {
                 ret = cms_res_stopped(res_id);
             }
         } else {
-            CMS_LOG_ERR("exec stop script succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
+            CMS_LOG_ERR("exec stop succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
             return result;
         }
     } else {
-        CMS_LOG_ERR("exec stop script failed, script=%s", res.script);
+        CMS_LOG_ERR("exec stop failed, script=%s", res.script);
     }
     CMS_LOG_INF("end exec res stop succeed, res_id=%u, ret=%d", res_id, ret);
     return ret;
@@ -1519,6 +1639,16 @@ status_t cms_res_check(uint32 res_id, status_t *res_status)
     cms_res_t res;
 
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
+    if (cms_res_use_builtin_vip(&res)) {
+        ret = cms_vip_do_check(&res, res_status);
+        if (ret == OG_SUCCESS) {
+            CMS_LOG_TIMER("built-in VIP check %s, res_id=%u",
+                (*res_status == OG_SUCCESS) ? "ok" : "fail", res_id);
+        } else {
+            CMS_LOG_TIMER("built-in VIP check error, res_id=%u", res_id);
+        }
+        return ret;
+    }
     ret = cms_exec_res_script(res.script, "-check", res.check_timeout, res_status);
     if (ret == OG_SUCCESS) {
         if (*res_status == OG_SUCCESS) {
@@ -1911,6 +2041,33 @@ retry:
         return OG_ERROR;
     }
 
+    /*
+     * A freshly prepared GCC disk has all-zero resource slots (never
+     * registered).  Treat that as an offline placeholder instead of an error:
+     * otherwise res_is_full_restart() loops forever on cms_get_cluster_stat
+     * and the first resource can never register on a clean deployment.
+     */
+    if (res_cur_stat.magic == 0 && res_cur_stat.inst_id == 0 && res_cur_stat.res_type[0] == '\0' &&
+        res_cur_stat.cur_stat == CMS_RES_UNKNOWN && res_cur_stat.pre_stat == CMS_RES_UNKNOWN) {
+        CMS_LOG_INF("[CMS] empty res stat slot treated as offline, node_id=%u, res_id=%u", node_id, res_id);
+        res_cur_stat.cur_stat = CMS_RES_OFFLINE;
+        res_cur_stat.pre_stat = CMS_RES_OFFLINE;
+        res_cur_stat.target_stat = CMS_RES_OFFLINE;
+        res_cur_stat.inst_id = OG_INVALID_ID64;
+        res_cur_stat.session_id = OG_INVALID_ID64;
+        res_cur_stat.work_stat = 0;
+        res_cur_stat.hb_time = 0;
+        res_cur_stat.last_check = 0;
+        res_cur_stat.last_stat_change = 0;
+        res_cur_stat.restart_count = 0;
+        res_cur_stat.restart_time = 0;
+        res_cur_stat.checking = 0;
+        errno_t err = memcpy_s(res_stat, sizeof(cms_res_stat_t), &res_cur_stat, sizeof(cms_res_stat_t));
+        cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
+        cm_thread_unlock(&g_node_lock[node_id]);
+        return err == EOK ? OG_SUCCESS : OG_ERROR;
+    }
+
     CMS_LOG_DEBUG_INF("[CMS] get_res_stat: stat_ver=%llu, node_id=%u, "
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
@@ -1923,9 +2080,7 @@ retry:
 
     // when read failed, retry 5 times.
     if ((res_cur_stat.cur_stat == CMS_RES_OFFLINE && res_cur_stat.inst_id != OG_INVALID_ID64) ||
-        (res_cur_stat.cur_stat != CMS_RES_OFFLINE && res_cur_stat.inst_id >= OG_MAX_INSTANCES) ||
-        (res_cur_stat.cur_stat == CMS_RES_UNKNOWN && res_cur_stat.pre_stat == CMS_RES_UNKNOWN &&
-        res_cur_stat.hb_time == 0 && res_cur_stat.restart_time == 0)) {
+        (res_cur_stat.cur_stat != CMS_RES_OFFLINE && res_cur_stat.inst_id >= OG_MAX_INSTANCES)) {
         CMS_LOG_ERR("[CMS] ERROR INFO: invalid inst_id after stat read, stat_ver=%llu, node_id=%u, "
                             "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                             "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
@@ -3194,9 +3349,16 @@ static status_t cms_res_list_info_copy(const cms_gcc_t* gcc, cms_tool_msg_res_ge
         gcc_info->res_list[res_cnt].magic = gcc_res->magic;
         gcc_info->res_list[res_cnt].hb_timeout = gcc_res->hb_timeout;
         gcc_info->res_list[res_cnt].res_id = res_id;
+        gcc_info->res_list[res_cnt].home_node = gcc_res->home_node;
+        gcc_info->res_list[res_cnt].run_node = gcc_res->run_node;
         err = strncpy_sp(gcc_info->res_list[res_cnt].name, CMS_NAME_BUFFER_SIZE, gcc_res->name, CMS_NAME_BUFFER_SIZE);
         if (err != EOK) {
             CMS_LOG_ERR("cms get gcc info 4tool res strncpy_sp res name failed.");
+            return OG_ERROR;
+        }
+        err = strncpy_sp(gcc_info->res_list[res_cnt].type, CMS_NAME_BUFFER_SIZE, gcc_res->type, CMS_NAME_BUFFER_SIZE);
+        if (err != EOK) {
+            CMS_LOG_ERR("cms get gcc info 4tool res strncpy_sp res type failed.");
             return OG_ERROR;
         }
         if ((++res_cnt) >= CMS_RESOURCE_COUNT) {

@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_lex.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_lex.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_lex.h"
 #include "cm_defs.h"
@@ -261,7 +248,7 @@ static inline bool32 lex_diag_num_word(word_t *word, text_t *text, num_part_t *n
                 word->text.len < 2) {  // the SIZE must be positive, no dot and its length GEQ 2
                 return OG_FALSE;
             }
-            
+
             word->type = WORD_TYPE_SIZE;
             text->str = word->text.str;
             if (IS_MICROSECOND(second2last)) {
@@ -785,7 +772,7 @@ static status_t lex_try_fetch_owner(lex_t *lex, word_t *word)
             return OG_ERROR;
         }
         SET_LEX_KEY_WORD(lex, save_key_words, save_key_word_count);
-        
+
         if (word->ex_count + ex_word.ex_count + 1 > MAX_EXTRA_TEXTS) {
             OG_SRC_THROW_ERROR_EX(LEX_LOC, ERR_SQL_SYNTAX_ERROR, "complex extra texts more than %u level",
                 (int32)MAX_EXTRA_TEXTS);
@@ -893,7 +880,7 @@ static status_t lex_fetch_variant(lex_t *lex, word_t *word, bool32 in_hint)
     if (word->type != WORD_TYPE_PL_ATTR) {
         OG_RETURN_IFERR(lex_match_keyword(lex, word));
     }
-    
+
     if (!word->namable && !lex_is_unnamable_function(word)) {
         return OG_SUCCESS;
     }
@@ -2270,7 +2257,7 @@ status_t lex_expected_fetch_variant(lex_t *lex, word_t *word)
     return OG_SUCCESS;
 }
 
-status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found)
+status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found, char dbcompatibility)
 {
     if (lex->stack.depth == 0 || CM_IS_EMPTY(lex->curr_text)) {
         OG_SRC_THROW_ERROR(lex->loc, ERR_SQL_SYNTAX_ERROR, "missing datatype");
@@ -2293,7 +2280,7 @@ status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found)
         return OG_ERROR;
     }
 
-    if (lex_try_match_datatype(lex, typword, is_found) != OG_SUCCESS) {
+    if (lex_try_match_datatype(lex, typword, is_found, dbcompatibility) != OG_SUCCESS) {
         return OG_ERROR;
     }
     return OG_SUCCESS;

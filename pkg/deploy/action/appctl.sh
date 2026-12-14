@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 ################################################################################
 # oGRAC 薄壳入口（重构版）
 # 所有业务逻辑已迁移至 Python 编排器，此脚本仅负责：
@@ -57,14 +67,15 @@ if os.path.isfile(f):
     print(json.load(open(f)).get('deploy_mode', ''))
 " 2>/dev/null)
 
-if [[ "${deploy_mode}" == "dbstor" ]] || [[ "${deploy_mode}" == "combined" ]]; then
+# POSIX 写法（[=] 而非 [[==]]），兼容 Ubuntu 的 dash（sh）与 bash
+if [ "${deploy_mode}" = "dbstor" ] || [ "${deploy_mode}" = "combined" ]; then
     case "${ACTION}" in
         pre_install|install|start|stop|check_status|uninstall)
             log_info "deploy_mode=${deploy_mode}, keeping daemon lifecycle on new flow"
             ;;
         *)
             log_info "deploy_mode=${deploy_mode}, routing non-daemon action to storage_deploy flow"
-            exec sh "${STORAGE_DEPLOY}/appctl.sh" "${ACTION}" "$@"
+            exec bash "${STORAGE_DEPLOY}/appctl.sh" "${ACTION}" "$@"
             ;;
     esac
 fi

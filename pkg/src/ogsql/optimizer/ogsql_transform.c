@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_transform.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/optimizer/ogsql_transform.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_transform.h"
 #include "ogsql_verifier.h"
@@ -228,6 +215,8 @@ status_t ogsql_apply_rule_set_2(sql_stmt_t *statement, sql_query_t *qry)
     OGSQL_RETURN_IF_APPLY_RULE_ERR(statement, qry, og_transf_cartesian_join);
     // transform sub_select by hash mtrl.
     OGSQL_RETURN_IF_APPLY_RULE_ERR(statement, qry, og_transf_var_subquery_rewrite);
+    // transform a useless cartesian table into an existence probe.
+    OGSQL_RETURN_IF_APPLY_RULE_ERR(statement, qry, og_transf_cartesian_probe);
     // transform to eliminate outer join.
     OGSQL_RETURN_IF_APPLY_RULE_ERR(statement, qry, og_transf_optimize_outer_join);
     // transform to optimize connectby.

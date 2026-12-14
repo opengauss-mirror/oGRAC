@@ -1,7 +1,13 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-# Perform hot backups of oGRACDB databases.
-# Copyright © Huawei Technologies Co., Ltd. 2010-2018. All rights reserved.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
 
 import sys
 
@@ -1199,6 +1205,22 @@ class Installer:
             self.ogracd_configs['INTERCONNECT_ADDR'] = _value
             node_addr = _value.split(";")[g_opts.node_id]
             self.ogracd_configs['LSNR_ADDR'] += "," + node_addr
+            # optional Node VIP for Oracle-like floating listen address
+            try:
+                node_vips = [x.strip() for x in str(
+                    json_data.get('node_vip', '')).split(';') if x.strip()]
+                if g_opts.node_id < len(node_vips):
+                    self.ogracd_configs['LSNR_ADDR'] += "," + node_vips[g_opts.node_id]
+                scan_vips = [x.strip() for x in str(
+                    json_data.get('scan_vip', '')).split(';') if x.strip()]
+                if scan_vips and node_vips:
+                    scan_port = str(
+                        json_data.get('scan_port') or json_data.get('ograc_port') or '1611'
+                    ).strip()
+                    self.ogracd_configs['REMOTE_LISTENER'] = ",".join(
+                        f"{vip}:{scan_port}" for vip in scan_vips)
+            except Exception:
+                pass
             _value = json_data.get('mes_ssl_switch', 'False')
             self.ogracd_configs['MES_SSL_SWITCH'] = str(_value).upper()
 

@@ -42,6 +42,14 @@ aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/statistics KERNEL_STAT_SRC)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/table KERNEL_TBL_SRC)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/tablespace KERNEL_TBLSP_SRC)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/xact KERNEL_XACT_SRC)
+list(REMOVE_ITEM KERNEL_PER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/persist/redo_mailbox.c")
+
+add_library(ogredo_mailbox STATIC "${CMAKE_CURRENT_SOURCE_DIR}/persist/redo_mailbox.c")
+target_link_libraries(ogredo_mailbox PRIVATE ogcommon)
+target_include_directories(ogredo_mailbox PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/persist"
+    "${OGRACDB_SRC}/common"
+    "${OGRACDB_SRC}/upgrade_check")
 
 
 set(KERNEL_TOTAL_SRC ${KERNEL_BAK_SRC} ${KERNEL_BUF_SRC} ${KERNEL_CATA_SRC} ${KERNEL_CM_SRC} ${KERNEL_DAE_SRC}
@@ -51,4 +59,4 @@ set(KERNEL_TOTAL_SRC ${KERNEL_BAK_SRC} ${KERNEL_BUF_SRC} ${KERNEL_CATA_SRC} ${KE
 link_directories(${OGRACDB_LIB})
 
 add_library(ogkernel STATIC ${KERNEL_TOTAL_SRC})
-target_link_libraries(ogkernel PRIVATE ogfdsa)
+target_link_libraries(ogkernel PRIVATE ogfdsa ogredo_mailbox)

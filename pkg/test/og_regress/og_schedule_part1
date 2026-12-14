@@ -1,5 +1,6 @@
 test: og_rowid_scan
 test: og_in2exists
+test: quantified_subquery_cache
 test: og_scalar_aggr_in_cache
 test: og_json_1
 test: og_resource_manager
@@ -19,6 +20,8 @@ test: og_function
 test: og_order_by_eliminate
 test: og_exp_imp
 test: bison_parser_1
+test: bison_operator_sign
+test: bison_pivot_subquery
 test: og_auto_increment
 test: og_index_unique
 test: og_alter_add_date_default
@@ -45,6 +48,7 @@ test: og_extract_timezone
 test: og_cond_reorganise
 test: og_subslct_erase
 test: og_merge_join
+test: og_merge_join_lob
 test: og_pred_down
 test: og_proj_col_eliminate
 test: og_pred_deliver
@@ -63,6 +67,8 @@ test: og_rowid_insert
 test: bison_parser_dcl
 test: bison_sys_param_all
 test: bison_parser_ddl
+test: bison_parser_stack
+test: bison_index_errors
 test: bison_parser_explain
 test: bison_parser_pl
 test: og_cbo_partition_bounds
@@ -76,3 +82,12 @@ test: og_initcap_nchr_a
 test: og_dialect_a_order_by
 test: bison_parser_toggle
 test: bison_upper_case_names
+test: og_fetch_offset_a
+test: og_fetch_offset_a_plan
+test: og_fetch_offset_a_array
+test: og_fetch_offset_a_explain
+test: og_fetch_offset_a_context
+test: og_fetch_offset_a_found_rows
+test: og_fetch_offset_a_integration
+test: og_fetch_offset_a_cost
+test: og_oracle_datatype_compat

@@ -917,6 +917,24 @@ SQL> create or replace procedure bison_pl_noarg_proc as
 Succeed.
 
 SQL> 
+SQL> create or replace function bison_pl_current_user(current_user int) return int as begin return current_user + 1; end;
+  2 /
+
+Succeed.
+
+SQL> select bison_pl_current_user(1) as result from sys_dummy;
+
+RESULT
+------------
+2
+
+1 rows fetched.
+
+SQL> drop function bison_pl_current_user;
+
+Succeed.
+
+SQL>
 SQL> create or replace function bison_pl_func(p_id in int) return int as
   2 begin
   3     return p_id + 1;
@@ -1701,6 +1719,30 @@ SQL> declare
 PL/SQL procedure successfully completed.
 
 SQL> 
+SQL> -- Position an update on the fetched row of a reference cursor.
+SQL> declare
+  2     rc sys_refcursor;
+  3     n int;
+  4 begin
+  5     open rc for select id from bison_pl_cursor_attr_t where id = 2 for update of id;
+  6     fetch rc into n;
+  7     update bison_pl_cursor_attr_t set id = id + n where current of rc;
+  8     close rc;
+  9 end;
+ 10 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select id from bison_pl_cursor_attr_t order by id;
+
+ID
+------------
+1
+4
+
+2 rows fetched.
+
+SQL>
 SQL> create or replace procedure bison_pl_auto_proc is
   2     pragma autonomous_transaction;
   3 begin
@@ -3578,6 +3620,72 @@ SQL>
 SQL> set serveroutput on;
 
 ON
+SQL> drop table if exists bison_pl_lob_args purge;
+
+Succeed.
+
+SQL> create table bison_pl_lob_args (c clob, b blob);
+
+Succeed.
+
+SQL> create or replace procedure bison_pl_save_lobs(p_text clob, p_bytes blob) as
+  2 begin
+  3     insert into bison_pl_lob_args values (p_text, p_bytes);
+  4 end;
+  5 /
+
+Succeed.
+
+SQL> declare
+  2     piece varchar(8000) := rpad('A', 8000, 'A');
+  3 begin
+  4     execute immediate 'call bison_pl_save_lobs(''' || piece || 'Z'',''' || piece || piece || ''')';
+  5     execute immediate 'begin dbe_output.print_line(length(''' || piece || 'Z'')); end;';
+  6 end;
+  7 /
+
+8001
+
+PL/SQL procedure successfully completed.
+
+SQL> select length(c) as clob_len, length(b) as blob_len from bison_pl_lob_args;
+
+CLOB_LEN             BLOB_LEN
+-------------------- --------------------
+8001                 8000
+
+1 rows fetched.
+
+SQL> declare
+  2     n int;
+  3 begin
+  4     execute immediate 'select length(''' || rpad('A', 8000, 'A') || 'Z'') from sys_dummy' into n;
+  5     dbe_output.print_line(n);
+  6 end;
+  7 /
+
+OG-00932, [4:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[1:15] OG-00635, Value error: constant string in SQL is too long, can not exceed 8000
+SQL> drop procedure bison_pl_save_lobs;
+
+Succeed.
+
+SQL> drop table bison_pl_lob_args purge;
+
+Succeed.
+
+SQL> declare
+  2     s varchar2(12) := 'xAx';
+  3 begin
+  4     s := trim(leading 'x' from s) || '|' || trim('x' from s) || '|' || trim(trailing 'x' from s);
+  5     dbe_output.print_line(s);
+  6 end;
+  7 /
+
+Ax|A|xA
+
+PL/SQL procedure successfully completed.
+
 SQL> begin
   2     execute immediate 'declare a int; begin
   3         select :x into a from sys_dummy;
@@ -3600,6 +3708,22 @@ SQL> begin
 17
 40
 40
+
+PL/SQL procedure successfully completed.
+
+SQL> declare
+  2     v int := 6;
+  3 begin
+  4     execute immediate 'begin :n := 20 - :n; dbe_output.print_line(:n); end;' using in out v;
+  5     execute immediate 'begin :n := 1; end;' using out v, out v;
+  6 exception
+  7     when program_error then
+  8         dbe_output.print_line(sql_err_code);
+  9 end;
+ 10 /
+
+14
+908
 
 PL/SQL procedure successfully completed.
 
@@ -4124,6 +4248,104 @@ SQL> DECLARE
 PL/SQL procedure successfully completed.
 
 SQL> 
+SQL> CREATE OR REPLACE PROCEDURE BISON_DIAG_LEAF AS n INT;
+  2 BEGIN
+  3     SELECT COUNT(*) INTO n FROM qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq;
+  4 END;
+  5 /
+
+Succeed.
+Warning:
+PL/SQL(SYS.BISON_DIAG_LEAF) terminated with compiling errors
+[3:33] PLC-00601 Sql syntax error: identifier is too long
+
+
+SQL> CREATE OR REPLACE PROCEDURE BISON_DIAG_CALLER AS
+  2 BEGIN
+  3     BISON_DIAG_LEAF();
+  4 END;
+  5 /
+
+Succeed.
+Warning:
+PL/SQL(SYS.BISON_DIAG_CALLER) terminated with compiling errors
+[3:5] PLC-00944 PL/SQL(SYS.BISON_DIAG_LEAF) terminated with compiling errors
+[3:33] PLC-00601 Sql syntax error: identifier is too long
+
+
+
+SQL> CALL BISON_DIAG_CALLER();
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[1:6] PLC-00944 PL/SQL(SYS.BISON_DIAG_CALLER) terminated with compiling errors
+[3:5] PLC-00944 PL/SQL(SYS.BISON_DIAG_LEAF) terminated with compiling errors
+[3:33] PLC-00601 Sql syntax error: identifier is too long
+
+
+
+
+SQL> DROP PROCEDURE BISON_DIAG_CALLER;
+
+Succeed.
+
+SQL> DROP PROCEDURE BISON_DIAG_LEAF;
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE PACKAGE BISON_DIAG_PKG AS
+  2     PROCEDURE p;
+  3 END;
+  4 /
+
+Succeed.
+
+SQL> CREATE OR REPLACE PACKAGE BODY BISON_DIAG_PKG AS
+  2     PROCEDURE p AS n INT;
+  3     BEGIN
+  4         SELECT COUNT(*) INTO n FROM BISON_DIAG_PKG_T;
+  5     END;
+  6 END;
+  7 /
+
+Succeed.
+Warning:
+PL/SQL(SYS.BISON_DIAG_PKG) terminated with compiling errors
+[2:17] PLC-00944 PL/SQL(SYS.BISON_DIAG_PKG.P) terminated with compiling errors
+[4:30] PLC-00843 The table or view SYS.BISON_DIAG_PKG_T does not exist.
+
+
+
+SQL> CALL BISON_DIAG_PKG.p();
+
+OG-00932, [1:6] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[1:6] OG-00944, PL/SQL(SYS.BISON_DIAG_PKG) terminated with compiling errors
+[2:17] PLC-00944 PL/SQL(SYS.BISON_DIAG_PKG.P) terminated with compiling errors
+[4:30] PLC-00843 The table or view SYS.BISON_DIAG_PKG_T does not exist.
+
+
+
+SQL> CREATE TABLE BISON_DIAG_PKG_T(n INT);
+
+Succeed.
+
+SQL> CALL BISON_DIAG_PKG.p();
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP PACKAGE BODY BISON_DIAG_PKG;
+
+Succeed.
+
+SQL> DROP PACKAGE BISON_DIAG_PKG;
+
+Succeed.
+
+SQL> DROP TABLE BISON_DIAG_PKG_T;
+
+Succeed.
+
+SQL>
 SQL> -- Exercise Bison source locations and parameter mappings with isolated objects.
 SQL> drop trigger if exists BISON_LOC_P2_TRG_EXPR;
 
@@ -4544,7 +4766,7 @@ SQL>
 SQL> -- Verify custom expected-token diagnostics and same-session recovery.
 SQL> SELECT 1 FROM sys_dummy FOR UPDATE WAIT;
 
-OG-00601, [1:40]Sql syntax error: number expected but end of input found
+OG-00601, [1:40]Sql syntax error: number or '+' expected but end of input found
 SQL> SELECT 1 + NULLS FIRST FROM sys_dummy;
 
 OG-00601, [1:12]Sql syntax error: unexpected NULLS FIRST
@@ -4773,10 +4995,257 @@ SQL> drop table if exists BISON_LOC_P2_T;
 
 Succeed.
 
+SQL> -- OPEN FOR (SELECT ...) is static SQL. One parenthesis pair is not part of the query.
+SQL> set serveroutput on;
+
+ON
+SQL> declare
+  2     c sys_refcursor;
+  3     n int;
+  4     sql_text varchar2(200);
+  5 begin
+  6     open c for (select /*+partition_parallel(partition,4,16)*/ 41 as n from sys_dummy);
+  7     fetch c into n;
+  8     close c;
+  9     dbe_output.print_line(n);
+ 10     open c for (select abs(7) + count(*) from (select 1 as n from sys_dummy) s);
+ 11     fetch c into n;
+ 12     close c;
+ 13     dbe_output.print_line(n);
+ 14     open c for select 42 as n from sys_dummy;
+ 15     fetch c into n;
+ 16     close c;
+ 17     dbe_output.print_line(n);
+ 18     sql_text := 'select 43 as n from sys_dummy';
+ 19     open c for sql_text;
+ 20     fetch c into n;
+ 21     close c;
+ 22     dbe_output.print_line(n);
+ 23     open c for (sql_text);
+ 24     fetch c into n;
+ 25     close c;
+ 26     dbe_output.print_line(n);
+ 27     open c for 'select :1 as n from sys_dummy' using 45;
+ 28     fetch c into n;
+ 29     close c;
+ 30     dbe_output.print_line(n);
+ 31     sql_text := 'select :1 as n from sys_dummy';
+ 32     open c for (sql_text) using 46;
+ 33     fetch c into n;
+ 34     close c;
+ 35     dbe_output.print_line(n);
+ 36 end;
+ 37 /
+
+41
+8
+42
+43
+43
+45
+46
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> create or replace view bison_pl_scope_v as
+  2     select r.price + fee as total from (select 8 price, 2 fee from sys_dummy) r;
+
+Succeed.
+
+SQL> declare
+  2     fee int := 3;
+  3 begin
+  4     for r in (select total + fee as amount from bison_pl_scope_v) loop
+  5         dbe_output.print_line(r.amount);
+  6     end loop;
+  7 end;
+  8 /
+
+13
+
+PL/SQL procedure successfully completed.
+
+SQL> drop view bison_pl_scope_v;
+
+Succeed.
+
 SQL> set serveroutput off;
 
 OFF
 SQL>
+SQL> -- Local temporary tables are resolved after EXECUTE IMMEDIATE creates them.
+SQL> alter system set local_temporary_table_enabled = true scope = memory;
+
+Succeed.
+
+SQL> set serveroutput on;
+
+ON
+SQL> declare
+  2     v_value int;
+  3 begin
+  4     for i in 1..3 loop
+  5         execute immediate 'drop table if exists #bison_pl_ltt';
+  6         execute immediate 'create temporary table #bison_pl_ltt(a int)';
+  7         insert into #bison_pl_ltt values(i);
+  8         update #bison_pl_ltt set a = a + i returning a into v_value;
+  9         dbe_output.print_line(v_value);
+ 10         select a into v_value from #bison_pl_ltt;
+ 11         dbe_output.print_line(v_value);
+ 12     end loop;
+ 13 end;
+ 14 /
+
+2
+2
+4
+4
+6
+6
+
+PL/SQL procedure successfully completed.
+
+SQL> drop table if exists #bison_pl_ltt;
+
+Succeed.
+
+SQL> -- Keep Bison token spelling and bind repeated variables in source order.
+SQL> declare
+  2     type id_tab_t is table of int index by binary_integer;
+  3     v_ids id_tab_t;
+  4     a int := 7;
+  5     v_value int;
+  6     v_note varchar(80);
+  7 begin
+  8     execute immediate 'create temporary table #bison_pl_ltt(a int)';
+  9     insert into #bison_pl_ltt(a) values(a::integer + a);
+ 10     update #bison_pl_ltt t set a = t.a + a
+ 11         returning t.a, 'into from # literal' into v_value, v_note;
+ 12     dbe_output.print_line(v_value || ':' || v_note);
+ 13     select t.a + a, 'quote'' into from' into v_value, v_note
+ 14         from U&"\0023BISON_PL_LTT" t;
+ 15     dbe_output.print_line(v_value || ':' || v_note);
+ 16     v_ids(1) := 1;
+ 17     v_ids(2) := 2;
+ 18     forall i in 1..2
+ 19         insert into #bison_pl_ltt values(v_ids(i));
+ 20     select sum(t.a) into v_value from #bison_pl_ltt t;
+ 21     dbe_output.print_line(v_value);
+ 22 end;
+ 23 /
+
+21:into from # literal
+28:quote' into from
+24
+
+PL/SQL procedure successfully completed.
+
+SQL> -- Preserve the cursor position and the filter in deferred SQL.
+SQL> declare
+  2     cursor c is select a from #bison_pl_ltt where a <= 2 for update;
+  3 begin
+  4     for r in c loop
+  5         delete from #bison_pl_ltt where current of c and a >= 2;
+  6     end loop;
+  7 end;
+  8 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select a from #bison_pl_ltt order by a;
+
+A
+------------
+1
+21
+
+2 rows fetched.
+
+SQL> drop table if exists #bison_pl_ltt;
+
+Succeed.
+
+SQL> -- A CTE temp table is created by earlier dynamic SQL, so CREATE PROCEDURE must not resolve it yet.
+SQL> create or replace procedure bison_pl_with_ltt_proc as
+  2     v int;
+  3 begin
+  4     execute immediate 'drop table if exists #bison_pl_with_t';
+  5     execute immediate 'create temporary table #bison_pl_with_t(a int)';
+  6     execute immediate 'insert into #bison_pl_with_t values(9)';
+  7     with q as (select a from #bison_pl_with_t) select a into v from q;
+  8     dbe_output.print_line(v);
+  9 end;
+ 10 /
+
+Succeed.
+
+SQL> call bison_pl_with_ltt_proc;
+
+9
+
+PL/SQL procedure successfully completed.
+
+SQL> drop procedure bison_pl_with_ltt_proc;
+
+Succeed.
+
+SQL> drop table if exists #bison_pl_with_t;
+
+Succeed.
+
+SQL> 
+SQL> create or replace function bison_pl_fetch_field_f(num int) return clob
+  2 is
+  3     v_lang clob := '';
+  4 begin
+  5     for i in 1 .. num loop
+  6         v_lang := v_lang || 'e';
+  7     end loop;
+  8     return v_lang;
+  9 end;
+ 10 /
+
+Succeed.
+
+SQL> 
+SQL> declare
+  2     type type_name is record(id int, c_clob clob not null default bison_pl_fetch_field_f(20));
+  3     rd type_name;
+  4     c2 sys_refcursor;
+  5     cursor c is select 7 from sys_dummy;
+  6 begin
+  7     open c2 for select 10 from sys_dummy;
+  8     fetch c2 into rd.id;
+  9     close c2;
+ 10     dbe_output.print_line('result is ' || rd.id);
+ 11     dbe_output.print_line('result is ' || rd.c_clob);
+ 12     open c;
+ 13     fetch c into rd.id;
+ 14     close c;
+ 15     dbe_output.print_line('cursor is ' || rd.id);
+ 16 end;
+ 17 /
+
+result is 10
+result is eeeeeeeeeeeeeeeeeeee
+cursor is 7
+
+PL/SQL procedure successfully completed.
+
+SQL> 
+SQL> drop function bison_pl_fetch_field_f;
+
+Succeed.
+
+SQL> set serveroutput off;
+
+OFF
+SQL> alter system set local_temporary_table_enabled = false scope = memory;
+
+Succeed.
+
+SQL> 
 SQL> alter system set use_bison_parser = false;
 
 Succeed.

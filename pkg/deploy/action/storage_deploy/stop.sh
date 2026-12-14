@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 CURRENT_PATH=$(dirname $(readlink -f $0))
 SCRIPT_NAME=${PARENT_DIR_NAME}/$(basename $0)
@@ -81,7 +91,7 @@ fi
 # step2 停止守护进程
 logAndEchoInfo "begin to stop ograc_daemon. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 if [ -f /opt/ograc/common/script/ograc_service.sh ]; then
-    sh /opt/ograc/common/script/ograc_service.sh stop
+    bash /opt/ograc/common/script/ograc_service.sh stop
     if [ $? -eq 0 ]; then
         logAndEchoInfo "stop ograc_daemon success. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     else
@@ -102,7 +112,7 @@ logAndEchoInfo "Begin to stop. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 for lib_name in "${STOP_ORDER[@]}"
 do
     logAndEchoInfo "stop ${lib_name} . [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh stop >> ${OM_DEPLOY_LOG_FILE} 2>&1
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh stop >> ${OM_DEPLOY_LOG_FILE} 2>&1
     if [ $? -ne 0 ]; then
         logAndEchoError "stop ${lib_name} failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         logAndEchoError "For details, see the /opt/ograc/log/${lib_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"

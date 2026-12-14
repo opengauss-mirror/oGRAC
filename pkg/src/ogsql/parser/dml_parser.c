@@ -1,28 +1,16 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dml_parser.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/parser/dml_parser.c
- *
- * -------------------------------------------------------------------------
  */
 #include "gramparse.h"
+#include "cm_buddy.h"
 #include "cm_hash.h"
 #include "ogsql_context.h"
 #include "srv_instance.h"
@@ -58,6 +46,7 @@ extern "C" {
 
 static __thread bison_source_scope_t *g_bison_source_scope = NULL;
 static __thread core_yyscan_t g_bison_alloc_scanner = NULL;
+static __thread sql_stmt_t *g_bison_stored_error_owner = NULL;
 
 core_yyscan_t bison_parser_set_alloc_scanner(core_yyscan_t scanner)
 {
@@ -66,15 +55,64 @@ core_yyscan_t bison_parser_set_alloc_scanner(core_yyscan_t scanner)
     return previous;
 }
 
+#define BISON_BUDDY_MEM_MAGIC_NUMBER 0xb1505ac0
+
+typedef struct st_bison_buddy_mem_header {
+    void *raw;
+    flex_mem_header flex;
+} bison_buddy_mem_header_t;
+
+static void *bison_parser_alloc_large(size_t bytes)
+{
+    const size_t header_size = OFFSET_OF(bison_buddy_mem_header_t, flex) + FLEX_MEM_HEADER_SIZE;
+    const size_t overhead = header_size + 15;
+    void *raw = NULL;
+    if (bytes > OG_MAX_UINT32 - overhead) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)bytes, "Bison parser stack");
+        return NULL;
+    }
+    if (buddy_alloc_mem(&g_instance->sga.buddy_pool, (uint32)(bytes + overhead), &raw) != OG_SUCCESS) {
+        return NULL;
+    }
+
+    /* The Buddy payload does not guarantee the alignment of the Bison stack. */
+    void *ptr = (void *)CM_ALIGN16((uintptr_t)raw + header_size);
+    bison_buddy_mem_header_t *header = (bison_buddy_mem_header_t *)((char *)ptr - header_size);
+    header->raw = raw;
+    header->flex.magic_number = BISON_BUDDY_MEM_MAGIC_NUMBER;
+    header->flex.bytes = bytes;
+    return ptr;
+}
+
 void *bison_parser_alloc(size_t bytes)
 {
     CM_ASSERT(g_bison_alloc_scanner != NULL);
-    return core_yyalloc(bytes, g_bison_alloc_scanner);
+    sql_context_t *context = og_yyget_extra(g_bison_alloc_scanner)->core_yy_extra.stmt->context;
+    size_t page_size = context->ctrl.memory->pool->page_size;
+    if (bytes > page_size || CM_ALIGN8(bytes + FLEX_MEM_HEADER_SIZE) > page_size) {
+        return bison_parser_alloc_large(bytes);
+    }
+
+    void *ptr = core_yyalloc(bytes, g_bison_alloc_scanner);
+    if (ptr == NULL && cm_get_error_code() == 0) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)bytes, "Bison parser stack");
+    }
+    return ptr;
 }
 
 void bison_parser_free(void *ptr)
 {
-    core_yyfree(ptr, g_bison_alloc_scanner);
+    if (ptr == NULL) {
+        return;
+    }
+    flex_mem_header *header = FLEX_MEM_GET_HEADER(ptr);
+    if (header->magic_number == BISON_BUDDY_MEM_MAGIC_NUMBER) {
+        bison_buddy_mem_header_t *buddy_header =
+            (bison_buddy_mem_header_t *)((char *)header - OFFSET_OF(bison_buddy_mem_header_t, flex));
+        gfree(buddy_header->raw);
+    } else {
+        core_yyfree(ptr, g_bison_alloc_scanner);
+    }
 }
 
 void bison_source_map_init(bison_source_map_t *map, sql_stmt_t *stmt, const text_t *source,
@@ -1305,6 +1343,7 @@ static inline void raw_parser_init_extra(base_yy_extra_type *yyextra, const sql_
     state->sourcebuf = sql->str;
     state->sourcebuflen = sql->len;
     state->pending_pl_source = pl_source;
+    state->in_view_query = OG_FALSE;
     state->pl_object_name_end = -1;
     state->pl_object_name_mode = OG_FALSE;
     state->pl_object_name_part_complete = OG_FALSE;
@@ -1316,7 +1355,8 @@ static inline void raw_parser_init_extra(base_yy_extra_type *yyextra, const sql_
     state->prev_returned_token_offset = -1;
 }
 
-static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source)
+static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source,
+    bool32 in_view_query)
 {
     core_yyscan_t yyscanner;
     base_yy_extra_type yyextra;
@@ -1326,6 +1366,7 @@ static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **co
 
     CM_SAVE_STACK(stmt->session->stack);
     raw_parser_init_extra(&yyextra, sql, pl_source);
+    yyextra.raw_parse.in_view_query = in_view_query;
 
     /* initialize the flex scanner */
     yyscanner = a_scanner_init(sql, &yyextra.core_yy_extra, &dialect_a_ScanKeywords, a_format_ScanKeywordTokens, stmt);
@@ -1454,7 +1495,8 @@ static status_t c_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **co
     return OG_SUCCESS;
 }
 
-static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source)
+static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source,
+    bool32 in_view_query)
 {
     sql_text_t parser_text_bak = stmt->parser_text;
     bool32 parser_text_valid_bak = stmt->parser_text_valid;
@@ -1469,13 +1511,13 @@ static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **co
     stmt->parser_text_valid = OG_TRUE;
 
     if (stmt->session->dbcompatibility == 'A') {
-        status = a_format_raw_parser(stmt, sql, context, pl_source);
+        status = a_format_raw_parser(stmt, sql, context, pl_source, in_view_query);
     } else if (stmt->session->dbcompatibility == 'B') {
         status = b_format_raw_parser(stmt, sql, context, pl_source);
     } else if (stmt->session->dbcompatibility == 'C') {
         status = c_format_raw_parser(stmt, sql, context, pl_source);
     } else {
-        status = a_format_raw_parser(stmt, sql, context, pl_source);
+        status = a_format_raw_parser(stmt, sql, context, pl_source, OG_FALSE);
     }
 
     bison_source_scope_leave(&source_scope);
@@ -1486,16 +1528,42 @@ static status_t raw_parser_internal(sql_stmt_t *stmt, sql_text_t *sql, void **co
 
 status_t raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context)
 {
-    return raw_parser_internal(stmt, sql, context, OG_FALSE);
+    return raw_parser_internal(stmt, sql, context, OG_FALSE, OG_FALSE);
+}
+
+bool32 pl_bison_take_stored_error_frame(sql_stmt_t *stmt)
+{
+    if (g_bison_stored_error_owner != stmt) {
+        return OG_FALSE;
+    }
+    g_bison_stored_error_owner = NULL;
+    return OG_TRUE;
 }
 
 status_t raw_parser_pl_source(sql_stmt_t *stmt, sql_text_t *sql, void **context)
 {
-    if (stmt->pl_context == NULL) {
+    pl_entity_t *entity = (pl_entity_t *)stmt->pl_context;
+    sql_stmt_t *outer_owner = g_bison_stored_error_owner;
+    status_t status;
+
+    if (entity == NULL) {
         OG_SRC_THROW_ERROR(sql->loc, ERR_SQL_SYNTAX_ERROR, "PL compilation context expected");
         return OG_ERROR;
     }
-    return raw_parser_internal(stmt, sql, context, OG_TRUE);
+    /* The outer grammar can fail before the body compiler takes this object's frame. */
+    g_bison_stored_error_owner = stmt;
+    set_inter_plc_cnt();
+    plc_set_tls_plc_error();
+    status = raw_parser_internal(stmt, sql, context, OG_TRUE, OG_FALSE);
+    if (g_bison_stored_error_owner == stmt) {
+        if (status != OG_SUCCESS) {
+            plc_set_compiling_errors(stmt, &entity->def);
+        }
+        reset_inter_plc_cnt();
+        plc_reset_tls_plc_error();
+    }
+    g_bison_stored_error_owner = outer_owner;
+    return status;
 }
 
 static status_t sql_create_dml_context(sql_stmt_t *stmt, sql_text_t *sql, key_wid_t key_wid)
@@ -1679,6 +1747,16 @@ void sql_parse_set_context_procinfo(sql_stmt_t *stmt)
         stmt->context->stat.proc_oid = ((pl_compiler_t *)stmt->pl_compiler)->proc_oid;
         stmt->context->stat.proc_line = ((pl_compiler_t *)stmt->pl_compiler)->line_loc.line;
     }
+}
+
+/* Prepare Bison SQL bindings without opening DML tables or building an execution plan. */
+status_t sql_parse_dml_syntax(sql_stmt_t *stmt, key_wid_t key_wid, sql_text_t *sql_text)
+{
+    OG_RETURN_IFERR(sql_alloc_context(stmt));
+    sql_context_uncacheable(stmt->context);
+    stmt->context->ctrl.uid = stmt->session->knl_session.uid;
+    sql_init_plan_count(stmt);
+    return sql_create_dml_context(stmt, sql_text, key_wid);
 }
 
 status_t sql_parse_dml_directly(sql_stmt_t *stmt, key_wid_t key_wid, sql_text_t *sql_text)
@@ -2077,6 +2155,32 @@ bool32 sql_check_equal_join_cond(join_cond_t *join_cond)
     return OG_FALSE;
 }
 
+/* Mark view set operands as table SELECTs, stopping at each query leaf. */
+static void sql_set_view_select_node_type(select_node_t *node)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (node->type == SELECT_NODE_QUERY) {
+        if (node->query != NULL && node->query->owner != NULL) {
+            node->query->owner->type = SELECT_AS_TABLE;
+        }
+        return;
+    }
+    sql_set_view_select_node_type(node->left);
+    sql_set_view_select_node_type(node->right);
+}
+
+static status_t bison_parse_view_query(sql_stmt_t *stmt, sql_text_t *sql, sql_select_t **select_ctx)
+{
+    /* Names in the stored definition are independent of the caller's PL variables. */
+    void *saved_compiler = stmt->pl_compiler;
+    stmt->pl_compiler = NULL;
+    status_t status = raw_parser_internal(stmt, sql, (void **)select_ctx, OG_FALSE, OG_TRUE);
+    stmt->pl_compiler = saved_compiler;
+    return status;
+}
+
 status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **select_ctx, source_location_t *loc)
 {
     sql_text_t sql_text;
@@ -2086,6 +2190,20 @@ status_t sql_parse_view_subselect(sql_stmt_t *stmt, text_t *sql, sql_select_t **
 
     sql_text.value = *sql;
     sql_text.loc = *loc;
+
+    if (g_instance->sql.use_bison_parser && stmt->session->dbcompatibility == 'A') {
+        OG_RETURN_IFERR(sql_stack_safe(stmt));
+        /* Reparsed view text must retain the grammar's FOR UPDATE restriction. */
+        OG_RETURN_IFERR(bison_parse_view_query(stmt, &sql_text, select_ctx));
+        if (*select_ctx == NULL) {
+            OG_SRC_THROW_ERROR(*loc, ERR_SQL_SYNTAX_ERROR, "SELECT expected in view definition");
+            return OG_ERROR;
+        }
+        /* View definitions use table semantics, including each set operand. */
+        (*select_ctx)->type = SELECT_AS_TABLE;
+        sql_set_view_select_node_type((*select_ctx)->root);
+        return OG_SUCCESS;
+    }
 
     saved_parser_text = stmt->parser_text;
     saved_parser_text_valid = stmt->parser_text_valid;

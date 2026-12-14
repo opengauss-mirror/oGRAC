@@ -316,7 +316,7 @@ extern status_t ogsql_alloc_conn(ogconn_conn_t *pconn);
 extern void ogsql_print_error(ogconn_conn_t conn);
 extern void ogsql_try_spool_put(const char *fmt, ...);
 extern void ogsql_init(int32 argc, char *argv[]);
-EXTER_ATTACK void ogsql_run(FILE *in, bool32 is_file, char *cmdBuf, uint32 max_len);
+EXTER_ATTACK status_t ogsql_run(FILE *in, bool32 is_file, char *cmdBuf, uint32 max_len);
 extern void ogsql_exit(bool32 from_whenever, status_t status);
 extern status_t ogsql_connect(text_t *conn_text);
 extern uint32 ogsql_print_welcome(uint32 multi_line, uint32 line_no);

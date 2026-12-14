@@ -58,6 +58,14 @@ create table "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 create or replace profile bison_ddl_profile limit sessions_per_user 1;
 drop profile bison_ddl_profile;
 
+create table bison_ddl_pctfree(id int) pctfree 81;
+create table bison_ddl_pctfree(
+    c varchar(2000) default 'a' on update cast(cast('c' as char(4000)) as char(4001)) primary key
+) pctfree 85;
+create table bison_ddl_pctfree(id int) pctfree 80;
+drop table bison_ddl_pctfree;
+
+create table bison_ddl_tab(id int, unique(id,id)); --error
 create table bison_ddl_tab(id int, val int);
 create table bison_ddl_type_array_tab (
     i_default_array interval day(4) to second[6],
@@ -101,6 +109,12 @@ create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int);
 alter table bison_ddl_auto_tab auto_increment = 10;
 drop table if exists bison_ddl_auto_tab;
 
+create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int) auto_increment = 2147483648;
+insert into bison_ddl_auto_tab(val) values (1);
+select id from bison_ddl_auto_tab;
+drop table bison_ddl_auto_tab;
+create table bison_ddl_auto_tab(id int primary key auto_increment, val int) auto_increment = 2147483648;
+
 create table bison_ddl_part_tab(id int, val int)
 partition by range(id) (
     partition p1 values less than (10),
@@ -120,6 +134,25 @@ alter table bison_ddl_part_tab drop partition if exists p_not_exists;
 alter table bison_ddl_part_tab split partition p2 at(15) into (partition p2a, partition p2b);
 alter table bison_ddl_part_tab drop partition p2a;
 drop table if exists bison_ddl_part_tab;
+
+create table bison_step_bound(n int) partition by range(n) interval(4)
+(partition p0 values less than (4),
+ partition p1 values less than (maxvalue));
+create table bison_step_copy partition by range(n) interval(4)
+(partition p0 values less than (maxvalue)) as select 1 n from sys_dummy;
+select count(*) as remaining_tables from my_tables where table_name in ('BISON_STEP_BOUND','BISON_STEP_COPY');
+create table bison_step_finite(n int, sub_key int) partition by range(n) interval(4)
+subpartition by range(sub_key)
+(partition p0 values less than (4) (subpartition sp0 values less than (maxvalue)));
+insert into bison_step_finite values (1, 9), (7, 9);
+select n from bison_step_finite order by n;
+drop table bison_step_finite purge;
+
+create table bison_date_bound(d date) partition by range(d) interval(numtodsinterval(1, 'DAY'))
+(partition p0 values less than (cast(null as date))); --error
+create table bison_date_bound partition by range(d) interval(numtodsinterval(1, 'DAY'))
+(partition p0 values less than (date '2024-01-02')) as select date '2024-01-03' d from sys_dummy;
+drop table bison_date_bound purge;
 
 create table bison_ddl_hash_tab(id int, val int)
 partition by hash(id) partitions 4;
@@ -591,6 +624,8 @@ create table bison_ddl_issue269_basic(id number, name varchar2(50));
 comment on column bison_ddl_issue269_basic.nonexistent_col is 'desc'; --error
 drop table bison_ddl_issue269_basic;
 
+create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt), trim(trailing from txt)); --error
+create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt));
 drop trigger if exists bison_ddl_trig_stmt;
 drop trigger if exists bison_ddl_trig;
 drop trigger if exists bison_ddl_252_trig;
@@ -653,6 +688,10 @@ create sequence bison_diag_loc_seq minvalue 1 nominvalue cycle;
 create table bison_diag_loc_ctas(a, b int) as select 1, 'd';
 create table bison_diag_loc_ctas as select 1 a, 'd';
 create table bison_diag_loc_ctas(a nosuchtype, b int) as select 1, 2;
+create table bison_diag_loc_ctas(a cursor[]);
+create table bison_diag_loc_ctas(a cursor[]) as select 1 from sys_dummy;
+create table bison_diag_loc_ctas(id tinyints not null, age tinyint, name varchar2(10));
+create table bison_diag_loc_ctas(a tinyints not null) as select 1 from sys_dummy;
 create table bison_diag_loc_ctas(primary key(a)) as select 1;
 create table bison_diag_loc_ctas(
     a int, b default 'c');

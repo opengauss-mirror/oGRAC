@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * var_typmode.c
- *
- *
- * IDENTIFICATION
- * src/common/variant/var_typmode.c
- *
- * -------------------------------------------------------------------------
  */
 #include "var_typmode.h"
 #include "cm_interval.h"
@@ -94,10 +81,14 @@ status_t cm_typmode2text(const typmode_t *typmod, text_t *txt, uint32 max_len)
         case OG_TYPE_NUMBER2:
             cm_concat_text(txt, max_len, get_datatype_name(typmod->datatype));
             OG_RETSUC_IFTRUE((typmod->precision == OG_UNSPECIFIED_NUM_PREC));
+            uint32 display_precision = (uint32)typmod->precision;
+            if (typmod->scale == OG_UNSPECIFIED_NUM_SCALE) {
+                display_precision = (uint32)CmOracleFloatDecimalPrec(typmod->precision);
+            }
             if (typmod->scale == 0) {
-                cm_concat_fmt(txt, OG_MAX_DATATYPE_STRLEN, "(%u)", (uint32)typmod->precision);
+                cm_concat_fmt(txt, OG_MAX_DATATYPE_STRLEN, "(%u)", display_precision);
             } else {
-                cm_concat_fmt(txt, OG_MAX_DATATYPE_STRLEN, "(%u, %d)", (uint32)typmod->precision, (int32)typmod->scale);
+                cm_concat_fmt(txt, OG_MAX_DATATYPE_STRLEN, "(%u, %d)", display_precision, (int32)typmod->scale);
             }
             return OG_SUCCESS;
 

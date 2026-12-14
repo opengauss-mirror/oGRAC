@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_error.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_error.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_common_module.h"
 #include "cm_text.h"
@@ -1094,6 +1081,12 @@ const char *g_error_desc[] = {
     [ERR_ACCESS_DEPOSIT_INST] = "failed to access deposit instance, logical id %d physical id %d",
     [ERR_DSS_FAILED] = "failed when calling dss interface, error code: %d, error message = %s",
 
+    /* DCS, range [3000, 3099]; EAGAIN callers pass the detail string as %s.
+     * ERR_GBP_MSG_EAGAIN: disk older than eviction lsn, or GBP slot generation changed. */
+    [ERR_DCS_REQ_PAGE_FAILED] = "dcs request page failed",
+    [ERR_DCS_MSG_EAGAIN] = "%s",
+    [ERR_GBP_MSG_EAGAIN] = "%s",
+
     [ERR_CLUSTER_DDL_DISABLED] = "cluster DDL operation not available, please check whether other instances are open",
     [ERR_CM_OPEN_DISK] = "open disk failed, errno %d",
     [ERR_CM_SEEK_DISK] = "seek disk failed, errno %d",
@@ -1116,6 +1109,7 @@ const char *g_error_desc[] = {
     // BACKUP AND RESTORE
     [ERR_BACKUP_IN_STANDBY] = "The backup function is not supported by the standby node.",
     [ERR_BACKUP_INCREMENT_BLOCK] = "Incremental backup cannot be performed without full backup.",
+    [ERR_BUILD_BREAKPOINT_EXPIRED] = "build breakpoint expired because primary and standby start times differ",
     /*
      * NOTICE: the error code defined should be smaller than ERR_ERRNO_CEIL.
      */

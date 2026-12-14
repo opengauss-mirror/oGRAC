@@ -1,36 +1,25 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_db_alter.c
- *
- *
- * IDENTIFICATION
- * src/kernel/knl_db_alter.c
- *
- * -------------------------------------------------------------------------
  */
 #include <stdarg.h>
 
 #include "cm_common_module.h"
 #include "knl_database.h"
+#include "knl_para_archive.h"
 #include "knl_context.h"
 #include "knl_ctlg.h"
 #include "cm_file.h"
 #include "dtc_database.h"
 #include "dtc_dc.h"
+#include "dtc_switchover.h"
 #include "cms_client.h"
 #include "knl_db_alter.h"
 
@@ -92,7 +81,7 @@ status_t db_alter_convert_to_standby(knl_session_t *session, knl_alterdb_def_t *
         db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
     }
 
-    kernel->lrcv_ctx.reconnected = OG_FALSE;
+    lrcv_set_reconnected(session, OG_FALSE);
 
     if (def->is_mount) {
         if (db_save_core_ctrl(session) != OG_SUCCESS) {
@@ -648,7 +637,16 @@ status_t db_alter_failover(knl_session_t *session, knl_alterdb_def_t *def)
     log_context_t *redo_ctx = &kernel->redo_ctx;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
     database_t *db = &kernel->db;
-    lrcv_context_t *lrcv = &kernel->lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+        return dtc_alter_failover(session, def);
+    }
+
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "primary info");
+        return OG_ERROR;
+    }
 
     if (db_alter_failover_check(session, def) != OG_SUCCESS) {
         return OG_ERROR;
@@ -749,7 +747,11 @@ static status_t db_notify_lrcv_switchover(knl_session_t *session, lrcv_context_t
 
 static bool32 db_switchover_timeout_check(knl_session_t *session, knl_alterdb_def_t *def, date_t begin_time)
 {
-    lrcv_context_t *lrcv = &session->kernel->lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+
+    if (lrcv == NULL) {
+        return OG_FALSE;
+    }
 
     if (def->switchover_timeout == 0) {
         return OG_FALSE;
@@ -800,9 +802,18 @@ status_t db_alter_switchover(knl_session_t *session, knl_alterdb_def_t *def)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
-    lrcv_context_t *lrcv = &kernel->lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     database_t *db = &kernel->db;
     date_t begin_time = g_timer()->now;
+
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+        return dtc_alter_switchover(session, def);
+    }
+
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "primary info");
+        return OG_ERROR;
+    }
 
     ctrl->peer_repl_port = lrcv->peer_repl_port;
 
@@ -912,8 +923,7 @@ status_t db_alter_archivelog(knl_session_t *session, archive_mode_t archive_mode
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     database_t *db = &kernel->db;
 
-    if (archive_mode == ARCHIVE_LOG_ON && ENABLE_PARA_LOG_FLUSH(session)) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "archivelog with parallel log flush");
+    if (para_log_check_archive_allowed(session, archive_mode == ARCHIVE_LOG_ON) != OG_SUCCESS) {
         return OG_ERROR;
     }
 

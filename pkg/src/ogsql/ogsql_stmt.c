@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_stmt.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/ogsql_stmt.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cs_protocol.h"
 #include "cm_file.h"
@@ -31,6 +18,7 @@
 #include "ogsql_mtrl.h"
 #include "ogsql_scan.h"
 #include "ogsql_proj.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_privilege.h"
 #include "pl_lock.h"
 #include "ogsql_select.h"
@@ -433,6 +421,7 @@ static void sql_free_trigger_list(sql_stmt_t *stmt)
 
 void sql_release_resource(sql_stmt_t *stmt, bool32 is_force)
 {
+    stmt->quantified_subqueries = NULL;
     sql_dec_ctx_ref(stmt, stmt->context);
     sql_free_trigger_list(stmt);
     sql_free_pl_ref_dc(stmt);
@@ -1253,6 +1242,27 @@ static status_t sql_init_exec_data(sql_stmt_t *stmt)
     return sql_init_pl_ref_dc(stmt);
 }
 
+/*
+ * Page level parallel replay (_RCY_PAGE_PARALLEL) keeps no transaction or commit
+ * ordering, so a standby running it must not answer read queries: only privileged
+ * (sysdba) sessions stay usable, so the instance can still be monitored, backed up and
+ * switched over.
+ */
+static inline bool32 sql_standby_read_service_disabled(sql_stmt_t *stmt)
+{
+    session_t *session = stmt->session;
+    knl_session_t *knl_session = &session->knl_session;
+
+    if (!db_dual_cluster_enabled(knl_session) ||
+        knl_session->kernel->attr.rcy_page_parallel == RCY_PAGE_PARALLEL_OFF) {
+        return OG_FALSE;
+    }
+    if (session->type != SESSION_TYPE_USER || knl_session->uid == DB_SYS_USER_ID) {
+        return OG_FALSE;
+    }
+    return (bool32)(!DB_IS_PRIMARY(&knl_session->kernel->db) && !DB_NOT_READY(knl_session));
+}
+
 status_t sql_execute(sql_stmt_t *stmt)
 {
     status_t status = OG_SUCCESS;
@@ -1261,6 +1271,13 @@ status_t sql_execute(sql_stmt_t *stmt)
     /* execute DDL/DCL multi-times after prepare will cause null pointer access for context */
     if (sql_check_pre_exec(stmt) != OG_SUCCESS) {
         sql_release_exec_resource(stmt);
+        return OG_ERROR;
+    }
+
+    if (SECUREC_UNLIKELY(sql_standby_read_service_disabled(stmt))) {
+        sql_release_exec_resource(stmt);
+        cm_reset_error();
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "query on standby: page parallel replay is enabled");
         return OG_ERROR;
     }
     
@@ -1386,6 +1403,13 @@ status_t sql_get_table_value(sql_stmt_t *stmt, var_column_t *v_col, variant_t *v
     }
 
     OG_RETURN_IFERR(sql_get_ancestor_cursor(cursor, v_col->ancestor, &cursor));
+    if (cursor->row_limit_ctx != NULL) {
+        bool32 found = OG_FALSE;
+        OG_RETURN_IFERR(sql_get_row_limit_column(stmt, cursor, v_col, value, &found));
+        if (found) {
+            return OG_SUCCESS;
+        }
+    }
     tab_cur = &cursor->tables[v_col->tab];
     if (tab_cur->table == NULL) {
         OG_THROW_ERROR(ERR_ASSERT_ERROR, "table cannot be NULL");
@@ -6483,6 +6507,7 @@ status_t sql_stmt_clone(sql_stmt_t *src, sql_stmt_t *sql_dest)
     }
 
     sql_dest->hash_views = NULL;
+    sql_dest->quantified_subqueries = NULL;
     sql_dest->fexec_info.fexec_buff_offset = 0;
     sql_dest->fexec_info.first_exec_buf = NULL;
 
@@ -6567,6 +6592,7 @@ static status_t sql_init_context(sql_stmt_t *stmt, sql_context_t *sql_ctx)
     sql_ctx->fexec_vars_cnt = 0;
     sql_ctx->fexec_vars_bytes = 0;
     sql_ctx->hash_optm_count = 0;
+    sql_ctx->quantified_subquery_count = 0;
     sql_ctx->withas_entry = NULL;
     sql_ctx->opt_by_rbo = OG_FALSE;
     sql_ctx->stat.first_load_time = 0;

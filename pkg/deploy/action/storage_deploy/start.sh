@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 CURRENT_PATH=$(dirname $(readlink -f $0))
 SCRIPT_NAME=${PARENT_DIR_NAME}/$(basename $0)
@@ -84,7 +94,7 @@ logAndEchoInfo "Begin to start. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 for lib_name in "${START_ORDER[@]}"
 do
     logAndEchoInfo "start ${lib_name} . [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh start ${START_MODE} >> ${OM_DEPLOY_LOG_FILE} 2>&1
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh start ${START_MODE} >> ${OM_DEPLOY_LOG_FILE} 2>&1
     if [ $? -ne 0 ]; then
         logAndEchoError "start ${lib_name} failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         logAndEchoError "For details, see the /opt/ograc/log/${lib_name}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
@@ -95,12 +105,12 @@ done
 
 logicrep_pid=$(ps -ef | grep "/opt/software/tools/logicrep/watchdog_logicrep.sh -n logicrep -N" | grep -v grep | awk '{print $2}')
 if [[ -f /opt/software/tools/logicrep/start.success ]] && [[ -z ${logicrep_pid} ]];then
-    su -s /bin/bash - "${ograc_user}" -c "nohup sh /opt/software/tools/logicrep/watchdog_logicrep.sh -n logicrep -N ${node_count} &" >> /opt/ograc/log/deploy/deploy.log 2>&1
+    su -s /bin/bash - "${ograc_user}" -c "nohup bash /opt/software/tools/logicrep/watchdog_logicrep.sh -n logicrep -N ${node_count} &" >> /opt/ograc/log/deploy/deploy.log 2>&1
 fi
 
 # 全部启动成功后，拉起守护进程 自动拉起cms和og_om
-su -s /bin/bash - "${ograc_user}" -c "sh /opt/ograc/action/cms/cms_reg.sh enable"
-sh /opt/ograc/common/script/ograc_service.sh start
+su -s /bin/bash - "${ograc_user}" -c "bash /opt/ograc/action/cms/cms_reg.sh enable"
+bash /opt/ograc/common/script/ograc_service.sh start
 if [ $? -eq 0 ];then
     logAndEchoInfo "start ograc_service success. [Line:${LINENO}, File:${SCRIPT_NAME}]"
 else

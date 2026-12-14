@@ -116,6 +116,8 @@ void sql_free_connect_cursor(sql_stmt_t *stmt, sql_cursor_t *cursor);
 status_t sql_make_mtrl_null_rs_row(mtrl_context_t *mtrl, uint32 seg_id, mtrl_rowid_t *rid);
 status_t sql_make_hash_key(sql_stmt_t *stmt, row_assist_t *ra, char *buf, galist_t *local_keys, og_type_t *types,
     bool32 *has_null);
+status_t sql_make_hash_key_from_rs(sql_stmt_t *stmt, row_assist_t *ra, char *buf, sql_cursor_t *cursor,
+    og_type_t *types, bool32 *has_null);
 status_t sql_get_hash_key_types(sql_stmt_t *stmt, sql_query_t *query, galist_t *local_keys, galist_t *peer_keys,
     og_type_t *key_types);
 status_t init_null_row(void);

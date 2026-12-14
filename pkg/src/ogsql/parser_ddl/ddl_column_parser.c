@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ddl_column_parser.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/parser_ddl/ddl_column_parser.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ddl_column_parser.h"
 #include "ddl_constraint_parser.h"
@@ -35,7 +22,8 @@
 // invoker should input the first word
 static status_t sql_try_parse_column_datatype(lex_t *lex, knl_column_def_t *column, word_t *word, bool32 *found)
 {
-    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found));
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    OG_RETURN_IFERR(lex_try_match_datatype(lex, word, found, (sess != NULL) ? sess->dbcompatibility : '\0'));
 
     if (!(*found)) {
         return OG_SUCCESS;
@@ -1286,19 +1274,23 @@ status_t sql_parse_altable_column_rename(sql_stmt_t *stmt, lex_t *lex, knl_altab
     return lex_expected_end(lex);
 }
 
-static status_t og_try_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t *column, type_word_t *type,
-    bool32 *found)
+static status_t og_parse_column_datatype(sql_stmt_t *stmt, knl_column_def_t *column, type_word_t *type)
 {
     word_t typword;
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
 
-    if (lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
-        *found = OG_FALSE;
-        return OG_SUCCESS;
+    if (lex_try_match_datatype_bison(&typword, stmt->session->dbcompatibility) != OG_SUCCESS) {
+        char *name = W2S(&typword);
+        if (name == NULL) {
+            return OG_ERROR;
+        }
+        if (!type->name_sensitive) {
+            cm_str_lower(name);
+        }
+        OG_SRC_THROW_ERROR_EX(type->loc, ERR_SQL_SYNTAX_ERROR, "datatype expected, but got '%s'", name);
+        return OG_ERROR;
     }
-
-    *found = OG_TRUE;
 
     MEMS_RETURN_IFERR(memset_s(&column->typmod, sizeof(typmode_t), 0, sizeof(typmode_t)));
 
@@ -1594,7 +1586,6 @@ static status_t og_parse_column(sql_stmt_t *stmt, knl_table_def_t *def, parse_co
 {
     text_t name;
     knl_column_def_t *column = NULL;
-    bool32 found = OG_FALSE;
 
     name.str = parse_column->col_name;
     name.len = strlen(parse_column->col_name);
@@ -1613,12 +1604,10 @@ static status_t og_parse_column(sql_stmt_t *stmt, knl_table_def_t *def, parse_co
     column->table = (void *)def;
     cm_galist_init(&column->ref_columns, stmt->context, sql_alloc_mem);
 
-    if (parse_column->type != NULL) {
-        OG_RETURN_IFERR(og_try_parse_column_datatype(stmt, column, parse_column->type, &found));
-    }
-
-    parse_column->has_datatype = found;
-    if (!found) {
+    parse_column->has_datatype = (parse_column->type != NULL);
+    if (parse_column->has_datatype) {
+        OG_RETURN_IFERR(og_parse_column_datatype(stmt, column, parse_column->type));
+    } else {
         *expect_as = OG_TRUE;
         column->datatype = OG_TYPE_UNKNOWN;
     }

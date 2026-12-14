@@ -35,3 +35,14 @@ FROM (SELECT DISTINCT p, v FROM winsort_distinct_t1 WHERE v IS NOT NULL) d
 ORDER BY p, v;
 
 DROP TABLE winsort_distinct_t1;
+
+CREATE TABLE winsort_first_value_t1 (id INT, f_floor DECIMAL(10,2));
+INSERT INTO winsort_first_value_t1 VALUES (1, 10.2), (2, 20.2);
+SELECT id, FIRST_VALUE(CEIL(f_floor)) OVER (ORDER BY f_floor) AS first_floor
+FROM winsort_first_value_t1
+ORDER BY id;
+
+SELECT id, SUM(f_floor) OVER (ORDER BY f_floor) AS sum_floor
+FROM winsort_first_value_t1
+ORDER BY id;
+DROP TABLE winsort_first_value_t1 PURGE;

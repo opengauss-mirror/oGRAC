@@ -1,12 +1,9 @@
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
- *
- * openGauss is licensed under Mulan PSL v2.
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
@@ -36,6 +33,18 @@
 
 #define YYMALLOC bison_parser_alloc
 #define YYFREE bison_parser_free
+
+/* The generated parser uses this message for both allocation failures and stack limits. */
+static inline bool32 bison_report_stack_exhaustion(const char *message)
+{
+    if (strcmp(message, "memory exhausted") != 0) {
+        return OG_FALSE;
+    }
+    if (cm_get_error_code() == 0) {
+        OG_THROW_ERROR(ERR_STACK_LIMIT_EXCEED);
+    }
+    return OG_TRUE;
+}
 
 #ifdef YYLEX_PARAM
 #define YYLEX yylex(&yylval, &yylloc, YYLEX_PARAM)

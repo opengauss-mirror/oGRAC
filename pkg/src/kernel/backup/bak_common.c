@@ -1,28 +1,16 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * bak_common.c
- *
- *
- * IDENTIFICATION
- * src/kernel/backup/bak_common.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_backup_module.h"
+#include "knl_database.h"
 #include "bak_common.h"
 #include "bak_restore.h"
 #include "cm_log.h"
@@ -938,11 +926,30 @@ status_t bak_agent_wait_pkg(bak_t *bak, bak_package_type_t ack)
     }
 
     if (head.cmd != ack) {
+        OG_LOG_RUN_ERR("[BACKUP PROTO] wait expected cmd %u, received cmd %u, len %u, serial %u",
+            (uint32)ack, head.cmd, head.len, head.serial_number);
         OG_THROW_ERROR(ERR_NOT_EXPECTED_BACKUP_PACKET, ack, head.cmd);
         return OG_ERROR;
     }
 
     return OG_SUCCESS;
+}
+
+/* Only policy/path move: the four leading fields retain their V1 offsets. */
+static void bak_start_msg_to_v1(bak_start_msg_t *message)
+{
+    uint32 offset = OFFSET_OF(bak_start_msg_v1_t, policy);
+    errno_t ret = memmove_s((char *)message + offset, sizeof(bak_start_msg_v1_t) - offset,
+        message->policy, sizeof(message->policy) + sizeof(message->path));
+    knl_securec_check(ret);
+}
+
+void bak_start_msg_from_v1(bak_start_msg_t *message, uint32 local_node)
+{
+    errno_t ret = memmove_s(message->policy, sizeof(message->policy) + sizeof(message->path),
+        (char *)message + OFFSET_OF(bak_start_msg_v1_t, policy), sizeof(message->policy) + sizeof(message->path));
+    knl_securec_check(ret);
+    message->inst_id = local_node;
 }
 
 status_t bak_agent_file_start(bak_t *bak, const char *path, uint32 type, uint32 file_id)
@@ -951,9 +958,11 @@ status_t bak_agent_file_start(bak_t *bak, const char *path, uint32 type, uint32 
     bak_start_msg_t start_msg;
     errno_t ret;
 
-    head.ver = BAK_AGENT_PROTOCOL;
+    head.ver = bak->is_building && bak->kernel->attr.clustered && bak->kernel->attr.enable_dual_cluster ?
+        BAK_AGENT_PROTOCOL_CLUSTER : BAK_AGENT_PROTOCOL;
     head.cmd = BAK_PKG_FILE_START;
-    head.len = sizeof(bak_agent_head_t) + sizeof(bak_start_msg_t);
+    uint32 message_size = head.ver == BAK_AGENT_PROTOCOL ? sizeof(bak_start_msg_v1_t) : sizeof(bak_start_msg_t);
+    head.len = sizeof(bak_agent_head_t) + message_size;
     head.serial_number = 0;
     head.flags = 0;
     head.reserved = 0;
@@ -963,6 +972,7 @@ status_t bak_agent_file_start(bak_t *bak, const char *path, uint32 type, uint32 
     start_msg.file_id = file_id;
     start_msg.frag_id = 0;
     start_msg.curr_file_index = bak->curr_file_index;
+    start_msg.inst_id = bak->files[bak->curr_file_index].inst_id;
     ret = strcpy_sp(start_msg.policy, OG_BACKUP_PARAM_SIZE, bak->record.policy);
     knl_securec_check(ret);
     ret = strcpy_sp(start_msg.path, OG_FILE_NAME_BUFFER_SIZE, path);
@@ -973,7 +983,10 @@ status_t bak_agent_file_start(bak_t *bak, const char *path, uint32 type, uint32 
         return OG_ERROR;
     }
 
-    if (bak_agent_send(bak, (char *)&start_msg, sizeof(start_msg)) != OG_SUCCESS) {
+    if (head.ver == BAK_AGENT_PROTOCOL) {
+        bak_start_msg_to_v1(&start_msg);
+    }
+    if (bak_agent_send(bak, (char *)&start_msg, message_size) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -1042,6 +1055,7 @@ status_t rst_agent_read_head(bak_t *process, bak_package_type_t expected_type, u
     }
 
     if (head.cmd == BAK_PKG_FILE_END) {
+        OG_LOG_RUN_INF("[BACKUP PROTO] expected data cmd %u, received file end", (uint32)expected_type);
         *read_end = OG_TRUE;
         return OG_SUCCESS;
     }
@@ -1061,6 +1075,8 @@ status_t rst_agent_read_head(bak_t *process, bak_package_type_t expected_type, u
     }
 
     if (head.cmd != expected_type) {
+        OG_LOG_RUN_ERR("[BACKUP PROTO] expected data cmd %u, received cmd %u, len %u, serial %u",
+            (uint32)expected_type, head.cmd, head.len, head.serial_number);
         OG_THROW_ERROR(ERR_NOT_EXPECTED_BACKUP_PACKET, expected_type, head.cmd);
         return OG_ERROR;
     }
@@ -1071,6 +1087,16 @@ status_t rst_agent_read_head(bak_t *process, bak_package_type_t expected_type, u
     }
 
     *data_size = head.len - sizeof(bak_agent_head_t);
+    if (expected_type == BAK_PKG_FILE_START) {
+        uint8 expected_version = process->is_building && process->kernel->attr.clustered &&
+            process->kernel->attr.enable_dual_cluster ? BAK_AGENT_PROTOCOL_CLUSTER : BAK_AGENT_PROTOCOL;
+        uint32 expected_size = expected_version == BAK_AGENT_PROTOCOL ?
+            sizeof(bak_start_msg_v1_t) : sizeof(bak_start_msg_t);
+        if (head.ver != expected_version || *data_size != expected_size) {
+            OG_THROW_ERROR(ERR_INVALID_BACKUP_PACKET, head.len);
+            return OG_ERROR;
+        }
+    }
     return OG_SUCCESS;
 }
 
@@ -1203,8 +1229,19 @@ status_t bak_set_build_running(knl_session_t *session, bak_context_t *ogx, build
 
     if (build_progress->start_time == 0) {
         if (!BAK_NOT_WORK(ogx)) {
-            OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup");
-            return OG_ERROR;
+            if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && ogx->bak_condition == KEEP_ALIVE) {
+                // the standby restarted a full build from scratch (start_time == 0);
+                // override the stale break-point context left by the previously
+                // failed build instead of waiting for the keep-alive timeout
+                OG_LOG_RUN_INF("[BUILD] fresh build overrides stale break-point context");
+                dls_spin_lock(session, &ogx->lock, NULL);
+                ogx->bak.need_retry = OG_FALSE;
+                ogx->bak_condition = NOT_RUNNING;
+                dls_spin_unlock(session, &ogx->lock);
+            } else {
+                OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup");
+                return OG_ERROR;
+            }
         }
         if (dls_spin_try_lock(session, &ogx->lock) == OG_FALSE) {
             return OG_ERROR;
@@ -1227,7 +1264,7 @@ status_t bak_set_build_running(knl_session_t *session, bak_context_t *ogx, build
     if (build_progress->start_time != local_build_progress->start_time) {
         OG_LOG_RUN_INF("[BUILD] standby build start time [%d] is not equal primary build start time [%d]",
                        build_progress->start_time, local_build_progress->start_time);
-        OG_THROW_ERROR(ERR_INVALID_OPERATION, " : The break-point between primary and stanby is not equal");
+        OG_THROW_ERROR(ERR_BUILD_BREAKPOINT_EXPIRED);
         return OG_ERROR;
     }
 
@@ -1388,6 +1425,9 @@ void bak_calc_ctrlfile_checksum(knl_session_t *session, char *ctrl_buf, uint32 c
     uint32 i;
 
     for (i = 0; i < count; i++) {
+        if (i == 0 || (DB_ATTR_CLUSTER(session) && i >= CTRL_REDO_MAILBOX_BEGIN)) {
+            continue;
+        }
         pages[i].tail.checksum = OG_INVALID_CHECKSUM;
 
         if (cks_off) {
@@ -1409,6 +1449,9 @@ status_t rst_verify_ctrlfile_checksum(knl_session_t *session, const char *name)
     }
 
     for (i = 0; i < CTRL_MAX_PAGES(session); i++) {
+        if (i == 0 || (DB_ATTR_CLUSTER(session) && i >= CTRL_REDO_MAILBOX_BEGIN)) {
+            continue;
+        }
         if (pages[i].tail.checksum == OG_INVALID_CHECKSUM) {
             continue;
         }
@@ -1788,6 +1831,7 @@ void bak_reset_process_ctrl(bak_t *bak, bool32 restore)
     bak->record.status = BACKUP_PROCESSING;
     bak->remote.remain_data_size = 0;
     bak->ctrlfile_completed = OG_FALSE;
+    __atomic_store_n(&bak->datafile_ready, OG_FALSE, __ATOMIC_RELAXED);
     bak->need_retry = OG_FALSE;
     bak_modify_proc_count(bak);
 }
@@ -1827,7 +1871,11 @@ void bak_reset_process(bak_process_t *ogx)
     cm_aligned_free(&ogx->table_compress_ctx.zip_buf);
     cm_aligned_free(&ogx->backup_rw_buf.aligned_buf);
 
-    g_knl_callback.release_knl_session((knl_handle_t *)ogx->session);
+    /* BUILD may fail before bak_reset_stats_and_alloc_sess allocates a session. */
+    if (ogx->session != NULL) {
+        g_knl_callback.release_knl_session((knl_handle_t *)ogx->session);
+        ogx->session = NULL;
+    }
 
     ogx->read_size = 0;
     ogx->write_size = 0;
@@ -1937,6 +1985,9 @@ static int32 bak_generate_bak_arch_file(bak_t *bak, const char *path, uint32 ind
     if (BAK_IS_DBSOTR(bak)) {
         ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_%u_%llx_%llx.bak", path,
                          bak->files[index].inst_id, file_id, bak->files[index].start_lsn, bak->files[index].end_lsn);
+    } else if (bak_file_is_para_group(&bak->files[index]) == OG_TRUE) {
+        ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_g%u_%u_0.bak", path,
+                         bak->files[index].inst_id, bak_file_para_group(&bak->files[index]), file_id);
     } else {
         ret = snprintf_s(file_name, OG_FILE_NAME_BUFFER_SIZE, OG_MAX_FILE_NAME_LEN, "%s/arch_%u_%u_0.bak", path,
                          bak->files[index].inst_id, file_id);
@@ -2095,6 +2146,8 @@ void bak_end(knl_session_t *session, bool32 restore)
     ctrlfile_set_t *ctrlfiles = &session->kernel->db.ctrlfiles;
     bak_t *bak = &ogx->bak;
     bak_error_t *error_info = &bak->error_info;
+
+    bak_para_backup_rcy_clear();
 
     if (bak->encrypt_info.encrypt_alg != ENCRYPT_NONE) {
         bak_replace_password(bak->password);

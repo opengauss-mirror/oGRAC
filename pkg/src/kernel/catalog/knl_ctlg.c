@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_ctlg.c
- *
- *
- * IDENTIFICATION
- * src/kernel/catalog/knl_ctlg.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_db_module.h"
 #include "knl_ctlg.h"
@@ -1622,7 +1609,10 @@ status_t db_garbage_segment_clean(knl_session_t *session)
         * and because of nologging space has no log, space->head->segment_count maybe not correct.
         */
         if (SPACE_IS_LOGGING(SPACE_GET(session, desc.space_id))) {
-            g_segment_proc[desc.op_type](session, &desc);
+            if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+                CM_RESTORE_STACK(session->stack);
+                return OG_ERROR;
+            }
         }
 
         if (knl_fetch(session, cursor) != OG_SUCCESS) {
@@ -1667,7 +1657,9 @@ static status_t db_truncate_garbage_heap(knl_session_t *session, knl_cursor_t *c
         db_convert_segment_desc(cursor, &desc);
 
         if (desc.op_type == HEAP_TRUNCATE_PART_SEGMENT || desc.op_type == HEAP_TRUNCATE_SEGMENT) {
-            g_segment_proc[desc.op_type](session, &desc);
+            if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
 
             if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
                 return OG_ERROR;
@@ -1764,7 +1756,11 @@ status_t db_garbage_segment_handle(knl_session_t *session, uint32 uid, uint32 oi
             continue;
         }
 
-        g_segment_proc[desc.op_type](session, &desc);
+        if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+            knl_rollback(session, NULL);
+            CM_RESTORE_STACK(session->stack);
+            return OG_ERROR;
+        }
 
         if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
             CM_RESTORE_STACK(session->stack);
@@ -1789,8 +1785,7 @@ status_t db_write_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg)
     }
 
     if (DB_IS_MAINTENANCE(session)) {
-        g_segment_proc[seg->op_type](session, seg);
-        return OG_SUCCESS;
+        return g_segment_proc[seg->op_type](session, seg);
     }
 
     CM_SAVE_STACK(session->stack);
@@ -2128,7 +2123,12 @@ void db_delay_clean_segments(knl_session_t *session)
         }
 
         db_convert_segment_desc(cursor, &desc);
-        g_segment_proc[desc.op_type](session, &desc);
+        if (g_segment_proc[desc.op_type](session, &desc) != OG_SUCCESS) {
+            knl_rollback(session, NULL);
+            CM_RESTORE_STACK(session->stack);
+            OG_LOG_RUN_ERR("[DB] failed to delay clean GARBAGE_SEGMENT gbp drop");
+            return;
+        }
 
         if (knl_internal_delete(session, cursor) != OG_SUCCESS) {
             knl_rollback(session, NULL);

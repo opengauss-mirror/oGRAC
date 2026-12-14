@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_log.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_log.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_cluster_module.h"
 #include "knl_log.h"
@@ -212,6 +199,7 @@ void dtc_log_flush_head(knl_session_t *session, log_file_t *file)
 {
     errno_t ret;
     int32 size;
+    int32 handle = OG_INVALID_HANDLE;
     char *logwr_head_buf = NULL;
 
     if (file->ctrl->type == DEV_TYPE_ULOG) {
@@ -233,21 +221,21 @@ void dtc_log_flush_head(knl_session_t *session, log_file_t *file)
 
     *(log_file_head_t *)logwr_head_buf = file->head;
 
-    if (cm_open_device(file->ctrl->name, file->ctrl->type, knl_io_flag(session), &file->handle) != OG_SUCCESS) {
+    if (cm_open_device(file->ctrl->name, file->ctrl->type, knl_redo_io_flag(session), &handle) != OG_SUCCESS) {
         free(logwr_head_buf);
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
             sizeof(log_file_head_t));
     }
 
-    if (cm_write_device(file->ctrl->type, file->handle, 0, logwr_head_buf, size) != OG_SUCCESS) {
+    if (cm_write_device(file->ctrl->type, handle, 0, logwr_head_buf, size) != OG_SUCCESS) {
         free(logwr_head_buf);
-        OG_LOG_RUN_WAR("[LOG] file handle is %u.", file->handle);
-        cm_close_device(file->ctrl->type, &file->handle);
+        OG_LOG_RUN_WAR("[LOG] file handle is %d.", handle);
+        cm_close_device(file->ctrl->type, &handle);
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
             sizeof(log_file_head_t));
     }
     OG_LOG_DEBUG_INF("Flush log[%u] head with asn %u status %d", file->ctrl->file_id, file->head.asn,
                      file->ctrl->status);
     free(logwr_head_buf);
-    cm_close_device(file->ctrl->type, &file->handle);
+    cm_close_device(file->ctrl->type, &handle);
 }

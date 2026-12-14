@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 CURRENT_PATH=$(dirname $(readlink -f $0))
 SCRIPT_NAME=${PARENT_DIR_NAME}/$(basename $0)
@@ -21,7 +31,7 @@ source ${CURRENT_PATH}/log4sh.sh
 function check_dbstor_usr_passwd() {
     logAndEchoInfo "check username and password of dbstor and check filesystem. [Line:${LINENO}, File:${SCRIPT_NAME}]"
     chown -hR ${ograc_user}:${ograc_group} /opt/ograc/image/oGRAC-RUN-LINUX-64bit/cfg
-    su -s /bin/bash - "${ograc_user}" -c "sh ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
+    su -s /bin/bash - "${ograc_user}" -c "bash ${CURRENT_PATH}/dbstor/check_usr_pwd.sh"
     install_result=$?
     if [ ${install_result} -ne 0 ]; then
         logAndEchoError "check username and password of dbstor or check filesystem failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"

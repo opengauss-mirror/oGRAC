@@ -1,0 +1,1979 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+# -------------------------------------------------------------------------
+
+"""oGRAC 双集群本地运维工具：只在本地实例执行，不通过 SSH 访问其他节点。"""
+
+import argparse
+import fcntl
+import ipaddress
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+
+
+BUILD_MARKER = "build baseline ctrl fields"
+BUILD_OK = "OGRAC_BUILD_SQL_OK"
+DEFAULT_PARALLELISM = 4
+DEFAULT_BUILD_TIMEOUT = 86400
+DEFAULT_DDL_TIMEOUT = 600
+DEFAULT_VERIFY_TIMEOUT = 120
+DEFAULT_S1_TIMEOUT = 600
+CONNECT_TIMEOUT = 10
+CMS_POLL_INTERVAL = 5
+CMS_STATUS_INTERVAL = 30
+
+SQL_ERROR_RE = re.compile(r"^\s*(?:OG|ZS|ORA)-\d+", re.MULTILINE)
+VERTICAL_ROW_RE = re.compile(r"^-{5,}\s+\d+\.\s+row\s+-+$")
+VERTICAL_FIELD_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_#]*)\s*:\s?(.*)$")
+
+ARCHIVE_DEST_PARAMETERS = ["ARCHIVE_DEST_{}".format(i) for i in range(1, 11)]
+ARCHIVE_STATE_PARAMETERS = ["ARCHIVE_DEST_STATE_{}".format(i) for i in range(1, 11)]
+ARCHIVE_PARAMETERS = [name for pair in zip(ARCHIVE_DEST_PARAMETERS, ARCHIVE_STATE_PARAMETERS) for name in pair]
+
+PARAMETER_ORDER = [
+    "ENABLE_DUAL_CLUSTER",
+    "REPL_ADDR",
+    "REPL_PORT",
+    "REPL_TRUST_HOST",
+    "PRIMARY_REPL_ADDR",
+    "RCY_NODE_READ_BUF_SIZE",
+    "DTC_RCY_PARAL_BUF_LIST_SIZE",
+    "REPL_WAIT_TIMEOUT",
+] + ARCHIVE_PARAMETERS
+SETTABLE_PARAMETERS = [
+    "ENABLE_DUAL_CLUSTER",
+    "REPL_ADDR",
+    "REPL_PORT",
+    "REPL_TRUST_HOST",
+    "RCY_NODE_READ_BUF_SIZE",
+    "DTC_RCY_PARAL_BUF_LIST_SIZE",
+    "REPL_WAIT_TIMEOUT",
+    "PRIMARY_REPL_ADDR",
+] + ARCHIVE_PARAMETERS
+# 参数生效方式，与数据库中 srv_param.c 的 EFFECT_REBOOT / EFFECT_IMMEDIATELY 定义一致。
+RESTART_PARAMETERS = [
+    "ENABLE_DUAL_CLUSTER",
+    "REPL_ADDR",
+    "REPL_PORT",
+    "PRIMARY_REPL_ADDR",
+    "RCY_NODE_READ_BUF_SIZE",
+    "DTC_RCY_PARAL_BUF_LIST_SIZE",
+]
+IMMEDIATE_PARAMETERS = [
+    "REPL_TRUST_HOST",
+    "REPL_WAIT_TIMEOUT",
+] + ARCHIVE_PARAMETERS
+BUILD_CHECK_PARAMETERS = ["ENABLE_DUAL_CLUSTER", "REPL_ADDR", "REPL_PORT", "REPL_TRUST_HOST", "PRIMARY_REPL_ADDR"]
+NUMERIC_PARAMETERS = {
+    "REPL_PORT",
+    "RCY_NODE_READ_BUF_SIZE",
+    "DTC_RCY_PARAL_BUF_LIST_SIZE",
+    "REPL_WAIT_TIMEOUT",
+}
+ARCHIVE_STATES = ("ENABLE", "DEFER", "ALTERNATE")
+ROLE_NAMES = {"primary": "PRIMARY", "standby": "PHYSICAL_STANDBY"}
+DATA_DIR_HELP = "实例数据目录，默认使用 OGDB_DATA 或 OGRAC_DATA_ROOT/local/ograc/tmp/data"
+
+
+class DualCtlError(Exception):
+    pass
+
+
+class UsageError(DualCtlError):
+    pass
+
+
+class SqlError(DualCtlError):
+    def __init__(self, message, output=""):
+        self.output = output or ""
+        text = (output or "").strip()
+        if len(text) > 800:
+            text = "..." + text[-800:]
+        super().__init__("{}：{}".format(message, text) if text else message)
+
+
+class SqlUnknownError(SqlError):
+    pass
+
+
+class Logger:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def say(self, message=""):
+        print(message)
+        self.stream.write(message + "\n")
+        self.stream.flush()
+
+    def raw(self, text):
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        self.stream.write(text)
+        self.stream.flush()
+
+    def close(self):
+        self.stream.close()
+
+
+class BuildLock:
+    def __init__(self, path):
+        self.path = path
+        self.file = None
+
+    def __enter__(self):
+        descriptor = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        self.file = os.fdopen(descriptor, "a")
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file.close()
+            self.file = None
+            raise DualCtlError("本节点已有 BUILD 任务在执行（锁文件 {}）".format(self.path))
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.file is not None:
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_UN)
+            finally:
+                self.file.close()
+                self.file = None
+
+
+def data_directory(explicit):
+    if explicit:
+        path = Path(explicit)
+        source = "-D"
+    else:
+        data = os.environ.get("OGDB_DATA")
+        if data:
+            path = Path(data)
+            source = "OGDB_DATA"
+        else:
+            root = os.environ.get("OGRAC_DATA_ROOT")
+            if not root:
+                raise DualCtlError("请加载数据库用户环境，设置 OGDB_DATA 或 OGRAC_DATA_ROOT，或用 -D 指定数据目录")
+            path = Path(root) / "local/ograc/tmp/data"
+            source = "OGRAC_DATA_ROOT"
+    if not path.is_absolute():
+        raise DualCtlError("数据目录必须是绝对路径：{}（来源：{}）".format(path, source))
+    if not path.is_dir():
+        raise DualCtlError("无效的实例数据目录：{}（来源：{}，目录不存在或不是目录）".format(path, source))
+    return path.resolve(), source
+
+
+def config_path(data):
+    return data / "cfg/ogracd.ini"
+
+
+def find_binary(name):
+    script = Path(__file__)
+    candidates = [script.with_name(name)]
+    resolved = script.resolve()
+    if resolved != script:
+        candidates.append(resolved.with_name(name))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(str(candidate), os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
+
+
+def ogsql_binary():
+    found = find_binary("ogsql")
+    if found:
+        return found
+    raise DualCtlError("找不到 ogsql：请确认 dual_ctl 与 ogsql 安装在同一目录，或 ogsql 已在 PATH 中")
+
+
+def cms_binary():
+    found = find_binary("cms")
+    if found:
+        return found
+    raise DualCtlError("找不到 cms：请确认 dual_ctl 与 cms 安装在同一目录，或 cms 已在 PATH 中")
+
+
+def ogsql_command(data):
+    return [ogsql_binary(), "/", "as", "sysdba", "-q", "-w", str(CONNECT_TIMEOUT), "-D", str(data)]
+
+
+def extract_sql_errors(output):
+    return "；".join(line.strip() for line in output.splitlines() if SQL_ERROR_RE.match(line))
+
+
+def has_sql_error(output):
+    return SQL_ERROR_RE.search(output) is not None
+
+
+def parse_vertical(output):
+    rows = []
+    row = {}
+    for raw_line in output.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        if VERTICAL_ROW_RE.match(line):
+            if row:
+                rows.append(row)
+                row = {}
+            continue
+        match = VERTICAL_FIELD_RE.match(line)
+        if match:
+            value = match.group(2).strip()
+            row[match.group(1).upper()] = "" if value == "NULL" else value
+    if row:
+        rows.append(row)
+    return rows
+
+
+def run_sql(data, statement, timeout=120):
+    text = "WHENEVER SQLERROR EXIT ROLLBACK\n" + statement.strip().rstrip(";") + ";\\v\n"
+    try:
+        result = subprocess.run(
+            ogsql_command(data),
+            input=text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise SqlUnknownError("SQL 执行超时（{} 秒），已提交但结果未知".format(timeout))
+    except OSError as error:
+        raise SqlError("无法执行 ogsql：{}".format(error))
+    output = result.stdout or ""
+    if result.returncode < 0:
+        raise SqlUnknownError("ogsql 被信号 {} 终止，已提交的 SQL 结果未知".format(
+            -result.returncode), output)
+    if result.returncode != 0:
+        raise SqlError("ogsql 退出码 {}".format(result.returncode), output)
+    if has_sql_error(output):
+        raise SqlError("SQL 返回错误", output)
+    return output
+
+
+def query_rows(data, statement, timeout=120):
+    return parse_vertical(run_sql(data, statement, timeout=timeout))
+
+
+def stream_sql(data, sql_text, timeout=None, on_line=None, on_poll=None):
+    try:
+        process = subprocess.Popen(
+            ogsql_command(data),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as error:
+        raise SqlError("无法启动 ogsql：{}".format(error))
+
+    lines = []
+    pending = queue.Queue()
+
+    def reader():
+        try:
+            for line in process.stdout:
+                pending.put(line)
+        finally:
+            pending.put(None)
+
+    thread = threading.Thread(target=reader)
+    thread.daemon = True
+    thread.start()
+
+    try:
+        process.stdin.write(sql_text)
+        process.stdin.flush()
+        process.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+
+    deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
+    try:
+        while True:
+            try:
+                item = pending.get(timeout=2)
+            except queue.Empty:
+                item = ""
+            if item is None:
+                break
+            if item:
+                lines.append(item)
+                if on_line is not None:
+                    on_line(item)
+            elif on_poll is not None:
+                on_poll()
+            if deadline is not None and time.monotonic() >= deadline:
+                terminate_process(process)
+                thread.join(5)
+                return lines, None, True
+    except BaseException:
+        terminate_process(process)
+        thread.join(5)
+        raise
+
+    returncode = process.wait()
+    thread.join(5)
+    return lines, returncode, False
+
+
+def terminate_process(process):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def ogracd_processes(data):
+    wanted = os.path.realpath(str(data))
+    commands = (["ps", "-eww", "-o", "pid=,args="], ["ps", "-eo", "pid=,args="])
+    result = None
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            break
+        result = None
+    if result is None:
+        return None
+
+    found = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid, _, args = line.partition(" ")
+        parts = args.split()
+        if not parts or os.path.basename(parts[0]) != "ogracd":
+            continue
+        candidate = None
+        for index, token in enumerate(parts[1:], start=1):
+            if token == "-D" and index + 1 < len(parts):
+                candidate = parts[index + 1]
+                break
+            if token.startswith("-D") and len(token) > 2:
+                candidate = token[2:]
+                break
+        if candidate is None:
+            continue
+        if os.path.realpath(candidate) == wanted:
+            found.append("{} {}".format(pid, args))
+    return found
+
+
+class Probe:
+    def __init__(self, kind, info=None, reason=""):
+        self.kind = kind
+        self.info = info or {}
+        self.reason = reason
+
+
+INSTANCE_SQL = "SELECT INSTANCE_ID, INSTANCE_NAME, STATUS, STARTUP_TIME FROM SYS.DV_INSTANCE"
+
+
+def probe_instance(data):
+    try:
+        rows = query_rows(data, INSTANCE_SQL, timeout=60)
+        if not rows:
+            raise SqlError("SYS.DV_INSTANCE 查询无结果")
+        return Probe("OK", rows[0])
+    except SqlError as error:
+        processes = ogracd_processes(data)
+        if processes == []:
+            return Probe("STOPPED", None, str(error))
+        if processes is None:
+            return Probe("UNKNOWN", None, "本地 SQL 不可用（{}），且无法检查 ogracd 进程".format(error))
+        return Probe("SQL_FAILED", None, "本地 SQL 不可用：{}；ogracd 进程：{}".format(
+            error, "；".join(processes)))
+
+
+def query_role(data, timeout=60):
+    rows = query_rows(
+        data,
+        "SELECT DATABASE_ROLE, DATABASE_CONDITION, SWITCHOVER_STATUS FROM SYS.DV_REPL_STATUS",
+        timeout=timeout,
+    )
+    if not rows:
+        raise SqlError("SYS.DV_REPL_STATUS 查询无结果")
+    role = rows[0].get("DATABASE_ROLE", "").strip().upper()
+    if role not in ("PRIMARY", "PHYSICAL_STANDBY"):
+        raise SqlError("未识别的数据库角色：{}".format(role or "空"))
+    return role, rows[0]
+
+
+def runtime_parameters(data, names, timeout=60):
+    quoted = ", ".join("'{}'".format(name) for name in names)
+    rows = query_rows(
+        data,
+        "SELECT NAME, VALUE, RUNTIME_VALUE FROM SYS.DV_PARAMETERS WHERE NAME IN ({})".format(quoted),
+        timeout=timeout,
+    )
+    parameters = {}
+    for row in rows:
+        name = row.get("NAME", "").strip().upper()
+        if name:
+            parameters[name] = {
+                "value": row.get("VALUE", "").strip(),
+                "runtime": row.get("RUNTIME_VALUE", "").strip(),
+            }
+    return parameters
+
+
+def read_ini(path):
+    try:
+        with path.open("r", encoding="utf-8", newline="") as config_file:
+            text = config_file.read()
+    except OSError as error:
+        raise DualCtlError("无法读取配置文件 {}：{}".format(path, error))
+    except UnicodeDecodeError as error:
+        raise DualCtlError("配置文件不是 UTF-8 编码：{}：{}".format(path, error))
+
+    values = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        key = key.strip().upper()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def update_ini(path, updates):
+    try:
+        with path.open("r", encoding="utf-8", newline="") as config_file:
+            original = config_file.read()
+        metadata = path.stat()
+    except OSError as error:
+        raise DualCtlError("无法读取配置文件 {}：{}".format(path, error))
+    except UnicodeDecodeError as error:
+        raise DualCtlError("配置文件不是 UTF-8 编码：{}：{}".format(path, error))
+
+    lines = []
+    pending = dict(updates)
+    for line in original.splitlines(keepends=True):
+        raw_key, separator, _ = line.partition("=")
+        key = raw_key.strip().upper()
+        if separator and key in updates:
+            ending = "\r\n" if line.endswith("\r\n") else "\n"
+            lines.append("{} = {}{}".format(raw_key.strip(), updates[key], ending))
+            pending.pop(key, None)
+        else:
+            lines.append(line)
+    if pending:
+        newline = "\r\n" if "\r\n" in original else "\n"
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines.append(newline)
+        for key, value in pending.items():
+            lines.append("{} = {}{}".format(key, value, newline))
+    updated = "".join(lines)
+    if updated == original:
+        return
+
+    descriptor = None
+    temporary_name = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".ogracd.ini.", dir=str(path.parent))
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as temporary:
+            descriptor = None
+            temporary.write(updated)
+            temporary.flush()
+            try:
+                os.fchown(temporary.fileno(), metadata.st_uid, metadata.st_gid)
+            except OSError:
+                pass
+            os.fchmod(temporary.fileno(), stat.S_IMODE(metadata.st_mode))
+            os.fsync(temporary.fileno())
+        os.replace(temporary_name, str(path))
+        temporary_name = None
+        try:
+            directory = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            pass
+    except OSError as error:
+        raise DualCtlError("更新配置文件失败 {}：{}".format(path, error))
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name)
+            except OSError:
+                pass
+
+
+def text_width(value):
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in value)
+
+
+def pad(value, width):
+    return value + " " * max(0, width - text_width(value))
+
+
+def print_fields(fields):
+    width = max((text_width(name) for name, _ in fields), default=0)
+    for name, value in fields:
+        print("{}{} : {}".format(name, " " * (width - text_width(name)), value))
+
+
+def print_table(headers, rows):
+    widths = [text_width(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], text_width(cell))
+    print("  ".join(pad(header, widths[index]) for index, header in enumerate(headers)).rstrip())
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(pad(cell, widths[index]) for index, cell in enumerate(row)).rstrip())
+
+
+def format_lag(value, label):
+    value = (value or "").strip()
+    if not value:
+        return "不可用"
+    try:
+        number = int(value)
+    except ValueError:
+        return value
+    if number < 0:
+        return "暂无{}反馈（{}）".format(label, value)
+    return "{} ms".format(value)
+
+
+def role_label(role):
+    return {
+        "PRIMARY": "主库（PRIMARY）",
+        "PHYSICAL_STANDBY": "物理备库（PHYSICAL_STANDBY）",
+    }.get(role, role or "未知")
+
+
+def report(passed, item, detail):
+    print("[{}] {}：{}".format("通过" if passed else "失败", item, detail))
+    return passed
+
+
+def normalize_for_compare(value):
+    parts = [part.strip().upper() for part in value.split(",")]
+    return ",".join(sorted(parts)).strip()
+
+
+def parse_port(value, what, minimum=1024):
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise UsageError("{} 的端口不是整数：{}".format(what, value))
+    if not minimum <= port <= 65535:
+        raise UsageError("{} 的端口必须在 {} 至 65535 之间：{}".format(what, minimum, value))
+    return port
+
+
+def format_host(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return "[{}]".format(host) if address.version == 6 else host
+
+
+def parse_host_port(value, what, minimum=1024):
+    text = value.strip()
+    host, separator, port_text = text.rpartition(":")
+    if not separator or not host.strip():
+        raise UsageError("{} 必须是 host:port 格式：{}".format(what, text))
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", host):
+            raise UsageError("{} 中的主机不是有效的 IP 或主机名：{}".format(what, host))
+    return host, parse_port(port_text, what, minimum=minimum)
+
+
+def validate_ip_list(value):
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part for part in parts):
+        raise UsageError("地址列表为空或包含空项：{}".format(value))
+    for part in parts:
+        try:
+            ipaddress.ip_address(part)
+        except ValueError:
+            raise UsageError("无效的 IP 地址：{}".format(part))
+    return ",".join(parts)
+
+
+def validate_repl_addr(value):
+    return validate_ip_list(value)
+
+
+def validate_trust_host(value):
+    return validate_ip_list(value)
+
+
+def validate_repl_port(value):
+    return str(parse_port(value, "REPL_PORT"))
+
+
+def validate_primary_repl_addr(value):
+    host, port = parse_host_port(value, "PRIMARY_REPL_ADDR")
+    return "{}:{}".format(format_host(host), port)
+
+
+def validate_archive_dest(value, name="ARCHIVE_DEST_2"):
+    value = value.strip()
+    if re.match(r"^location=", value, re.IGNORECASE):
+        path = value.partition("=")[2].strip()
+        if not path or any(ch in path for ch in "\r\n\x00"):
+            raise UsageError("{} 的 location 路径不能为空或包含换行：{}".format(name, value))
+        return "location=" + path
+    match = re.match(r"^service=(\S+)(.*)$", value, re.IGNORECASE)
+    if not match:
+        raise UsageError("{} 必须是 service=host:port 或 location=path 格式：{}".format(name, value))
+    host, port = parse_host_port(match.group(1), name)
+    options = match.group(2).split()
+    # Preserve destination attributes; the database validates their full grammar.
+    if any(not re.fullmatch(r"[A-Za-z0-9_.,=:/\[\]()-]+", option) for option in options):
+        raise UsageError("{} 的 service 属性格式非法：{}".format(name, value))
+    suffix = " " + " ".join(options) if options else ""
+    return "service={}:{}{}".format(format_host(host), port, suffix)
+
+
+def validate_archive_state(value, name="ARCHIVE_DEST_STATE_2"):
+    state = value.strip().upper()
+    if state not in ARCHIVE_STATES:
+        raise UsageError("{} 只能是 {}：{}".format(name, "/".join(ARCHIVE_STATES), value))
+    return state
+
+
+def validate_integer(value, name, minimum, maximum, power_of_two=False):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise UsageError("{} 必须是整数：{}".format(name, value))
+    if not minimum <= number <= maximum:
+        raise UsageError("{} 必须在 {} 至 {} 之间：{}".format(name, minimum, maximum, value))
+    if power_of_two and number & (number - 1):
+        raise UsageError("{} 必须是 2 的幂：{}".format(name, value))
+    return str(number)
+
+
+def validate_set_value(name, value):
+    if name == "ENABLE_DUAL_CLUSTER":
+        value = value.strip().upper()
+        if value not in ("TRUE", "FALSE"):
+            raise UsageError("ENABLE_DUAL_CLUSTER 只能是 TRUE 或 FALSE：{}".format(value))
+        return value
+    if name == "REPL_ADDR":
+        return validate_repl_addr(value)
+    if name == "REPL_PORT":
+        return validate_repl_port(value)
+    if name == "REPL_TRUST_HOST":
+        return validate_trust_host(value)
+    if name == "PRIMARY_REPL_ADDR":
+        return validate_primary_repl_addr(value)
+    if name in ARCHIVE_DEST_PARAMETERS:
+        return validate_archive_dest(value, name)
+    if name in ARCHIVE_STATE_PARAMETERS:
+        return validate_archive_state(value, name)
+    if name == "RCY_NODE_READ_BUF_SIZE":
+        return validate_integer(value, name, 2, 10)
+    if name == "DTC_RCY_PARAL_BUF_LIST_SIZE":
+        return validate_integer(value, name, 2, 8192, power_of_two=True)
+    if name == "REPL_WAIT_TIMEOUT":
+        return validate_integer(value, name, 3, 2 ** 32 - 1)
+    raise UsageError("不支持设置的参数：{}".format(name))
+
+
+def parameter_allowed(name, role):
+    if name in ARCHIVE_PARAMETERS:
+        return role == "PRIMARY"
+    if name == "PRIMARY_REPL_ADDR":
+        return role == "PHYSICAL_STANDBY"
+    return True
+
+
+def parse_assignments(items):
+    updates = {}
+    order = []
+    for item in items:
+        if "=" not in item:
+            raise UsageError("参数格式应为 KEY=VALUE：{}".format(item))
+        key, _, value = item.partition("=")
+        key = key.strip().upper()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if not key:
+            raise UsageError("参数名为空：{}".format(item))
+        if key in updates:
+            raise UsageError("重复参数：{}".format(key))
+        if key not in SETTABLE_PARAMETERS:
+            raise UsageError("未知参数：{}。可设置：{}".format(key, ", ".join(SETTABLE_PARAMETERS)))
+        updates[key] = value
+        order.append(key)
+    if not updates:
+        raise UsageError("请至少提供一个 KEY=VALUE 参数")
+    return updates, order
+
+
+def execution_order(order):
+    ordered = []
+    for name in order:
+        if name in ARCHIVE_STATE_PARAMETERS:
+            ordered.append(name)
+    for name in order:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def requires_restart(name):
+    if name in RESTART_PARAMETERS:
+        return True
+    if name in IMMEDIATE_PARAMETERS:
+        return False
+    return True
+
+
+def effect_label(name):
+    if name in RESTART_PARAMETERS:
+        return "需重启实例"
+    if name in IMMEDIATE_PARAMETERS:
+        return "无需重启"
+    return "未知"
+
+
+def sql_literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def sql_value(name, value):
+    if name == "ENABLE_DUAL_CLUSTER":
+        return validate_set_value(name, value)
+    return value if name in NUMERIC_PARAMETERS else sql_literal(value)
+
+
+def confirm(prompt, expected="yes"):
+    if not sys.stdin.isatty():
+        raise DualCtlError("需要在交互式终端确认，请直接在终端中执行本命令")
+    try:
+        answer = input(prompt)
+    except EOFError:
+        raise DualCtlError("未读取到确认输入，已取消")
+    return answer.strip().lower() == expected.strip().lower()
+
+
+def log_snapshot(path):
+    try:
+        metadata = os.stat(str(path))
+        return metadata.st_dev, metadata.st_ino, metadata.st_size
+    except OSError:
+        return None
+
+
+def poll_log_marker(path, state, marker):
+    try:
+        with open(str(path), "rb") as log_file:
+            metadata = os.fstat(log_file.fileno())
+            identity = (metadata.st_dev, metadata.st_ino)
+            if state is None or (state[0], state[1]) != identity:
+                offset = 0
+            else:
+                offset = state[2]
+            log_file.seek(offset)
+            data = log_file.read()
+            new_offset = offset + len(data)
+            if data and not data.endswith(b"\n"):
+                last_newline = data.rfind(b"\n")
+                if last_newline >= 0:
+                    new_offset = offset + last_newline + 1
+                    data = data[:last_newline + 1]
+                else:
+                    new_offset = offset
+                    data = b""
+            new_state = (identity[0], identity[1], new_offset)
+    except OSError:
+        return None, state
+    for line in data.decode("utf-8", "replace").splitlines():
+        if marker in line:
+            return line, new_state
+    return None, new_state
+
+
+def resolve_run_log(data, parameters):
+    log_home = ""
+    entry = parameters.get("LOG_HOME")
+    if entry:
+        log_home = entry.get("runtime", "").strip()
+    if not log_home:
+        try:
+            log_home = read_ini(config_path(data)).get("LOG_HOME", "").strip()
+        except DualCtlError:
+            log_home = ""
+    if not log_home:
+        return None
+    path = Path(log_home) / "run/ogracd.rlog"
+    return path if path.is_file() else None
+
+
+def print_baseline_instructions(logger):
+    logger.say("")
+    logger.say("=" * 72)
+    logger.say("[BUILD] 检测到本次 BUILD 基线完成标记。")
+    logger.say("[BUILD] 请立即在主集群发送节点本地执行（1:1 仅 P0；2:1/2:2 为 P0、P1）：")
+    logger.say("        dual_ctl set-params ARCHIVE_DEST_STATE_2=ENABLE")
+    logger.say("[BUILD] 该操作须在 BUILD SQL 返回前完成，然后回到本终端等待返回。")
+    logger.say("[BUILD] 2:2 首次 BUILD 时，S1 的 ogracd 应保持停止，待 BUILD 成功后再启动。")
+    logger.say("=" * 72)
+    logger.say("")
+
+
+def check_build_conditions(data, instance):
+    ok = True
+    instance_id = instance.get("INSTANCE_ID", "").strip()
+    if instance_id == "0":
+        report(True, "实例编号", "0（node0）")
+    else:
+        report(False, "实例编号", "期望 0，实际 {}".format(instance_id or "未知"))
+        ok = False
+    status = instance.get("STATUS", "").strip().upper()
+    if status == "NOMOUNT":
+        report(True, "实例状态", "NOMOUNT")
+    else:
+        report(False, "实例状态", "期望 NOMOUNT，实际 {}".format(status or "未知"))
+        ok = False
+
+    try:
+        config_values = read_ini(config_path(data))
+        config_ok = True
+    except DualCtlError as error:
+        report(False, "配置文件", str(error))
+        config_values = {}
+        config_ok = False
+        ok = False
+
+    try:
+        parameters = runtime_parameters(data, BUILD_CHECK_PARAMETERS + ["LOG_HOME"])
+    except SqlError as error:
+        report(False, "复制参数", "查询 SYS.DV_PARAMETERS 失败：{}".format(error))
+        return False, {}
+
+    def runtime(name):
+        entry = parameters.get(name)
+        return entry.get("runtime", "").strip() if entry else ""
+
+    if runtime("ENABLE_DUAL_CLUSTER").upper() != "TRUE":
+        report(False, "ENABLE_DUAL_CLUSTER",
+               "运行值必须为 TRUE；请在主、备每个实例开启并重启后再执行 BUILD")
+        ok = False
+    else:
+        report(True, "ENABLE_DUAL_CLUSTER", "TRUE（运行值）")
+
+    validations = [
+        ("REPL_ADDR", validate_repl_addr, "复制监听地址"),
+        ("REPL_PORT", validate_repl_port, "复制监听端口"),
+        ("REPL_TRUST_HOST", validate_trust_host, "复制信任地址"),
+        ("PRIMARY_REPL_ADDR", validate_primary_repl_addr, "主集群 reform master 复制地址"),
+    ]
+    for name, validator, title in validations:
+        value = runtime(name)
+        if not value:
+            report(False, name, "{}：运行值为空，请在实例启动前配置并加载".format(title))
+            ok = False
+            continue
+        try:
+            validator(value)
+        except UsageError as error:
+            report(False, name, str(error))
+            ok = False
+        else:
+            report(True, name, "{}：{}".format(title, value))
+
+    loaded = True
+    for name in BUILD_CHECK_PARAMETERS:
+        config_value = config_values.get(name)
+        if config_value is None:
+            continue
+        runtime_value = runtime(name)
+        if normalize_for_compare(config_value) != normalize_for_compare(runtime_value):
+            report(False, name, "配置值 {} 与运行值 {} 不一致，参数尚未加载，请重启实例".format(
+                config_value, runtime_value or "空"))
+            loaded = False
+    if not config_ok:
+        report(False, "参数加载", "配置文件不可读，无法核对配置值与运行值")
+        ok = False
+    elif loaded:
+        report(True, "参数加载", "cfg/ogracd.ini 中显式配置的复制参数已加载")
+    else:
+        ok = False
+    print("[提示] 现场确认：PRIMARY_REPL_ADDR 指向当前主集群 reform master；另一备节点 ogracd 已停止")
+    print("[提示] 本工具只检查本地实例；主集群及另一备节点也须开启 ENABLE_DUAL_CLUSTER 并重启生效")
+    return ok, parameters
+
+
+def command_stat(data):
+    probe = probe_instance(data)
+    if probe.kind == "STOPPED":
+        print("本地实例状态 : 停库（未发现该数据目录的 ogracd 进程）")
+        print("SQL 错误     : {}".format(probe.reason))
+        return 0
+    if probe.kind != "OK":
+        print("本地实例状态 : {}".format("本地 SQL 不可用" if probe.kind == "SQL_FAILED" else "状态未知"))
+        print("原因         : {}".format(probe.reason))
+        return 1
+
+    info = probe.info
+    print("---------------- 实例 ----------------")
+    print_fields([
+        ("INSTANCE_ID", info.get("INSTANCE_ID", "")),
+        ("INSTANCE_NAME", info.get("INSTANCE_NAME", "")),
+        ("STATUS", info.get("STATUS", "")),
+        ("STARTUP_TIME", info.get("STARTUP_TIME", "")),
+    ])
+    status = info.get("STATUS", "").strip().upper()
+    if status == "NOMOUNT":
+        print()
+        print("---------------- 数据库 ----------------")
+        print("数据库角色 : 暂不可查询（实例处于 NOMOUNT）")
+        print("复制状态   : 暂不可查询（实例处于 NOMOUNT）")
+        return 0
+
+    exit_code = 0
+    print()
+    print("---------------- 数据库 ----------------")
+    try:
+        rows = query_rows(data, "SELECT OPEN_STATUS, LOG_MODE FROM SYS.DV_DATABASE")
+        if not rows:
+            print("数据库信息 : 查询无结果")
+            exit_code = 1
+        for row in rows:
+            print_fields([
+                ("OPEN_STATUS", row.get("OPEN_STATUS", "")),
+                ("LOG_MODE", row.get("LOG_MODE", "")),
+            ])
+    except SqlError as error:
+        print("数据库信息 : 查询失败：{}".format(error))
+        exit_code = 1
+
+    role = ""
+    try:
+        rows = query_rows(
+            data,
+            "SELECT DATABASE_ROLE, DATABASE_CONDITION, SWITCHOVER_STATUS FROM SYS.DV_REPL_STATUS",
+        )
+        if not rows:
+            print("数据库角色 : 查询无结果")
+            exit_code = 1
+        for row in rows:
+            role = row.get("DATABASE_ROLE", "").strip().upper()
+            print_fields([
+                ("DATABASE_ROLE", row.get("DATABASE_ROLE", "")),
+                ("DATABASE_CONDITION", row.get("DATABASE_CONDITION", "")),
+                ("SWITCHOVER_STATUS", row.get("SWITCHOVER_STATUS", "")),
+            ])
+    except SqlError as error:
+        print("数据库角色 : 查询失败：{}".format(error))
+        exit_code = 1
+
+    if role == "PRIMARY":
+        print()
+        print("---------------- 发送流 ----------------")
+        try:
+            rows = query_rows(
+                data,
+                "SELECT THREAD#, STATUS, LOCAL_HOST, ROLE_VALID, NET_MODE, PEER_HOST, PEER_PORT, "
+                "LOCAL_SEND_POINT, PEER_FLUSH_POINT, PEER_CONTFLUSH_POINT, PEER_BUILDING, "
+                "LOCAL_LFN, LOCAL_LSN, PEER_LFN, PEER_LSN, FLUSH_LAG, REPLAY_LAG "
+                "FROM SYS.DV_HA_SYNC_INFO",
+            )
+        except SqlError as error:
+            print("发送流查询失败：{}".format(error))
+            rows = None
+            exit_code = 1
+        if rows is not None and not rows:
+            print("无发送流记录")
+        for index, row in enumerate(rows or [], 1):
+            if index > 1:
+                print()
+            print_fields([
+                ("THREAD#", row.get("THREAD#", "")),
+                ("STATUS", row.get("STATUS", "")),
+                ("LOCAL_HOST", row.get("LOCAL_HOST", "")),
+                ("ROLE_VALID", row.get("ROLE_VALID", "")),
+                ("NET_MODE", row.get("NET_MODE", "")),
+                ("PEER_HOST", row.get("PEER_HOST", "")),
+                ("PEER_PORT", row.get("PEER_PORT", "")),
+                ("LOCAL_SEND_POINT", row.get("LOCAL_SEND_POINT", "")),
+                ("PEER_FLUSH_POINT", row.get("PEER_FLUSH_POINT", "")),
+                ("PEER_CONTFLUSH_POINT", row.get("PEER_CONTFLUSH_POINT", "")),
+                ("PEER_BUILDING", row.get("PEER_BUILDING", "")),
+                ("LOCAL_LFN", row.get("LOCAL_LFN", "")),
+                ("LOCAL_LSN", row.get("LOCAL_LSN", "")),
+                ("PEER_LFN", row.get("PEER_LFN", "")),
+                ("PEER_LSN", row.get("PEER_LSN", "")),
+                ("FLUSH_LAG", format_lag(row.get("FLUSH_LAG", ""), "落盘")),
+                ("REPLAY_LAG", format_lag(row.get("REPLAY_LAG", ""), "回放")),
+            ])
+        print()
+        print("---------------- 归档目标（DEST_2/DEST_3） ----------------")
+        try:
+            rows = query_rows(
+                data,
+                "SELECT DEST_NAME, STATUS, DESTINATION FROM SYS.DV_ARCHIVE_DEST_STATUS "
+                "WHERE DEST_ID IN (2, 3)",
+            )
+        except SqlError as error:
+            print("归档目标查询失败：{}".format(error))
+            rows = None
+            exit_code = 1
+        if rows is not None and not rows:
+            print("无 DEST_2/DEST_3 配置")
+        for index, row in enumerate(rows or [], 1):
+            if index > 1:
+                print()
+            print_fields([
+                ("DEST_NAME", row.get("DEST_NAME", "")),
+                ("STATUS", row.get("STATUS", "")),
+                ("DESTINATION", row.get("DESTINATION", "")),
+            ])
+    elif role == "PHYSICAL_STANDBY":
+        print()
+        print("---------------- 接收流（RFS） ----------------")
+        try:
+            rows = query_rows(
+                data,
+                "SELECT NODE_ID, STATUS, PRIMARY_CURR_POINT, FLUSH_POINT FROM SYS.DV_STANDBYS "
+                "WHERE PROCESS = 'RFS'",
+            )
+        except SqlError as error:
+            print("RFS 接收流查询失败：{}".format(error))
+            rows = None
+            exit_code = 1
+        if rows is not None and not rows:
+            print("无 RFS 接收流")
+        for index, row in enumerate(rows or [], 1):
+            if index > 1:
+                print()
+            print_fields([
+                ("NODE_ID", row.get("NODE_ID", "")),
+                ("STATUS", row.get("STATUS", "")),
+                ("PRIMARY_CURR_POINT", row.get("PRIMARY_CURR_POINT", "")),
+                ("FLUSH_POINT", row.get("FLUSH_POINT", "")),
+            ])
+        print()
+        print("---------------- 回放（MRP） ----------------")
+        try:
+            rows = query_rows(
+                data,
+                "SELECT STATUS, REPLAY_POINT, REPLAY_LSN FROM SYS.DV_STANDBYS WHERE PROCESS = 'MRP'",
+            )
+        except SqlError as error:
+            print("MRP 回放查询失败：{}".format(error))
+            rows = None
+            exit_code = 1
+        if rows is not None and not rows:
+            print("无 MRP 回放记录")
+        for index, row in enumerate(rows or [], 1):
+            if index > 1:
+                print()
+            print_fields([
+                ("STATUS", row.get("STATUS", "")),
+                ("REPLAY_POINT", row.get("REPLAY_POINT", "")),
+                ("REPLAY_LSN", row.get("REPLAY_LSN", "")),
+            ])
+    elif role:
+        print("数据库角色 : {}（未知角色，跳过复制状态）".format(role))
+
+    return exit_code
+
+
+def command_check(data, for_build):
+    overall = True
+    if data.is_absolute() and data.is_dir():
+        report(True, "数据目录", str(data))
+    else:
+        report(False, "数据目录", "目录不存在或不可访问：{}".format(data))
+        overall = False
+
+    config_file = config_path(data)
+    if config_file.is_file() and os.access(str(config_file), os.R_OK):
+        report(True, "配置文件", str(config_file))
+    else:
+        report(False, "配置文件", "不存在或不可读：{}".format(config_file))
+        overall = False
+
+    try:
+        report(True, "ogsql", ogsql_binary())
+    except DualCtlError as error:
+        report(False, "ogsql", str(error))
+        overall = False
+
+    probe = probe_instance(data)
+    instance = None
+    if probe.kind == "OK":
+        instance = probe.info
+        report(True, "本地 SQL", "INSTANCE_ID={} STATUS={}".format(
+            instance.get("INSTANCE_ID", ""), instance.get("STATUS", "")))
+    elif probe.kind == "STOPPED":
+        report(False, "本地 SQL", "停库：未发现该数据目录的 ogracd 进程（{}）".format(probe.reason))
+        overall = False
+    else:
+        report(False, "本地 SQL", probe.reason)
+        overall = False
+
+    if instance is not None:
+        status = instance.get("STATUS", "").strip().upper()
+        if status == "NOMOUNT":
+            print("[提示] 实例处于 NOMOUNT，数据库角色与复制状态暂不可查询")
+        else:
+            try:
+                role, row = query_role(data)
+                report(True, "数据库角色", "{} / {} / SWITCHOVER_STATUS={}".format(
+                    role, row.get("DATABASE_CONDITION", ""), row.get("SWITCHOVER_STATUS", "")))
+            except SqlError as error:
+                report(False, "数据库角色", str(error))
+                overall = False
+        if for_build:
+            passed, _ = check_build_conditions(data, instance)
+            if not passed:
+                overall = False
+    elif for_build:
+        report(False, "BUILD 前置检查", "实例状态不可用，无法检查")
+        overall = False
+
+    print("[检查结果] {}".format("全部通过" if overall else "存在失败项"))
+    print("[提示] check 通过只代表本节点通过")
+    return 0 if overall else 1
+
+
+def command_show_params(data):
+    config_file = config_path(data)
+    try:
+        config_values = read_ini(config_file)
+    except DualCtlError as error:
+        print("配置值不可用：{}".format(error))
+        return 1
+
+    probe = probe_instance(data)
+    runtime = None
+    reason = ""
+    exit_code = 0
+    if probe.kind == "OK":
+        try:
+            runtime = runtime_parameters(data, PARAMETER_ORDER)
+        except SqlError as error:
+            reason = "本地 SQL 查询失败：{}".format(error)
+            exit_code = 1
+    elif probe.kind == "STOPPED":
+        reason = "停库"
+    else:
+        reason = probe.reason
+        exit_code = 1
+
+    print("配置来源：{}".format(config_file))
+    print("运行值来源：SYS.DV_PARAMETERS.RUNTIME_VALUE")
+    if runtime is None:
+        print("运行值不可用原因：{}".format(reason or "实例状态未知"))
+    print()
+    rows = []
+    for name in PARAMETER_ORDER:
+        config_value = config_values.get(name)
+        config_display = config_value if config_value is not None else "使用默认值"
+        if runtime is None:
+            runtime_display = "运行值不可用"
+            status = "未知（运行值不可用）"
+        else:
+            entry = runtime.get(name)
+            runtime_value = entry.get("runtime", "") if entry else ""
+            if not runtime_value:
+                runtime_display = "运行值不可用"
+                status = "未知（参数未返回运行值）"
+            else:
+                runtime_display = runtime_value
+                if config_value is None:
+                    status = "使用默认值"
+                elif normalize_for_compare(config_value) == normalize_for_compare(runtime_value):
+                    status = "已生效"
+                else:
+                    status = "配置尚未生效"
+        rows.append([name, config_display, runtime_display, effect_label(name), status])
+    print_table(["参数名称", "配置值", "运行值", "生效方式", "生效状态"], rows)
+    return exit_code
+
+
+def apply_online_parameters(data, updates, order):
+    executed = []
+    failed = None
+    remaining = []
+    for index, name in enumerate(order):
+        scope = "PFILE" if requires_restart(name) else "BOTH"
+        statement = "ALTER SYSTEM SET {}={} SCOPE={}".format(name, sql_value(name, updates[name]), scope)
+        try:
+            run_sql(data, statement, timeout=60)
+        except SqlUnknownError as error:
+            failed = (name, "结果未知：{}".format(error))
+            remaining = order[index + 1:]
+            break
+        except SqlError as error:
+            failed = (name, str(error))
+            remaining = order[index + 1:]
+            break
+        executed.append(name)
+        if requires_restart(name):
+            print("[已保存] {} = {}（重启实例后生效）".format(name, updates[name]))
+        else:
+            print("[已生效] {} = {}".format(name, updates[name]))
+    if failed is not None:
+        print()
+        print("[结果] 已执行：{}".format(", ".join(executed) or "无"))
+        print("[结果] 失败：{} = {}：{}".format(failed[0], updates[failed[0]], failed[1]))
+        print("[结果] 未执行：{}".format(", ".join(remaining) or "无"))
+        return 1
+    return 0
+
+
+def apply_stopped_parameters(data, updates, order):
+    again = probe_instance(data)
+    if again.kind != "STOPPED":
+        raise DualCtlError("写入配置前检测到实例状态变化（{}），拒绝写入".format(again.kind))
+    path = config_path(data)
+    update_ini(path, {name: updates[name] for name in order})
+    for name in order:
+        print("[已保存] {} = {}".format(name, updates[name]))
+    return 0
+
+
+def command_set_params(data, args):
+    updates, order = parse_assignments(args.assignments)
+    for name in order:
+        updates[name] = validate_set_value(name, updates[name])
+    for name in ARCHIVE_DEST_PARAMETERS:
+        state_name = name.replace("ARCHIVE_DEST_", "ARCHIVE_DEST_STATE_")
+        if name in updates and updates.get(state_name) != "DEFER":
+            raise UsageError("修改 {} 时须在同一批参数中设置 {}=DEFER".format(name, state_name))
+
+    probe = probe_instance(data)
+    role = None
+    if probe.kind == "OK":
+        try:
+            role, _ = query_role(data)
+        except SqlError as error:
+            if probe.info.get("STATUS", "").strip().upper() != "NOMOUNT":
+                raise DualCtlError("无法查询本地数据库角色，拒绝设置参数：{}".format(error))
+    elif probe.kind != "STOPPED":
+        raise DualCtlError("无法确认本地实例状态，拒绝设置参数：{}".format(probe.reason))
+
+    explicit = ROLE_NAMES.get(args.role) if args.role else None
+    if explicit is not None and role is not None and explicit != role:
+        raise DualCtlError("--role {} 与本地数据库角色 {} 不一致，拒绝执行".format(args.role, role))
+    effective_role = explicit or role
+    role_required = any(not parameter_allowed(name, None) for name in order)
+    if effective_role is None and role_required:
+        raise DualCtlError("无法确认本地数据库角色，请显式指定 --role primary 或 --role standby")
+
+    for name in order:
+        if not parameter_allowed(name, effective_role):
+            raise DualCtlError("当前角色为 {}，不能设置参数：{}".format(
+                role_label(effective_role), name))
+
+    if "PRIMARY_REPL_ADDR" in updates:
+        instance_id = ""
+        if probe.kind == "OK":
+            instance_id = probe.info.get("INSTANCE_ID", "").strip()
+        if not instance_id:
+            try:
+                instance_id = read_ini(config_path(data)).get("INSTANCE_ID", "").strip()
+            except DualCtlError:
+                instance_id = ""
+        if instance_id != "0":
+            raise DualCtlError(
+                "PRIMARY_REPL_ADDR 只能在备集群 node0 设置：无法从实例状态或 cfg/ogracd.ini "
+                "确认 INSTANCE_ID=0（读取值：{}）".format(instance_id or "未知"))
+
+    mode = "stopped"
+    if probe.kind == "OK":
+        status = probe.info.get("STATUS", "").strip().upper()
+        if status == "NOMOUNT":
+            mode = "nomount"
+        elif status in ("MOUNT", "OPEN"):
+            mode = "online"
+        else:
+            mode = "unsupported"
+
+    print("[设置] 实例目录：{}".format(data))
+    print("[设置] 当前角色：{}".format(role_label(effective_role)))
+    if mode == "online":
+        print("[设置] 生效方式：在线 ALTER SYSTEM SET；立即生效参数使用 SCOPE=BOTH，重启生效参数使用 SCOPE=PFILE")
+    elif mode == "stopped":
+        print("[设置] 生效方式：实例已停止，原子更新 cfg/ogracd.ini")
+    elif mode == "nomount":
+        print("[设置] 生效方式：实例处于 NOMOUNT，需要先按部署流程停库")
+    else:
+        print("[设置] 生效方式：实例状态 {} 不支持在线设置".format(status))
+    for name in order:
+        if mode == "online":
+            print("[设置] {} = {}（{}）".format(name, updates[name], effect_label(name)))
+        elif mode == "stopped":
+            print("[设置] {} = {}（启动实例后生效）".format(name, updates[name]))
+        else:
+            print("[设置] {} = {}".format(name, updates[name]))
+    print()
+
+    if mode == "nomount":
+        raise DualCtlError("实例处于 NOMOUNT，请先按部署流程停库后再设置参数")
+    if mode == "unsupported":
+        raise DualCtlError("实例状态 {} 不支持设置参数".format(status))
+
+    ordered = execution_order(order)
+    if mode == "online":
+        result = apply_online_parameters(data, updates, ordered)
+    else:
+        result = apply_stopped_parameters(data, updates, ordered)
+    if result != 0:
+        return result
+    restart_names = [name for name in order if requires_restart(name)]
+    immediate_names = [name for name in order if not requires_restart(name)]
+    print()
+    if mode == "online":
+        if restart_names and immediate_names:
+            print("已保存并立即生效：{}。".format(", ".join(immediate_names)))
+            print("已保存到本地实例配置，请按部署流程重启实例使其生效：{}。".format(", ".join(restart_names)))
+        elif restart_names:
+            print("已保存到本地实例配置，请按部署流程重启实例使改动生效。")
+        else:
+            print("已保存并立即生效，无需重启实例。")
+    else:
+        print("已保存到本地实例配置，实例启动时生效。")
+    print("请用 dual_ctl show-params 复核。")
+    return 0
+
+
+def verify_local_standby(data, timeout, logger):
+    logger.say("[BUILD] 核对本地数据库角色和打开状态...")
+    deadline = time.monotonic() + max(0, timeout)
+    detail = "尚未查询"
+    while True:
+        try:
+            rows = query_rows(data, "SELECT STATUS, OPEN_STATUS, DATABASE_ROLE FROM SYS.DV_DATABASE", timeout=30)
+            if rows:
+                row = rows[0]
+                detail = "STATUS={} OPEN_STATUS={} DATABASE_ROLE={}".format(
+                    row.get("STATUS", ""), row.get("OPEN_STATUS", ""), row.get("DATABASE_ROLE", ""))
+                if (row.get("STATUS", "").strip().upper() == "OPEN"
+                        and row.get("OPEN_STATUS", "").strip().upper() == "READ ONLY"
+                        and row.get("DATABASE_ROLE", "").strip().upper() == "PHYSICAL_STANDBY"):
+                    logger.say("[BUILD] 本地已作为物理备库只读打开：{}".format(detail))
+                    logger.say("[BUILD] 请用 dual_ctl stat 核对接收流状态；若本集群存在 node1，"
+                               "构建成功后将继续通过 cms 启动 S1。")
+                    return True
+        except SqlError as error:
+            detail = "查询失败：{}".format(error)
+        if time.monotonic() >= deadline:
+            logger.say("[BUILD] 暂未确认本地只读备库状态（{}）。请稍后用 dual_ctl stat 核对。".format(detail))
+            return False
+        time.sleep(2)
+
+
+def run_cms(arguments, timeout=30):
+    """在本机执行 cms 命令，返回 (返回码, 输出)；无法执行时返回码为 None。"""
+    try:
+        command = [cms_binary()] + list(arguments)
+    except DualCtlError as error:
+        return None, str(error)
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "cms {} 执行超时（{} 秒）".format(" ".join(arguments), timeout)
+    except OSError as error:
+        return None, "无法执行 cms：{}".format(error)
+    return result.returncode, result.stdout or ""
+
+
+def cms_find_db_stat(output, node_id):
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] == str(node_id) and fields[1] == "db":
+            return fields[2].upper()
+    return None
+
+
+def cms_node_present(node_id, logger):
+    """返回 True/False 表示节点是否存在；无法判断时返回 None。"""
+    returncode, output = run_cms(["node", "-list"], timeout=30)
+    if returncode is None:
+        logger.say("[BUILD] 无法查询 CMS 节点列表：{}".format(output.strip() or "未知原因"))
+        return None
+    for line in output.splitlines():
+        fields = line.split()
+        if fields and fields[0] == str(node_id):
+            return True
+    if returncode != 0:
+        logger.say("[BUILD] cms node -list 返回码 {}：{}".format(
+            returncode, output.strip()[:200] or "无输出"))
+        return None
+    if "NODE_ID" in output:
+        return False
+    logger.say("[BUILD] CMS 节点列表输出无法识别：{}".format(output.strip()[:200] or "无输出"))
+    return None
+
+
+def cms_db_stat(node_id):
+    """查询 db 资源状态，返回 (状态, 说明)；状态为 None 表示尚未取到。"""
+    returncode, output = run_cms(["stat", "-res", "db"], timeout=20)
+    if returncode is None:
+        return None, output.strip() or "cms 无法执行"
+    stat = cms_find_db_stat(output, node_id)
+    if stat is not None:
+        return stat, stat
+    if returncode != 0:
+        return None, "cms stat 失败（返回码 {}）：{}".format(
+            returncode, output.strip()[:200] or "无输出")
+    return None, "未找到 node {} 的 db 资源".format(node_id)
+
+
+def wait_cms_db_online(node_id, timeout, logger, on_tick=None):
+    started = time.monotonic()
+    deadline = started + max(0, timeout)
+    last_status = "未知"
+    last_note = 0
+    while True:
+        if on_tick is not None:
+            on_tick()
+        stat, last_status = cms_db_stat(node_id)
+        if stat == "ONLINE":
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            logger.say("[BUILD] 等待 S1 db 资源 ONLINE 超时（{} 秒），最后状态：{}".format(
+                timeout, last_status))
+            return False
+        if now - last_note >= CMS_STATUS_INTERVAL:
+            logger.say("[BUILD] 等待 S1 db 资源 ONLINE（当前：{}，已等待 {} 秒）...".format(
+                last_status, int(now - started)))
+            last_note = now
+        time.sleep(CMS_POLL_INTERVAL)
+
+
+def finish_cms_start(process, logger, wait_seconds):
+    """等待本机 cms res -start 客户端结束并打印其输出。"""
+    try:
+        output, _ = process.communicate(timeout=max(1, wait_seconds))
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            output, _ = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+        logger.say("[BUILD] 本地 cms 客户端仍未返回，已结束本地进程；"
+                   "CMS 服务端会继续拉起 S1。")
+    for line in (output or "").splitlines():
+        line = line.rstrip()
+        if line:
+            logger.say("[CMS] {}".format(line))
+    if process.returncode == 0:
+        logger.say("[BUILD] cms res -start 返回成功，继续按 db 资源状态核对。")
+    elif process.returncode is not None:
+        logger.say("[BUILD] cms res -start 返回码 {}（CMS 异步拉起时可能误报），"
+                   "继续按 db 资源状态判断...".format(process.returncode))
+
+
+def start_standby_node1(logger, timeout):
+    """BUILD 成功后在本机通过 CMS 拉起备集群 node1，并等待其 db 资源 ONLINE。"""
+    node_id = 1
+    present = cms_node_present(node_id, logger)
+    if present is False:
+        logger.say("[BUILD] 本集群没有 node1（如 1:1/2:1 拓扑），跳过启动 S1。")
+        return True
+    if present is None:
+        logger.say("[BUILD] 无法确认本集群是否存在 node1，跳过自动启动。")
+        logger.say("[BUILD] 如为 2:2 拓扑，请在本机手动执行 cms res -start db -node 1 后核对。")
+        return False
+    try:
+        command = [cms_binary(), "res", "-start", "db", "-node", str(node_id)]
+    except DualCtlError as error:
+        logger.say("[BUILD] 无法执行 cms：{}".format(error))
+        return False
+    logger.say("[BUILD] BUILD 已成功，在本机拉起 S1：cms res -start db -node 1")
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        logger.say("[BUILD] 无法执行 cms：{}".format(error))
+        return False
+    logger.say("[BUILD] 启动命令已发出，等待 S1 的 db 资源 ONLINE（最长 {} 秒）；"
+               "cms 命令自身的报错不作为失败依据...".format(timeout))
+    # cms res -start 可能在资源真正 ONLINE 前就返回报错，
+    # 因此命令放在后台执行，同时用 cms stat 轮询 db 资源状态；命令输出返回后照常打印。
+    finished = [False]
+
+    def check_start_command():
+        if not finished[0] and process.poll() is not None:
+            finished[0] = True
+            finish_cms_start(process, logger, 10)
+
+    online = wait_cms_db_online(node_id, timeout, logger, check_start_command)
+    if not finished[0]:
+        finished[0] = True
+        finish_cms_start(process, logger, 10 if online else 1)
+    if online:
+        logger.say("[BUILD] S1 的 db 资源已 ONLINE。")
+        logger.say("[BUILD] 请在 S1 本机执行 dual_ctl stat 核对复制状态；"
+                   "并按手册仅在 P1 配置 ARCHIVE_DEST_2 指向 S1（P0 保持指向 S0）。")
+        return True
+    logger.say("[BUILD] S1 未在 {} 秒内变为 ONLINE。请在 S1 本机执行 dual_ctl stat 核对，"
+               "必要时在本机手动执行 cms res -start db -node 1。".format(timeout))
+    return False
+
+
+def run_build(data, args, parameters, log_path, logger):
+    logger.say("[BUILD] 目标节点：{}（INSTANCE_ID=0，STATUS=NOMOUNT）".format(socket.gethostname()))
+    logger.say("[BUILD] 数据目录：{}".format(data))
+    logger.say("[BUILD] 并行度：{}".format(args.parallelism))
+    logger.say("[BUILD] 输出日志：{}".format(log_path))
+    run_log = resolve_run_log(data, parameters)
+    if run_log is not None:
+        logger.say("[BUILD] 运行日志：{}（用于检测基线完成标记）".format(run_log))
+    else:
+        logger.say("[BUILD] 未找到 ogracd 运行日志，仅依赖 SQL 输出检测基线标记")
+    logger.say("[BUILD] 提交 BUILD STANDBY DATABASE PARALLELISM {}，等待 SQL 返回...".format(
+        args.parallelism))
+
+    statements = (
+        "WHENEVER SQLERROR EXIT ROLLBACK\n"
+        "BUILD STANDBY DATABASE PARALLELISM {};\n"
+        "SELECT '{}' AS BUILD_RESULT FROM SYS.DV_INSTANCE;\n"
+    ).format(args.parallelism, BUILD_OK)
+
+    started = time.monotonic()
+    baseline_seen = False
+    last_output = started
+    last_heartbeat = started
+    log_state = log_snapshot(run_log) if run_log is not None else None
+
+    def on_line(line):
+        nonlocal baseline_seen, last_output
+        logger.raw(line)
+        last_output = time.monotonic()
+        if not baseline_seen and BUILD_MARKER in line:
+            baseline_seen = True
+            print_baseline_instructions(logger)
+
+    def on_poll():
+        nonlocal baseline_seen, log_state, last_heartbeat
+        if not baseline_seen and run_log is not None:
+            marker_line, log_state = poll_log_marker(run_log, log_state, BUILD_MARKER)
+            if marker_line is not None:
+                baseline_seen = True
+                logger.say("[BUILD] 运行日志：{}".format(marker_line.strip()))
+                print_baseline_instructions(logger)
+        now = time.monotonic()
+        if now - last_output >= 60 and now - last_heartbeat >= 60:
+            logger.say("[BUILD] 仍在等待 SQL 返回（已等待 {} 秒）...".format(int(now - started)))
+            last_heartbeat = now
+
+    lines, returncode, timed_out = stream_sql(
+        data,
+        statements,
+        timeout=args.timeout,
+        on_line=on_line,
+        on_poll=on_poll,
+    )
+    text = "".join(lines)
+    logger.say("[BUILD] SQL 会话结束。")
+    if not baseline_seen:
+        logger.say("[BUILD] 警告：未检测到本次 BUILD 的基线完成标记。")
+
+    if timed_out:
+        logger.say("[BUILD] 等待超时（{} 秒），SQL 结果未知。请用 dual_ctl stat 核对本地状态。".format(
+            args.timeout))
+        return 1
+    if BUILD_OK in text:
+        logger.say("[BUILD] BUILD SQL 已成功返回。")
+        if not verify_local_standby(data, args.verify_timeout, logger):
+            logger.say("[BUILD] 本地备库状态尚未核对成功，暂不自动启动 S1。")
+            logger.say("[BUILD] 请先用 dual_ctl stat 确认 BUILD 结果；确认后可执行 "
+                       "cms res -start db -node 1 启动 S1。")
+            return 1
+        if not start_standby_node1(logger, args.s1_timeout):
+            return 1
+        logger.say("[BUILD] 本地 BUILD 流程完成。")
+        return 0
+    errors = extract_sql_errors(text)
+    if errors or returncode:
+        logger.say("[BUILD] BUILD SQL 失败：{}".format(
+            errors or "ogsql 退出码 {}".format(returncode)))
+        logger.say("[BUILD] 请检查 {} 和运行日志。".format(log_path))
+        return 1
+    logger.say("[BUILD] 未看到成功标记，SQL 结果未知。请用 dual_ctl stat 核对本地状态，"
+               "并检查 {} 和运行日志。".format(log_path))
+    return 1
+
+
+def command_build(data, args):
+    if args.parallelism < 1 or args.parallelism > 128:
+        raise UsageError("--parallelism 必须是 1 至 128 之间的整数")
+    if args.timeout < 0:
+        raise UsageError("--timeout 不能为负数")
+    if args.verify_timeout < 0:
+        raise UsageError("--verify-timeout 不能为负数")
+    if args.s1_timeout < 0:
+        raise UsageError("--s1-timeout 不能为负数")
+
+    log_directory = data / "log/dual_ctl"
+    try:
+        log_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        raise DualCtlError("无法创建 BUILD 日志目录 {}：{}".format(log_directory, error))
+
+    with BuildLock(log_directory / "build.lock"):
+        probe = probe_instance(data)
+        if probe.kind == "STOPPED":
+            raise DualCtlError("本地实例已停库；请先以 NOMOUNT 启动 S0，"
+                               "再执行 dual_ctl check --for build")
+        if probe.kind != "OK":
+            raise DualCtlError("BUILD 目标必须处于 NOMOUNT 且本地 SQL 可用：{}".format(
+                probe.reason or "本地 SQL 不可用"))
+        print("[BUILD] 前置检查")
+        passed, parameters = check_build_conditions(data, probe.info)
+        if not passed:
+            raise DualCtlError("BUILD 前置检查失败，请修正后重试")
+        if not args.yes and not confirm("确认在本地执行双集群全量 BUILD？输入 yes 继续："):
+            print("已取消 BUILD")
+            return 1
+
+        log_path = log_directory / "build_{}_{}.log".format(
+            time.strftime("%Y%m%d_%H%M%S"), os.getpid())
+        try:
+            descriptor = os.open(str(log_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            logger = Logger(os.fdopen(descriptor, "w", encoding="utf-8", newline=""))
+        except OSError as error:
+            raise DualCtlError("无法创建 BUILD 日志 {}：{}".format(log_path, error))
+        try:
+            return run_build(data, args, parameters, log_path, logger)
+        finally:
+            logger.close()
+
+
+def run_ddl(data, statement, timeout, label):
+    print("[{}] 提交 SQL...".format(label))
+    lines, returncode, timed_out = stream_sql(
+        data,
+        "WHENEVER SQLERROR EXIT ROLLBACK\n" + statement + "\n",
+        timeout=timeout,
+        on_line=lambda line: print(line, end=""),
+    )
+    print()
+    if timed_out:
+        raise DualCtlError("{} SQL 结果未知（等待超时），请用 dual_ctl stat 核对本地状态".format(label))
+    text = "".join(lines)
+    errors = extract_sql_errors(text)
+    if errors:
+        raise DualCtlError("{} SQL 失败：{}".format(label, errors))
+    if returncode:
+        raise DualCtlError("{} SQL 失败（ogsql 退出码 {}）".format(label, returncode))
+    print("[{}] SQL 已返回成功。".format(label))
+
+
+def verify_local_role(data, expected, label, timeout=60):
+    print("[{}] 正在核对本地数据库角色...".format(label))
+    deadline = time.monotonic() + max(0, timeout)
+    while True:
+        try:
+            role, row = query_role(data, timeout=30)
+            print("[{}] 本地角色：{} / {} / SWITCHOVER_STATUS={}".format(
+                label, role, row.get("DATABASE_CONDITION", ""), row.get("SWITCHOVER_STATUS", "")))
+            if role == expected:
+                return True
+        except SqlError as error:
+            print("[{}] 角色查询失败：{}".format(label, error))
+        if time.monotonic() >= deadline:
+            print("[{}] 暂未核对到本地角色 {}，请用 dual_ctl stat 复核。".format(label, expected))
+            return False
+        time.sleep(2)
+
+
+def require_running_instance(data, action):
+    probe = probe_instance(data)
+    if probe.kind == "STOPPED":
+        raise DualCtlError("本地实例已停库，无法执行 {}".format(action))
+    if probe.kind != "OK":
+        raise DualCtlError("无法查询本地实例：{}".format(probe.reason))
+    return probe
+
+
+def command_switchover(data, args):
+    if args.timeout < 0:
+        raise UsageError("--timeout 不能为负数")
+    probe = require_running_instance(data, "switchover")
+    status = probe.info.get("STATUS", "").strip().upper()
+    if status == "NOMOUNT":
+        raise DualCtlError("实例处于 NOMOUNT，不能执行 switchover")
+    try:
+        role, row = query_role(data)
+    except SqlError as error:
+        raise DualCtlError("无法确认本地数据库角色：{}".format(error))
+    if role != "PHYSICAL_STANDBY":
+        raise DualCtlError("本地数据库角色为 {}，只有物理备库可以发起 switchover".format(role))
+    switch_status = row.get("SWITCHOVER_STATUS", "").strip().upper()
+    print("[SWITCHOVER] 本地角色：{} / {} / SWITCHOVER_STATUS={}".format(
+        role, row.get("DATABASE_CONDITION", ""), switch_status or "空"))
+    if switch_status != "TO PRIMARY":
+        raise DualCtlError("SWITCHOVER_STATUS 为 {}，当前不满足切换条件".format(switch_status or "空"))
+    if not args.yes and not confirm("确认在本地执行 ALTER DATABASE SWITCHOVER？输入 yes 继续："):
+        print("已取消 switchover")
+        return 1
+    run_ddl(data, "ALTER DATABASE SWITCHOVER;", args.timeout, "SWITCHOVER")
+    verify_local_role(data, "PRIMARY", "SWITCHOVER")
+    return 0
+
+
+def command_failover(data, args):
+    if args.timeout < 0:
+        raise UsageError("--timeout 不能为负数")
+    probe = require_running_instance(data, "failover")
+    status = probe.info.get("STATUS", "").strip().upper()
+    if status == "NOMOUNT":
+        raise DualCtlError("实例处于 NOMOUNT，不能执行 failover")
+    try:
+        role, row = query_role(data)
+    except SqlError as error:
+        raise DualCtlError("无法确认本地数据库角色：{}".format(error))
+    if role != "PHYSICAL_STANDBY":
+        raise DualCtlError("本地数据库角色为 {}，只有物理备库可以发起 failover".format(role))
+    print("[FAILOVER] 本地角色：{} / {} / SWITCHOVER_STATUS={}".format(
+        role, row.get("DATABASE_CONDITION", ""), row.get("SWITCHOVER_STATUS", "")))
+    print("警告：failover 会把本地物理备库提升为主库。")
+    print("执行前必须按现场流程确认旧主集群已隔离，避免双主写入。")
+    if not sys.stdin.isatty():
+        raise DualCtlError("failover 需要在交互式终端中显式确认")
+    try:
+        answer = input("确认旧主集群已隔离后，输入 FAILOVER 继续：")
+    except EOFError:
+        raise DualCtlError("未读取到确认输入，已取消")
+    if answer.strip().lower() != "failover":
+        print("已取消 failover")
+        return 1
+    run_ddl(data, "ALTER DATABASE FAILOVER;", args.timeout, "FAILOVER")
+    verify_local_role(data, "PRIMARY", "FAILOVER")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="dual_ctl",
+        description="oGRAC 双集群本地运维工具：一次调用只操作本地实例，不通过 SSH 访问其他节点。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例：\n"
+            "  dual_ctl help                     # 查看全部功能和用法\n"
+            "  dual_ctl help set-params          # 查看指定命令的参数和示例\n"
+            "  dual_ctl stat\n"
+            "  dual_ctl check --for build\n"
+            "  dual_ctl show-params\n"
+            "  dual_ctl set-params REPL_PORT=19600 REPL_TRUST_HOST=192.0.2.21,192.0.2.22\n"
+            "  dual_ctl set-params --role standby PRIMARY_REPL_ADDR=192.0.2.11:19600\n"
+            "  dual_ctl build\n"
+            "  dual_ctl switchover\n"
+            "  dual_ctl failover\n"
+            "\n"
+            "退出码：0 成功；1 执行失败或前置条件不满足；2 命令参数无效。\n"
+        ),
+    )
+    parser.add_argument("-D", "--data-dir", help=DATA_DIR_HELP)
+    subparsers = parser.add_subparsers(dest="action", metavar="命令")
+    subparsers.required = True
+    commands = {}
+    examples = {
+        "stat": "dual_ctl stat\ndual_ctl stat -D /path/to/data",
+        "check": "dual_ctl check\ndual_ctl check --for build",
+        "show-params": "dual_ctl show-params",
+        "set-params": (
+            "dual_ctl set-params ENABLE_DUAL_CLUSTER=TRUE\n"
+            "dual_ctl set-params REPL_PORT=19600 REPL_TRUST_HOST=192.0.2.21,192.0.2.22\n"
+            "dual_ctl set-params --role standby PRIMARY_REPL_ADDR=192.0.2.11:19600\n"
+            "dual_ctl set-params ARCHIVE_DEST_STATE_3=DEFER "
+            "\"ARCHIVE_DEST_3=service=192.0.2.22:19700 SYNC AFFIRM\"\n"
+            "dual_ctl set-params ARCHIVE_DEST_STATE_3=ENABLE"
+        ),
+        "build": "dual_ctl build\ndual_ctl build --parallelism 8 --timeout 86400",
+        "switchover": "dual_ctl switchover\ndual_ctl switchover --timeout 600",
+        "failover": "dual_ctl failover\ndual_ctl failover --timeout 600",
+    }
+
+    def add_command(name, help_text):
+        sub = subparsers.add_parser(
+            name, help=help_text, description=help_text,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog="示例：\n  " + examples[name].replace("\n", "\n  "),
+        )
+        sub.add_argument("-D", "--data-dir", default=argparse.SUPPRESS, help=DATA_DIR_HELP)
+        commands[name] = sub
+        return sub
+
+    add_command("stat", "查询本地实例、数据库角色和复制状态")
+    check = add_command("check", "只读检查本地数据目录、配置、SQL 连通性和角色")
+    check.add_argument("--for", dest="check_for", metavar="build", choices=("build",),
+                       help="增加 BUILD 前置检查（--for build）")
+    add_command("show-params", "查看双集群相关参数的配置值、运行值、生效方式和生效状态")
+    set_params = add_command("set-params", "设置本地实例的双集群相关参数；无需重启的参数在线立即生效")
+    set_params.add_argument("--role", choices=("primary", "standby"),
+                            help="显式指定本地角色；角色未知时设置主侧或备侧专属参数需要")
+    set_params.add_argument("assignments", nargs="+", metavar="KEY=VALUE")
+    set_params.epilog += (
+        "\n\n可设置参数：\n  " + "\n  ".join(SETTABLE_PARAMETERS) +
+        "\n\n归档目的地支持编号 1～10，使用 location=path 或 service=host:port [属性]。"
+        "\n修改 ARCHIVE_DEST_n 时，须在同批参数中提供 ARCHIVE_DEST_STATE_n=DEFER；"
+        "先停用、修改目的地，再单独 ENABLE。停用仍受数据库保护模式校验。"
+        "\n归档目的地参数仅限主库；PRIMARY_REPL_ADDR 仅限备集群 node0。"
+        "\n实例在线时使用 SQL 设置；停库时写配置文件；NOMOUNT 不支持设置。"
+        "\n重启生效参数：" + ", ".join(RESTART_PARAMETERS)
+    )
+    build = add_command("build", "在本地备集群 node0 执行 BUILD STANDBY DATABASE；成功后通过 cms 拉起 node1")
+    build.add_argument("--parallelism", type=int, default=DEFAULT_PARALLELISM,
+                       help="BUILD 并行度，默认 {}".format(DEFAULT_PARALLELISM))
+    build.add_argument("--timeout", type=int, default=DEFAULT_BUILD_TIMEOUT,
+                       help="等待 BUILD SQL 返回的超时秒数，0 表示不超时")
+    build.add_argument("--verify-timeout", type=int, default=DEFAULT_VERIFY_TIMEOUT,
+                       help="BUILD 返回后核对本地备库状态的超时秒数")
+    build.add_argument("--s1-timeout", type=int, default=DEFAULT_S1_TIMEOUT,
+                       help="BUILD 成功后等待 S1 db 资源 ONLINE 的秒数，默认 {}".format(DEFAULT_S1_TIMEOUT))
+    build.add_argument("--yes", action="store_true", help="跳过交互确认")
+    switchover = add_command("switchover", "在本地物理备库提交 ALTER DATABASE SWITCHOVER")
+    switchover.add_argument("--timeout", type=int, default=DEFAULT_DDL_TIMEOUT,
+                            help="等待 SQL 返回的超时秒数")
+    switchover.add_argument("--yes", action="store_true", help="跳过交互确认")
+    failover = add_command("failover", "在本地物理备库提交 ALTER DATABASE FAILOVER")
+    failover.add_argument("--timeout", type=int, default=DEFAULT_DDL_TIMEOUT,
+                          help="等待 SQL 返回的超时秒数")
+    failover.epilog += "\n\n必须先隔离旧主集群，并在交互式终端输入 FAILOVER 确认。"
+    help_command = subparsers.add_parser(
+        "help", help="查看功能、命令参数和用法示例",
+        description="查看全部功能，或使用 dual_ctl help <命令> 查看详细用法。",
+    )
+    help_command.add_argument("topic", nargs="?", choices=tuple(commands), metavar="命令",
+                              help="可选命令：" + ", ".join(commands))
+    help_command.set_defaults(help_topics=commands)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.action == "help":
+        if args.topic is None:
+            parser.print_help()
+        else:
+            args.help_topics[args.topic].print_help()
+        return 0
+    if os.geteuid() == 0:
+        print("错误：请以数据库操作系统用户运行 dual_ctl", file=sys.stderr)
+        return 1
+    try:
+        data, source = data_directory(getattr(args, "data_dir", None))
+    except DualCtlError as error:
+        print("错误：{}".format(error), file=sys.stderr)
+        return 1
+
+    print("本地节点：{}".format(socket.gethostname()))
+    print("数据目录：{}（来源：{}）".format(data, source))
+    print()
+    try:
+        if args.action == "stat":
+            return command_stat(data)
+        if args.action == "check":
+            return command_check(data, args.check_for == "build")
+        if args.action == "show-params":
+            return command_show_params(data)
+        if args.action == "set-params":
+            return command_set_params(data, args)
+        if args.action == "build":
+            return command_build(data, args)
+        if args.action == "switchover":
+            return command_switchover(data, args)
+        if args.action == "failover":
+            return command_failover(data, args)
+        parser.error("未知命令：{}".format(args.action))
+    except UsageError as error:
+        print("错误：{}".format(error), file=sys.stderr)
+        return 2
+    except DualCtlError as error:
+        print("错误：{}".format(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n错误：操作已中断。若 SQL 已提交，结果未知，请用 dual_ctl stat 核对。", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.SubprocessError) as error:
+        print("错误：{}".format(error), file=sys.stderr)
+        return 1
+    except Exception as error:
+        if os.environ.get("OGRAC_DUAL_DEBUG"):
+            raise
+        print("错误：{}: {}".format(type(error).__name__, error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

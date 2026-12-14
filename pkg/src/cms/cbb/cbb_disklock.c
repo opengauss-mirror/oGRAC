@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_disklock.c
- *
- *
- * IDENTIFICATION
- * src/cms/cbb/cbb_disklock.c
- *
- * -------------------------------------------------------------------------
  */
 #include <pthread.h>
 #include <string.h>
@@ -442,6 +429,20 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
     *lock_stat = NULL;
     for (unsigned long long x_inst_id = 0; x_inst_id < CM_MAX_INST_COUNT; x_inst_id++) {
         if (lock_stat_x[x_inst_id + 1].locked == LS_LOCKED) {
+            /*
+             * An expired lease belongs to a dead owner.  Reporting it as the
+             * owner would keep the surviving standby from ever trying to take
+             * the lock, so the CMS io-fence can never complete after a server
+             * fault; treat an expired slot as unlocked here.
+             */
+            if (lock_info->type == LT_LEASE) {
+                unsigned long long now = cm_now();
+                unsigned long long lock_time = lock_stat_x[x_inst_id + 1].lock_time;
+                if (now > lock_time &&
+                    now - lock_time > (unsigned long long)lock_info->lease_sec * MICROSECS_PER_SECOND) {
+                    continue;
+                }
+            }
             if (*lock_stat == NULL) {
                 *lock_stat = &lock_stat_x[x_inst_id + 1];
             } else {

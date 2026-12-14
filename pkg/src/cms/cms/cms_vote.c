@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_vote.c
- *
- *
- * IDENTIFICATION
- * src/cms/cms/cms_vote.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cms_log_module.h"
 #include "cms_vote.h"
@@ -413,7 +400,11 @@ static status_t detect_new_vote_round(void)
             if (detect_vote_round == (g_vote_ctx->vote_data.vote_round + 1)) {
                 g_vote_ctx->detect_vote_round = detect_vote_round;
                 CMS_LOG_INF("cms detect new vote_round(%llu) in node(%u)", detect_vote_round, i);
-                (void)mes_reconnect(i);
+                /* Dual-cluster deployments may preserve live MES pipes while
+                 * exchanging votes through GCC. Other deployments keep the original reconnect. */
+                if (!g_cms_param->cms_skip_vote_reconnect) {
+                    (void)mes_reconnect(i);
+                }
                 return OG_SUCCESS;
             }
             CMS_LOG_ERR("cms missed vote, detect node %u vote round %llu, local node vote round %llu", i,

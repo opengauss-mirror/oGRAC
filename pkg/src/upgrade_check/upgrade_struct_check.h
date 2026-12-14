@@ -61,7 +61,7 @@ extern "C" {
 #define TEMP_BTREE_PAGE_T_SIZE  (uint32)88
 #define DF_MAP_HEAD_T_SIZE  (uint32)244
 #define DF_MAP_PAGE_T_SIZE  (uint32)48
-#define CORE_CTRL_T_SIZE  (uint32)2456
+#define CORE_CTRL_T_SIZE  (uint32)2472
 #define LOG_FILE_CTRL_T_SIZE  (uint32)328
 #define DATAFILE_CTRL_T_SIZE  (uint32)328
 #define SPACE_CTRL_T_SIZE  (uint32)4120
@@ -71,7 +71,7 @@ extern "C" {
 #define LOG_GROUP_T_SIZE  (uint32)24
 #define SPACE_CTRL_BK_T_SIZE  (uint32)120
 #define DATAFILE_CTRL_BK_T_SIZE  (uint32)344
-#define DTC_NODE_CTRL_T_SIZE  (uint32)2224
+#define DTC_NODE_CTRL_T_SIZE  (uint32)4304
 
 
 CM_STATIC_ASSERT(sizeof(datafile_header_t) == DATAFILE_HEADER_T_SIZE);

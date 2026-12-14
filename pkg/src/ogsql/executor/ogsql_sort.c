@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_sort.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/ogsql_sort.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_sort.h"
 #include "ogsql_mtrl.h"
@@ -701,6 +688,10 @@ static status_t sql_fetch_sibl_sort_one_record(sql_stmt_t *stmt, sql_cursor_t *c
         return sql_fetch_sibl_sort_one_record(stmt, cursor);
     }
 
+    if (cursor->query->limit.row_limit != NULL && cursor->query->limit.row_limit->with_ties) {
+        uint32 key_size = ((row_head_t *)curr_cur->sort.row)->size;
+        MEMS_RETURN_IFERR(memcpy_s(cursor->mtrl.cursor.sort.row, OG_MAX_ROW_SIZE, curr_cur->sort.row, key_size));
+    }
     if (sibl_row.child_seg_rid.vmid != OG_INVALID_ID32) {
         if (next_cursor_rid.vmid == OG_INVALID_ID32) {
             OG_RETURN_IFERR(sql_alloc_mtrl_cursor(stmt, cursor, &next_cur, &next_cursor_rid));
@@ -710,6 +701,11 @@ static status_t sql_fetch_sibl_sort_one_record(sql_stmt_t *stmt, sql_cursor_t *c
         OG_RETURN_IFERR(sql_get_segment_in_vm(stmt, cursor->mtrl.sibl_sort.sid, &sibl_row.child_seg_rid, &seg));
         OG_RETURN_IFERR(mtrl_sort_segment2(&stmt->mtrl, seg));
         if (mtrl_open_cursor2(&stmt->mtrl, seg, next_cur) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (cursor->query->limit.row_limit != NULL && next_cur->sort.part.rows >= OG_INVALID_ID32) {
+            mtrl_close_cursor(&stmt->mtrl, next_cur);
+            OG_THROW_ERROR(ERR_TYPE_OVERFLOW, "OFFSET/FETCH sibling sort capacity");
             return OG_ERROR;
         }
         next_cur->pre_cursor_rid = cursor->mtrl.cursor.curr_cursor_rid;
@@ -917,6 +913,13 @@ status_t sql_execute_query_sibl_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, pla
         OG_BREAK_IF_ERROR(mtrl_sort_segment(&stmt->mtrl, cursor->mtrl.sort.sid));
         OG_BREAK_IF_ERROR(sql_alloc_mtrl_cursor(stmt, cursor, &curr_cursor, &cursor->mtrl.cursor.curr_cursor_rid));
         OG_BREAK_IF_ERROR(mtrl_open_cursor(&stmt->mtrl, cursor->mtrl.sort.sid, curr_cursor));
+        if (cursor->query->limit.row_limit != NULL && curr_cursor->sort.part.rows >= OG_INVALID_ID32) {
+            OG_THROW_ERROR(ERR_TYPE_OVERFLOW, "OFFSET/FETCH sibling sort capacity");
+            break;
+        }
+        if (cursor->query->limit.row_limit != NULL && cursor->query->limit.row_limit->with_ties) {
+            OG_BREAK_IF_ERROR(vmc_alloc(&cursor->vmc, OG_MAX_ROW_SIZE, (void **)&cursor->mtrl.cursor.sort.row));
+        }
         curr_cursor->curr_cursor_rid = cursor->mtrl.cursor.curr_cursor_rid;
         status = OG_SUCCESS;
     } while (0);

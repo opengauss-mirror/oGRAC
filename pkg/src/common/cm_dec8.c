@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_dec8.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_dec8.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_text.h"
 #include "cm_decimal.h"
@@ -615,7 +602,7 @@ static inline bool32 cm_dec8_make_round(const dec8_t* dec, uint32 pos, dec8_t* d
 
     i = (int32)(pos / DEC8_CELL_DIGIT);
     j = pos % DEC8_CELL_DIGIT;
-    
+
     carry = (uint32)g_5ten_powers[DEC8_CELL_DIGIT - j];
     for (; i >= 0; i--) {
         dx->cells[i] += carry;
@@ -1135,7 +1122,7 @@ static inline void cm_do_numpart_round8(const num_part_t *np, dec8_t *dec, uint3
 {
     c8typ_t   carry = g_1ten_powers[prec0 % DEC8_CELL_DIGIT];
     uint32   i = GET_CELLS8_SIZE(dec);
-    
+
     while (i-- > 0) {
         dec->cells[i] += carry;
         carry = (dec->cells[i] >= DEC8_CELL_MASK);
@@ -1290,7 +1277,7 @@ void cm_uint32_to_dec8(uint32 i32, dec8_t *dec)
         cm_zero_dec8(dec);
         return;
     }
-    
+
     dec->sign = DEC8_SIGN_PLUS;
     cm_fill_uint32_into_dec8(i32, dec);
 }
@@ -1974,6 +1961,15 @@ status_t cm_adjust_dec8(dec8_t *dec, int32 precision, int32 scale)
 {
     if (precision == OG_UNSPECIFIED_NUM_PREC) {
         return OG_SUCCESS;
+    }
+
+    /* A floating-scale NUMBER still has a significant-digit limit. Derive the
+     * scale for this value and use the scale-only primitive: a carry such as
+     * 9.99 -> 10 is legal here and must not trigger fixed-precision rejection. */
+    if (scale == OG_UNSPECIFIED_NUM_SCALE) {
+        int32 decimal_precision = CmOracleFloatDecimalPrec(precision);
+        int32 significant_scale = decimal_precision - (DEC8_GET_SEXP(dec) + 1);
+        return cm_dec8_scale(dec, significant_scale, ROUND_HALF_UP);
     }
 
     if (!cm_dec8_round(dec, precision, scale, ROUND_HALF_UP)) {
@@ -3349,4 +3345,3 @@ status_t cm_dec8_check_type_overflow(dec8_t *dec, int16 type)
 #ifdef __cplusplus
 }
 #endif
-

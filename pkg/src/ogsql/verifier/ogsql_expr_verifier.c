@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_expr_verifier.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/verifier/ogsql_expr_verifier.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_expr_verifier.h"
 #include "ogsql_select_verifier.h"
@@ -597,6 +584,7 @@ static inline status_t sql_verify_rowscn(sql_verifier_t *verif, expr_node_t *nod
             return OG_ERROR;
         }
 
+        table->rowscn_exists = OG_TRUE;
         return OG_SUCCESS;
     }
 
@@ -611,6 +599,7 @@ static inline status_t sql_verify_rowscn(sql_verifier_t *verif, expr_node_t *nod
         return OG_ERROR;
     }
 
+    table->rowscn_exists = OG_TRUE;
     return OG_SUCCESS;
 }
 
@@ -965,6 +954,12 @@ static void sql_infer_neg_type(og_type_t right_type, og_type_t *result)
     return;
 }
 
+static inline bool32 sql_is_special_real_const(expr_node_t *node)
+{
+    return node != NULL && node->type == EXPR_NODE_CONST && node->value.type == OG_TYPE_REAL &&
+           (isinf(node->value.v_real) || isnan(node->value.v_real));
+}
+
 static status_t sql_adjust_node_datatype(sql_verifier_t *verif, expr_node_t *node)
 {
     if (node->type == EXPR_NODE_NEGATIVE) {
@@ -974,6 +969,14 @@ static status_t sql_adjust_node_datatype(sql_verifier_t *verif, expr_node_t *nod
         if (opr_infer_type((operator_type_t)node->type, node->left->datatype, node->right->datatype, &node->datatype) !=
             OG_SUCCESS) {
             return OG_ERROR;
+        }
+        /* A special REAL cannot be converted to the NUMBER result inferred for
+         * mixed addition. Keep the result in the REAL domain only for this case. */
+        if (node->type == EXPR_NODE_ADD &&
+            (node->datatype == OG_TYPE_NUMBER || node->datatype == OG_TYPE_DECIMAL ||
+             node->datatype == OG_TYPE_NUMBER2) &&
+            (sql_is_special_real_const(node->left) || sql_is_special_real_const(node->right))) {
+            node->datatype = OG_TYPE_REAL;
         }
     }
     return OG_SUCCESS;

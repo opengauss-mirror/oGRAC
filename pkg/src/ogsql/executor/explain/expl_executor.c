@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2026 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * expl_executor.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/explain/expl_executor.c
- *
- * -------------------------------------------------------------------------
  */
 
 #include "ogsql_stmt.h"
@@ -29,7 +16,6 @@
 #include "expl_plan.h"
 #include "expl_executor.h"
 
-#define EXPL_FMT_ALIGN_SIZE 3  // eg. "ID | Operation | ..."
 #define EXPL_FMT_COL_OFFSET 2  // eg. '| '
 #define EXPLAIN_PREDICATE_HEAD "Predicate Information (identified by id):"
 
@@ -111,25 +97,6 @@ static status_t expl_send_explain_data(sql_stmt_t *statement,
     } else {
         return expl_send_explain_row(statement, cursor, row_buf, info, is_full);
     }
-}
-
-static uint32 expl_get_explain_width(expl_helper_t *helper)
-{
-    uint32 width = 1;
-    uint32 i = 0;
-    while (i < EXPL_COL_TYPE_MAX) {
-        if (OG_BIT_TEST(helper->display_option, OG_GET_MASK(i))) {
-            width += helper->fmt_sizes[i] + EXPL_FMT_ALIGN_SIZE;
-            i++;
-        }
-    }
-
-    if (width > OG_MAX_ROW_SIZE - 1) {
-        width = OG_MAX_ROW_SIZE - 1;
-    }
-    helper->width = width;
-
-    return width;
 }
 
 static status_t expl_send_explain_divider(sql_stmt_t *statement, sql_cursor_t *cursor, uint32 width, bool32 *is_full,

@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_thread.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_thread.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_thread.h"
 #include "cm_error.h"
@@ -43,9 +30,21 @@ __thread cm_thread_id_t g_cm_thread_id = { 0 };
 void cm_init_eventfd(cm_thread_eventfd_t *etfd)
 {
 #ifndef WIN32
-    if (etfd->efd != -1 || etfd->epfd != -1) {
+    /*
+     * Callers often memset the enclosing struct to 0 before init.  Treating
+     * (efd != -1) as "already live" then skips creation and leaves efd==0
+     * (stdin): later timedwait blocks forever in eventfd_read, which is how
+     * RCY PP SERIAL wait_done deadlocks after BATCH_PASS widened the park window.
+     * Only skip when both fds look like real descriptors.
+     */
+    if (etfd->efd > 0 && etfd->epfd > 0) {
         return;
     }
+    if (etfd->efd > 0 || etfd->epfd > 0) {
+        cm_release_eventfd(etfd);
+    }
+    etfd->efd = -1;
+    etfd->epfd = -1;
 
     cm_atomic_set(&etfd->wait_session_cnt, 0);
     etfd->efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);   // pipe / socket
@@ -79,14 +78,33 @@ void cm_wakeup_eventfd(cm_thread_eventfd_t *etfd)
 {
 #ifndef WIN32
     eventfd_write(etfd->efd, cm_atomic_get(&etfd->wait_session_cnt));
+#endif
+}
+
+void cm_notify_eventfd(cm_thread_eventfd_t *etfd)
+{
+#ifndef WIN32
+    /* Writing 0 is a no-op; always nudge at least once so a waiter that set
+     * waiting=1 but has not yet entered epoll_wait still observes the wake. */
+    uint64 n = (uint64)cm_atomic_get(&etfd->wait_session_cnt);
+
+    if (n == 0) {
+        n = 1;
+    }
+    eventfd_write(etfd->efd, n);
 #endif // !WIN32
 }
 
 void cm_release_eventfd(cm_thread_eventfd_t *etfd)
 {
 #ifndef WIN32
-    (void)close(etfd->efd);
-    (void)epoll_close(etfd->epfd);
+    /* Never close stdin/stdout/stderr if a zero-filled etfd skipped init. */
+    if (etfd->efd > 2) {
+        (void)close(etfd->efd);
+    }
+    if (etfd->epfd > 2) {
+        (void)epoll_close(etfd->epfd);
+    }
     etfd->efd = -1;
     etfd->epfd = -1;
 #endif // !WIN32

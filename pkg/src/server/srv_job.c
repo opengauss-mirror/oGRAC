@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * srv_job.c
- *
- *
- * IDENTIFICATION
- * src/server/srv_job.c
- *
- * -------------------------------------------------------------------------
  */
 #include "srv_module.h"
 #include "srv_job.h"
@@ -453,11 +440,16 @@ static void job_run(const job_info_t *def, const int64 start_time)
         return;
     }
 
-    /* run this job */
+    /* Report the diagnostic from this scheduling attempt. */
+    cm_reset_error();
     if (job_create_task_session(def) != OG_SUCCESS) {
-        OG_LOG_RUN_WAR("create session for job failed");
-        OG_LOG_ALARM(WARN_JOB, "'job-id':'" PRINT_FMT_INT64 "','error-message':'%s'}", def->job_id,
-            g_tls_error.message);
+        int32 code;
+        const char *message;
+        cm_get_error(&code, &message, NULL);
+        /* The run logger attaches the current error code and message. */
+        OG_LOG_RUN_WAR("create session for job (" PRINT_FMT_INT64 ") failed", def->job_id);
+        OG_LOG_ALARM(WARN_JOB, "'job-id':'" PRINT_FMT_INT64 "','error-message':'OG-%05d: %s'}",
+            def->job_id, code, message);
         return;
     }
 }

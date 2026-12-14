@@ -1,31 +1,19 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * srv_params_raft_and_log.c
- *
- *
- * IDENTIFICATION
- * src/server/params/srv_params_raft_and_log.c
- *
- * -------------------------------------------------------------------------
  */
 #include "srv_module.h"
 #include "srv_params_raft_and_log.h"
 #include "srv_param_common.h"
 #include "srv_instance.h"
+#include "repl_log_send.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -687,6 +675,7 @@ status_t sql_notify_als_archive_dest_n(void *se, void *item, char *value)
         OG_RETURN_IFERR(arch_set_dest(ogx, value + strlen("location="), param_id));
     }
     g_instance->kernel.attr.arch_attr[param_id] = arch_attr;
+    lsnd_schedule_rebalance(session);
 
     return OG_SUCCESS;
 }
@@ -697,7 +686,9 @@ status_t sql_notify_als_archive_dest_state_n(void *se, void *item, char *value)
     knl_session_t *session = (knl_session_t *)se;
     uint32 param_id = it->id - PARAM_LOG_ARCHIVE_DEST_STATE_1;
 
-    return arch_set_dest_state(session, value, param_id, OG_TRUE);
+    OG_RETURN_IFERR(arch_set_dest_state(session, value, param_id, OG_TRUE));
+    lsnd_schedule_rebalance(session);
+    return OG_SUCCESS;
 }
 
 status_t sql_notify_als_archive_format(void *se, void *item, char *value)

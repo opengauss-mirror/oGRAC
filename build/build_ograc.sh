@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 
 set -e
 
@@ -17,7 +27,6 @@ INCREMENTAL_BUILD="FALSE"
 THIRD_PARTY_PATH=""
 OGRAC_IMAGE="${OGDB_CODE_PATH}/image"
 WITHOUT_DEPS_ARG=""
-ATOMIC_LOCK_ARG=""
 
 mkdir -p ${TMP_PKG_PATH}
 
@@ -46,18 +55,17 @@ function buildCtOmPackage() {
 }
 
 function buildDssPackage() {
-  sh "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" "${WITHOUT_DEPS_ARG}"
+  bash "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" "${WITHOUT_DEPS_ARG}"
 }
 
 function usage() {
-  echo "Usage: ${0##*/} {debug|release} [--incremental] [--with-dss] [--third-party-path <path>] [--without-deps] [atomic_lock=1]"
+  echo "Usage: ${0##*/} {debug|release} [--incremental] [--with-dss] [--third-party-path <path>] [--without-deps]"
   echo "  --incremental is supported for debug builds only."
   echo "  With --with-dss, it reuses DSS artifacts from a previous full debug --with-dss build."
-  echo "  atomic_lock=1 enables USE_ATOMIC_LOCK for kernel build."
 }
 
 function buildKernelPackage() {
-  THIRD_PARTY_PATH="${THIRD_PARTY_PATH}" sh "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}" ${WITHOUT_DEPS_ARG} ${ATOMIC_LOCK_ARG}
+  THIRD_PARTY_PATH="${THIRD_PARTY_PATH}" bash "${CURRENT_PATH}"/Makefile.sh "${OG_BUILD_TYPE}" ${WITHOUT_DEPS_ARG}
 }
 
 function newPackageTarget() {
@@ -220,10 +228,6 @@ while [[ $# -gt 0 ]]; do
       WITHOUT_DEPS_ARG="--without-deps"
       shift
       ;;
-    atomic_lock=1)
-      ATOMIC_LOCK_ARG="atomic_lock=1"
-      shift
-      ;;
     -h | --help)
       usage
       exit 0
@@ -247,9 +251,9 @@ else
 fi
 
 if [[ ${DSSENABLED} == "TRUE" ]] && [[ ${INCREMENTAL_BUILD} == "TRUE" ]]; then
-  sh "${CURRENT_PATH}"/build_dss.sh debug "${THIRD_PARTY_PATH}" --validate-cache
+  bash "${CURRENT_PATH}"/build_dss.sh debug "${THIRD_PARTY_PATH}" --validate-cache
 elif [[ ${DSSENABLED} == "TRUE" ]]; then
-  sh "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" --check-only "${WITHOUT_DEPS_ARG}"
+  bash "${CURRENT_PATH}"/build_dss.sh "${BUILD_TYPE}" "${THIRD_PARTY_PATH}" --check-only "${WITHOUT_DEPS_ARG}"
 fi
 
 prepare

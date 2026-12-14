@@ -1,29 +1,17 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_buffer_access.c
- *
- *
- * IDENTIFICATION
- * src/kernel/buffer/knl_buffer_access.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_buffer_module.h"
 #include "knl_buffer_access.h"
+#include "knl_parallel_log.h"
 #include "knl_buflatch.h"
 #include "pcr_heap_scan.h"
 #include "knl_abr.h"
@@ -31,10 +19,13 @@
 #include "dtc_drc.h"
 #include "dtc_dcs.h"
 #include "dtc_context.h"
-#include "dtc_recovery.h"
 #include "dtc_database.h"
 #include "knl_rbp.h"
 #include "dtc_remote_lock.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "ub_pool_lifecycle.h"
+#include "knl_recovery.h"
 
 static inline void buf_free_iocb(knl_aio_iocbs_t *buf_iocbs, buf_iocb_t *buf_iocb);
 
@@ -308,8 +299,17 @@ status_t buf_load_page_from_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_
             g_knl_callback.accumate_io(session, IO_TYPE_READ);
             if (buf_check_load_page(session, ctrl->page, page_id, OG_FALSE)) {
                 OG_LOG_RUN_WAR("[BUFFER] page %u-%u passed load check on retry", page_id.file, page_id.page);
-                knl_panic_log(lsn <= ctrl->page->lsn || OGRAC_SESSION_IN_RECOVERY(session),
-                              "buf load page from disk lsn [%llu-%llu]", (uint64)lsn, (uint64)ctrl->page->lsn);
+                if (lsn > ctrl->page->lsn && !OGRAC_SESSION_IN_RECOVERY(session)) {
+                    if (session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
+                        OG_LOG_RUN_ERR("[BUFFER][%u-%u]: mem>disk on load defer disk_expect local(%llu) "
+                            "disk(%llu) expect(%llu)",
+                            page_id.file, page_id.page, (uint64)lsn, (uint64)ctrl->page->lsn,
+                            (uint64)ctrl->disk_expect_lsn);
+                        return OG_SUCCESS;
+                    }
+                    knl_panic_log(0, "buf load page from disk lsn [%llu-%llu]", (uint64)lsn,
+                                  (uint64)ctrl->page->lsn);
+                }
                 return OG_SUCCESS;
             }
         } else {
@@ -330,8 +330,20 @@ status_t buf_load_page_from_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_
         return OG_ERROR;
     }
 
-    knl_panic_log(lsn <= ctrl->page->lsn || OGRAC_SESSION_IN_RECOVERY(session),
-                  "buf load page from disk lsn [%llu-%llu]", (uint64)lsn, (uint64)ctrl->page->lsn);
+    if (lsn > ctrl->page->lsn && !OGRAC_SESSION_IN_RECOVERY(session)) {
+        /*
+         * Design §5.7: with disk_expect after GBP eviction, let buf_load_page handle EAGAIN
+         * instead of ABORT on mem>disk.
+         */
+        if (session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
+            OG_LOG_RUN_ERR("[BUFFER][%u-%u]: mem>disk on load defer disk_expect local(%llu) disk(%llu) "
+                "expect(%llu)",
+                page_id.file, page_id.page, (uint64)lsn, (uint64)ctrl->page->lsn,
+                (uint64)ctrl->disk_expect_lsn);
+            return OG_SUCCESS;
+        }
+        knl_panic_log(0, "buf load page from disk lsn [%llu-%llu]", (uint64)lsn, (uint64)ctrl->page->lsn);
+    }
 
     return OG_SUCCESS;
 }
@@ -940,6 +952,14 @@ status_t buf_read_page_asynch(knl_session_t *session, page_id_t page_id)
     page_id_t head;
     bool32 is_compress = page_compress(session, page_id);
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     if (!session->kernel->attr.enable_asynch || session->kernel->attr.enable_dss) {
         return OG_SUCCESS;
     }
@@ -1162,6 +1182,21 @@ status_t buf_load_page(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t page_
         status = buf_load_page_from_disk(session, ctrl, page_id);
     }
 
+    if (status == OG_SUCCESS && session->kernel->attr.enable_gbp && ctrl->disk_expect_lsn != 0) {
+        if (ctrl->page->lsn >= ctrl->disk_expect_lsn) {
+            ctrl->disk_expect_lsn = 0;
+        } else {
+            OG_LOG_RUN_ERR("[BUFFER][%u-%u]: disk older than eviction expect disk_lsn(%llu) disk_expect(%llu)",
+                page_id.file, page_id.page, (uint64)ctrl->page->lsn, (uint64)ctrl->disk_expect_lsn);
+            ctrl->page->lsn = 0;
+            AS_PAGID(ctrl->page->id) = INVALID_PAGID;
+            ctrl->load_status = (uint8)BUF_NEED_LOAD;
+            cm_reset_error();
+            OG_THROW_ERROR(ERR_GBP_MSG_EAGAIN, "disk page older than eviction lsn");
+            return OG_ERROR;
+        }
+    }
+
     if (SECUREC_UNLIKELY(status == OG_SUCCESS && KNL_RECOVERY_WITH_RBP(session->kernel) &&
         ctrl->rbp_ctrl->guard_lsn != 0)) {
         status = buf_check_guarded_disk_page(session, ctrl, loaded_guard_disk);
@@ -1174,6 +1209,10 @@ status_t buf_load_page(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t page_
     } else {
         ctrl->load_status = (uint8)BUF_IS_LOADED;
         ctrl->force_request = 0;
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            /* The preserved LBP image has been replaced by a fresh load. */
+            ctrl->gbp_sf_detached = OG_FALSE;
+        }
     }
 
     return status;
@@ -1715,6 +1754,19 @@ status_t buf_read_page(knl_session_t *session, page_id_t page_id, latch_mode_t m
         return OG_ERROR;
     }
 
+    /*
+     * Diagnostic for the redo reorder design: while a reorderable group is being
+     * replayed, record any page that is entered without being declared by the
+     * group's enter-page set.  No-op unless _RCY_CHECK_GROUP_PAGES is enabled.
+     */
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     if (DB_IS_CLUSTER(session)) {
         buf_read_assist_t ra;
         dtc_read_init(&ra, page_id, mode, options, OG_INVALID_ID64, DTC_BUF_READ_ONE);
@@ -1822,6 +1874,14 @@ status_t buf_read_prefetch_page(knl_session_t *session, page_id_t page_id, latch
         return OG_ERROR;
     }
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     /* RTO = 0, disable prefetch when db is recovery from RBP */
     if (KNL_RECOVERY_WITH_RBP(session->kernel)) {
         return buf_read_page(session, page_id, mode, options);
@@ -1920,6 +1980,14 @@ status_t buf_read_prefetch_page_num(knl_session_t *session, page_id_t page_id, u
         return OG_ERROR;
     }
 
+    if (SECUREC_UNLIKELY(session->rcy_group_guard != NULL)) {
+        rcy_group_guard_check_page(session, page_id);
+    }
+    /* page level parallel replay: a fragment may only enter the page it owns */
+    if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+        rcy_pp_guard_check_page(session, page_id);
+    }
+
     /* RTO = 0, disable prefetch when db is recovery from RBP */
     if (KNL_RECOVERY_WITH_RBP(session->kernel)) {
         return buf_read_page(session, page_id, mode, options);
@@ -1987,15 +2055,88 @@ void buf_calc_checksum(knl_session_t *session, buf_ctrl_t *ctrl)
     page_calc_checksum(ctrl->page, PAGE_SIZE(*ctrl->page));
 }
 
+/*
+ * Switch-on GBP store-fence handling on page leave.  Outlined so the hot
+ * switch-off path of buf_leave_page carries no sigsetjmp or guard scopes.
+ */
+static __attribute__((noinline)) void dtc_gbp_sf_leave_page_store(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint32 leave_home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    bool32 leave_guarded = (bool32)(leave_home < DTC_UB_POOL_NODES &&
+        leave_home != (uint32)DCS_SELF_INSTID(session));
+    uint64 leave_lock_ptr = 0;
+    bool32 leave_fault = OG_FALSE;
+
+    if (leave_home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(leave_home)) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, leave_home, "leave page");
+        if (session->page_stack.depth > 0) {
+            session->page_stack.gbp_lock_modes[session->page_stack.depth - 1] = DRC_LOCK_NULL;
+        }
+        return;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (leave_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                leave_fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                leave_fault = OG_TRUE;
+            }
+        }
+        if (!leave_fault) {
+            leave_lock_ptr = shmem_page_meta->lock_ptr;
+        }
+    }
+    if (!leave_fault) {
+        cm_ub_guard_frame_t *lock_guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (leave_guarded) {
+            lock_guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)leave_lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)leave_lock_ptr, UB_RW_LOCK_SIZE));
+            if (lock_guard == NULL) {
+                leave_fault = OG_TRUE;
+            } else if (sigsetjmp(lock_guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                lock_guard = NULL;
+                leave_fault = OG_TRUE;
+            }
+        }
+        if (!leave_fault && !ctrl->gbp_store_pending) {
+            drc_gbp_begin_page_store(session, leave_lock_ptr);
+            /* Tag the fence owner; later leavers just add their
+             * changes and must not publish/clear this fence. */
+            ctrl->gbp_dml_base_lsn = ctrl->page->lsn;
+            ctrl->gbp_store_owner_sid = (uint16)session->id;
+            ctrl->gbp_store_pending = 1;
+        } else if (!leave_fault) {
+            ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)leave_lock_ptr, OG_TRUE,
+                "leave_reenter_fence");
+        }
+    }
+    if (leave_fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(leave_home, "GBP leave-page fence SIGBUS");
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, leave_home, "leave fence fault");
+        if (session->page_stack.depth > 0) {
+            session->page_stack.gbp_lock_modes[session->page_stack.depth - 1] = DRC_LOCK_NULL;
+        }
+    }
+}
+
 void buf_leave_page(knl_session_t *session, bool32 changed)
 {
     buf_ctrl_t *ctrl = buf_curr_page(session);
-    remote_page_info_t *shmem_page_meta = NULL;
 
     if (SECUREC_UNLIKELY(ctrl == NULL)) {
         buf_pop_page(session);
         return;
     }
+
+    bool32 rc_on = session->kernel->attr.enable_gbp_rc;
 
     /* if page is allocated without initialized, then page->size_units=0 */
     if (DB_TO_RECOVERY(session) && ctrl->page->size_units != 0) {
@@ -2006,18 +2147,28 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
 #ifdef LOG_DIAG
     buf_validate_page(session, ctrl, changed);
 #endif
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-        shmem_page_meta = ctrl->shmem_page_meta;
-    }
     if (changed && !PAGE_IS_HARD_DAMAGE_ZERO(ctrl->page)) {
         knl_panic_log(PAGE_SIZE(*ctrl->page) != 0, "the page size is abnormal, panic info: page %u-%u type %u size %u",
                       ctrl->page_id.file, ctrl->page_id.page, ctrl->page->type, PAGE_SIZE(*ctrl->page));
 
         ctrl->page->pcn++;
         PAGE_TAIL(ctrl->page)->pcn++;
+        /* page level parallel replay: trace the change for the panic dump */
+        if (SECUREC_UNLIKELY(session->rcy_pp_guard_active != 0)) {
+            rcy_pp_note_leave(session, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page,
+                              (uint32)ctrl->page->pcn);
+        }
 
         if (!ctrl->is_dirty) {
             ctrl->is_dirty = 1;
+            if (ENABLE_PARA_LOG_FLUSH(session) && ctrl->dirty_redo_lsn == 0) {
+                /*
+                 * session->curr_lsn is only this session's previous redo.
+                 * ckpt_enque_page replaces it with the kernel lsn before the
+                 * redo for this atomic op is assigned.
+                 */
+                ctrl->dirty_redo_lsn = (session->curr_lsn != 0) ? session->curr_lsn : 1;
+            }
             knl_panic_log(session->dirty_count < KNL_MAX_ATOMIC_PAGES,
                           "the dirty page count of current session is abnormal, panic info: page %u-%u type %u "
                           "dirty_count %u changed_count %u rbp_dirty_count %u sid %u dtc_type %u",
@@ -2032,15 +2183,30 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
         }
 
         if (!ctrl->is_readonly) {
+            buf_pin_gbp_changed_page(session, ctrl);
             ctrl->is_readonly = 1;
             session->changed_pages[session->changed_count++] = ctrl;
+            if (ENABLE_PARA_LOG_FLUSH(session)) {
+                para_log_note_page_redo(session, ctrl);
+            }
             knl_panic_log(session->changed_count <= KNL_MAX_ATOMIC_PAGES,
                           "the changed page count of current session "
                           "is abnormal, panic info: page %u-%u type %u changed_count %u",
                           ctrl->page_id.file, ctrl->page_id.page, ctrl->page->type, session->changed_count);
+            /*
+             * Page level parallel replay: remember which group changed this page, so its lsn
+             * is later written with that group's lsn.  A page changed here must not see a
+             * higher lsn while its group may still visit it again (see rcy_pp_stamp_pending).
+             */
+            if (SECUREC_UNLIKELY(session->rcy_pp_worker_id != RCY_PP_NO_WORKER)) {
+                rcy_pp_note_changed_page(session, ctrl);
+            }
         }
 
-        if (SECUREC_UNLIKELY(buf_rbp_should_mark_dirty(session))) {
+        /* GBP shared ctrls have no per-page RBP control; skip them only while
+         * the recovery switch is on (OFF keeps the upstream condition). */
+        if (SECUREC_UNLIKELY(buf_rbp_should_mark_dirty(session) &&
+            (ctrl->rbp_ctrl != NULL || !rc_on))) {
             bool32 was_rbpdirty = ctrl->rbp_ctrl->is_rbpdirty;
             bool32 enqueue_allowed = was_rbpdirty ? OG_FALSE : rbp_ctrl_may_enqueue(session, ctrl);
             bool32 will_enqueue = (bool32)(!was_rbpdirty && enqueue_allowed);
@@ -2056,17 +2222,19 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             }
         }
 
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            if (!ctrl->gbp_store_pending) {
-                drc_gbp_begin_page_store(session, shmem_page_meta->lock_ptr);
-                ctrl->gbp_store_pending = 1;
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+            if (SECUREC_LIKELY(!rc_on)) {
+                /* Switch-off path: the master store fence protocol, unchanged. */
+                if (!ctrl->gbp_store_pending) {
+                    drc_gbp_begin_page_store(session, ctrl->shmem_page_meta->lock_ptr);
+                    ctrl->gbp_store_pending = 1;
+                } else {
+                    ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)ctrl->shmem_page_meta->lock_ptr, OG_TRUE,
+                        "leave_reenter_fence");
+                }
             } else {
-                ub_rw_lock_set_readonly((ub_rw_lock_t *)(uintptr_t)shmem_page_meta->lock_ptr, OG_TRUE,
-                    "leave_reenter_fence");
+                dtc_gbp_sf_leave_page_store(session, ctrl);
             }
-
-            OG_LOG_DEBUG_INF("[GBP-BUF][%u-%u]begin page store fence, gbp_lock %d", ctrl->page_id.file,
-                           ctrl->page_id.page, ctrl->gbp_lock_mode);
         }
 
         if (SECUREC_UNLIKELY(DB_NOT_READY(session))) {
@@ -2084,20 +2252,22 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
      * do not clear gbp_lock_mode for other holders.
      * Write path re-acquires GBP X lock at commit in log_set_page_lsn.
      */
-    if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
         uint32 stack_idx = session->page_stack.depth - 1;
         uint8 gbp_lock_mode = session->page_stack.gbp_lock_modes[stack_idx];
 
         if (gbp_lock_mode != DRC_LOCK_NULL) {
             if (dtc_buf_gbp_should_unlock_on_leave(session, ctrl, stack_idx, (latch_mode_t)gbp_lock_mode)) {
-                status_t ret = dtc_buf_gbp_unhold(session, ctrl, (latch_mode_t)gbp_lock_mode);
+                status_t ret = rc_on ?
+                    dtc_buf_gbp_unhold(session, ctrl, (latch_mode_t)gbp_lock_mode) :
+                    dtc_buf_gbp_unhold_base(session, ctrl, (latch_mode_t)gbp_lock_mode);
                 if (ret != OG_SUCCESS) {
                     OG_LOG_RUN_ERR("[GBP-LEAVE-BUF][%u-%u] failed to unlock shmem page, gbp_lock %d",
                         ctrl->page_id.file, ctrl->page_id.page, gbp_lock_mode);
                 } else {
                     // OG_LOG_DEBUG_INF("[GBP-LEAVE-BUF][%u-%u] unlock shmem page, gbp_lock %d, shared_count: %u, "
                     //     "gbp_count: %u", ctrl->page_id.file, ctrl->page_id.page, gbp_lock_mode,
-                    //     ctrl->latch.shared_count, ctrl->gbp_lock_count);
+                    //     ctrl->latch.shared_count, ctrl->gbp_lock_local.s_ref);
                 }
             } else {
                 OG_LOG_DEBUG_INF("[GBP-LEAVE-BUF][%u-%u]skip gbp unlock on X reenter, gbp_lock %d, depth: %u",
@@ -2106,6 +2276,14 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             session->page_stack.gbp_lock_modes[stack_idx] = DRC_LOCK_NULL;
         }
     }
+    /*
+     * Parallel LSN is assigned once in para_log_write, after every page in this
+     * atomic op has been modified and before is_readonly is cleared. Assigning it
+     * on the first leave lets a later page in the same group keep that early LSN
+     * while another session modifies the page and seals a higher LSN in between.
+     * Replay is global curr_lsn order and then skips curr_lsn <= page->lsn, so the
+     * later modification is never applied.
+     */
     buf_unlatch(session, ctrl, OG_TRUE);
     buf_pop_page(session);
 }

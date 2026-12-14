@@ -53,6 +53,7 @@ typedef struct st_ogsql_unparser {
 } ogsql_unparser_t;
 
 status_t ogsql_unparse_select_info(select_node_t *node, var_text_t *result, bool32 add_brkt);
+status_t ogsql_unparse_select_context(sql_select_t *select_ctx, var_text_t *result, bool32 add_brkt);
 status_t ogsql_unparse_hash_mtrl_node(sql_query_t *qry, plan_node_t *plan, var_text_t *result);
 status_t ogsql_unparse_connect_mtrl_join_node(sql_query_t *qry, plan_node_t *plan, var_text_t *result);
 status_t ogsql_unparse_cond_node(sql_query_t *qry, cond_node_t *cond, bool32 add_rnd_brkt, var_text_t *result);

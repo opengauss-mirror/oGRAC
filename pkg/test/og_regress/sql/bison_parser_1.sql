@@ -175,6 +175,13 @@ delete from bison_t1 where (a,b) not in ((1, (select 2, 2))); --error
 -- Tuple IN row lists must retain every row and verify scalar subqueries in every row.
 select count(*) as bison_in_middle_row from sys_dummy where (2, 2) in ((1, 1), (2, 2), (3, 3));
 select count(*) as bison_not_in_middle_row from sys_dummy where (2, 2) not in ((1, 1), (2, 2), (3, 3));
+-- A parenthesized arithmetic expression accepts an IN value list as well as a subquery.
+select count(*) as paren_not_in_list from sys_dummy where (4.14 + 1 * ceil(1)) not in (25 / 10010.222 * sign(3), floor(10) / floor(14) + 100);
+select count(*) as paren_not_in_match from sys_dummy where (1 + 2) not in (3, 4);
+select count(*) as paren_in_match from sys_dummy where (1 + 2) in (3, 9);
+select count(*) as paren_in_miss from sys_dummy where (1 + 2) in (4, 9);
+select count(*) as paren_not_in_subquery from sys_dummy where (1) not in (select 2 from sys_dummy);
+select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
 select count(*) as bison_in_middle_subquery from sys_dummy where (2, 2) in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 select count(*) as bison_not_in_middle_subquery from sys_dummy where (2, 2) not in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 -- A single reduced SELECT retains direct subquery list semantics.
@@ -223,6 +230,7 @@ delete from bison_t1 where a not regexp 'abc';
 
 delete from bison_t1 where a between 'ab' and 'ac';
 delete from bison_t1 where a not between 'ab' and 'ac';
+select count(*) as matched from sys_dummy where (4-1)/2-2 between -1 and 0 and (1) not between 2 and 3;
 
 alter system set _OPTIM_SUBQUERY_REWRITE=false;
 delete from bison_t1 where exists (select 'ab');
@@ -616,6 +624,8 @@ START WITH manager_id IS NULL
 CONNECT BY PRIOR employee_id = manager_id) order siblings by employee_id;
 
 select * from bison_t1 order siblings by a; -- error
+select * from (select a from bison_t1 order siblings by a
+) t; -- error
 
 SELECT 
     employee_id,
@@ -815,6 +825,7 @@ select * from bison_t1 order by a asc;
 select * from bison_t1 order by a desc;
 select * from bison_t1 order by a nulls first;
 select * from bison_t1 order by a nulls last;
+select t.id, (select t.id + 10 from sys_dummy) as c from (select 1 id from sys_dummy union all select 2 id from sys_dummy) t order by (select t.id from sys_dummy) desc;
 
 select * from bison_t1 order by a desc limit 2 offset 1;
 select * from bison_t1 order by a desc offset 2 limit 1;
@@ -837,11 +848,20 @@ select a from bison_t1 union select c from bison_t2 order by a;
 select a from bison_t1 limit 1 union select c from bison_t2; -- error
 (select a from bison_t1 limit 1) union select c from bison_t2;
 
+select a from bison_t1 where a = 1 for update of a wait 4294967295;
+select a from bison_t1 where a = 1 for update wait 0;
+select a from bison_t1 where a = 1 for update wait 4294967296;
+select a from bison_t1 where a = 1 for update wait + 1;
 select * from bison_t1 for update;
 select * from bison_t1 for update of a;
 select * from bison_t1 for update of a nowait;
-select * from bison_t1 for update of a wait 10;
+select * from bison_t1 for update of a wait +10;
 select * from bison_t1 for update of a skip locked;
+select a from (select a from bison_t1 for update of a) s for update;
+select a from bison_t1 where a in (select c from bison_t2 for update);
+insert into bison_t2(c) select a from bison_t1 where a = 1 for update nowait;
+with locked_rows as (select a from bison_t1 for update) select a from locked_rows;
+(select a from bison_t1 for update);
 select a from bison_t1 union select c from bison_t2 order by a for update;
 select a from bison_t1 for update union select c from bison_t2 order by a;
 
@@ -1217,6 +1237,8 @@ insert into func_res_test_bison(result) SELECT CONVERT('2018-06-28 13:14:15', ti
 insert into func_res_test_bison(result) SELECT TRIM(LEADING '1' FROM '123sfd111');
 insert into func_res_test_bison(result) SELECT TRIM( '123sfd111','1');
 
+select insert('abc', 2, 1, 'X') as r1, insert /*+ RULE */ ('abc', 2, 1, 'X') as r2 from sys_dummy;
+
 select * from func_res_test_bison order by id;
 
 ------------------------------------
@@ -1398,6 +1420,25 @@ select * from t_first,t_second where a=c(+) order by a;
 select * from t_first,t_second where a=t_second.c(+) order by a;
 select * from t_first,t_second where a(+)=c(+); --error
 select * from t_first,t_second where t_second.*(+)=a; --error
+-- Parenthesized comma table groups reuse the existing join inputs.
+select count(*) as n from (t_first x, t_second y) join t_first z on y.c=z.a;
+select count(*) as n from t_first z join (t_first x, t_second y) on y.c=z.a;
+select count(*) as n from (t_first x, t_second y, t_first z);
+select count(*) as n from ((t_first x, t_second y), t_first z);
+select count(*) as n from (((t_first x, t_second y)));
+select count(*) as n from (t_first x join t_second y on x.a=y.c, t_first z);
+select count(*) as n from (t_first x, t_second y join t_first z on y.c=z.a);
+-- Correlated EXISTS keeps outer references visible through the grouped join.
+select count(*) as n from t_first t1, t_first t2, t_first t3 where exists(select * from (t_first t11, t_second t12) join t_first t13 on t12.c=t13.a where t11.a between t1.a and t2.a+t3.a);
+select count(*) as n from t_first t1, t_first t2, t_first t3 where exists(select * from (t_first t11 cross join t_second t12) join t_first t13 on t12.c=t13.a where t11.a between t1.a and t2.a+t3.a);
+-- ON can reference both group members; preserve outer-join grouping.
+select count(*) as n, count(z.c) as matched from (t_first x, t_first y) left join t_second z on x.a+y.a=z.c;
+select count(*) as n, count(z.c) as matched from (t_first x cross join t_first y) left join t_second z on x.a+y.a=z.c;
+select count(*) as n, count(x.a) as matched from (t_first x, t_first y) right join t_first z on x.a+y.a=z.a;
+-- Reject malformed groups and whole-group aliases.
+select count(*) from (); --error
+select count(*) from (t_first x,); --error
+select count(*) from (t_first x, t_second y) group_alias; --error
 drop table t_first;
 drop table t_second;
 --quote
@@ -1557,6 +1598,7 @@ ALTER INDEX local_idx MODIFY PARTITION p1 UNUSABLE;
 ALTER INDEX local_idx MODIFY PARTITION p2 UNUSABLE;
 ALTER INDEX local_idx MODIFY PARTITION p1 COALESCE;
 ALTER INDEX local_idx MODIFY PARTITION p2 INITRANS 3;
+ALTER INDEX local_idx MODIFY PARTITION p3 INITRANS 0;
 SELECT PARTITION_NAME, STATUS, INI_TRANS FROM MY_IND_PARTITIONS WHERE INDEX_NAME='LOCAL_IDX' order by PARTITION_NAME;
 ALTER INDEX global_idx UNUSABLE;
 ALTER INDEX global_idx REBUILD;
@@ -1603,12 +1645,54 @@ alter system set use_bison_parser = true;
 select regexp_count('123123123123', '123', 3, 'i') count;
 select 1 clob;
 select 1 jsonb;
+-- IP is a non-reserved keyword and can be used as a bare SELECT alias.
+select 1 ip;
+select case when 1 = 1 then 7 end iP;
+
+-- Keep the scalar subquery inside CASE and resolve the alias in ORDER BY.
+select case when t.id = 1 then (select 7 from sys.sys_dummy) end ip
+from (select 1 as id from sys.sys_dummy) t order by ip;
+
+select case when 1 = 1 then 7 end as ip;
+select case when 1 = 1 then 7 end "IP";
+-- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
+select 1 result;
+select abs(-7) ReSuLt from sys_dummy order by result desc;
+select case when t.id = 1 then (select 4 from sys.sys_dummy) else -1 end RESULT
+from (select 1 as id from sys.sys_dummy union all select 2 from sys.sys_dummy) t order by result desc;
+select 1 as result from sys_dummy;
+select 1 "RESULT" from sys_dummy;
+create table bison_result_alias(result int, id int);
+insert into bison_result_alias values (2, 10), (1, 20);
+select result from bison_result_alias order by result;
+-- An output alias takes precedence over the source column in ORDER BY.
+select t.id result, t.result original_result from bison_result_alias t order by result desc;
+drop table bison_result_alias;
+select 8 year, 9 time;
+select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
 create table bison_alias_print_media(ad_composite blob);
 select to_blob(ad_composite) blob from bison_alias_print_media;
 drop table bison_alias_print_media;
 create table bison_alias_emp(empno number(4) not null, ename varchar2(10), job varchar2(9), mgr number(4), hiredate date, sal number(7, 2), comm number(7, 2), deptno number(2));
 select deptno, ename, sal, dense_rank() over (partition by deptno order by sal) dense_rank from bison_alias_emp where deptno = 30 order by dense_rank, ename;
 drop table bison_alias_emp;
+
+with lead_ids as (
+    select 1 as id from sys_dummy union all
+    select 2 from sys_dummy union all
+    select 3 from sys_dummy
+)
+select id, lead(id, 1, -1) over (order by id asc) as lead_asc,
+       lead(id, 1, -1) over (order by id desc) as lead_desc,
+       lag(id, 1, -1) over (order by id asc) as lag_asc
+from lead_ids order by id;
+
+create table bison_lead_order_keys (id int, key_val int);
+insert into bison_lead_order_keys values (1, 10), (2, null), (3, 20), (4, 10);
+select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as lead_nf,
+       lead(id, 1, -1) over (order by key_val desc nulls last, id asc) as lead_nl
+from bison_lead_order_keys order by id;
+drop table bison_lead_order_keys purge;
 
 -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 drop table if exists bison_delete_alias_t1;
@@ -1689,4 +1773,13 @@ select count(*) from (
     limit 5, 10);
 
 select count(*) as matched from sys_dummy where (null-1) is null and (1-1) is not null and (4-1)/2-2 is not null;
+drop table if exists bison_array_ss;
+create table bison_array_ss (id int, f10 int[]);
+insert into bison_array_ss values (1, array[1]);
+update bison_array_ss set f10[+0767]=123456;
+commit;
+select f10[+0767] from bison_array_ss;
+update bison_array_ss set f10[-0767]=123456;
+select f10[-0767] from bison_array_ss;
+drop table bison_array_ss;
 alter system set use_bison_parser = false;

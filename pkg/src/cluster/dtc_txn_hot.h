@@ -24,8 +24,15 @@ typedef struct st_remote_sga remote_sga_t;
 typedef void (*dtc_txn_hot_send_awake_t)(knl_session_t *session, xid_t *xid, knl_scn_t scn, uint32 dst_inst,
     uint32 cmd);
 
+/*
+ * Layout (LAYOUT_VER 5):
+ *   [ dtc_txn_hot_hdr_t 64B ]
+ *   [ atomic64 ow_scn[undo_segments], 64B-aligned ]
+ *   [ dtc_txn_hot_t slots[] ]
+ * ow_scn[seg] mirrors undo_set.undos[seg].ow_scn (segment overwrite watermark).
+ */
 #define DTC_TXN_HOT_MAGIC 0x544E4832U
-#define DTC_TXN_HOT_LAYOUT_VER 4U
+#define DTC_TXN_HOT_LAYOUT_VER 5U
 #define DTC_TXN_HOT_MAX_RETRY 32U
 
 /*
@@ -91,8 +98,11 @@ typedef enum en_dtc_txn_hot_ub_wait_result {
 status_t dtc_txn_hot_region_init(remote_sga_t *remote_sga);
 uint64 dtc_txn_hot_pool_layout_end(const remote_sga_t *sga, uint32 undo_segments, uint64 tran_buf_size);
 void dtc_txn_hot_rebuild(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no, uint32 rseg_no);
+/* Hold item->lock; the next publication closes the unreadable commit epoch. */
+void dtc_txn_hot_invalidate_item_locked(knl_session_t *session, tx_item_t *item);
 void dtc_txn_hot_publish_item_locked(knl_session_t *session, tx_item_t *item, txn_t *txn, uint64 end_lsn);
 void dtc_txn_hot_publish_item(knl_session_t *session, tx_item_t *item, txn_t *txn, uint64 end_lsn);
+void dtc_txn_hot_raise_ow_scn(knl_session_t *session, uint32 seg_id, knl_scn_t scn);
 status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t xid,
     uint8 owner_inst, txn_info_t *txn_info);
 status_t dtc_get_txn_snapshot_from_hot(knl_session_t *session, xmap_t xmap, uint8 owner_inst,

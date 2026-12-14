@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_dmon.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_dmon.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_cluster_module.h"
 #include "dtc_dmon.h"
@@ -34,10 +21,30 @@
 static g_cluster_time_interval_t g_cluster_time_interval_instance = { 0 };
 g_cluster_time_interval_t  *g_cluster_time_interval_pitr = &g_cluster_time_interval_instance;
 
+static uint64 dmon_broadcast_targets(void)
+{
+    cluster_view_t view;
+    uint64 configured = 0;
+    uint32 count = MIN(g_mes.profile.inst_count, 64);
+    for (uint32 i = 0; i < count; i++) {
+        if (i != g_mes.profile.inst_id) {
+            configured |= (1ULL << i);
+        }
+    }
+    /* Include online JOINING/LEAVING nodes. The initial empty view is retried
+     * on the next tick; the dmon can start before the reform context exists. */
+    rc_get_cluster_view4reform(&view);
+    return view.bitmap & configured;
+}
+
 static void dmon_scn_broadcast(knl_session_t *session)
 {
     mes_scn_bcast_t bcast;
     uint64 success_inst;
+    uint64 targets = session->kernel->attr.enable_gbp_rc ? dmon_broadcast_targets() : MES_BROADCAST_ALL_INST;
+    if (session->kernel->attr.enable_gbp_rc && targets == 0) {
+        return;
+    }
 
     mes_init_send_head(&bcast.head, MES_CMD_SCN_BROADCAST, sizeof(mes_scn_bcast_t), OG_INVALID_ID32,
                        g_dtc->profile.inst_id, OG_INVALID_ID8, session->id, OG_INVALID_ID16);
@@ -50,19 +57,23 @@ static void dmon_scn_broadcast(knl_session_t *session)
     bcast.lsn = cm_atomic_get(&g_dtc->kernel->lsn);
     (void)cm_gettimeofday(&(bcast.cur_time));
     
-    mes_broadcast(session->id, MES_BROADCAST_ALL_INST, &bcast, &success_inst);
+    mes_broadcast(session->id, targets, &bcast, &success_inst);
 }
 
 static void dmon_time_broadcast(knl_session_t *session)
 {
     mes_time_bcast_t bcast;
     uint64 success_inst;
+    uint64 targets = session->kernel->attr.enable_gbp_rc ? dmon_broadcast_targets() : MES_BROADCAST_ALL_INST;
+    if (session->kernel->attr.enable_gbp_rc && targets == 0) {
+        return;
+    }
 
     mes_init_send_head(&bcast.head, MES_CMD_TIME_BROADCAST, sizeof(mes_time_bcast_t), OG_INVALID_ID32,
                        g_dtc->profile.inst_id, OG_INVALID_ID8, session->id, OG_INVALID_ID16);
     (void)cm_gettimeofday(&(bcast.cur_time));
     
-    mes_broadcast(session->id, MES_BROADCAST_ALL_INST, &bcast, &success_inst);
+    mes_broadcast(session->id, targets, &bcast, &success_inst);
 }
 
 static void dmon_proc(thread_t *thread)

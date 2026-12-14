@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_space_log.c
- *
- *
- * IDENTIFICATION
- * src/kernel/tablespace/knl_space_log.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_space_module.h"
 #include "knl_space_log.h"
@@ -496,7 +483,9 @@ void rd_spc_extend_undo_segments(knl_session_t *session, log_entry_t *log)
     }
 
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
-        undo_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments);
+        if (undo_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments) != OG_SUCCESS) {
+            CM_ABORT(0, "[SPACE] ABORT INFO: failed to initialize extended undo segments");
+        }
         if (tx_area_init_impl(session, undo_set, redo->old_undo_segments, redo->undo_segments, OG_TRUE) != OG_SUCCESS) {
             uint16 extend_cnt = redo->undo_segments - redo->old_undo_segments;
             CM_ABORT(0, "[SPACE] ABORT INFO: failed to allocate memory for extend %u undo segments", extend_cnt);
@@ -959,8 +948,8 @@ static void rd_spc_extend_datafile_internal(knl_session_t *session, rd_extend_da
     }
 
     knl_attr_t *attr = &(session->kernel->attr);
-    // if a node crashed after write redo log, but before sync_ddl, the reformer's df->ctrl->size may be staled,
-    // thus, before extend the physical datafile, get its real size first to prevent re-extend
+    // The control size may be stale during recovery. cm_extend_device appends at the actual EOF,
+    // so use the actual size both to check whether extension is needed and to calculate the remaining gap.
     int64 offset = cm_device_size(df->ctrl->type, *handle);
     if (offset == -1) {
         OG_THROW_ERROR(ERR_SEEK_FILE, 0, SEEK_END, errno);
@@ -968,7 +957,7 @@ static void rd_spc_extend_datafile_internal(knl_session_t *session, rd_extend_da
     }
     if (offset < redo->size) {
         if (cm_extend_device(df->ctrl->type, *handle, attr->xpurpose_buf, OG_XPURPOSE_BUFFER_SIZE,
-                                redo->size - df->ctrl->size, attr->build_datafile_prealloc) != OG_SUCCESS) {
+                                redo->size - offset, attr->build_datafile_prealloc) != OG_SUCCESS) {
             CM_ABORT(0, "[REDO] ABORT INFO: failed to extend datafile %s, error code is %d", df->ctrl->name,
                         errno);
         }

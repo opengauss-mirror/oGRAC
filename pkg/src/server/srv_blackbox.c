@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * srv_blackbox.c
- *
- *
- * IDENTIFICATION
- * src/server/srv_blackbox.c
- *
- * -------------------------------------------------------------------------
  */
 #ifndef WIN32
 #include <stdio.h>
@@ -38,6 +25,7 @@
 #include "srv_instance.h"
 #include "srv_blackbox.h"
 #include "ogsql_func.h"
+#include "cm_ub_fault.h"
 
 const char *g_hook_func_desc[HOOK_FUNC_TAIL] = {
     "sql",
@@ -784,6 +772,11 @@ status_t sigcap_handle_reg()
      * sent to the application, causing the database process to be killed. So SIGHUP should not captured here.
      */
     (void)signal(SIGINT, SIG_DFL);
+
+    /* Keep the generic UB fault dispatcher in front of the fatal blackbox
+     * handler, but only for the process-crash recovery feature; with the
+     * switch off the master handlers stay untouched. */
+    cm_ub_fault_init(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
 
     return OG_SUCCESS;
 }

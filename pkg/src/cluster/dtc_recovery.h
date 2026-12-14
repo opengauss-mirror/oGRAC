@@ -35,6 +35,7 @@
 #include "mes_func.h"
 #include "dtc_reform.h"
 #include "knl_recovery.h"
+#include "knl_redo_source.h"
 #include "cm_types.h"
 
 #ifdef __cplusplus
@@ -44,7 +45,16 @@ extern "C" {
 #define OG_RCY_SET_SIZE                 SIZE_M(64)
 #define OG_RCY_SET_BUCKET               1048573
 #define RCY_SET_BUCKET_TIMES            3 // the times of buckets against buffer ctrl
+/* Serial analyze workers, and the cap for RBP runtime parse/owner workers. */
 #define PARAL_ANALYZE_THREAD_NUM        8
+/* Analyze workers used only while ENABLE_PARA_LOG_FLUSH is on. */
+#define PARA_LOG_ANALYZE_THREAD_NUM     32
+#define DTC_RCY_ANALYZE_THREAD_CAP                                                         \
+    (((PARA_LOG_ANALYZE_THREAD_NUM) > (PARAL_ANALYZE_THREAD_NUM)) ? (PARA_LOG_ANALYZE_THREAD_NUM) : \
+     (PARAL_ANALYZE_THREAD_NUM))
+#define DTC_RCY_ANALYZE_PACK_MAGIC      0x4F475041U
+#define DTC_RCY_ANALYZE_PACK_MAX_GROUPS 256
+#define DTC_RCY_ANALYZE_PACK_TARGET_BYTES SIZE_K(64)
 #define DTC_RCY_GROUP_NUM_BASE          SIZE_M(1)
 // wait alive nodes send collected page info of rcy_set back to reformer timeout (seconds)
 #ifdef DB_DEBUG_VERSION
@@ -106,9 +116,12 @@ typedef struct st_rcy_set_item {
     uint32 pcn;
     uint8 master_id;
     volatile bool8 need_replay;
+    bool8 gbp_force_replay; /* owner/local-LSN shortcuts cannot discard an unverified GBP page */
     bool8 rbp_required;
     bool8 rbp_verified;
     bool8 need_check_leave_changed;
+    bool8 rbp_checkpoint_required;
+    bool8 rbp_checkpoint_covered;
     rcy_set_analyze_rbp_t analyze_rbp;
     struct st_rcy_set_item *next_item;
     struct st_rcy_set_item *merge_next;
@@ -155,19 +168,28 @@ typedef struct st_dtc_rcy_local_set {
 
 typedef bool32 (*dtc_rcy_local_item_filter_t)(const rcy_set_item_t *item, void *arg);
 
-typedef struct st_dtc_rcy_analyze_paral_node {
+/*
+ * Working context of the parallel redo analysis: the analysis workers and their
+ * private state (threads, per-worker local recovery sets, run/stop flags) plus the
+ * slot pool they consume (batch buffers, per-slot metadata, free/used queues).
+ * It belongs to one recovery round -- created by dtc_rcy_analyze_ctx_create(),
+ * destroyed by dtc_rcy_analyze_ctx_destroy() -- and lives in the cluster recovery
+ * context instead of a file-scope global.
+ */
+typedef struct st_dtc_rcy_analyze_ctx {
     aligned_buf_t *buf_list;
     uint32 *node_ids;
     log_point_t *batch_points;
-    thread_t thread[PARAL_ANALYZE_THREAD_NUM];
+    uint32 worker_num;
+    thread_t thread[DTC_RCY_ANALYZE_THREAD_CAP];
     dtc_rcy_atomic_list free_list;
     dtc_rcy_atomic_list used_list;
     atomic32_t running_thread_num;
     bool8 read_log_end_flag;
     bool8 killed_flag;
-    dtc_rcy_local_set_t local_rcy[PARAL_ANALYZE_THREAD_NUM];
+    dtc_rcy_local_set_t local_rcy[DTC_RCY_ANALYZE_THREAD_CAP];
     bool8 local_rcy_inited;
-} dtc_rcy_analyze_paral_node_t;
+} dtc_rcy_analyze_ctx_t;
 
 typedef struct st_dtc_rcy_analysis_group_diag {
     uint64 entries;
@@ -203,16 +225,36 @@ typedef struct st_dtc_rcy_analysis_group_count {
     uint64 partial_calls;
 } dtc_rcy_analysis_group_count_t;
 
-typedef struct st_dtc_rcy_replay_paral_node {
+/*
+ * Working context of the parallel (bucket-FIFO) replay: the batch-slot pool it
+ * consumes -- one slot per in-flight batch, shared by the reader/dispatcher and
+ * the bucket workers, plus the per-slot bookkeeping (group credit, scn, source
+ * node, timestamps, trace).  It belongs to one recovery round -- created by
+ * dtc_rcy_replay_ctx_create(), destroyed by dtc_rcy_replay_ctx_destroy() at the end
+ * of the same round -- and lives in the cluster recovery context
+ * (dtc_rcy_context_t::replay_ctx) instead of a file-scope global, so its owner and
+ * its lifecycle are explicit.  The per-source applied watermark used by the
+ * standby checkpoint is NOT part of it: that lives with the checkpoint/replay
+ * state (rcy_context_t::node_applied_point).
+ */
+typedef struct st_dtc_rcy_replay_ctx {
     aligned_buf_t *buf_list;
     aligned_buf_t *group_list;
     atomic32_t *group_num;
     knl_scn_t *batch_scn;
     uint32 *node_id;
     date_t *batch_rpl_start_time;
+    rcy_batch_trace_t *batch_trace;
+    /* Legacy file standby: keep completed slots until the submitted prefix
+     * retires. Their trace/SCN/point must survive an out-of-order completion. */
+    spinlock_t completion_lock;
+    uint32 *completion_next;
+    uint8 *completion_state;
+    uint32 completion_head;
+    uint32 completion_tail;
+    bool32 completion_publishing;
     dtc_rcy_atomic_list free_list;
-    log_point_t rcy_point[OG_MAX_INSTANCES];
-} dtc_rcy_replay_paral_node_t;
+} dtc_rcy_replay_ctx_t;
 
 typedef struct st_dtc_rcy_set_req {
     mes_message_head_t head;
@@ -264,6 +306,7 @@ struct st_rbp_partial_item {
     atomic_t local_guard_lsn;
     uint64 best_lsn;
     uint64 selected_lsn;
+    uint64 pulled_lsn;
     uint32 best_source_node;
     uint32 selected_node;
     uint64 seen_node_bitmap;
@@ -290,6 +333,9 @@ typedef struct st_rbp_partial_item_pool {
 
 typedef struct st_rbp_partial_context {
     spinlock_t lock;
+    spinlock_t ack_lock;
+    rcy_set_item_t *ack_skipped_head;
+    rcy_set_item_t *checkpoint_head;
     bool8 enabled;
     bool8 required_built;
     uint16 reserved;
@@ -339,7 +385,15 @@ typedef struct st_dtc_rcy_node {
     uint8 read_buf_read_index;
     uint8 read_buf_write_index;
     bool32 *read_buf_ready;
+    /* Reader increments before publishing new bytes; fetch alone owns the cache. */
+    volatile uint64 checksum_generation;
+    uint64 checksum_cached_generation;
+    log_batch_t *checksum_cached_batch;
+    uint32 checksum_cached_pos;
+    bool32 checksum_cached_valid;
+    redo_replay_identity_t *read_buf_identity;
     bool32 recover_done;
+    bool32 wait_for_stream;
     uint32 *read_size;
     bool32 *not_finished;
     bool32 ulog_exist_data;
@@ -352,11 +406,57 @@ typedef struct st_dtc_rcy_node {
     int32 handle[OG_MAX_LOG_FILES];  // online logfile handle
     log_point_t analysis_read_end_point;
     log_point_t recovery_read_end_point;
+    /* Last complete batch made visible in this source's read ring. */
+    uint64 recv_lsn;
+    /* A scan proof covers the certificate's exact point, not only this LFN. */
+    uint64 recv_lfn;
+    status_t read_status;
+    /* Durable mailbox identity attached to bytes read by this private reader. */
+    uint64 read_runtime_id;
+    uint64 read_owner_epoch;
+    uint64 read_configuration;
+    log_point_t pending_recv_point;
+    bool32 pending_recv_valid;
+    /*
+     * Coherent read-completion proof for the durable mailbox owner.
+     * recv_lfn/recv_lsn alone cannot distinguish the same LFN in an older
+     * writer incarnation after reconnect/rewind.  frontier activation must
+     * compare this generation-bound batch end point with the certificate's
+     * covered point before trusting the frontier.
+     */
+    volatile uint64 recv_point_seq;
+    uint64 recv_runtime_id;
+    uint64 recv_generation;
+    uint64 recv_configuration;
+    log_point_t recv_point;
+    /* Published by the reader until it can deliver data or report a real read boundary. */
+    bool32 prefix_recheck_pending;
+    /* Reader-private progress while establishing the current source's prefix.
+     * This is not visible as a receive proof until the whole prefix is verified. */
+    uint64 revalidate_generation;
+    uint64 revalidate_configuration;
+    log_point_t revalidate_point;
+    bool32 at_log_tail; // reader reached its current published range boundary
     uint64 latest_lsn;
     uint64 latest_rcy_end_lsn;
     dtc_rcy_lsn_records_t lsn_records; // lsn records for reduce redundant log
     void *para_stream;
     bool32 para_peek_ready;
+    /*
+     * Per-source reader: each rcy node owns one reader thread that fills only
+     * this node's read ring, plus the dedicated session it runs with.  This
+     * decouples the source streams: a slow/stalled stream no longer delays
+     * the reads of the other streams as it did with the single round-robin
+     * reader, and every stream can pre-fill its whole ring ahead of the
+     * consumer.  Both fields are owned by the recovery cycle and are reset on
+     * reader stop (read_session = NULL).
+     */
+    thread_t read_thread;
+    knl_session_t *read_session;
+    /* Pin the source ring slot until all groups in this batch have been merged. */
+    log_cursor_t gbp_merge_cursor;
+    log_batch_t *gbp_merge_source;
+    log_group_t *gbp_merge_group;
 } dtc_rcy_node_t;
 
 typedef struct st_rcy_node_stat {
@@ -410,17 +510,45 @@ typedef struct st_dtc_rbp_lfn_point_map {
     uint32 capacity;
 } dtc_rbp_lfn_point_map_t;
 
-typedef struct st_dtc_rcy_context {
-    rcy_bucket_t bucket[OG_MAX_PARAL_RCY];
+/* Consumer-owned interpretation of the frontier blackboard. Writers never
+ * touch this cache, its refresh cadence or the EOF proofs. */
+typedef struct st_dtc_rcy_frontier_ctx {
     spinlock_t lock;
+    latch_t refresh_latch;
+    bool32 loaded;
+    date_t refresh_time;
+    uint64 revision;
+    uint64 source_revision[OG_MAX_INSTANCES];
+    redo_frontier_snapshot_t snapshot;
+    uint64 active[OG_MAX_INSTANCES];
+    uint64 active_generation[OG_MAX_INSTANCES];
+    uint64 active_configuration[OG_MAX_INSTANCES];
+} dtc_rcy_frontier_ctx_t;
+
+typedef struct st_dtc_rcy_context {
+    spinlock_t lock;
+    dtc_rcy_frontier_ctx_t frontier_ctx;
+    /* Owned by the steady-state LRPL thread, across recovery rounds. */
+    bool32 standby_async_round;
+    bool32 standby_async_active;
+    redo_frontier_snapshot_t standby_async_sources;
+    log_point_t standby_resume_points[OG_MAX_INSTANCES];
+    bool32 standby_resume_proven[OG_MAX_INSTANCES];
+    uint64 next_admission_seq;
     thread_t thread;
-    thread_t read_log_thread;
     bool32 full_recovery;
     bool32 paral_rcy;
     bool32 lrpl_rcy;
     volatile bool32 in_progress;
     volatile bool32 canceled;
     volatile bool32 failed;
+    /* Immutable per-cycle receive targets have all been replayed. */
+    volatile bool32 cycle_target_reached;
+    /* Startup stopped at the globally ordered cut covered by every local
+     * contiguous mailbox prefix while at least one source lacks a certificate. */
+    volatile bool32 startup_safe_cut_reached;
+    /* Persisted per-source minima, completed through globally ordered replay. */
+    bool32 standby_recovery_lrp_targets;
     bool8 is_end_restore_recover;
     uint32 node_count;
     uint32 finished_count;
@@ -430,15 +558,18 @@ typedef struct st_dtc_rcy_context {
     reform_rcy_node_t rcy_log_points[OG_MAX_INSTANCES];
     uint8 curr_node_idx;
     uint8 curr_node;
-    uint8 replay_thread_num;
+    uint16 replay_thread_num; /* must hold LOG_REPLAY_PROCESSES up to OG_MAX_PARAL_RCY (512) */
     uint16 curr_blk_size;
     uint64 curr_batch_lsn;
+    char *gbp_merge_buf;
     uint64 end_lsn_restore_recovery;
     knl_session_t *ss;
     uint32 msg_sent;
     uint32 msg_recv;
     date_t rcy_set_send_time;
     dtc_rcy_stat_t rcy_stat;
+    dtc_rcy_replay_ctx_t replay_ctx; /* see dtc_rcy_replay_ctx_t */
+    dtc_rcy_analyze_ctx_t analyze_ctx; /* see dtc_rcy_analyze_ctx_t */
     uint32 paral_rcy_size;
     uint16 rcy_set_ref_num;
     uint8 recovery_status;
@@ -468,9 +599,6 @@ typedef struct st_dtc_rcy_context {
     uint64 rbp_max_lsns[OG_MAX_INSTANCES];
     uint64 rbp_global_lrp_lsn;
     bool8 rbp_redo_fallback_used;
-    bool8 rbp_saved_max_lrp_valid;
-    uint16 rbp_fallback_reserved;
-    uint64 rbp_saved_max_lrp_lsn;
     dtc_rbp_lfn_point_map_t rbp_lfn_point_maps[OG_MAX_INSTANCES];
     rbp_partial_context_t rbp_partial_ctx;
     bool8 rbp_partial_jump_disabled[OG_MAX_INSTANCES];
@@ -480,6 +608,7 @@ typedef struct st_dtc_rcy_context {
     uint64 rbp_tail_find_max_invalid_first_lfn;
     uint64 rbp_tail_find_max_invalid_last_lfn;
     uint64 rbp_tail_invalid_cursor_count;
+    bool8 para_rbp_force_redo;
 } dtc_rcy_context_t;
 
 void dtc_rcy_log_pcn_mismatch_diag(knl_session_t *session, const char *stage, uint32 log_pcn, uint32 page_pcn,
@@ -537,6 +666,9 @@ status_t dtc_rcy_analyze_group_into_local(knl_session_t *session, log_group_t *g
     uint64 batch_lfn, dtc_rcy_local_set_t *local, uint64 *enter_count);
 
 status_t dtc_recover(knl_session_t *session);
+status_t dtc_lrpl_recover(knl_session_t *session, bool32 sync_recovery);
+bool32 dtc_lrpl_async_checkpoint_active(void);
+void dtc_lrpl_finish_async_checkpoint(knl_session_t *session);
 status_t dtc_recover_crashed_nodes(knl_session_t *session, instance_list_t *recover_list, bool32 full_recovery);
 
 status_t dtc_start_recovery(knl_session_t *session, instance_list_t *recover_list, bool32 full_recovery);
@@ -573,7 +705,12 @@ status_t dtc_rcy_analyze_group(knl_session_t *session, log_group_t *group);
 status_t dtc_rcy_analyze_group_ex(knl_session_t *session, log_group_t *group, uint32 node_id, uint64 batch_lfn);
 rcy_set_item_t *dtc_rcy_get_item(rcy_set_bucket_t *bucket, page_id_t page_id);
 status_t dtc_rcy_process_batch(knl_session_t *session, log_batch_t *batch);
-bool32 dtc_rcy_validate_batch(log_batch_t *batch);
+bool32 dtc_rcy_validate_batch(const log_batch_t *batch, uint32 available_size);
+status_t dtc_rcy_init_standby_logfiles(knl_session_t *session);
+typedef status_t (*dtc_rcy_merge_loader_t)(knl_session_t *session, uint32 node_idx, log_batch_t **batch);
+status_t dtc_rcy_merge_batches(knl_session_t *session, log_batch_t **batch, uint32 *node_idx,
+    dtc_rcy_merge_loader_t load);
+void dtc_rcy_advance_dss_point(log_point_t *point, const log_batch_t *batch, uint16 block_size);
 status_t dtc_add_dirtypage_for_recovery(knl_session_t *session, page_id_t page_id);
 status_t dtc_update_ckpt_log_point(void);
 EXTER_ATTACK status_t dtc_rcy_set_update_no_need_replay_batch(rcy_set_t *rcy_set,
@@ -595,19 +732,21 @@ status_t dtc_skip_batch(knl_session_t *session, log_batch_t **batch, uint32 node
 status_t dtc_find_next_batch(knl_session_t *session, log_batch_t **batch, uint32 cur_block_id, uint64 cur_lsn, uint32
     node_id);
 void dtc_rcy_next_file(knl_session_t *session, uint32 idx, bool32 *need_more_log);
-status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_read);
+status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_read, bool32 *read_archive);
 status_t dtc_init_node_logset_for_backup(knl_session_t *session, uint32 node_id, dtc_rcy_node_t *rcy_node,
     logfile_set_t *file_set);
 void dtc_standby_reset_recovery_stat(knl_session_t *session);
 status_t dtc_lrpl_load_log_batch(knl_session_t *session, log_batch_t **batch, uint32 *curr_node_idx);
-bool32 dtc_rcy_need_continue(knl_session_t *session, log_batch_t **batch, uint32 *curr_node_idx);
 bool32 dtc_log_need_reload(knl_session_t *session, uint32 node_id, bool32 batch_loaded);
 void dtc_update_standby_cluster_scn(knl_session_t *session, uint32 idx);
 uint32 dtc_rcy_get_logfile_by_node(knl_session_t *session, uint32 idx);
+status_t dtc_rcy_mailbox_pending(knl_session_t *session, bool32 *pending, uint64 *pending_bytes,
+    bool32 *force_immediate);
 void dtc_rcy_read_node_log_proc(thread_t *thread);
 log_batch_t* dtc_rcy_get_curr_batch(dtc_rcy_context_t *dtc_rcy, uint32 idx, uint8 index);
 
-extern dtc_rcy_replay_paral_node_t g_replay_paral_mgr;
+bool32 dtc_rcy_uses_standby_recovery_lrp(knl_session_t *session);
+
 #define DTC_RCY_CONTEXT                         (&g_dtc->dtc_rcy_ctx)
 
 #define DTC_PCND_ANALYZE_NONE            0U
@@ -621,10 +760,8 @@ extern dtc_rcy_replay_paral_node_t g_replay_paral_mgr;
 
 #define OGRAC_FULL_RECOVERY(session)             ((DTC_RCY_CONTEXT)->in_progress && (DTC_RCY_CONTEXT->full_recovery))
 #define OGRAC_PART_RECOVERY(session)             ((DTC_RCY_CONTEXT)->in_progress && !(DTC_RCY_CONTEXT->full_recovery))
-#define OGRAC_FULL_RECOVER_SESSION(session)      ((session)->dtc_session_type == DTC_FULL_RCY || (session)->dtc_session_type == DTC_FULL_RCY_PARAL)
-#define OGRAC_PARTIAL_RECOVER_SESSION(session) \
-    ((session)->dtc_session_type == DTC_PART_RCY || (session)->dtc_session_type == DTC_PART_RCY_PARAL)
-#define OGRAC_SESSION_IN_RECOVERY(session)       (OGRAC_FULL_RECOVER_SESSION(session) || OGRAC_PARTIAL_RECOVER_SESSION(session))
+/* OGRAC_{FULL,PARTIAL}_RECOVER_SESSION() / OGRAC_SESSION_IN_RECOVERY() moved to
+ * knl_session.h: they only read session->dtc_session_type. */
 
 #ifdef __cplusplus
 }

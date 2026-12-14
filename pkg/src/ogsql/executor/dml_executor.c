@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dml_executor.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/dml_executor.c
- *
- * -------------------------------------------------------------------------
  */
 #include "dml_executor.h"
 #include "srv_instance.h"
@@ -37,6 +24,7 @@
 #include "ogsql_insert.h"
 #include "ogsql_delete.h"
 #include "ogsql_limit.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_merge.h"
 #include "ogsql_replace.h"
 #include "ogsql_mtrl.h"
@@ -167,6 +155,7 @@ static inline void sql_init_cursor_hash_info(sql_cursor_t *ogsql_cursor)
 void sql_init_sql_cursor(sql_stmt_t *stmt, sql_cursor_t *ogsql_cursor)
 {
     ogsql_cursor->stmt = stmt;
+    ogsql_cursor->row_limit_ctx = NULL;
     ogsql_cursor->plan = NULL;
     ogsql_cursor->select_ctx = NULL;
     ogsql_cursor->cond = NULL;
@@ -198,6 +187,7 @@ void sql_init_sql_cursor(sql_stmt_t *stmt, sql_cursor_t *ogsql_cursor)
     sql_init_cursor_hash_info(ogsql_cursor);
 
     ogsql_cursor->group_ctx = NULL;
+    ogsql_cursor->nl_full_ctx_list = NULL;
     ogsql_cursor->cnct_ctx = NULL;
     ogsql_cursor->unpivot_ctx = NULL;
     ogsql_cursor->hash_mtrl_ctx = NULL;
@@ -366,7 +356,7 @@ void sql_free_cursor(sql_stmt_t *ogsql_stmt, sql_cursor_t *ogsql_cursor)
     }
     object_t *object = (object_t *)((char *)ogsql_cursor - OBJECT_HEAD_SIZE);
 
-    if (ogsql_cursor->is_open) {
+    if (ogsql_cursor->is_open || ogsql_cursor->row_limit_ctx != NULL) {
         sql_close_cursor(ogsql_stmt, ogsql_cursor);
     }
 
@@ -596,6 +586,7 @@ static inline void sql_free_cursor_tables(sql_stmt_t *ogsql_stmt, sql_cursor_t *
 
 void sql_close_cursor(sql_stmt_t *ogsql_stmt, sql_cursor_t *ogsql_cursor)
 {
+    sql_close_row_limit(ogsql_stmt, ogsql_cursor);
     OG_RETVOID_IFTRUE(!ogsql_cursor->is_open)
     ogsql_cursor->is_open = OG_FALSE;
     ogsql_cursor->idx_func_cache = NULL;

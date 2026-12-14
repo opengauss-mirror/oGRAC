@@ -1,26 +1,13 @@
 /*
- * Copyright (c) 2024 Huawei Technologies Co., Ltd. All rights reserved.
- * This file is part of the oGRAC project.
- *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_pushdown_orderby.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/optimizer/ogsql_pushdown_orderby.c
- *
- * -------------------------------------------------------------------------
  */
 
 #include "ogsql_pushdown_orderby.h"
@@ -55,6 +42,13 @@ static bool32 check_query_cond_valid_4_pushdown_orderby(sql_query_t *qry)
 
 static bool32 check_query_clause_valid_4_pushdown_orderby(sql_query_t *qry)
 {
+    /* WITH TIES consumes the physical keys at this query level. Keep ONLY's
+     * existing placement so its projection evaluation timing is unchanged. */
+    if (qry->limit.row_limit != NULL && qry->limit.row_limit->with_ties) {
+        OG_LOG_DEBUG_INF("[ORDERBY_PUSHDOWN] Parent qry has FETCH WITH TIES.");
+        return OG_FALSE;
+    }
+
     if (qry->has_distinct) {
         OG_LOG_DEBUG_INF("[ORDERBY_PUSHDOWN] Parent qry has distinct.");
         return OG_FALSE;

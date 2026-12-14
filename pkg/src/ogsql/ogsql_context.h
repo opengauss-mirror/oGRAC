@@ -403,6 +403,7 @@ typedef struct st_sql_context {
     uint32 fexec_vars_cnt;   /* Record the number of first executable variants */
     uint32 fexec_vars_bytes; /* Record the memory size of first executable variants which return text type  */
     uint32 hash_optm_count;  /* Record the number of in condition list that can be optimized by hash table  */
+    uint32 quantified_subquery_count;
     uint32 dynamic_sampling; // the level of dynamic sampling
     uint32 module_kind;      // the application kind of the currently executing user
     uint32 hash_bucket_size;
@@ -516,10 +517,30 @@ typedef struct st_select_sort_item {
     order_mode_t sort_mode;
 } select_sort_item_t;
 
+typedef enum en_row_limit_fetch_mode {
+    ROW_LIMIT_FETCH_NONE, /* OFFSET without FETCH */
+    ROW_LIMIT_FETCH_ROWS,
+    ROW_LIMIT_FETCH_PERCENT
+} row_limit_fetch_mode_t;
+
+typedef struct st_row_limit_spec {
+    row_limit_fetch_mode_t mode;
+    bool32 with_ties;
+} row_limit_spec_t;
+
 typedef struct st_limit_item {
     void *count;
     void *offset;
+    row_limit_spec_t *row_limit; /* NULL for legacy LIMIT/OFFSET syntax. */
 } limit_item_t;
+
+/* Initialize a limit descriptor with no count, offset or OFFSET/FETCH metadata. */
+static inline void sql_init_limit_item(limit_item_t *limit)
+{
+    limit->count = NULL;
+    limit->offset = NULL;
+    limit->row_limit = NULL;
+}
 
 typedef struct st_join_cond_map {
     uint32 table1_id;
@@ -1236,6 +1257,7 @@ typedef struct st_sql_table {
 
     bool32 rowid_exists : 1;       // rowid exist in where clause or not
     bool32 rownodeid_exists : 1;   // rownodeid exist in where clause or not
+    bool32 rowscn_exists : 1;      // rowscn referenced by any clause or not
     bool32 rs_nullable : 1;        // record whether rs_columns in current table can be nullable or not
     bool32 has_hidden_columns : 1; // indicates table has virtual, invisible column
     bool32 global_cached : 1;      // cached scan pages into global CR pool or not

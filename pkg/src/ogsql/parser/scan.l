@@ -1,4 +1,16 @@
 %{
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * oGRAC is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
 /* -------------------------------------------------------------------------
  *
  * scan.l
@@ -453,7 +465,7 @@ newArray        :({identifier}|{integer}){space}*\]
 set_user_cont            [A-Za-z\377_0-9\$\.]
 set_user_escape_quote        [^']
 set_user_escape_dquote        [^"]
-set_user_escape_bquote        [^`]    
+set_user_escape_bquote        [^`]
 setUserIdentifier        @(({set_user_cont}+)|(\'{set_user_escape_quote}+\')|(\"{set_user_escape_dquote}+\")|(\`{set_user_escape_bquote}+\`))
 
 other            .
@@ -996,31 +1008,14 @@ other            .
                     }
 
                     /*
-                     * For SQL compatibility, '+' and '-' cannot be the
-                     * last char of a multi-char operator unless the operator
-                     * contains chars that are not in SQL operators.
-                     * The idea is to lex '=-' as two operators, but not
-                     * to forbid operator names like '?-' that could not be
-                     * sequences of SQL operators.
+                     * Supported operators never end in '+' or '-'. Leave trailing
+                     * signs for the next token, including after '%' and bitwise operators.
                      */
                     while (nchars > 1 &&
                            (yytext[nchars-1] == '+' ||
                             yytext[nchars-1] == '-'))
                     {
-                        if (nchars == 3 && yytext[0] == '|' && yytext[1] == '|') {
-                            nchars--;
-                            break;
-                        }
-                        int        ic;
-
-                        for (ic = nchars-2; ic >= 0; ic--)
-                        {
-                            if (strchr("~!#^&|?%", yytext[ic]))
-                                break;
-                        }
-                        if (ic >= 0)
-                            break; /* found a char that makes it OK */
-                        nchars--; /* else remove the +/-, and check again */
+                        nchars--;
                     }
 
                     SET_YYLLOC();
@@ -1716,7 +1711,7 @@ process_binary_float_double(char *token, int len, core_yyscan_t yyscanner, YYSTY
 
 /*$$exclude in dialect begin*/
 /* prejudge whether float const overflow */
-status_t 
+status_t
 handle_float_overflow(char *token, core_yyscan_t yyscanner, char **result)
 {
 
@@ -1748,7 +1743,7 @@ hexval(unsigned char c)
     return 0; /* not reached */
 }
 
-static status_t 
+static status_t
 check_unicode_value(uint32 c, const char *loc, core_yyscan_t yyscanner)
 {
     if (c > 0x7F)

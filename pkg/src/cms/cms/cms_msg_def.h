@@ -82,7 +82,9 @@ typedef enum en_cms_msg_type {
      (msg_type) == CMS_CLI_MSG_RES_HB)
 
 #define CMS_NODES_COUNT 8
-#define CMS_RESOURCE_COUNT 4
+/* Raised from 4 so tool get_gcc covers db/dss + vipN + scanvipN.
+ * VIP CLI enumerates via local GCC to avoid UDS size limits. */
+#define CMS_RESOURCE_COUNT 12
 
 typedef struct st_cms_msg_req_hb {
     cms_packet_head_t head;
@@ -696,7 +698,10 @@ typedef struct st_cms_msg_res {
     uint64 magic;
     uint32 hb_timeout;
     uint32 res_id;
+    uint32 home_node;
+    uint32 run_node;
     char name[CMS_NAME_BUFFER_SIZE];
+    char type[CMS_NAME_BUFFER_SIZE];
 } cms_msg_res_t;
 
 typedef struct st_cms_msg_node_def {
@@ -793,6 +798,8 @@ typedef struct st_cms_res_info_t {
     uint32 check_interval;
     int32 restart_times;
     uint32 restart_interval;
+    uint32 home_node;
+    uint32 run_node;
     char name[CMS_NAME_BUFFER_SIZE];
     char type[CMS_NAME_BUFFER_SIZE];
     char grp_name[CMS_NAME_BUFFER_SIZE];

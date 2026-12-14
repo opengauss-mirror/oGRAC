@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """DSS core controller."""
 
 import argparse
@@ -23,6 +33,7 @@ if ACTION_ROOT not in sys.path:
 from config import get_config, VG_CONFIG, INST_CONFIG
 from log_config import get_logger
 from shared_disk_check import assert_block_device
+from utils import is_open_euler
 
 LOG = get_logger()
 
@@ -331,11 +342,13 @@ class DssCtl:
             LOG.info("perctrl capabilities verified: %s", stdout.strip())
 
 
-    def wait_dss_instance_started(self):
+    def wait_dss_instance_started(self, proc=None):
         """Poll log until DSS starts."""
         LOG.info("Waiting for dss_instance to start...")
         timeout = 60
         while timeout > 0:
+            if proc is not None and proc.poll() is not None and (proc.returncode != 0 or not self.check_status()):
+                raise RuntimeError(f"dssserver exited early with code {proc.returncode}")
             time.sleep(5)
             timeout -= 5
             if not os.path.exists(self.run_log):
@@ -455,13 +468,52 @@ class DssCtl:
             return
         self.reghl_dss_disk()
         self.begin_time = str(datetime.datetime.now()).split(".")[0]
-        cmd = f"source ~/.bashrc && nohup dssserver -D {self.dss_home} &"
-        subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.wait_dss_instance_started()
-        if self.check_status():
-            LOG.info("dss server started")
-        else:
-            raise RuntimeError("Failed to start dss server")
+        if is_open_euler() or os.path.exists("/etc/euleros-release"):
+            cmd = f"source ~/.bashrc && nohup dssserver -D {self.dss_home} &"
+            subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.wait_dss_instance_started()
+            if self.check_status():
+                LOG.info("dss server started")
+            else:
+                raise RuntimeError("Failed to start dss server")
+            return
+
+        # dssserver dynamically loads libdsslock.so (built by the main oGRAC build)
+        # and its dependencies such as libogcommon.so.  Ensure both ograc/server/lib
+        # and DSS_HOME/lib are on the loader path; do not rely solely on ~/.bashrc.
+        lib_path = f"{self.paths.ograc_home}/ograc/server/lib:{self.dss_home}/lib"
+        server_bin = os.path.join(self.dss_home, "bin", "dssserver")
+        cmd = f'"{server_bin}" -D "{self.dss_home}"'
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{lib_path}:{env.get('LD_LIBRARY_PATH', '')}"
+        start_log = os.path.join(self.dss_log_dir, "dssserver_start.log")
+        with open(start_log, "w") as output:
+            proc = subprocess.Popen(
+                [server_bin, "-D", self.dss_home],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        try:
+            self.wait_dss_instance_started(proc)
+            if self.check_status():
+                LOG.info("dss server started")
+            else:
+                raise RuntimeError("Failed to start dss server")
+        except Exception as e:
+            dssctl_log = os.path.join(self.dss_log_dir, "dssctl_start_error.log")
+            with open(dssctl_log, "w") as f:
+                f.write(f"Start command: {cmd}\n")
+                f.write(f"Start log: {start_log}\n")
+                f.write(f"Error: {str(e)}\n\n")
+                f.write("Recent dssinstance.rlog:\n")
+                if os.path.exists(self.run_log):
+                    with open(self.run_log, "r", errors="ignore") as log:
+                        lines = log.readlines()
+                        f.writelines(lines[-50:])
+            LOG.error(f"dssserver start failed, diagnostic log: {dssctl_log}")
+            raise
 
     def stop(self, *args):
         LOG.info("===== stop dss server =====")

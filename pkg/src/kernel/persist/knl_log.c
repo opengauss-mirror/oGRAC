@@ -1,28 +1,16 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_log.c
- *
- *
- * IDENTIFICATION
- * src/kernel/persist/knl_log.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_persist_module.h"
+#include "knl_database.h"
 #include "knl_log.h"
 #include "cm_log.h"
 #include "cm_file.h"
@@ -32,6 +20,7 @@
 #include "knl_buffer_access.h"
 #include "repl_log_send.h"
 #include "knl_ctrl_restore.h"
+#include "knl_redo_mailbox.h"
 #include "knl_page.h"
 #include "dtc_dcs.h"
 #include "dtc_remote_buffer.h"
@@ -44,6 +33,9 @@
 #include "dtc_context.h"
 #include "dtc_recovery.h"
 #include "dtc_remote_lock.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "ub_pool_lifecycle.h"
 #include "dtc_shmem_scn.h"
 
 extern bool32 g_crc_verify;
@@ -175,6 +167,14 @@ status_t log_init_file_head(knl_session_t *session, log_file_t *file)
         return OG_ERROR;
     }
 
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        bool32 exists = OG_FALSE;
+        if (redo_mailbox_adjust_head(session, file->ctrl->node_id, file->ctrl->file_id,
+            (log_file_head_t *)log_buf.aligned_buf, &exists) != OG_SUCCESS) {
+            cm_aligned_free(&log_buf);
+            return OG_ERROR;
+        }
+    }
     if (log_verify_head_checksum(session, (log_file_head_t *)log_buf.aligned_buf, file->ctrl->name) != OG_SUCCESS) {
         cm_close_device(file->ctrl->type, &file->handle);
         cm_aligned_free(&log_buf);
@@ -236,6 +236,21 @@ static status_t log_file_init(knl_session_t *session)
         return OG_SUCCESS;
     }
 
+    redo_mb_snapshot_t published;
+    bool32 has_published_snapshot = OG_FALSE;
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
+        status_t loaded = redo_mailbox_load(session, kernel->id, &published, &has_published_snapshot);
+        if (loaded != OG_SUCCESS && loaded != OG_TIMEDOUT) {
+            return OG_ERROR;
+        }
+        if (has_published_snapshot) {
+            if (published.file_hwm != ogx->logfile_hwm) {
+                return OG_ERROR;
+            }
+            ogx->active_file = published.active_file;
+            ogx->curr_file = published.current_file;
+        }
+    }
     for (uint32 i = 0; i < ogx->logfile_hwm; i++) {
         para_log_context_t *para_ogx = NULL;
 
@@ -271,6 +286,20 @@ static status_t log_file_init(knl_session_t *session)
         }
 
         if (LOG_IS_DROPPED(file->ctrl->flg)) {
+            continue;
+        }
+
+        if (has_published_snapshot &&
+            (i == published.current_file || !(published.files[i].flags & REDO_MB_FILE_READY))) {
+            if (i == published.current_file) {
+                file->head = *(log_file_head_t *)published.current_head;
+            } else {
+                file->head.rst_id = published.files[i].rst_id;
+                file->head.asn = published.files[i].asn;
+                file->head.block_size = file->ctrl->block_size;
+                file->head.write_pos = (uint64)published.files[i].committed_end * file->ctrl->block_size;
+            }
+            ogx->free_size += log_file_freesize(file);
             continue;
         }
 
@@ -384,7 +413,8 @@ status_t log_load(knl_session_t *session)
         }
     }
 
-    return log_file_init(session);
+    OG_RETURN_IFERR(log_file_init(session));
+    return dtc_rcy_init_standby_logfiles(session);
 }
 
 void log_close(knl_session_t *session)
@@ -396,7 +426,16 @@ void log_close(knl_session_t *session)
     }
 }
 
-void log_flush_head(knl_session_t *session, log_file_t *file)
+/* Set only by the redo-build threads. Other flushes while the database is still
+ * CREATING, including system-table redo, keep the original abort. */
+static __thread bool32 g_log_flush_return_error = OG_FALSE;
+
+void log_set_flush_head_return_error(bool32 enable)
+{
+    g_log_flush_return_error = enable;
+}
+
+status_t log_flush_head(knl_session_t *session, log_file_t *file)
 {
     char *log_head_buf = session->kernel->attr.lgwr_head_buf;
 
@@ -418,48 +457,77 @@ void log_flush_head(knl_session_t *session, log_file_t *file)
     if (log_head_buf == NULL) {
         OG_LOG_RUN_ERR("[LOG] log head buffer is not initialized, file %s",
                        (file->ctrl != NULL) ? file->ctrl->name : "unknown");
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: log head buffer is null when flush redo head.");
-        return;
+        return OG_ERROR;
     }
 
     if (file->ctrl->type == DEV_TYPE_ULOG) {
         OG_LOG_RUN_INF("NO need flush head for ulog %s.", file->ctrl->name);
-        return;
+        return OG_SUCCESS;
     }
-    
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_stamp_wpos_bound(session, file);
+    }
+    /* File identity is persistent metadata, independent of transport mode. */
+    log_head_set_file_id(&file->head, file->ctrl->file_id);
     log_calc_head_checksum(session, &file->head);
     if (DB_IS_RAFT_ENABLED(session->kernel)) {
         raft_log_flush_async_head(&session->kernel->raft_ctx, file);
-        return;
+        return OG_SUCCESS;
     }
 
     /* since rebuild ctrlfiles was supported, the log file ctrl info was backup in the first block of log file. in
      * order not to overwrite it, we need to read it before write in flush log file head */
     int32 size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+    /*
+     * Read-modify-write keeps the bytes after the file head in the first block
+     * (e.g. a backup of the log ctrl).  If the read fails, write only the head
+     * itself so that a transient standby read failure does not stop the receiver.
+     */
+    int32 head_size = size;
     if (cm_read_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[LOG] failed to read %s ", file->ctrl->name);
-        CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
-                 sizeof(log_file_head_t));
+        OG_LOG_RUN_ERR("[LOG] failed to read %s", file->ctrl->name);
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
+        if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || DB_IS_PRIMARY(&session->kernel->db) ||
+            cm_dbs_is_enable_dbs() || ENABLE_PARA_LOG_FLUSH(session)) {
+            CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s failed.", file->ctrl->name);
+            return OG_ERROR;
+        }
+        OG_LOG_RUN_WAR("[LOG] failed to read %s head, write head only", file->ctrl->name);
+        head_size = (int32)sizeof(log_file_head_t);
     }
-
+    /* A failed read may leave arbitrary bytes in the buffer. Both paths must
+     * overwrite the head; a successful read additionally preserves the tail. */
     *(log_file_head_t *)log_head_buf = file->head;
 
-    size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
-    if (cm_write_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
+    if (cm_write_device(file->ctrl->type, file->handle, 0, log_head_buf, head_size) != OG_SUCCESS) {
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
+        if (g_log_flush_return_error) {
+            return OG_ERROR;
+        }
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
-                 sizeof(log_file_head_t));
+                 (unsigned long)head_size);
     }
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_note_head_flushed(session, file);
         if (para_log_fredosync(file->ctrl->type, file->handle) != OG_SUCCESS) {
             OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
+            if (g_log_flush_return_error) {
+                return OG_ERROR;
+            }
             CM_ABORT(0, "[LOG] ABORT INFO: fdatasync redo file head %s failed.", file->ctrl->name);
         }
     }
 
     OG_LOG_DEBUG_INF("Flush log[%u] head with asn %u status %d", file->ctrl->file_id, file->head.asn,
                      file->ctrl->status);
+    return OG_SUCCESS;
 }
 
 status_t log_switch_file(knl_session_t *session)
@@ -566,12 +634,25 @@ status_t log_flush_to_disk(knl_session_t *session, log_context_t *ogx, log_batch
     if (file->ctrl->type == DEV_TYPE_ULOG) {
         ret = cm_dbs_ulog_write(file->handle, batch->head.point.lsn, batch, batch->space_size, &free_size);
     } else {
+        if (db_dual_cluster_enabled(session)) {
+            uint64 head_size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+            if (file->head.write_pos < head_size || file->head.write_pos % file->ctrl->block_size != 0) {
+                OG_LOG_RUN_ERR("[LOG] invalid redo write position %llu, head size %llu, file %s",
+                               file->head.write_pos, head_size, file->ctrl->name);
+                OG_THROW_ERROR(ERR_INVALID_OPERATION, "redo write position overlaps file head or is unaligned");
+                return OG_ERROR;
+            }
+        }
         ret = cm_write_device(file->ctrl->type, file->handle, file->head.write_pos, batch, space_size);
     }
     if (ret != OG_SUCCESS) {
+        int32 err_code = 0;
+        const char *err_msg = NULL;
+        cm_get_error(&err_code, &err_msg, NULL);
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
-        OG_LOG_RUN_ERR("[LOG] failed to write %s", file->ctrl->name);
-        cm_close_device(file->ctrl->type, &file->handle);
+        OG_LOG_RUN_ERR("[LOG] failed to write %s, handle %d, write_pos %llu, batch size %u, error %d: %s",
+                       file->ctrl->name, file->handle, file->head.write_pos, space_size, err_code,
+                       (err_msg == NULL) ? "unknown error" : err_msg);
         return OG_ERROR;
     }
 
@@ -999,12 +1080,26 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
 
     log_file_t *file = &ogx->files[ogx->curr_file];
 
+    if (db_dual_cluster_enabled(session) && file->ctrl->type != DEV_TYPE_ULOG &&
+        (file->head.write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size) ||
+         file->head.write_pos % file->ctrl->block_size != 0)) {
+        CM_ABORT_REASONABLE(0, "[LOG] ABORT INFO: invalid redo write position %llu for file %s",
+                            file->head.write_pos, file->ctrl->name);
+        cm_spin_unlock(&ogx->flush_lock);
+        return OG_ERROR;
+    }
+
     batch->head.magic_num = LOG_MAGIC_NUMBER;
-    batch->head.point.lfn = DB_INC_LFN(ogx->lfn);
+    /* Only dual-cluster drain readers require atomic publication outside flush_lock. */
+    if (db_dual_cluster_enabled(session)) {
+        batch->head.point.lfn = (uint64)cm_atomic_inc((atomic_t *)&ogx->lfn);
+    } else {
+        batch->head.point.lfn = DB_INC_LFN(ogx->lfn);
+    }
     batch->head.point.block_id = (uint32)(file->head.write_pos / file->ctrl->block_size);
     batch->head.point.asn = file->head.asn;
     batch->head.point.rst_id = file->head.rst_id;
-    if (cm_dbs_is_enable_dbs() == OG_TRUE) {
+    if (cm_dbs_is_enable_dbs() || db_dual_cluster_enabled(session)) {
         batch->head.point.lsn = batch->lsn;
     }
     log_batch_tail_t *tail = (log_batch_tail_t *)(ogx->logwr_buf + ogx->logwr_buf_pos);
@@ -1059,10 +1154,14 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
         }
     }
 
-    ogx->flushed_lfn = batch->head.point.lfn;
+    if (db_dual_cluster_enabled(session)) {
+        cm_atomic_set((atomic_t *)&ogx->flushed_lfn, (int64)batch->head.point.lfn);
+    } else {
+        ogx->flushed_lfn = batch->head.point.lfn;
+    }
     ogx->curr_point = batch->head.point;
     ogx->curr_point.block_id += (uint32)(batch->space_size / file->ctrl->block_size);
-    if (cm_dbs_is_enable_dbs() == OG_TRUE) {
+    if (cm_dbs_is_enable_dbs() || db_dual_cluster_enabled(session)) {
         ogx->curr_point.lsn = batch->lsn;
     }
     ogx->curr_replay_point = ogx->curr_point;
@@ -1080,7 +1179,11 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
     }
 
     knl_panic(ogx->flushed_lsn < batch->lsn || !cm_dbs_is_enable_dbs());
-    ogx->flushed_lsn = batch->lsn;
+    if (db_dual_cluster_enabled(session)) {
+        cm_atomic_set((atomic_t *)&ogx->flushed_lsn, (int64)batch->lsn);
+    } else {
+        ogx->flushed_lsn = batch->lsn;
+    }
     ogx->curr_scn = batch->scn;
     log_stat(ogx, batch->space_size);
 
@@ -1089,7 +1192,7 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
      * Parallel path publishes in para_log_note_flushed_curr when ENABLE_PARA_LOG_FLUSH is on.
      * Not maintained in no-CMS mode.
      */
-    if (session->kernel->attr.enable_ubsmem && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
+    if (session->kernel->attr.enable_gbp && !DB_CLUSTER_NO_CMS && DB_IS_CLUSTER(session)) {
         remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
         drc_set_node_flush_lsn(rsga, ogx->flushed_lsn);
     }
@@ -1099,6 +1202,18 @@ status_t log_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, u
                      (uint64)batch->head.point.lfn, batch->lsn, batch->scn, batch->head.magic_num,
                      batch->head.point.rst_id, batch->head.point.asn, batch->head.point.block_id,
                      (uint64)batch->head.point.lfn, batch->size, batch->space_size, session->kernel->id);
+    return OG_SUCCESS;
+}
+
+status_t log_flush_for_page(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        return para_log_flush_page_redo(session, ctrl);
+    }
+    /* Serial redo is one prefix: flushed_lfn >= lastest_lfn means this page's redo is durable. */
+    if (OGRAC_NEED_FLUSH_LOG(session, ctrl)) {
+        return log_flush(session, NULL, NULL, NULL, NULL);
+    }
     return OG_SUCCESS;
 }
 
@@ -1181,12 +1296,72 @@ static inline void log_calc_checksum(knl_session_t *session, page_head_t *page, 
 static status_t log_gbp_lock_before_store(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint64 lock_ptr;
+    uint32 home;
+    bool32 guarded;
+    status_t ret;
 
     if (shmem_page_meta == NULL) {
         return OG_SUCCESS;
     }
-
-    status_t ret = drc_gbp_distribute_lock_for_store(session, shmem_page_meta->lock_ptr, ctrl->page_id);
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: the master lock acquisition, no guards. */
+        ret = drc_gbp_distribute_lock_for_store(session, shmem_page_meta->lock_ptr, ctrl->page_id);
+        if (ret != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to lock shmem page before store",
+                ctrl->page_id.file, ctrl->page_id.page);
+        }
+        return ret;
+    }
+    home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    guarded = (bool32)(dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES && home != (uint32)DCS_SELF_INSTID(session));
+    if (guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_GUARD_UNAVAILABLE;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store lock meta SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] null shmem page lock before store",
+            ctrl->page_id.file, ctrl->page_id.page);
+        return OG_ERROR;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP store lock SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        ret = drc_gbp_distribute_lock_for_store(session, lock_ptr, ctrl->page_id);
+    }
     if (ret != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to lock shmem page before store",
             ctrl->page_id.file, ctrl->page_id.page);
@@ -1195,112 +1370,371 @@ static status_t log_gbp_lock_before_store(knl_session_t *session, buf_ctrl_t *ct
     return OG_SUCCESS;
 }
 
-static void log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *ctrl)
+static status_t log_gbp_unlock_after_store(knl_session_t *session, buf_ctrl_t *ctrl)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    uint64 lock_ptr;
+    uint32 home;
+    bool32 guarded;
 
     if (shmem_page_meta == NULL) {
+        return OG_SUCCESS;
+    }
+
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off order: unlock first, then clear the fence; failures only logged. */
+        if (drc_gbp_distribute_unlock(session, shmem_page_meta->lock_ptr, ctrl->page_id, LATCH_MODE_X) !=
+            OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to unlock shmem page after store, gbp_lock %d, "
+                           "gbp_store_pending %d, page_lsn %llu",
+                ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_lock_mode, (int32)ctrl->gbp_store_pending,
+                (uint64)ctrl->page->lsn);
+        }
+        if (ctrl->gbp_store_pending) {
+            drc_gbp_end_page_store(session, shmem_page_meta->lock_ptr);
+            ctrl->gbp_store_pending = 0;
+        }
+        return OG_SUCCESS;
+    }
+
+    home = dtc_gbp_sf_addr_home(shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        return DTC_GBP_HOME_DOWN;
+    }
+    guarded = (bool32)(dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES && home != (uint32)DCS_SELF_INSTID(session));
+    if (guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_GUARD_UNAVAILABLE;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP unlock meta SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        return OG_ERROR;
+    }
+    /*
+     * Clear the store fence while X is still held.  If X is released first,
+     * a peer can observe (x_held=false, readonly=true), acquire S and copy a
+     * page whose bulk stores are not remotely visible yet, then read
+     * readonly=false after we clear it and treat the torn page as fatal.
+     * Keeping the transition (x=1,ro=1) -> (x=1,ro=0) -> (x=0,ro=0) leaves
+     * no window in which a reader can enter during the fence.
+     */
+    if (ctrl->gbp_store_pending) {
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
+            SECUREC_UNLIKELY(ctrl->gbp_store_owner_sid != (uint16)session->id)) {
+            /*
+             * Another session owns the pending publish.  Its store fence must
+             * have blocked ours; if we still got here, do not touch its state.
+             */
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[GBP-STORE-FENCE-FOREIGN] %u-%u owner=%u self=%u flush_lsn=%llu",
+                ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_store_owner_sid,
+                (uint32)session->id, (uint64)ctrl->page->lsn);
+        } else {
+            {
+                cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+                if (guarded) {
+                    guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                        CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+                    if (guard == NULL) {
+                        return DTC_GBP_GUARD_UNAVAILABLE;
+                    }
+                    if (sigsetjmp(guard->jb, 1) != 0) {
+                        cm_ub_guard_leave();
+                        guard = NULL;
+                        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                        dtc_gbp_sf_mark_down(home, "GBP store fence SIGBUS");
+                        return DTC_GBP_STORE_ABANDONED;
+                    }
+                }
+                drc_gbp_end_page_store(session, lock_ptr);
+            }
+            ctrl->gbp_store_pending = 0;
+            if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+                ctrl->gbp_dml_base_lsn = 0;
+                ctrl->gbp_store_owner_sid = 0;
+            }
+        }
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                return DTC_GBP_GUARD_UNAVAILABLE;
+            }
+            if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                dtc_gbp_sf_mark_down(home, "GBP unlock SIGBUS");
+                return DTC_GBP_STORE_ABANDONED;
+            }
+        }
+        if (drc_gbp_distribute_unlock(session, lock_ptr, ctrl->page_id, LATCH_MODE_X) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to unlock shmem page after store, gbp_lock %d, "
+                           "gbp_store_pending %d, page_lsn %llu",
+                ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_lock_mode, (int32)ctrl->gbp_store_pending,
+                (uint64)ctrl->page->lsn);
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+/*
+ * A store into a peer pool whose server is gone cannot be completed.  The
+ * local page stays dirty (and is checkpointed from the local image); the
+ * binding is detached so the next reader does not retry a dead slot.  Never
+ * abort the instance for a shared-memory fault that the page layer can absorb.
+ */
+static void log_gbp_store_abandon(knl_session_t *session, buf_ctrl_t *ctrl, uint32 home, status_t status,
+    const char *where)
+{
+    (void)status;
+
+    if (home < DTC_UB_POOL_NODES && ctrl->shmem_page_meta != NULL &&
+        dtc_ub_address_node(ctrl->shmem_page_meta) == home) {
+        (void)dtc_gbp_sf_detach_ctrl(session, ctrl, home, where);
+    }
+}
+
+/*
+ * Switch-on owner publication.  Outlined so log_set_page_lsn_one carries no
+ * sigsetjmp or guard scopes on its switch-off path.
+ */
+static __attribute__((noinline)) void log_gbp_sf_publish_owner(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    remote_page_info_t *meta = ctrl->shmem_page_meta;
+    uint32 home = dtc_gbp_sf_addr_home(meta);
+    bool32 guarded = (bool32)(home < DTC_UB_POOL_NODES && home != (uint32)session->kernel->id);
+
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "store precheck");
         return;
     }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        bool32 faulted = OG_FALSE;
+        bool32 guard_missing = OG_FALSE;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                guard_missing = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+                faulted = OG_TRUE;
+            }
+        }
+        if (!faulted && !guard_missing) {
+            meta->xlog_owner_node = session->kernel->id;
+            remote_page_info_set_timeline_id(meta,
+                session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+        } else if (faulted) {
+            dtc_gbp_sf_mark_down(home, "GBP store meta owner SIGBUS");
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_STORE_ABANDONED, "store meta owner guard");
+        } else {
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_GUARD_UNAVAILABLE, "store meta owner guard depth");
+        }
+    }
+}
 
-    if (drc_gbp_distribute_unlock(session, shmem_page_meta->lock_ptr, ctrl->page_id, LATCH_MODE_X) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[GBP-BUF][%u-%u] failed to unlock shmem page after store, gbp_lock %d, "
-                       "gbp_store_pending %d, page_lsn %llu",
-            ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_lock_mode, (int32)ctrl->gbp_store_pending,
-            (uint64)ctrl->page->lsn);
+/*
+ * Switch-on GBP store at commit.  Outlined for the same reason as above.
+ */
+static __attribute__((noinline)) void log_gbp_sf_store_page(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn)
+{
+    uint32 home;
+    status_t store_status = OG_SUCCESS;
+
+    if (SECUREC_UNLIKELY(ctrl->gbp_store_pending &&
+        ctrl->gbp_store_owner_sid != (uint16)session->id)) {
+        /*
+         * Another session's pending store publishes the shared page body,
+         * which already contains this session's changes.  Publishing it
+         * again here would clear that owner's fence/base and could push a
+         * staler lineage over the slot.  Leave the publication to the owner.
+         */
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[GBP-STORE-FENCE-FOREIGN] %u-%u skip publish owner=%u self=%u page_lsn=%llu",
+            ctrl->page_id.file, ctrl->page_id.page, (uint32)ctrl->gbp_store_owner_sid,
+            (uint32)session->id, (uint64)ctrl->page->lsn);
+        return;
+    }
+    home = dtc_gbp_sf_addr_home(ctrl->shmem_page_meta);
+    if (home < DTC_UB_POOL_NODES && dtc_gbp_sf_is_down(home)) {
+        log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "store begin");
+        return;
+    }
+    {
+        /* Hold the actual pool through lock, copy, unlock and fence removal.
+         * A peer pool closing must not reject a store into the surviving pool. */
+        ub_access_scope_t store_scope __attribute__((cleanup(dtc_ub_scope_leave))) =
+            dtc_ub_scope_address(ctrl->shmem_page_meta);
+        if (!store_scope.entered) {
+            log_gbp_store_abandon(session, ctrl, home, DTC_GBP_HOME_DOWN, "no admitted UB scope");
+            return;
+        }
+        store_status = log_gbp_lock_before_store(session, ctrl);
+        if (store_status == OG_SUCCESS) {
+            store_status = dtc_buf_try_store_to_gbp(session, ctrl, lsn);
+        }
+        if (store_status == OG_SUCCESS) {
+            store_status = log_gbp_unlock_after_store(session, ctrl);
+        }
+        if (store_status == DTC_GBP_STORE_ABANDONED || store_status == DTC_GBP_HOME_DOWN ||
+            store_status == DTC_GBP_GUARD_UNAVAILABLE) {
+            if (home >= DTC_UB_POOL_NODES && ctrl->shmem_page_meta != NULL) {
+                home = dtc_gbp_sf_addr_home(ctrl->shmem_page_meta);
+            }
+            log_gbp_store_abandon(session, ctrl, home, store_status, "store path");
+        } else if (store_status != OG_SUCCESS) {
+            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to store shmem page %u-%u status=%d",
+                ctrl->page_id.file, ctrl->page_id.page, store_status);
+        }
+    }
+}
+
+/*
+ * Raise one page's lsn (and finish the bookkeeping that goes with it).  This is the body of
+ * log_set_page_lsn(), split out so the page parallel replay path can stamp a single page
+ * with the lsn of the group that actually changed it instead of stamping every page of the
+ * session with one lsn.
+ */
+void log_set_page_lsn_one(knl_session_t *session, buf_ctrl_t *ctrl, uint64 lsn, uint64 lfn)
+{
+    if (ctrl == NULL) {
+        OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] null ctrl: sid=%u spid=%u inst=%u lsn=%llu lfn=%llu",
+                       session->id, session->spid, session->kernel->id, lsn, lfn);
+        knl_panic(ctrl != NULL);
+        return;
+    }
+    if (!DB_CLUSTER_NO_CMS) {
+        /* GBP pages may keep lock_mode NULL while dirty; skip owner check when mapped to GBP.
+         * A page detached from a dead peer pool during a server fault has no
+         * shared owner to consult: the local image is the only authority. */
+        bool32 ub_page = session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL;
+        bool32 sf_local = OG_FALSE;
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            sf_local = dtc_gbp_sf_local_authority(ctrl);
+        }
+        bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page || sf_local;
+        if (!is_owner) {
+            OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u ctrl=%p page=%p "
+                           "ctrl_page=%u-%u lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u "
+                           "lsn=%llu page_lsn=%llu",
+                           session->id, session->spid, session->kernel->id, (void *)ctrl, (void *)ctrl->page,
+                           ctrl->page_id.file, ctrl->page_id.page, ctrl->lock_mode, ctrl->is_edp, ctrl->is_dirty,
+                           ctrl->is_remote_dirty, ctrl->is_readonly, lsn,
+                           ctrl->page == NULL ? 0 : ctrl->page->lsn);
+        }
+        knl_panic(is_owner);
+    }
+    ctrl->lastest_lfn = lfn;
+
+    /* diagnostic: trace where a replayed page gets its lsn raised (see rcy_pp_event_t) */
+    if (db_dual_cluster_enabled(session)) {
+        rcy_pp_note_lsn_stamp(session, (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page, lsn,
+                              (uint32)ctrl->page->pcn);
+    }
+    DB_SET_LSN(ctrl->page->lsn, lsn);
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && !OGRAC_SESSION_IN_RECOVERY(session)) {
+        (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
+        ctrl->gbp_version_owner = session->kernel->id;
+        ctrl->gbp_version_timeline = session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id];
+        ctrl->gbp_version_lsn = lsn;
+        ctrl->gbp_version_valid = OG_TRUE;
+        (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
+    }
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
+        SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: publish the owner directly, as the master did. */
+        ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
+        remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
+            session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
+    } else if (ctrl->shmem_page_meta != NULL) {
+        log_gbp_sf_publish_owner(session, ctrl);
+    }
+    /* Shared writer/timeline metadata is also published by the store while GBP X is held. */
+    log_calc_checksum(session, ctrl->page, g_cks_level);
+
+#ifdef __PROTECT_BUF__
+    if (!IS_BLOCK_RECOVER(session)) {
+        BUF_PROTECT_PAGE(ctrl->page);
+    }
+#endif
+
+#if defined(__arm__) || defined(__aarch64__)
+    CM_MFENCE;
+#endif
+    if (!DB_CLUSTER_NO_CMS) {
+        if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL) {
+            /* A GBP page is stored under its distributed lock below. */
+        } else {
+            knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) ||
+                dtc_gbp_sf_local_authority(ctrl));
+        }
     }
 
-    if (ctrl->gbp_store_pending) {
-        drc_gbp_end_page_store(session, shmem_page_meta->lock_ptr);
-        ctrl->gbp_store_pending = 0;
-        // OG_LOG_DEBUG_INF("[GBP-BUF][%u-%u]end page store fence, gbp_lock %d", ctrl->page_id.file,
-        //                    ctrl->page_id.page, ctrl->gbp_lock_mode);
+    /* Re-acquire GBP X at commit, store this page's stamped LSN, then unlock before cleaning read-only. */
+    if (session->kernel->attr.enable_gbp && ctrl->shmem_page_meta != NULL &&
+        SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: no lifetime scope and no store/unlock status handling. */
+        if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
+            CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
+                     ctrl->page_id.file, ctrl->page_id.page);
+        }
+        dtc_buf_try_store_to_gbp_base(session, ctrl, lsn);
+        log_gbp_unlock_after_store(session, ctrl);
+    } else if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && session->kernel->attr.enable_gbp &&
+        ctrl->shmem_page_meta != NULL) {
+        log_gbp_sf_store_page(session, ctrl, lsn);
+    }
+
+    log_reset_readonly(session, ctrl);
+
+    if (OGRAC_PARTIAL_RECOVER_SESSION(session) && dtc_rcy_rbp_partial_enabled(session)) {
+        rbp_partial_item_t *partial_item = dtc_rcy_rbp_partial_get_item(ctrl->page_id);
+        uint64 expect_lsn;
+
+        if (partial_item != NULL && partial_item->required && partial_item->rcy_item != NULL &&
+            partial_item->rcy_item->need_replay && partial_item->selected_pulled && !partial_item->verified) {
+            expect_lsn = dtc_rcy_rbp_partial_get_expect_lsn(partial_item);
+            if (expect_lsn > 0 && lsn >= expect_lsn) {
+                dtc_rcy_rbp_partial_mark_item_verified(partial_item);
+            }
+        }
     }
 }
 
 void log_set_page_lsn(knl_session_t *session, uint64 lsn, uint64 lfn)
 {
     for (uint32 i = 0; i < session->changed_count; i++) {
-        buf_ctrl_t *ctrl = session->changed_pages[i];
-        if (ctrl == NULL) {
-            OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] null ctrl: sid=%u spid=%u inst=%u index=%u changed_count=%u "
-                           "lsn=%llu lfn=%llu",
-                           session->id, session->spid, session->kernel->id, i, session->changed_count, lsn, lfn);
-            knl_panic(ctrl != NULL);
-        }
-        if (!DB_CLUSTER_NO_CMS) {
-            /* UB/GBP pages may keep lock_mode NULL while dirty; align with UB_dev0905 and skip owner check. */
-            bool32 ub_page = session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL;
-            bool32 is_owner = !DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl) || ub_page;
-            if (!is_owner) {
-                OG_LOG_RUN_ERR("[LOG][SET_PAGE_LSN] owner mismatch: sid=%u spid=%u inst=%u index=%u/%u "
-                               "ctrl=%p page=%p ctrl_page=%u-%u page_id=%u-%u "
-                               "lock=%u edp=%u dirty=%u remote_dirty=%u readonly=%u lsn=%llu page_lsn=%llu",
-                               session->id, session->spid, session->kernel->id, i, session->changed_count, (void *)ctrl,
-                               (void *)ctrl->page, ctrl->page_id.file, ctrl->page_id.page,
-                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).file,
-                               ctrl->page == NULL ? 0 : AS_PAGID(ctrl->page->id).page, ctrl->lock_mode, ctrl->is_edp,
-                               ctrl->is_dirty, ctrl->is_remote_dirty, ctrl->is_readonly, lsn,
-                               ctrl->page == NULL ? 0 : ctrl->page->lsn);
-            }
-            knl_panic(is_owner);
-        }
-        ctrl->lastest_lfn = lfn;
-
-        DB_SET_LSN(ctrl->page->lsn, lsn);
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            ctrl->shmem_page_meta->xlog_owner_node = session->kernel->id;
-            remote_page_info_set_timeline_id(ctrl->shmem_page_meta,
-                session->kernel->db.ctrl.core.instance_timeline_id[session->kernel->id]);
-        }
-        log_calc_checksum(session, ctrl->page, g_cks_level);
-
-#ifdef __PROTECT_BUF__
-        if (!IS_BLOCK_RECOVER(session)) {
-            BUF_PROTECT_PAGE(ctrl->page);
-        }
-#endif
-
-#if defined(__arm__) || defined(__aarch64__)
-        CM_MFENCE;
-#endif
-        if (!DB_CLUSTER_NO_CMS) {
-            if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-                // OG_LOG_DEBUG_INF("[LBP-COPY-TO-GBP][%u-%u] update session lsn: %llu page_type %u page_lsn %llu",
-                //                ctrl->page_id.file, ctrl->page_id.page, session->curr_lsn,
-                //                (uint32)ctrl->page->type, (uint64)ctrl->page->lsn);
-            } else {
-                knl_panic(!DB_IS_CLUSTER(session) || DCS_BUF_CTRL_IS_OWNER(session, ctrl));
-            }
-        }
-
-        // re-acquire GBP X at commit, store, then unlock before clean readonly
-        if (session->kernel->attr.enable_ubsmem && ctrl->shmem_page_meta != NULL) {
-            if (log_gbp_lock_before_store(session, ctrl) != OG_SUCCESS) {
-                CM_ABORT(0, "[GBP-BUF] ABORT INFO: failed to lock shmem page before store %u-%u",
-                    ctrl->page_id.file, ctrl->page_id.page);
-            }
-            dtc_buf_try_store_to_gbp(session, ctrl, session->curr_lsn);
-            log_gbp_unlock_after_store(session, ctrl);
-        }
-
-        log_reset_readonly(session, ctrl);
-
-        if (OGRAC_PARTIAL_RECOVER_SESSION(session) && dtc_rcy_rbp_partial_enabled(session)) {
-            rbp_partial_item_t *partial_item = dtc_rcy_rbp_partial_get_item(ctrl->page_id);
-            uint64 expect_lsn;
-
-            if (partial_item != NULL && partial_item->required && partial_item->rcy_item != NULL &&
-                partial_item->rcy_item->need_replay && partial_item->selected_pulled && !partial_item->verified) {
-                expect_lsn = dtc_rcy_rbp_partial_get_expect_lsn(partial_item);
-                if (expect_lsn > 0 && lsn >= expect_lsn) {
-                    dtc_rcy_rbp_partial_mark_item_verified(partial_item);
-                }
-            }
-        }
+        log_set_page_lsn_one(session, session->changed_pages[i], lsn, lfn);
     }
 
     session->changed_count = 0;
+    uint32 ub_mask = session->gbp_changed_ub_mask;
+    session->gbp_changed_ub_mask = 0;
+    dtc_ub_scope_unpin(ub_mask);
 }
 
 static bool32 log_commit_try_lock(knl_session_t *session, log_context_t *ogx)
@@ -1634,12 +2068,32 @@ static log_buffer_t *log_write_try_lock(knl_session_t *session, log_context_t *o
     }
 }
 
+/* The caller holds the selected redo buffer lock. */
+static inline void log_assign_group_lsn(knl_session_t *session, log_context_t *ogx)
+{
+    /* Only a cluster sender can arm tracking. Test under buf->lock so first
+     * activation also accounts for writers that were already in flight. */
+    if (SECUREC_UNLIKELY(db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) &&
+        cm_atomic32_get(&ogx->drain_tracking))) {
+        cm_spin_lock(&ogx->drain_lock, NULL);
+        session->curr_lsn = (uint64)DB_INC_LSN(session);
+        ogx->write_lsn = session->curr_lsn;
+        cm_spin_unlock(&ogx->drain_lock);
+    } else {
+        session->curr_lsn = (uint64)DB_INC_LSN(session);
+    }
+}
+
 static void log_write(knl_session_t *session)
 {
     log_buffer_t *buf = NULL;
     uint8 cur_slot = 0;
+    log_context_t *ogx = &session->kernel->redo_ctx;
 
     if (SECUREC_UNLIKELY(DB_NOT_READY(session))) {
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            para_log_abort_page_redo(session);
+        }
         return;
     }
     knl_panic_log((!DB_IS_READONLY(session) || DB_IS_MAXFIX(session) || !DB_IS_PRIMARY(&session->kernel->db)), "current DB is readonly.");
@@ -1650,10 +2104,19 @@ static void log_write(knl_session_t *session)
     uint32 log_size = (!rm->need_copy_logic_log) ? ori_group_size : (ori_group_size + rm->logic_log_size);
 
     if (log_size <= sizeof(log_group_t)) {
-        if (session->changed_count > 0) {
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            /* No WAL group. Still bump LSN when pages changed, same as serial. */
+            if (session->changed_count > 0) {
+                session->curr_lsn = (uint64)DB_INC_LSN(session);
+            }
+            para_log_abort_page_redo(session);
+        } else if (session->changed_count > 0) {
             /*
              * lsn is used to check if the page changed in btree split. for nologging table,
              * if page changed, there is no log recording, lsn should increase though.
+             * Deliberately NOT published to write_lsn: no redo is produced, so
+             * the drain certificate treats this clock bump as vacuum (see
+             * the drain-certificate construction in repl_log_send.c).
              */
             session->curr_lsn = (uint64)DB_INC_LSN(session);
         }
@@ -1690,8 +2153,8 @@ static void log_write(knl_session_t *session)
         continue;
     }
 
-    /* lsn of groups that inside one log_buf, must be ordered, so it must be protected by spinlock */
-    session->curr_lsn = (uint64)DB_INC_LSN(session);
+    log_assign_group_lsn(session, ogx);
+
     uint32 start_pos = buf->write_pos;
     buf->write_pos += total_size;
 
@@ -1868,7 +2331,11 @@ void log_recycle_file(knl_session_t *session, log_point_t *point)
     }
 
     log_context_t *ogx = &session->kernel->redo_ctx;
-    lrcv_context_t *lrcv = &session->kernel->lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+
+    if (lrcv == NULL) {
+        return;
+    }
     arch_log_id_t last_arch_log;
 
     arch_last_archived_log(session, ARCH_DEFAULT_DEST, &last_arch_log);
@@ -1894,6 +2361,24 @@ void log_recycle_file(knl_session_t *session, log_point_t *point)
             break;
         }
 
+        /*
+         * [RST-DIAG] This recycle path discards by the file-head ASN test
+         * (LOG_POINT_FILE_LT) and never consults the receiver's per-file
+         * last-batch watermark, unlike lrcv_recycle_file().  On a standby the
+         * redo files may still hold batches replay has not applied, so record
+         * every discard with the file's real write position: a discard with
+         * content (write_pos beyond the head) on a standby is a prime
+         * redo-loss candidate.
+         */
+        if (db_dual_cluster_enabled(session)) {
+            OG_LOG_RUN_WAR("[RST-DIAG] log_recycle_file discard: file %u [%u-%u] write_pos %llu (head_size %llu) "
+                           "point [%u-%u/%u/%llu] role %s curr_file %u active_file %u",
+                           file_id, file->head.rst_id, file->head.asn, (uint64)file->head.write_pos,
+                           (uint64)CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size), point->rst_id,
+                           point->asn, point->block_id, (uint64)point->lfn,
+                           DB_IS_PRIMARY(&session->kernel->db) ? "primary" : "standby", ogx->curr_file,
+                           ogx->active_file);
+        }
         file->ctrl->status = LOG_FILE_INACTIVE;
         file->ctrl->archived = OG_FALSE;
         OG_LOG_RUN_INF("recycle log file[%u] [%u-%u] rcy_point [%u-%u]",
@@ -2010,6 +2495,11 @@ void log_reset_file(knl_session_t *session, log_point_t *point)
     log_file_t *file = &ogx->files[file_id];
 
     file->head.write_pos = (uint64)point->block_id * file->ctrl->block_size;
+    if (db_dual_cluster_enabled(session) && file->ctrl->type != DEV_TYPE_ULOG && point->block_id == 0) {
+        /* Recovery may stop at the next file's block-zero sentinel before
+         * finding a valid batch. The writer must start after the file head. */
+        file->head.write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+    }
     ogx->free_size += log_file_freesize(file);
     log_unlatch_file(session, file_id);
 }
@@ -2065,6 +2555,7 @@ void log_atomic_op_begin(knl_session_t *session)
     log_context_t *ogx = &session->kernel->redo_ctx;
     log_group_t *group = (log_group_t *)session->log_buf;
     knl_panic_log(!session->atomic_op, "the atomic_op of session is true.");
+    knl_panic_log(session->gbp_changed_ub_mask == 0, "previous GBP changed-page pins remain");
     session->atomic_op = OG_TRUE;
     group->lsn = OG_INVALID_ID64;
     group->rmid = session->rmid;
@@ -2111,6 +2602,13 @@ void log_atomic_op_begin(knl_session_t *session)
 
     knl_end_session_wait(session, wait_event);
 
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        session->para_page_dep_n = 0;
+        /* A drop belongs to the previous op. This op has not published a page redo yet. */
+        if (para_log_page_redo_phase(session) == PARA_PAGE_REDO_DROP) {
+            para_log_set_page_redo_phase(session, PARA_PAGE_REDO_IDLE);
+        }
+    }
     knl_panic_log(session->page_stack.depth == 0, "page_stack's depth is abnormal, panic info: page_stack depth %u",
                   session->page_stack.depth);
     knl_panic_log(session->dirty_count == 0, "the dirty_count is abnormal, panic info: dirty_count %u",
@@ -3215,9 +3713,17 @@ status_t log_get_file_offset(knl_session_t *session, const char *file_name, alig
         return OG_ERROR;
     }
 
-    int64 file_size = cm_file_size(handle);
-    if (file_size == -1) {
-        cm_close_file(handle);
+    /*
+     * The handle may be a remote DSS/RAW device (e.g. +vg2/redo01.dat on a
+     * cluster standby), so the size must be queried through the device layer
+     * (cm_get_size_device -> dss_fseek).  A plain local lseek64
+     * (cm_file_size) on such a remote handle always fails with EBADF and
+     * sends the standby replay reader into an open/size/close error loop
+     * (observed right after BUILD STANDBY DATABASE transfers the redo files).
+     */
+    int64 file_size = -1;
+    if (cm_get_size_device(type, handle, &file_size) != OG_SUCCESS || file_size == -1) {
+        cm_close_device(type, &handle);
         OG_LOG_RUN_ERR("[LOG] failed to get %s size ", file_name);
         OG_THROW_ERROR(ERR_SEEK_FILE, 0, SEEK_END, errno);
         return OG_ERROR;
@@ -3250,10 +3756,10 @@ status_t log_get_file_offset(knl_session_t *session, const char *file_name, alig
         if (first_batch && !DB_IS_RAFT_ENABLED(session->kernel) &&
             (batch->head.point.asn != head.asn || batch->head.point.rst_id != head.rst_id)) {
             *offset = CM_CALC_ALIGN(sizeof(log_file_head_t), (uint32)head.block_size);
-            cm_close_file(handle);
-            OG_LOG_RUN_INF("[LOG] no need to repair file offset for %s, "
-                           "batch rstid/asn [%u/%u], file head rstid/asn [%u/%u]",
-                           file_name, batch->head.point.rst_id, batch->head.point.asn, head.rst_id, head.asn);
+            cm_close_device(type, &handle);
+            OG_LOG_DEBUG_INF("[LOG] no need to repair file offset for %s, "
+                             "batch rstid/asn [%u/%u], file head rstid/asn [%u/%u]",
+                             file_name, batch->head.point.rst_id, batch->head.point.asn, head.rst_id, head.asn);
             return OG_SUCCESS;
         }
 
@@ -3285,7 +3791,7 @@ status_t log_get_file_offset(knl_session_t *session, const char *file_name, alig
         }
     }
 
-    cm_close_file(handle);
+    cm_close_device(type, &handle);
     return OG_SUCCESS;
 }
 
@@ -3349,17 +3855,35 @@ status_t log_get_file_head(const char *file_name, log_file_head_t *head)
 {
     int32 handle = OG_INVALID_HANDLE;
     device_type_t type = cm_device_type(file_name);
+    aligned_buf_t read_buf = { 0 };
+
     if (cm_open_device(file_name, type, 0, &handle) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[LOG] failed to open %s", file_name);
         return OG_ERROR;
     }
 
-    if (cm_read_device(type, handle, 0, head, sizeof(log_file_head_t)) != OG_SUCCESS) {
+    /*
+     * RAW/ULOG devices require the read buffer to be 512B aligned; a stack
+     * buffer is not guaranteed to be aligned, so use an aligned heap buffer.
+     */
+    if (cm_aligned_malloc(CM_CALC_ALIGN(sizeof(log_file_head_t), FILE_BLOCK_SIZE), "log file head",
+                          &read_buf) != OG_SUCCESS) {
+        cm_close_device(type, &handle);
+        OG_LOG_RUN_ERR("[LOG] failed to alloc buffer for %s", file_name);
+        return OG_ERROR;
+    }
+
+    if (cm_read_device(type, handle, 0, read_buf.aligned_buf,
+                       CM_CALC_ALIGN(sizeof(log_file_head_t), FILE_BLOCK_SIZE)) != OG_SUCCESS) {
+        cm_aligned_free(&read_buf);
         cm_close_device(type, &handle);
         OG_LOG_RUN_ERR("[LOG] failed to read %s", file_name);
         return OG_ERROR;
     }
 
+    errno_t err = memcpy_sp(head, sizeof(log_file_head_t), read_buf.aligned_buf, sizeof(log_file_head_t));
+    knl_securec_check(err);
+    cm_aligned_free(&read_buf);
     cm_close_device(type, &handle);
     return OG_SUCCESS;
 }

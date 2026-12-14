@@ -1,31 +1,19 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_proj.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/ogsql_proj.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_proj.h"
 #include "ogsql_scan.h"
 #include "srv_instance.h"
 #include "pl_executor.h"
+#include "ogsql_row_limit.h"
 
 
 static status_t sql_get_rs_table_val(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
@@ -182,15 +170,10 @@ status_t sql_send_column(sql_stmt_t *stmt, sql_cursor_t *cursor, rs_column_t *rs
     }
 }
 
-status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
+/* Register and notify the client of an evaluated REF CURSOR result without evaluating the expression again. */
+static status_t sql_send_ref_cursor_result(sql_stmt_t *stmt, variant_t *value)
 {
     sql_stmt_t *sub_stmt = NULL;
-
-    value->is_null = OG_TRUE;
-
-    if (sql_exec_expr(stmt, rs_col->expr, value) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
 
     /* If the return type is cursor, send the cursor id to client. */
     if (value->type == OG_TYPE_CURSOR) {
@@ -206,6 +189,13 @@ status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *
     }
 
     return OG_SUCCESS;
+}
+
+status_t sql_send_calc_column(sql_stmt_t *stmt, rs_column_t *rs_col, variant_t *value)
+{
+    value->is_null = OG_TRUE;
+    OG_RETURN_IFERR(sql_exec_expr(stmt, rs_col->expr, value));
+    return sql_send_ref_cursor_result(stmt, value);
 }
 
 static void sql_free_array_vm_list(sql_stmt_t *stmt, sql_cursor_t *cursor)
@@ -239,7 +229,10 @@ status_t sql_send_row(sql_stmt_t *stmt, sql_cursor_t *cursor, bool32 *is_full)
 
     for (i = 0; i < tmp_cursor->columns->count; i++) {
         rs_column = (rs_column_t *)cm_galist_get(tmp_cursor->columns, i);
-        if (rs_column->type == RS_COL_COLUMN) {
+        if (tmp_cursor->row_limit_ctx != NULL) {
+            OG_RETURN_IFERR(sql_get_row_limit_output_value(stmt, tmp_cursor, i, &value));
+            OG_RETURN_IFERR(sql_send_ref_cursor_result(stmt, &value));
+        } else if (rs_column->type == RS_COL_COLUMN) {
             OG_RETURN_IFERR(sql_send_column(stmt, tmp_cursor, rs_column, &value));
         } else {
             OG_RETURN_IFERR(sql_send_calc_column(stmt, rs_column, &value));
@@ -374,6 +367,9 @@ status_t sql_send_generated_key_row(sql_stmt_t *stmt, int64 *serial_val)
 
 status_t sql_get_rs_value(sql_stmt_t *stmt, sql_cursor_t *cursor, uint32 id, variant_t *value)
 {
+    if (cursor->row_limit_ctx != NULL) {
+        return sql_get_row_limit_output_value(stmt, cursor, id, value);
+    }
     status_t status;
     rs_column_t *rs_col = NULL;
 
@@ -398,9 +394,57 @@ status_t sql_get_rs_value(sql_stmt_t *stmt, sql_cursor_t *cursor, uint32 id, var
     return status;
 }
 
+/*
+ * Outer reference is one element of an array column projected by the child.
+ * Fetch that element from the child column. The whole-array path copies the array onto
+ * 128KB VM pages and keeps them on the statement exec list until sql_send_row. HASH GROUP
+ * and CUBE hold every input row until grouping finishes, so each small array keeps one or
+ * two full pages. sql_get_element_from_knl_lob releases its private copy before returning.
+ *
+ * A redacted column is excluded. Its policy replaces the whole column value, and the
+ * original path applies the subscript to that masked array. Fetching the element first
+ * lets the policy overwrite the result and skips that subscript.
+ */
+static bool32 sql_can_fetch_child_array_element(sql_cursor_t *cursor, uint16 col, var_column_t *v_col)
+{
+    rs_column_t *rs_col = NULL;
+
+    /* OFFSET/FETCH owns the output source; its saved row must be read through sql_get_rs_value. */
+    if (cursor->row_limit_ctx != NULL || !VAR_COL_IS_ARRAY_ELEMENT(v_col) || cursor->eof ||
+        cursor->columns == NULL || col >= cursor->columns->count) {
+        return OG_FALSE;
+    }
+
+    rs_col = (rs_column_t *)cm_galist_get(cursor->columns, col);
+    return (bool32)(rs_col->type == RS_COL_COLUMN && rs_col->v_col.is_array && !rs_col->v_col.is_ddm_col &&
+        VAR_COL_IS_ARRAY_ALL(&rs_col->v_col));
+}
+
+static status_t sql_fetch_child_array_element(sql_stmt_t *stmt, sql_cursor_t *cursor, uint16 col, var_column_t *v_col,
+    variant_t *value)
+{
+    rs_column_t *rs_col = (rs_column_t *)cm_galist_get(cursor->columns, col);
+    var_column_t elem_col = rs_col->v_col;
+    status_t status;
+
+    elem_col.ss_start = v_col->ss_start;
+    elem_col.ss_end = v_col->ss_end;
+    elem_col.datatype = v_col->datatype;
+
+    OG_RETURN_IFERR(SQL_CURSOR_PUSH(stmt, cursor));
+    status = sql_get_table_value(stmt, &elem_col, value);
+    SQL_CURSOR_POP(stmt);
+    return status;
+}
+
 status_t sql_get_col_rs_value(sql_stmt_t *stmt, sql_cursor_t *cursor, uint16 col, var_column_t *v_col, variant_t *value)
 {
     variant_t tmp_var;
+    sql_cursor_t *proj_cursor = sql_get_proj_cursor(cursor);
+
+    if (sql_can_fetch_child_array_element(proj_cursor, col, v_col)) {
+        return sql_fetch_child_array_element(stmt, proj_cursor, col, v_col, value);
+    }
 
     if (sql_get_rs_value(stmt, cursor, col, value) != OG_SUCCESS) {
         return OG_ERROR;

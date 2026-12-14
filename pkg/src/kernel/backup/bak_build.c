@@ -1,42 +1,33 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * bak_build.c
- *
- *
- * IDENTIFICATION
- * src/kernel/backup/bak_build.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_backup_module.h"
+#include "knl_database.h"
 #include "bak_build.h"
 #include "cm_file.h"
 #include "cm_kmc.h"
 #include "knl_backup.h"
 #include "bak_restore.h"
 #include "knl_context.h"
+#include "bak_redo_layout.h"
 #include "dtc_database.h"
+#include "rc_reform.h"
 
-static void bak_set_build_params(bak_t *bak, cs_pipe_t *pipe, cs_packet_t *send_pack, cs_packet_t *recv_pack,
-                                 build_param_ctrl_t *ctrl)
+static status_t bak_set_build_params(knl_session_t *session, bak_t *bak, cs_pipe_t *pipe,
+    cs_packet_t *send_pack, cs_packet_t *recv_pack, build_param_ctrl_t *ctrl)
 {
     bak_remote_t *remote = &bak->remote;
     bak_attr_t *attr = &bak->record.attr;
     char ipstr[CM_MAX_IP_LEN];
+    errno_t ret;
 
     bak->record.start_time = (uint64)cm_now();
     bak->is_building = OG_TRUE;
@@ -59,26 +50,44 @@ static void bak_set_build_params(bak_t *bak, cs_pipe_t *pipe, cs_packet_t *send_
     bak->proc_count = ctrl->parallelism;
     bak->backup_buf_size = ctrl->buffer_size;
 
+    /* Dual-cluster BUILD spools peer archives under the local backup path. */
+    if (db_dual_cluster_enabled(session)) {
+        ret = sprintf_s(bak->record.path, OG_MAX_BACKUP_PATH_LEN, DEFAULT_BAKCUPFILE_FORMAT,
+                        bak->kernel->home, bak->record.start_time);
+        knl_securec_check_ss(ret);
+        if (cm_create_device_dir_ex(cm_device_type(bak->record.path), bak->record.path) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BUILD] failed to create build backup path %s", bak->record.path);
+            return OG_ERROR;
+        }
+    }
+
     remote->pipe = pipe;
     remote->send_pack = send_pack;
     remote->recv_pack = recv_pack;
 
-    errno_t ret = strncpy_s(bak->peer_host, OG_HOST_NAME_BUFFER_SIZE, cm_inet_ntop(
+    ret = strncpy_s(bak->peer_host, OG_HOST_NAME_BUFFER_SIZE, cm_inet_ntop(
         (struct sockaddr *)&pipe->link.tcp.remote.addr, ipstr, CM_MAX_IP_LEN), OG_HOST_NAME_BUFFER_SIZE - 1);
     knl_securec_check(ret);
 
     OG_LOG_RUN_INF("[BUILD] is increment %u, base lsn %llu ", ctrl->is_increment, ctrl->base_lsn);
+    return OG_SUCCESS;
 }
 
 bool32 knl_brain_repair_check(knl_session_t *session)
 {
-    reset_log_t *reset_log = &session->kernel->lrcv_ctx.primary_resetlog;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     log_point_t *rcy = &dtc_my_ctrl(session)->rcy_point;
 
-    if ((kernel->lrcv_ctx.dbid != 0) && (kernel->lrcv_ctx.dbid != kernel->db.ctrl.core.dbid)) {
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "primary info");
+        return OG_FALSE;
+    }
+    reset_log_t *reset_log = &lrcv->primary_resetlog;
+
+    if ((lrcv->dbid != 0) && (lrcv->dbid != kernel->db.ctrl.core.dbid)) {
         OG_LOG_RUN_ERR("[REPAIR] primary dbid [%u] is not equal to standby dbid [%u], need repair",
-            kernel->lrcv_ctx.dbid, kernel->db.ctrl.core.dbid);
+            lrcv->dbid, kernel->db.ctrl.core.dbid);
         OG_THROW_ERROR(ERR_INVALID_OPERATION, ", primary dbid is not equal to standby dbid.");
         return OG_FALSE;
     }
@@ -274,14 +283,25 @@ static status_t build_find_batch(knl_session_t *session, device_type_t type, int
     uint64 size;
     uint64 remain_size;
     uint64 buf_size = (uint64)align_buf->buf_size;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     bool32 finished = OG_FALSE;
     log_batch_t *batch = NULL;
     log_batch_tail_t *tail = NULL;
     char *buf = align_buf->aligned_buf;
     uint64 last_lfn = 0;
 
-    int64 file_size = cm_file_size(*handle);
-    if (file_size == -1) {
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "primary info");
+        return OG_ERROR;
+    }
+
+    /*
+     * handle may be a remote DSS/RAW device on a cluster standby; query the
+     * size through the device layer instead of a local lseek64, which always
+     * fails (EBADF) on a remote handle.
+     */
+    int64 file_size = -1;
+    if (cm_get_size_device(type, *handle, &file_size) != OG_SUCCESS || file_size == -1) {
         OG_LOG_RUN_ERR("[BUILD] failed to get log [%u-%u] size ", point->rst_id, point->asn);
         OG_THROW_ERROR(ERR_SEEK_FILE, 0, SEEK_END, errno);
         return OG_ERROR;
@@ -318,14 +338,13 @@ static status_t build_find_batch(knl_session_t *session, device_type_t type, int
             last_lfn = batch->head.point.lfn;
             if (batch->head.point.lfn == point->lfn) {
                 finished = OG_TRUE;
-                if (session->kernel->lrcv_ctx.primary_reset_log_scn == batch->scn ||
-                    session->kernel->lrcv_ctx.primary_reset_log_scn == 0) {
+                if (lrcv->primary_reset_log_scn == batch->scn || lrcv->primary_reset_log_scn == 0) {
                     *data_size = batch->size;
                 } else {
                     *data_size = 0;
                     OG_LOG_RUN_ERR("[BUILD] For same lfn [%llu] in resetlog, scn from primary and standby [%llu/%llu] "
                                    "is different, break-brain build is not allowed", (uint64)point->lfn,
-                                   session->kernel->lrcv_ctx.primary_reset_log_scn, batch->scn);
+                                   lrcv->primary_reset_log_scn, batch->scn);
                 }
                 break;
             }
@@ -445,6 +464,9 @@ static status_t bak_build_prepare(knl_session_t *session)
     offset += BACKUP_BUFFER_SIZE(bak);
 
     bak_reset_process_ctrl(bak, OG_TRUE);
+    // build on a standby must be self-contained: allocate the backup process sessions
+    // (write threads use them), a fresh standby may never have run backup/restore before
+    bak_reset_stats_and_alloc_sess(session);
     bak->compress_buf = buf + offset;
     offset += BACKUP_BUFFER_SIZE(bak);
     /*
@@ -541,6 +563,14 @@ void bak_build_end(knl_session_t *session)
         OG_LOG_RUN_INF("[BUILD] build failed, error code :%d, %s", error_info->err_code, error_info->err_msg);
     }
 
+    // release the arch rw buffer allocated for the standby build (see bak_build_start);
+    // a subsequent build retry re-allocates it
+    arch_context_t *arch_ctx = &session->kernel->arch_ctx;
+    arch_proc_context_t *proc_ctx = &arch_ctx->arch_proc[ARCH_DEFAULT_DEST - 1];
+    if (db_dual_cluster_enabled(session) && proc_ctx->arch_rw_buf.aligned_buf.aligned_buf != NULL) {
+        arch_release_proc_resource(proc_ctx);
+    }
+
     build_disconnect(bak);
 
     bak->failed = OG_FALSE;
@@ -565,13 +595,32 @@ static status_t bak_build_connect(knl_session_t *session)
     char bind_host[OG_HOST_NAME_BUFFER_SIZE];
     int32 ret;
 
-    if (lrcv_get_primary_server(session, OG_BACKUP_RETRY_COUNT, server_host, OG_HOST_NAME_BUFFER_SIZE,
-        &port) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
+    if (db_dual_cluster_enabled(session) && session->kernel->attr.primary_repl_addr[0] != '\0') {
+        // cluster standby build is decoupled from redo transport, connect to the primary
+        // cluster reform master's repl listener directly via PRIMARY_REPL_ADDR
+        text_t addr_text;
+        text_t host_part;
+        text_t port_part;
+        cm_str2text(session->kernel->attr.primary_repl_addr, &addr_text);
+        if (!cm_split_rtext(&addr_text, ':', '\0', &host_part, &port_part) || host_part.len == 0 ||
+            port_part.len == 0) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "PRIMARY_REPL_ADDR");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(cm_text2str(&host_part, server_host, OG_HOST_NAME_BUFFER_SIZE));
+        ret = strncpy_s(url, sizeof(url), session->kernel->attr.primary_repl_addr,
+            strlen(session->kernel->attr.primary_repl_addr));
+        knl_securec_check(ret);
+    } else {
+        // non-cluster scenario keeps the learned primary info path (lsnd connected first)
+        if (lrcv_get_primary_server(session, OG_BACKUP_RETRY_COUNT, server_host, OG_HOST_NAME_BUFFER_SIZE,
+            &port) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
 
-    ret = snprintf_s(url, sizeof(url), sizeof(url) - 1, "%s:%u", server_host, (uint32)port);
-    knl_securec_check_ss(ret);
+        ret = snprintf_s(url, sizeof(url), sizeof(url) - 1, "%s:%u", server_host, (uint32)port);
+        knl_securec_check_ss(ret);
+    }
     OG_LOG_RUN_INF("[BUILD] remote backup, standby connect to primary %s", url);
 
     remote->pipe->connect_timeout = REPL_CONNECT_TIMEOUT;
@@ -597,6 +646,19 @@ static status_t bak_build_start(knl_session_t *session)
 
     if (arch_init(session) != OG_SUCCESS) {
         return OG_ERROR;
+    }
+
+    // the standby build restore path records archive info while restoring arch
+    // files in parallel (arch_save_archinfo flushes the arch file head through
+    // the arch rw buffer); arch_start normally allocates this buffer but it is
+    // primary-only, so allocate it here for the standby build
+    arch_context_t *arch_ctx = &session->kernel->arch_ctx;
+    arch_proc_context_t *proc_ctx = &arch_ctx->arch_proc[ARCH_DEFAULT_DEST - 1];
+    if (db_dual_cluster_enabled(session) && proc_ctx->arch_rw_buf.aligned_buf.aligned_buf == NULL) {
+        proc_ctx->data_type = arch_ctx->data_type;
+        if (arch_init_proc_resource(session, proc_ctx) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
     }
 
     if (bak_alloc_compress_context(session, OG_FALSE) != OG_SUCCESS) {
@@ -649,20 +711,26 @@ static inline bool32 rst_restart_from_file_end(bak_t *bak, bak_start_msg_t *star
     return (BAK_IS_FULL_BUILDING(bak) && bak->need_check && bak->file_count != start_msg->curr_file_index);
 }
 
-static status_t rst_read_start_msg(knl_session_t *session, bak_start_msg_t *start_msg)
+static status_t rst_read_start_msg(knl_session_t *session, bak_start_msg_t *start_msg, bool32 *file_start_ack_pending)
 {
     bak_t *bak = &session->kernel->backup_ctx.bak;
     bool32 read_end = OG_FALSE;
 
-    if (rst_agent_read_head(bak, BAK_PKG_FILE_START, &bak->remote.remain_data_size, &read_end) != OG_SUCCESS) {
+    if (rst_agent_read_head(bak, BAK_PKG_FILE_START, &bak->remote.remain_data_size, &read_end) != OG_SUCCESS || read_end) {
         return OG_ERROR;
     }
 
-    if (bak_agent_recv(bak, (char *)start_msg, sizeof(bak_start_msg_t)) != OG_SUCCESS) {
+    /* FILE_START version and length have already been checked by rst_agent_read_head. */
+    if (bak_agent_recv(bak, (char *)start_msg, bak->remote.remain_data_size) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    if (bak->remote.remain_data_size == sizeof(bak_start_msg_v1_t)) {
+        bak_start_msg_from_v1(start_msg, session->kernel->id);
+    }
 
-    if (bak_agent_send_pkg(bak, BAK_PKG_ACK) != OG_SUCCESS) {
+    *file_start_ack_pending = BAK_IS_FULL_BUILDING(bak) && bak->is_first_link &&
+        start_msg->type == BAK_MSG_TYPE_DATA && !__atomic_load_n(&bak->datafile_ready, __ATOMIC_ACQUIRE);
+    if (!*file_start_ack_pending && bak_agent_send_pkg(bak, BAK_PKG_ACK) != OG_SUCCESS) {
         return OG_ERROR;
     }
     OG_LOG_RUN_INF("[RESTORE]: type:%u, file_id:%u, curr_file_index:%u", start_msg->type, start_msg->file_id,
@@ -680,6 +748,13 @@ static status_t rst_read_start_msg(knl_session_t *session, bak_start_msg_t *star
         bak->need_check = OG_FALSE;
         bak->files[bak->file_count].type = rst_calc_file_type(start_msg->type);
         bak->files[bak->file_count].id = start_msg->file_id;
+        if (start_msg->inst_id >= OG_MAX_INSTANCES) {
+            return OG_ERROR;
+        }
+        bak->files[bak->file_count].inst_id = start_msg->inst_id;
+        if (bak->files[bak->file_count].type == BACKUP_CTRL_FILE) {
+            bak->files[bak->file_count].size = (uint64)CTRL_MAX_PAGES(session) * OG_DFLT_CTRL_BLOCK_SIZE;
+        }
         bak->curr_file_index = bak->file_count;
         bak->file_count++;
     }
@@ -709,19 +784,20 @@ static bak_stage_t rst_calc_stage(uint32 type)
     return stage;
 }
 
-static status_t rst_build_receive_files(knl_session_t *session)
+static status_t rst_build_receive_files(knl_session_t *session, bool32 *file_start_ack_pending)
 {
     bak_t *bak = &session->kernel->backup_ctx.bak;
     bak_start_msg_t start_msg;
     bak_stage_t stage = BACKUP_CTRL_STAGE;
 
     bak->head_is_built = OG_FALSE;
+    __atomic_store_n(&bak->redo_layout_restore_ready, OG_FALSE, __ATOMIC_RELEASE);
     while (!bak->failed && stage != BACKUP_HEAD_STAGE) {
         if (bak_check_session_status(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
 
-        if (rst_read_start_msg(session, &start_msg) != OG_SUCCESS) {
+        if (rst_read_start_msg(session, &start_msg, file_start_ack_pending) != OG_SUCCESS) {
             return OG_ERROR;
         }
 
@@ -736,6 +812,17 @@ static status_t rst_build_receive_files(knl_session_t *session)
             bak->progress.stage = stage;
         }
 
+        if (*file_start_ack_pending) {
+            // Publish the data stage before waiting: the restore writer uses it to prepare the datafiles.
+            OG_LOG_RUN_INF("[BUILD] wait for datafiles before acknowledging file start, file id %u", start_msg.file_id);
+            if (rst_wait_build_datafile_ready(session) != OG_SUCCESS ||
+                bak_agent_send_pkg(bak, BAK_PKG_ACK) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            *file_start_ack_pending = OG_FALSE;
+            OG_LOG_RUN_INF("[BUILD] datafiles ready, acknowledged file start, file id %u", start_msg.file_id);
+        }
+
         bak_file_type_t type = rst_calc_file_type(start_msg.type);
         if (type >= BACKUP_DATA_FILE && type <= BACKUP_ARCH_FILE && bak_paral_task_enable(session)) {
             if (rst_stream_read_file(session) != OG_SUCCESS) {
@@ -743,6 +830,11 @@ static status_t rst_build_receive_files(knl_session_t *session)
             }
         } else {
             if (rst_read_file(session, bak->curr_file_index) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            // Raw cluster DATA/LOG/ARCH reads consume FILE_END in rst_read_file_data().
+            if ((!db_dual_cluster_enabled(session) || type < BACKUP_DATA_FILE || type > BACKUP_ARCH_FILE) &&
+                rst_wait_agent_process(bak) != OG_SUCCESS) {
                 return OG_ERROR;
             }
         }
@@ -770,9 +862,12 @@ static status_t rst_build_head(knl_session_t *session)
     bak_head_t *head = (bak_head_t *)bak->backup_buf;
     int32 expect_size = (int32)sizeof(bak_head_t);
 
+    OG_LOG_DEBUG_INF("[BUILD] rst_build_head: read head begin");
     if (rst_read_data(ctx, (void *)head, buf_size, &read_size, &read_end, 0) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BUILD TRACE] rst_build_head: read head failed");
         return OG_ERROR;
     }
+    OG_LOG_DEBUG_INF("[BUILD] rst_build_head: read head done, size=%d end=%u", read_size, read_end);
 
     if (rst_read_check_size(read_size, expect_size, "backupset head") != OG_SUCCESS) {
         return OG_ERROR;
@@ -785,13 +880,43 @@ static status_t rst_build_head(knl_session_t *session)
         }
     }
 
+    bool32 restore_redo_layout = db_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak);
+    if (restore_redo_layout) {
+        /* The file writer must finish creating/extending the original groups
+         * before the HEAD reader restores their verified prefixes. */
+        while (!__atomic_load_n(&bak->redo_layout_restore_ready, __ATOMIC_ACQUIRE)) {
+            if (bak->failed || bak_check_session_status(session) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            cm_sleep(1);
+        }
+        OG_LOG_RUN_INF("[BUILD TRACE] rst_build_head: layout restore ready, send head ack");
+        if (bak_agent_send_pkg(bak, BAK_PKG_ACK) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BUILD TRACE] rst_build_head: send head ack failed");
+            return OG_ERROR;
+        }
+    }
+    OG_LOG_DEBUG_INF("[BUILD] rst_build_head: set head begin");
     if (rst_set_head(session, head, OG_FALSE) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BUILD TRACE] rst_build_head: set head failed");
         return OG_ERROR;
+    }
+    OG_LOG_DEBUG_INF("[BUILD] rst_build_head: set head done");
+
+    if (restore_redo_layout) {
+        OG_LOG_RUN_INF("[BUILD TRACE] rst_build_head: receive redo layout begin");
+        if (rst_receive_redo_layout(session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BUILD TRACE] rst_build_head: receive redo layout failed");
+            return OG_ERROR;
+        }
+        OG_LOG_RUN_INF("[BUILD TRACE] rst_build_head: receive redo layout done");
     }
 
     if (rst_wait_agent_process(bak) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BUILD TRACE] rst_build_head: wait file end failed");
         return OG_ERROR;
     }
+    OG_LOG_DEBUG_INF("[BUILD] rst_build_head: wait file end done");
     bak->head_is_built = OG_TRUE;
 
     return OG_SUCCESS;
@@ -952,7 +1077,12 @@ static status_t build_analyze_redo(knl_session_t *session, log_point_t *curr_poi
 
 static status_t build_repair_prepare(knl_session_t *session, uint64 *base_lsn)
 {
-    reset_log_t resetlog = session->kernel->lrcv_ctx.primary_resetlog;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "primary info");
+        return OG_ERROR;
+    }
+    reset_log_t resetlog = lrcv->primary_resetlog;
     aligned_buf_t log_buf = session->kernel->backup_ctx.bak.log_buf;
     log_point_t target_point;
     uint32 data_size = 0;
@@ -1214,7 +1344,6 @@ static status_t rst_load_ctrlfile(knl_session_t *session)
     node->archived_end = 0;
     db->ctrl.core.build_completed = OG_FALSE;
     db->ctrl.core.db_role = bak->is_building ? REPL_ROLE_PHYSICAL_STANDBY : REPL_ROLE_PRIMARY;
-    bak->ctrlfile_completed = OG_TRUE;
 
     return OG_SUCCESS;
 }
@@ -1260,11 +1389,12 @@ static status_t rst_check_ctrl_file(knl_session_t *session)
         return OG_ERROR;
     }
     OG_LOG_RUN_INF("[BUILD] check file amount/name successfully");
+    bak->ctrlfile_completed = OG_TRUE;
 
     return OG_SUCCESS;
 }
 
-static status_t rst_build_restore(knl_session_t *session)
+static status_t rst_build_restore(knl_session_t *session, bool32 *file_start_ack_pending)
 {
     if (rst_restore_config_param(session) != OG_SUCCESS) {
         return OG_ERROR;
@@ -1274,7 +1404,7 @@ static status_t rst_build_restore(knl_session_t *session)
         return OG_ERROR;
     }
 
-    if (rst_build_receive_files(session) != OG_SUCCESS) {
+    if (rst_build_receive_files(session, file_start_ack_pending) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -1337,9 +1467,27 @@ static status_t bak_obtain_build_progress(bak_t *bak, bak_process_t *proc, const
         return OG_ERROR;
     }
 
+    uint32 page_size = DEFAULT_PAGE_SIZE(proc->session);
+    if (bak_get_build_stage(&build_progress->stage) == BUILD_DATA_STAGE &&
+        (build_progress->data_offset < page_size || build_progress->data_offset % page_size != 0)) {
+        OG_LOG_RUN_ERR("[BUILD] invalid data offset %llu in %s, page size %u",
+            build_progress->data_offset, file_name, page_size);
+        return OG_ERROR;
+    }
+
     bak->file_count = build_progress->curr_file_index;
+    if (BAK_IS_FULL_BUILDING(bak) && bak->proc_count == BUILD_SINGLE_THREAD) {
+        // Preserve the resume boundary before the writer resets build progress.
+        proc->assign_ctrl.file_id = build_progress->file_id;
+        proc->assign_ctrl.fill_offset = build_progress->data_offset;
+    }
 
     return OG_SUCCESS;
+}
+
+static bool32 bak_build_breakpoint_rejected(int32 err_code)
+{
+    return err_code == ERR_BACKUP_TIMEOUT || err_code == ERR_BUILD_BREAKPOINT_EXPIRED;
 }
 
 static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, bak_process_t *proc)
@@ -1354,7 +1502,7 @@ static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, ba
     bool32 read_end = OG_FALSE;
     int32 read_size;
 
-    head.ver = BAK_AGENT_PROTOCOL;
+    head.ver = db_dual_cluster_enabled(session) ? BAK_AGENT_PROTOCOL_CLUSTER : BAK_AGENT_PROTOCOL;
     head.serial_number = bak->remote.serial_number++;
     head.cmd = BAK_PKG_START;
     head.len = sizeof(bak_agent_head_t) + sizeof(build_param_ctrl_t) + sizeof(build_progress_t);
@@ -1399,6 +1547,17 @@ static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, ba
     }
 
     if (rst_agent_read(bak, (char *)&primary_start_time, sizeof(int32), &read_size, &read_end) != OG_SUCCESS) {
+        if (BAK_IS_FULL_BUILDING(bak) && !bak->is_first_link &&
+            cm_get_error_code() == ERR_BACKUP_RESTORE &&
+            bak_build_breakpoint_rejected(bak->error_info.err_code)) {
+            bak->need_retry = OG_FALSE;
+            if (rst_delete_track_file(session, bak, OG_FALSE) == OG_SUCCESS) {
+                OG_LOG_RUN_INF("[BUILD] primary rejected build breakpoint, track file removed; "
+                               "check restored files before starting a new full build");
+            } else {
+                OG_LOG_RUN_ERR("[BUILD] primary rejected build breakpoint, failed to remove track file");
+            }
+        }
         return OG_ERROR;
     }
 
@@ -1528,17 +1687,23 @@ static status_t bak_agent_send_diff_pages(knl_session_t *session)
     return OG_SUCCESS;
 }
 
-inline static void bak_brain_close_file(int32 *handle, uint32 count)
+inline static void bak_brain_close_file(device_type_t *types, int32 *handle, uint32 count)
 {
     for (uint32 i = 0; i < count; i++) {
-        cm_close_file(handle[i]);
+        if (handle[i] != OG_INVALID_HANDLE) {
+            cm_close_device(types[i], &handle[i]);
+        }
     }
 }
 
 static status_t bak_brain_reset_page(knl_session_t *session)
 {
     int32 handles[OG_MAX_DATA_FILES];
+    device_type_t handle_types[OG_MAX_DATA_FILES];
     errno_t ret = memset_sp(handles, OG_MAX_DATA_FILES * sizeof(int32), -1, OG_MAX_DATA_FILES * sizeof(int32));
+    knl_securec_check(ret);
+    ret = memset_sp(handle_types, OG_MAX_DATA_FILES * sizeof(device_type_t), 0,
+                    OG_MAX_DATA_FILES * sizeof(device_type_t));
     knl_securec_check(ret);
     build_analyse_item_t *item = NULL;
     bak_t *bak = &session->kernel->backup_ctx.bak;
@@ -1558,11 +1723,12 @@ static status_t bak_brain_reset_page(knl_session_t *session)
             OG_LOG_RUN_ERR("[REPAIR] failed to open datafile %s", df->ctrl->name);
             return OG_ERROR;
         }
+        handle_types[item->page_id->file] = df->ctrl->type;
         int64 offset = (int64)item->page_id->page * DEFAULT_PAGE_SIZE(session);
         if (cm_write_device(df->ctrl->type, handles[item->page_id->file], offset, buf, DEFAULT_PAGE_SIZE(session)) !=
             OG_SUCCESS) {
             OG_LOG_RUN_ERR("[REPAIR] failed to write datafile %s", df->ctrl->name);
-            bak_brain_close_file(handles, OG_MAX_DATA_FILES);
+            bak_brain_close_file(handle_types, handles, OG_MAX_DATA_FILES);
             return OG_ERROR;
         }
         OG_LOG_DEBUG_INF("[REPAIR] brain reset page %u-%u", item->page_id->file, item->page_id->page);
@@ -1574,13 +1740,13 @@ static status_t bak_brain_reset_page(knl_session_t *session)
             continue;
         }
         if (db_fdatasync_file(session, handles[i]) != OG_SUCCESS) {
-            bak_brain_close_file(handles, OG_MAX_DATA_FILES);
+            bak_brain_close_file(handle_types, handles, OG_MAX_DATA_FILES);
             OG_LOG_RUN_ERR("[REPAIR] failed to fdatasync datafile");
             return OG_ERROR;
         }
     }
 
-    bak_brain_close_file(handles, OG_MAX_DATA_FILES);
+    bak_brain_close_file(handle_types, handles, OG_MAX_DATA_FILES);
     return OG_SUCCESS;
 }
 
@@ -1612,8 +1778,13 @@ static status_t bak_build_from_remote(knl_session_t *session)
         }
     }
 
-    if (rst_build_restore(session) != OG_SUCCESS) {
-        if (!bak->need_retry) {
+    bool32 file_start_ack_pending = OG_FALSE;
+    if (rst_build_restore(session, &file_start_ack_pending) != OG_SUCCESS) {
+        if (file_start_ack_pending) {
+            // Release the primary's FILE_START wait before joining the restore writer.
+            bak->failed = OG_TRUE;
+            build_disconnect(bak);
+        } else if (!bak->need_retry) {
             OG_LOG_RUN_INF("[RESTORE] restore failed, no more retry");
             (void)bak_agent_send_pkg(bak, BAK_PKG_ACK);
         }
@@ -1716,7 +1887,7 @@ static status_t bak_build_prepare_attr(knl_session_t *session, build_param_ctrl_
 status_t bak_build_restore(knl_session_t *session, build_param_ctrl_t *ctrl)
 {
     bak_context_t *ogx = &session->kernel->backup_ctx;
-    lrcv_context_t *lrcv_ctx = &session->kernel->lrcv_ctx;
+    lrcv_context_t *lrcv_ctx = lrcv_get_local_stream(session);
     bak_t *bak = &ogx->bak;
 
     OG_LOG_RUN_INF("[BUILD] build start, compress method %s, compress level %u, is increment %u, is repair %u, "
@@ -1724,7 +1895,7 @@ status_t bak_build_restore(knl_session_t *session, build_param_ctrl_t *ctrl)
                    ctrl->is_repair, ctrl->buffer_size / SIZE_M(1));
     bak->need_retry = OG_FALSE;
 
-    if (lrcv_ctx->thread.closed) {
+    if (!db_dual_cluster_enabled(session) && (lrcv_ctx == NULL || lrcv_ctx->thread.closed)) {
         OG_THROW_ERROR(ERR_LRCV_NOT_READY);
         return OG_ERROR;
     }
@@ -1763,7 +1934,7 @@ static void bak_send_error(bak_t *bak, cs_pipe_t *pipe, int32 max_pkg_size)
     const char *error_msg = NULL;
     int32 receive_size;
 
-    if (!bak->build_stopped && bak->need_retry) {
+    if (!bak->build_stopped && bak->need_retry && !bak_build_breakpoint_rejected(cm_get_error_code())) {
         return;
     }
 
@@ -1811,6 +1982,22 @@ static status_t bak_build_wait_start(knl_session_t *session, cs_pipe_t *pipe, bu
         return OG_ERROR;
     }
 
+    uint8 expected_version = db_dual_cluster_enabled(session) ? BAK_AGENT_PROTOCOL_CLUSTER : BAK_AGENT_PROTOCOL;
+    if (head.cmd == BAK_PKG_START && head.ver == BAK_AGENT_PROTOCOL_CLUSTER &&
+        head.len == sizeof(bak_agent_head_t) + sizeof(build_param_ctrl_t) + sizeof(build_progress_t) &&
+        !db_dual_cluster_enabled(session)) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ",primary instance has not enabled dual-cluster BUILD; set CLUSTER_DATABASE=TRUE and "
+            "ENABLE_DUAL_CLUSTER=TRUE on every primary instance and restart before BUILD");
+        bak_send_error(&session->kernel->backup_ctx.bak, pipe,
+            (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
+        return OG_ERROR;
+    }
+    if (head.ver != expected_version || head.len != sizeof(bak_agent_head_t) + sizeof(build_param_ctrl_t) +
+        sizeof(build_progress_t)) {
+        OG_THROW_ERROR(ERR_INVALID_BACKUP_PACKET, head.len);
+        return OG_ERROR;
+    }
     if (head.cmd != BAK_PKG_START) {
         OG_THROW_ERROR(ERR_NOT_EXPECTED_BACKUP_PACKET, BAK_PKG_START, head.cmd);
         return OG_ERROR;
@@ -1925,6 +2112,16 @@ status_t bak_build_backup(knl_session_t *session, cs_pipe_t *pipe, cs_packet_t *
         return OG_ERROR;
     }
 
+    if (db_dual_cluster_enabled(session) && !rc_is_master()) {
+        // build service is master-only in cluster mode, consistent with log shipping
+        // topology (standby lrcv accepts only one primary connection)
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, ", build must be served by reform master");
+        bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
+        return OG_ERROR;
+    }
+    OG_LOG_RUN_INF("[BUILD] build service on master node, clustered:%u, node_count:%u, db_role:%u",
+        DB_ATTR_CLUSTER(session), session->kernel->db.ctrl.core.node_count, session->kernel->db.ctrl.core.db_role);
+
     if (bak_precheck(session) != OG_SUCCESS) {
         bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
         return OG_ERROR;
@@ -1935,7 +2132,11 @@ status_t bak_build_backup(knl_session_t *session, cs_pipe_t *pipe, cs_packet_t *
         return OG_ERROR;
     }
 
-    bak_set_build_params(&ogx->bak, pipe, send_pack, recv_pack, &ctrl);
+    if (bak_set_build_params(session, &ogx->bak, pipe, send_pack, recv_pack, &ctrl) != OG_SUCCESS) {
+        bak_unset_build_running(session, ogx);
+        bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
+        return OG_ERROR;
+    }
 
     if (bak_set_break_point_params(session, ogx, &build_progress) != OG_SUCCESS) {
         bak_unset_build_running(session, ogx);
@@ -1971,6 +2172,10 @@ status_t bak_build_backup(knl_session_t *session, cs_pipe_t *pipe, cs_packet_t *
     if (status != OG_SUCCESS) {
         bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
     }
+
+    // reset the build-running state: on success go back to NOT_RUNNING, on a
+    // first-link failure keep the break-point context alive for standby resume
+    bak_unset_build_running(session, ogx);
 
     return status;
 }
@@ -2170,8 +2375,7 @@ status_t rst_stream_read_prepare(knl_session_t *session, rst_stream_buf_t *recv_
     bool32 ignore_data = OG_FALSE;
 
     if (bak->files[bak_index].type == BACKUP_DATA_FILE) {
-        recv_stream->base_filesize = common_proc->datafile_size[file_id];  // for incremental restore, set base file
-                                                                           // size
+        recv_stream->base_filesize = (bak->record.attr.level == 0) ? 0 : common_proc->datafile_size[file_id];
     } else {
         int32 read_size;
         bool32 log_end = OG_FALSE;

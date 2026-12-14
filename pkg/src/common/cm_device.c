@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_device.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_device.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_device_module.h"
 #include "cm_device.h"
@@ -388,8 +375,10 @@ static status_t cm_raw_read_file(int32 handle, int64 offset, void *buf, int32 si
     *return_size = 0;
     ret = g_raw_device_op.raw_pread(handle, buf, size, offset, return_size);
     if (ret != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("[CM_DEVICE] Failed to read file raw_pread ret=%d total_size: %d already read size: %d.",
-                       ret, size, *return_size);
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                             "[CM_DEVICE] Failed to read file raw_pread ret=%d handle=%d offset=%lld "
+                             "total_size: %d already read size: %d.",
+                             ret, handle, (long long)offset, size, *return_size);
         return OG_ERROR;
     }
     OG_LOG_DEBUG_INF("[CM_DEVICE] Success to read file total_size: %d already read size: %d.", size, *return_size);
@@ -698,6 +687,32 @@ status_t cm_query_device(device_type_t type, const char *name, void *file_list, 
     return OG_SUCCESS;
 }
 
+status_t cm_get_device_alloc_size(device_type_t type, const char *name, int64 *alloc_size)
+{
+    if (type == DEV_TYPE_FILE) {
+        struct stat stat_info = { 0 };
+        OG_RETURN_IFERR(cm_file_get_status(name, &stat_info));
+#ifndef WIN32
+        *alloc_size = (int64)stat_info.st_blocks * FILE_BLOCK_SIZE_512;
+#else
+        *alloc_size = (int64)stat_info.st_size;
+#endif
+    } else if (type == DEV_TYPE_RAW) {
+        if (g_raw_device_op.raw_stat == NULL) {
+            OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
+            return OG_ERROR;
+        }
+        dss_stat_t stat_info = { 0 };
+        OG_RETURN_IFERR(g_raw_device_op.raw_stat(name, &stat_info));
+        /* DSS size is allocated capacity; written_size is the written high water mark. */
+        *alloc_size = (int64)stat_info.size;
+    } else {
+        OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t cm_get_size_device(device_type_t type, int32 handle, int64 *file_size)
 {
     if (type == DEV_TYPE_FILE) {
@@ -848,17 +863,22 @@ int cm_close_device_dir(device_type_t type, DIR *dir_handle)
 
 status_t cm_read_device_dir(device_type_t type, DIR *dirp, struct dirent *result)
 {
-    if (dirp == NULL) {
-        OG_LOG_RUN_ERR("The handle of dir to read is NULL.");
+    if (dirp == NULL || result == NULL) {
+        OG_LOG_RUN_ERR("The directory handle or result to read is NULL.");
         return OG_ERROR;
     }
 
     if (type == DEV_TYPE_RAW) {
         raw_dir_handle *dss_dir_handle = (raw_dir_handle *)dirp;
-        raw_dirent_t raw_dirent;
-        raw_dir_item_t raw_item;
+        raw_dirent_t raw_dirent = {0};
+        raw_dir_item_t raw_item = NULL;
         if (g_raw_device_op.raw_read_dir(*dss_dir_handle, &raw_dirent, &raw_item) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("read dir by dss failed.");
+            return OG_ERROR;
+        }
+
+        /* DSS reports EOF with a successful status and a NULL result item. */
+        if (raw_item == NULL) {
             return OG_ERROR;
         }
 
@@ -876,9 +896,15 @@ status_t cm_read_device_dir(device_type_t type, DIR *dirp, struct dirent *result
         return OG_SUCCESS;
     }
     
-    result = readdir(dirp);
-    if (result == NULL) {
+    struct dirent *entry = readdir(dirp);
+    if (entry == NULL) {
         OG_LOG_RUN_ERR("exec readdir failed.");
+        return OG_ERROR;
+    }
+    result->d_type = entry->d_type;
+    errno_t ret = strcpy_sp(result->d_name, sizeof(result->d_name), entry->d_name);
+    if (ret != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("Failed to copy d_name");
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -910,7 +936,7 @@ bool32 cm_exist_device(device_type_t type, const char *name)
 }
 
 // prealloc file by fallocate
-static status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int64 size)
+status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int64 size)
 {
     if (type == DEV_TYPE_FILE) {
         return cm_fallocate_file(handle, 0, offset, size);

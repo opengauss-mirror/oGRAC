@@ -31,6 +31,12 @@
 #define RBP_ASSEMBLE_MAX_SCAN_RANGE "[" OG_STR(RBP_ASSEMBLE_MAX_SCAN_MIN) ", " \
     OG_STR(RBP_ASSEMBLE_MAX_SCAN_MAX) "]"
 
+/* Keep ordinary replication's parameter limit independent of array capacity. */
+static inline uint32 srv_replay_process_limit(bool32 dual_cluster_enabled)
+{
+    return dual_cluster_enabled ? OG_MAX_PARAL_RCY : OG_MAX_PARAL_RCY_NON_DUAL;
+}
+
 #define BISON_PARAM_TOKEN_BUFFER_SIZE OG_PARAM_BUFFER_SIZE
 
 typedef struct st_bison_sys_param_value {
@@ -95,6 +101,10 @@ status_t sql_verify_als_zero_one(void *se, void *lex, void *def);
 status_t sql_notify_als_bool(void *se, void *item, char *value);
 status_t sql_notify_als_onoff(void *se, void *item, char *value);
 char *srv_get_param(const char *name);
+status_t srv_check_session_capacity(void);
+status_t srv_check_pfile_session_capacity(const knl_alter_sys_def_t *change);
+bool32 srv_is_session_capacity_param(uint32 id);
+status_t srv_set_session_parameter(knl_session_t *session, knl_alter_sys_def_t *def);
 status_t srv_get_param_bool32(char *param_name, bool32 *param_value);
 status_t srv_get_param_onoff(char *param_name, bool32 *param_value);
 status_t srv_get_param_uint16(char *param_name, uint16 *param_value);

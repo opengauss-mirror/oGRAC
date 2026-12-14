@@ -111,6 +111,10 @@ typedef struct st_ogbak_offline_file {
     uint32 rst_id;
     uint64 sec_start;
     uint64 sec_end;
+    uint64 start_lsn;
+    uint64 end_lsn;
+    uint32 para_group_id;
+    bool32 para_group;
     uint32 format_flags;
 } ogbak_offline_file_t;
 
@@ -122,6 +126,8 @@ typedef struct st_ogbak_offline_arch_range {
     uint32 end_asn;
     uint64 start_lsn;
     uint64 end_lsn;
+    uint32 group_id;
+    bool32 para_group;
 } ogbak_offline_arch_range_t;
 
 typedef struct st_ogbak_offline_manifest {

@@ -1,4 +1,15 @@
 add_compile_options(-Werror)
+# 保持 GCC 10.3 基线的编译参数不变，仅为新版编译器增加兼容豁免。
+if (CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 11)
+    add_compile_options(-Wno-format-security)
+    add_compile_options(-Wno-maybe-uninitialized)
+    add_compile_options(-Wno-stringop-overread)
+    add_compile_options(-Wno-dangling-pointer)
+endif ()
+# enum-int-mismatch 仅对 C 有效，C++ 下会报 "not valid for C++"。
+if (CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-enum-int-mismatch>)
+endif ()
 add_compile_options(-Wno-psabi)
 add_compile_options(-Wno-stringop-overflow)
 add_compile_options(-Wno-array-bounds)
@@ -14,6 +25,9 @@ if (OS_ARCH STREQUAL "aarch64")
     if (NOT USE_H1620)
         add_compile_options(-march=armv8.2-a+crc+lse)
     endif ()
+    # SCN UB SIGBUS/ESB protection (dtc_shmem_scn_sigbus.c) is only compiled on
+    # ARM64; the define is consumed under __aarch64__ and is a no-op elsewhere.
+    add_compile_options(-DENABLE_ARM64_ESB)
 endif()
 
 include_directories(

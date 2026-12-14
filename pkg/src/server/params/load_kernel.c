@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * load_kernel.c
- *
- *
- * IDENTIFICATION
- * src/server/params/load_kernel.c
- *
- * -------------------------------------------------------------------------
  */
 #include "srv_module.h"
 #include "srv_instance.h"
@@ -34,6 +21,40 @@ extern "C" {
 #define RM_SESSION_RATIO 1.2
 #define SGA_PAD(buf_size, page_size) ((buf_size) + CM_ALIGN8(((buf_size) / (page_size)) * sizeof(uint32)))
 #define QUICK_CKPT_GROUP_COUNT 2
+
+static status_t srv_check_pp_replay_processes(knl_attr_t *attr)
+{
+    if (attr->clustered && attr->enable_dual_cluster && attr->rcy_page_parallel != RCY_PAGE_PARALLEL_OFF &&
+        attr->log_replay_processes <= 1) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "_RCY_PAGE_PARALLEL requires LOG_REPLAY_PROCESSES > 1");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t srv_check_primary_repl_addr(const char *addr)
+{
+    text_t text;
+    text_t host_part;
+    text_t port_part;
+    uint16 port;
+
+    cm_str2text((char *)addr, &text);
+    if (!cm_split_rtext(&text, ':', '\0', &host_part, &port_part) || host_part.len == 0 || port_part.len == 0) {
+        return OG_ERROR;
+    }
+
+    if (cm_text2uint16(&port_part, &port) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_ERROR;
+    }
+
+    if (port < OG_MIN_PORT) {
+        return OG_ERROR;
+    }
+
+    return OG_SUCCESS;
+}
 
 static status_t srv_get_page_size_param(knl_attr_t *attr)
 {
@@ -491,6 +512,7 @@ static status_t srv_get_ha_params(knl_attr_t *attr)
     }
     (void)cm_atomic_set(&attr->repl_pkg_size, (int64)pkg_size);
 
+    OG_RETURN_IFERR(srv_get_param_bool32("ENABLE_DUAL_CLUSTER", &attr->enable_dual_cluster));
     attr->repl_port = g_instance->lsnr.tcp_replica.port;
     OG_RETURN_IFERR(srv_get_param_bool32("REPL_AUTH", &attr->repl_auth));
     OG_RETURN_IFERR(srv_get_param_bool32("REPL_SCRAM_AUTH", &attr->repl_scram_auth));
@@ -498,6 +520,21 @@ static status_t srv_get_ha_params(knl_attr_t *attr)
     if (!attr->repl_auth && attr->repl_scram_auth) {
         OG_LOG_RUN_INF("REPL_AUTH is false, set REPL_SCRAM_AUTH to true will not work. "
             "If it is running in standalone mode, please ignore this item");
+    }
+
+    const char *pri_addr = srv_get_param("PRIMARY_REPL_ADDR");
+    attr->primary_repl_addr[0] = '\0';
+    if (strlen(pri_addr) > 0) {
+        if (strlen(pri_addr) >= sizeof(attr->primary_repl_addr) ||
+            srv_check_primary_repl_addr(pri_addr) != OG_SUCCESS) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "PRIMARY_REPL_ADDR");
+            return OG_ERROR;
+        }
+        errcode = strncpy_s(attr->primary_repl_addr, sizeof(attr->primary_repl_addr), pri_addr, strlen(pri_addr));
+        if (errcode != EOK) {
+            OG_THROW_ERROR(ERR_SYSTEM_CALL, (errcode));
+            return OG_ERROR;
+        }
     }
 
     const char *value = srv_get_param("REPL_TRUST_HOST");
@@ -1475,12 +1512,6 @@ status_t srv_load_kernel_params(void)
         return OG_ERROR;
     }
 
-    if (g_instance->session_pool.max_sessions <= g_instance->kernel.reserved_sessions +
-        g_instance->sql_emerg_pool.max_sessions + g_instance->sql_par_pool.max_sessions) {
-        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "SESSIONS");
-        return OG_ERROR;
-    }
-
     OG_RETURN_IFERR(srv_get_ckpt_param(attr));
 
     if (attr->enable_quick_ckpt) {
@@ -1501,16 +1532,19 @@ status_t srv_load_kernel_params(void)
         return OG_ERROR;
     }
 
+    bool32 dual_cluster_enabled;
+    OG_RETURN_IFERR(srv_get_param_bool32("ENABLE_DUAL_CLUSTER", &dual_cluster_enabled));
+    uint32 replay_process_limit = srv_replay_process_limit(dual_cluster_enabled);
     OG_RETURN_IFERR(srv_get_param_uint32("LOG_REPLAY_PROCESSES", &attr->log_replay_processes));
-    if (attr->log_replay_processes > OG_MAX_PARAL_RCY || attr->log_replay_processes < OG_DEFAULT_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_DEFAULT_PARAL_RCY,
-            (int64)OG_MAX_PARAL_RCY);
+    if (attr->log_replay_processes > replay_process_limit || attr->log_replay_processes < OG_MIN_PARAL_RCY) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_MIN_PARAL_RCY,
+            (int64)replay_process_limit);
         return OG_ERROR;
     }
 
     OG_RETURN_IFERR(srv_get_param_uint32("REPLAY_PRELOAD_PROCESSES", &attr->rcy_preload_processes));
-    if (attr->rcy_preload_processes > OG_MAX_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)OG_MAX_PARAL_RCY);
+    if (attr->rcy_preload_processes > replay_process_limit) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)replay_process_limit);
         return OG_ERROR;
     }
 
@@ -1578,6 +1612,42 @@ status_t srv_load_kernel_params(void)
     OG_RETURN_IFERR(srv_get_raft_params(attr));
 
     OG_RETURN_IFERR(srv_get_param_bool32("_RCY_CHECK_PCN", &attr->rcy_check_pcn));
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_CHECK_GROUP_PAGES", &attr->rcy_check_group_pages));
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_PAGE_PARALLEL", &attr->rcy_page_parallel));
+    if (attr->rcy_page_parallel > RCY_PAGE_PARALLEL_ON) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PAGE_PARALLEL", (int64)RCY_PAGE_PARALLEL_OFF,
+                       (int64)RCY_PAGE_PARALLEL_ON);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(srv_check_pp_replay_processes(attr));
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_PP_PARSERS", &attr->rcy_pp_parsers));
+    if (attr->rcy_pp_parsers < RCY_PP_PARSERS_MIN || attr->rcy_pp_parsers > RCY_PP_PARSERS_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_PARSERS", (int64)RCY_PP_PARSERS_MIN,
+                       (int64)RCY_PP_PARSERS_MAX);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_PP_BATCH_RING_DEPTH", &attr->rcy_pp_batch_ring_depth));
+    if (attr->rcy_pp_batch_ring_depth < RCY_PP_BATCH_RING_DEPTH_MIN ||
+        attr->rcy_pp_batch_ring_depth > RCY_PP_BATCH_RING_DEPTH_MAX ||
+        (attr->rcy_pp_batch_ring_depth & (attr->rcy_pp_batch_ring_depth - 1)) != 0) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_RING_DEPTH", (int64)RCY_PP_BATCH_RING_DEPTH_MIN,
+                       (int64)RCY_PP_BATCH_RING_DEPTH_MAX);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_PP_BUF_RING_MB", &attr->rcy_pp_buf_ring_mb));
+    if (attr->rcy_pp_buf_ring_mb < RCY_PP_BUF_RING_MB_MIN ||
+        attr->rcy_pp_buf_ring_mb > RCY_PP_BUF_RING_MB_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BUF_RING_MB", (int64)RCY_PP_BUF_RING_MB_MIN,
+                       (int64)RCY_PP_BUF_RING_MB_MAX);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(srv_get_param_uint32("_RCY_PP_BATCH_END_N", &attr->rcy_pp_batch_end_n));
+    if (attr->rcy_pp_batch_end_n < RCY_PP_BATCH_END_N_MIN ||
+        attr->rcy_pp_batch_end_n > RCY_PP_BATCH_END_N_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_END_N", (int64)RCY_PP_BATCH_END_N_MIN,
+                       (int64)RCY_PP_BATCH_END_N_MAX);
+        return OG_ERROR;
+    }
     OG_RETURN_IFERR(srv_get_param_bool32("LOCAL_TEMPORARY_TABLE_ENABLED", &attr->enable_ltt));
     OG_RETURN_IFERR(srv_get_param_bool32("UPPER_CASE_TABLE_NAMES", &attr->enable_upper_case_names));
     OG_RETURN_IFERR(srv_get_param_onoff("CBO", &attr->enable_cbo));
@@ -1600,6 +1670,14 @@ status_t srv_load_kernel_params(void)
     OG_RETURN_IFERR(srv_get_index_auto_rebuild(auto_rebuild_time, attr));
     OG_RETURN_IFERR(srv_get_idx_recycle(attr));
     OG_RETURN_IFERR(srv_get_param_uint32("_LNS_WAIT_TIME", &attr->lsnd_wait_time));
+    OG_RETURN_IFERR(srv_get_param_uint32("_LSND_SEND_SLOT_NUM", &attr->lsnd_send_slot_num));
+    if (attr->lsnd_send_slot_num < 1) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_LSND_SEND_SLOT_NUM", (int64)1);
+        return OG_ERROR;
+    } else if (attr->lsnd_send_slot_num > LSND_SEND_SLOT_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_LSND_SEND_SLOT_NUM", (int64)LSND_SEND_SLOT_MAX);
+        return OG_ERROR;
+    }
 
     OG_RETURN_IFERR(srv_get_param_uint32("_PRIVATE_ROW_LOCKS", &num32));
 
@@ -1669,27 +1747,56 @@ status_t srv_load_kernel_params(void)
     OG_RETURN_IFERR(srv_get_param_uint32("_SMALL_TABLE_SAMPLING_THRESHOLD", &num32));
 
     // for ub gbp
-    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_REMOTE_DISTRIBUTE_LOCK", &attr->enable_remote_distribute_lock));
-    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_UBSMEM", &attr->enable_ubsmem));
-    OG_RETURN_IFERR(srv_get_param_size_uint32("_UB_PAGE_HOT_THRESHOLD", &attr->ub_page_hot_threshold));
-    if (attr->ub_page_hot_threshold < OG_MIN_UB_PAGE_HOT_THRESHOLD) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_UB_PAGE_HOT_THRESHOLD", OG_MIN_UB_PAGE_HOT_THRESHOLD);
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP", &attr->enable_gbp));
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP_RC", &attr->enable_gbp_rc));
+    if (!attr->enable_gbp && attr->enable_gbp_rc) {
+        OG_LOG_RUN_WAR("[GBP-RCY] _ENABLE_GBP_RC=TRUE ignored because _ENABLE_GBP=FALSE");
+        attr->enable_gbp_rc = OG_FALSE;
+    } else if (attr->enable_gbp && !attr->enable_gbp_rc) {
+        OG_LOG_RUN_INF("[GBP-RCY] process-crash recovery disabled by _ENABLE_GBP_RC=FALSE");
+    } else if (attr->enable_gbp) {
+        OG_LOG_RUN_INF("[GBP-RCY] process-crash recovery enabled");
+    }
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_SCN_UBSMEM", &attr->enable_scn_ubsmem));
+    if (attr->enable_gbp && attr->enable_scn_ubsmem) {
+        OG_LOG_RUN_WAR("[SHMEM-SCN] _ENABLE_SCN_UBSMEM has no layout effect while _ENABLE_GBP is TRUE "
+            "(SCN stays in GBP remote SGA)");
+    }
+    OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP_STATS", &attr->enable_gbp_stats));
+    OG_RETURN_IFERR(srv_get_param_size_uint32("_GBP_PAGE_HOT_THRESHOLD", &attr->gbp_page_hot_threshold));
+    if (attr->gbp_page_hot_threshold < OG_MIN_GBP_PAGE_HOT_THRESHOLD) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_PAGE_HOT_THRESHOLD", OG_MIN_GBP_PAGE_HOT_THRESHOLD);
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(srv_get_param_uint32("_UB_PAGE_HOT_TIMEOUT", &attr->ub_page_hot_timeout));
+    OG_RETURN_IFERR(srv_get_param_uint32("_GBP_PAGE_HOT_TIMEOUT", &attr->gbp_page_hot_timeout));
+
+    OG_RETURN_IFERR(srv_get_param_uint32("_GBP_RECYCLE_SCAN_BUDGET", &attr->gbp_recycle_scan_budget));
+    if (attr->gbp_recycle_scan_budget < OG_MIN_GBP_RECYCLE_SCAN_BUDGET ||
+        attr->gbp_recycle_scan_budget > OG_MAX_GBP_RECYCLE_SCAN_BUDGET) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_RECYCLE_SCAN_BUDGET", OG_MIN_GBP_RECYCLE_SCAN_BUDGET,
+            OG_MAX_GBP_RECYCLE_SCAN_BUDGET);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(srv_get_param_uint32("_GBP_RECYCLE_NEED_CKPT_EARLY", &attr->gbp_recycle_need_ckpt_early));
+    if (attr->gbp_recycle_need_ckpt_early < OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY ||
+        attr->gbp_recycle_need_ckpt_early > OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_RECYCLE_NEED_CKPT_EARLY", OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY,
+            OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY);
+        return OG_ERROR;
+    }
 
     {
-        char *ubs_hosts = srv_get_param("UBS_CLUSTER_HOSTS");
+        char *ubs_hosts = srv_get_param("GBP_UBS_CLUSTER_HOSTS");
         uint32 ubs_hosts_len = (uint32)strlen(ubs_hosts);
-        if (ubs_hosts_len >= sizeof(attr->ubs_cluster_hosts)) {
-            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "UBS_CLUSTER_HOSTS");
+        if (ubs_hosts_len >= sizeof(attr->gbp_ubs_cluster_hosts)) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "GBP_UBS_CLUSTER_HOSTS");
             return OG_ERROR;
         }
         if (ubs_hosts_len > 0) {
-            MEMS_RETURN_IFERR(strncpy_s(attr->ubs_cluster_hosts, sizeof(attr->ubs_cluster_hosts),
+            MEMS_RETURN_IFERR(strncpy_s(attr->gbp_ubs_cluster_hosts, sizeof(attr->gbp_ubs_cluster_hosts),
                 ubs_hosts, ubs_hosts_len));
         } else {
-            attr->ubs_cluster_hosts[0] = '\0';
+            attr->gbp_ubs_cluster_hosts[0] = '\0';
         }
     }
 

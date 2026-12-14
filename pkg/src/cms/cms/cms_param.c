@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_param.c
- *
- *
- * IDENTIFICATION
- * src/cms/cms/cms_param.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cms_log_module.h"
 #include "cms_interface.h"
@@ -46,6 +33,8 @@ config_item_t g_cms_params[] = {
     // comment
     // -------------            --------- --------  ------------ ----- ------------- ----------- -----        --------
     // -----
+    { "_CMS_SKIP_VOTE_RECONNECT", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "-", "OG_TYPE_BOOLEAN", NULL, 0,
+      EFFECT_REBOOT, CFG_INS, NULL, NULL },
     { "NODE_ID", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_INTEGER", NULL, 0, EFFECT_REBOOT, CFG_INS, NULL,
       NULL },
     { "GCC_TYPE", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_STRING", NULL, 0, EFFECT_REBOOT, CFG_INS, NULL,
@@ -561,6 +550,16 @@ status_t cms_load_param(int64 *time_stamp)
         }
 
         g_param.uds_worker_thread_count = (uint32)val_int64;
+    }
+
+    value = cm_get_config_value(&cfg, "_CMS_SKIP_VOTE_RECONNECT");
+    if (value == NULL || cm_strcmpi(value, "FALSE") == 0) {
+        g_param.cms_skip_vote_reconnect = OG_FALSE;
+    } else if (cm_strcmpi(value, "TRUE") == 0) {
+        g_param.cms_skip_vote_reconnect = OG_TRUE;
+    } else {
+        OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_SKIP_VOTE_RECONNECT'");
+        return OG_ERROR;
     }
 
     value = cm_get_config_value(&cfg, "_SPLIT_BRAIN");

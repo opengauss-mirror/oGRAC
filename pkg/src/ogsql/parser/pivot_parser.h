@@ -51,7 +51,6 @@ status_t sql_create_pivot_items(sql_stmt_t *stmt, pivot_items_t **pivot_items, s
 status_t sql_parse_pivot_aggr_list(galist_t *query_column, expr_tree_t **expr, galist_t *expr_alias,
     bool32 need_filling);
 status_t sql_parse_pivot_in_list(pivot_items_t *pivot_items, galist_t *in_list);
-status_t sql_parse_pivot_clause_list(sql_stmt_t *stmt, sql_query_t *query, galist_t *pivot_list);
 status_t sql_parse_unpivot_in_list(sql_stmt_t *stmt, pivot_items_t *pivot_items, galist_t *in_list);
 status_t sql_parse_unpivot_data_rs(sql_stmt_t *stmt, galist_t *unpivot_rs, expr_tree_t *expr);
 

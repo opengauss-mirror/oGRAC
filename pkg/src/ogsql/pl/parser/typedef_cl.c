@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * typedef_cl.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/pl/parser/typedef_cl.c
- *
- * -------------------------------------------------------------------------
  */
 #include "typedef_cl.h"
 #include "pl_dc.h"
@@ -914,7 +901,8 @@ static status_t plc_compile_record_def_datatype(pl_compiler_t *compiler, lex_t *
     lex->key_word_count = ELEMENT_COUNT(key_words);
 
     LEX_SAVE(lex);
-    if (lex_try_fetch_datatype(lex, word, &is_found) != OG_SUCCESS || !is_found) {
+    if (lex_try_fetch_datatype(lex, word, &is_found, compiler->stmt->session->dbcompatibility) != OG_SUCCESS ||
+        !is_found) {
         LEX_RESTORE(lex);
         if (lex_expected_fetch(lex, word) != OG_SUCCESS) {
             lex->key_words = save_key_words;
@@ -1543,7 +1531,8 @@ static inline bool32 plc_bison_is_datatype(type_word_t *type)
     word_t typword;
     typword.text.str = type->str;
     typword.text.len = strlen(type->str);
-    return (lex_try_match_datatype_bison(&typword) == OG_SUCCESS);
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    return (lex_try_match_datatype_bison(&typword, (sess != NULL) ? sess->dbcompatibility : '\0') == OG_SUCCESS);
 }
 
 static status_t plc_bison_extract_table(pl_compiler_t *compiler, var_udo_t *obj, type_word_t *type)
@@ -2533,7 +2522,8 @@ static status_t plc_bison_check_type_name(char *type_name, galist_t *decls)
         return OG_ERROR;
     }
 
-    if (lex_try_match_datatype_bison(&typword) == OG_SUCCESS) {
+    session_t *sess = (session_t *)knl_get_curr_sess();
+    if (lex_try_match_datatype_bison(&typword, (sess != NULL) ? sess->dbcompatibility : '\0') == OG_SUCCESS) {
         OG_THROW_ERROR(ERR_PL_SYNTAX_ERROR_FMT, "illegal use of a type before its declaration");
         return OG_ERROR;
     }

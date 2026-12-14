@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_scan.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/ogsql_scan.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_scan.h"
 #include "ogsql_select.h"
@@ -2979,6 +2966,12 @@ status_t sql_try_get_value_from_index(sql_stmt_t *stmt, expr_node_t *node, varia
     sql_cursor_t *cursor = OGSQL_CURR_CURSOR(stmt);
     cursor = sql_get_proj_cursor(cursor);
     OG_RETURN_IFERR(sql_get_ancestor_cursor(cursor, v_col.ancestor, &cursor));
+
+    /* Materialized OFFSET/FETCH projections read captured dependencies, not
+     * the scan cursor's function-index cache. */
+    if (cursor->row_limit_ctx != NULL) {
+        return OG_SUCCESS;
+    }
 
     tab_cursor = &cursor->tables[v_col.tab];
     OG_RETURN_IFERR(sql_try_get_result_from_cache(stmt, cursor, tab_cursor, node, result, ready));

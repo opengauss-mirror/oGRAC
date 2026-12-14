@@ -1,27 +1,15 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_view.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_view.c
- *
- * -------------------------------------------------------------------------
  */
+#include "ub_pool_lifecycle.h"
 #include <stdint.h>
 #include "knl_cluster_module.h"
 #include "cm_base.h"
@@ -1400,6 +1388,7 @@ static status_t dtc_view_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cursor
 
 static status_t dtc_view_gbp_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cursor)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     knl_session_t *session = (knl_session_t *)se;
     gbp_buf_ctrl_scan_t *scan = (gbp_buf_ctrl_scan_t *)cursor->page_buf;
     remote_buf_context_t *gbp = DRC_GBP_BUF_CTX;
@@ -1407,7 +1396,7 @@ static status_t dtc_view_gbp_buffer_ctrl_fetch(knl_handle_t se, knl_cursor_t *cu
     char addr[ADDR_LEN];
     uint32 id = (uint32)cursor->rowid.vmid;
 
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
     }
@@ -1486,6 +1475,7 @@ static void dtc_view_gbp_lock_info_mode_str(char *buf, uint32 cap, int32 st, int
 
 static status_t dtc_view_gbp_lock_info_fetch(knl_handle_t se, knl_cursor_t *cursor)
 {
+    DTC_UB_SCOPE_OR_RETURN(OG_ERROR);
     knl_session_t *session = (knl_session_t *)se;
     gbp_buf_ctrl_scan_t *scan = (gbp_buf_ctrl_scan_t *)cursor->page_buf;
     remote_buf_context_t *gbp = DRC_GBP_BUF_CTX;
@@ -1496,8 +1486,7 @@ static status_t dtc_view_gbp_lock_info_fetch(knl_handle_t se, knl_cursor_t *curs
     uint32 id = (uint32)cursor->rowid.vmid;
     uint32 node_id = (uint32)g_instance->kernel.id;
 
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem ||
-        !session->kernel->attr.enable_remote_distribute_lock) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
     }
@@ -1519,12 +1508,10 @@ static status_t dtc_view_gbp_lock_info_fetch(knl_handle_t se, knl_cursor_t *curs
         uint32 slot = scan->ctrl_id;
         scan->ctrl_id++;
 
-        uint32 page_size = session->kernel->attr.page_size;
         remote_page_info_t *shmem_page_meta = gbp_meta_at(set, slot);
         if (set->meta_buf == NULL) {
             continue;
         }
-        (void)page_size;
         uint64 lock_addr = shmem_page_meta->lock_ptr;
         if (lock_addr == 0) {
             continue;

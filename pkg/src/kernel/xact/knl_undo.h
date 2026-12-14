@@ -143,6 +143,7 @@ typedef struct undo_init_worker {
     thread_t thread;
     struct undo_init_ctx *undo_ctx;
     undo_set_t *undo_set;
+    status_t status;
 } undo_init_worker_t;
 
 typedef struct undo_init_ctx {
@@ -196,7 +197,7 @@ typedef struct st_undo_type_descriptor {
 
 void temp2_undo_init(knl_session_t *session);
 void undo_init(knl_session_t *session, uint32 lseg_no, uint32 rseg_no);
-void undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no, uint32 rseg_no);
+status_t undo_init_impl(knl_session_t *session, undo_set_t *undo_set, uint32 lseg_no, uint32 rseg_no);
 status_t undo_create(knl_session_t *session, uint32 inst_id, uint32 space_id, uint32 lseg_no, uint32 count);
 status_t temp_undo_create(knl_session_t *session, uint32 inst_id, uint32 space_id, uint32 lseg_no, uint32 count);
 status_t undo_preload(knl_session_t *session);

@@ -1,4 +1,16 @@
 %{
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * oGRAC is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
 
 #include "pl_compiler.h"
 #include "ast_cl.h"
@@ -94,6 +106,7 @@ static bool32 pl_bison_assign_left_starts_with_colon(core_yyscan_t yyscanner, in
 static status_t compile_assign_left_from_offsets(core_yyscan_t yyscanner, int start_offset, int end_offset,
     expr_node_t **left);
 static status_t compile_assign_left_from_sql(sql_stmt_t *stmt, text_t *src, expr_node_t **left);
+static status_t compile_assignment(core_yyscan_t yyscanner, expr_node_t *left, source_location_t loc);
 static status_t parse_expr_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line);
 static status_t parse_call_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line, source_location_t loc);
 static status_t read_return_sql_construct(sql_stmt_t *stmt, text_t *src, pl_line_return_t *line);
@@ -185,6 +198,8 @@ static status_t compile_cursor_arg_decl(pl_compiler_t *compiler, plv_decl_t *cur
 static status_t compile_open_cursor_args_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node,
     source_location_t loc, source_location_t stmt_loc);
 static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
+    source_location_t stmt_loc);
+static status_t compile_fetch_into_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
     source_location_t stmt_loc);
 static status_t compile_fetch_bulk_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
     source_location_t stmt_loc);
@@ -285,7 +300,7 @@ typedef struct st_pl_bison_end_name {
 %type <word> pragma_exception_name
 %type <ival> pragma_error_code
 %type <boolean> decl_notnull
-%type <list> record_attr_list into_var_list case_when_list exception_choice_list cursor_arg_decls cursor_arg_list
+%type <list> record_attr_list case_when_list exception_choice_list cursor_arg_decls cursor_arg_list
 %type <record_attr> record_attr
 
 %token <str>    IDENT FCONST SCONST XCONST Op CmpOp COMMENTSTRING SET_USER_IDENT SET_IDENT UNDERSCORE_CHARSET FCONST_F FCONST_D
@@ -784,7 +799,6 @@ stmt_assign:
                     pl_compiler_t *compiler = (pl_compiler_t*)stmt->pl_compiler;
                     expr_node_t *left = NULL;
                     text_t *left_src = NULL;
-                    text_t *expr_src = NULL;
                     bool32 is_proc_call = OG_FALSE;
                     int tok;
 
@@ -830,19 +844,20 @@ stmt_assign:
                         if (left == NULL) {
                             parser_yyerror("compile assignment target failed");
                         }
-                        expr_src = read_sql_expression(';', yyscanner);
-                        if (expr_src == NULL) {
-                            YYABORT;
-                        }
-                        BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_normal_t), LINE_SETVAL, @1.loc,
-                            (pl_line_ctrl_t **)&line));
-                        line->left = left;
-                        BISON_ABORT_IFERR(plc_check_var_as_left(compiler, line->left, @1.loc, NULL));
-                        BISON_ABORT_IFERR(parse_expr_from_sql(stmt, expr_src, line));
-                        BISON_ABORT_IFERR(plc_clone_expr_node(compiler, &line->left));
-                        BISON_ABORT_IFERR(pl_bison_clone_expr_tree(compiler, &line->expr));
-                        BISON_ABORT_IFERR(pl_bison_clone_cond_tree(compiler, &line->cond));
+                        BISON_ABORT_IFERR(compile_assignment(yyscanner, left, @1.loc));
                     }
+                }
+            | PARAM COLON_EQUALS
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    expr_tree_t *target = NULL;
+
+                    if (stmt->context->type != OGSQL_TYPE_ANONYMOUS_BLOCK) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_PL_PARAM_USE);
+                        YYABORT;
+                    }
+                    BISON_ABORT_IFERR(sql_create_paramref_expr(stmt, &target, $1, @1));
+                    BISON_ABORT_IFERR(compile_assignment(yyscanner, target->root, @1.loc));
                 }
         ;
 
@@ -1151,33 +1166,26 @@ cursor_query:
         ;
 
 stmt_fetch:
-            K_FETCH T_DATUM K_INTO into_var_list ';'
+            K_FETCH T_DATUM K_INTO
                 {
-                    pl_line_fetch_t *line = NULL;
-                    plv_decl_t *decl = NULL;
-                    expr_node_t *into_node = NULL;
-                    pl_compiler_t *compiler =
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
+                    int tok;
 
-                    BISON_ABORT_IFERR(find_cursor_decl_by_node(compiler, $2, @2.loc, &decl));
-                    BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_fetch_t), LINE_FETCH, @1.loc,
-                        (pl_line_ctrl_t **)&line));
-                    line->vid = decl->vid;
-                    line->into.output = $4;
-                    line->into.prefetch_rows = INTO_COMMON_PREFETCH_COUNT;
-                    line->into.into_type = INTO_AS_VALUE;
-                    line->into.is_bulk = OG_FALSE;
-                    if (line->into.output->count == 1) {
-                        into_node = (expr_node_t *)cm_galist_get(line->into.output, 0);
-                        if (NODE_DATATYPE(into_node) == OG_TYPE_RECORD) {
-                            line->into.into_type = INTO_AS_REC;
-                        } else if (NODE_DATATYPE(into_node) == OG_TYPE_OBJECT) {
-                            parser_yyerror("type mismatch found at OBJECT type between anonymous record and INTO variables");
-                        }
+                    /*
+                     * The INTO list is ordinary assignment text, so rd.id is one target.
+                     * Put the lookahead back before reading that text, then drop it so the
+                     * next statement is not parsed as the same token.
+                     */
+                    if (yychar == YYEMPTY) {
+                        tok = YYLEX;
+                    } else {
+                        tok = yychar;
                     }
-                    if (decl->cursor.ogx->is_sysref == OG_FALSE && decl->cursor.ogx->context != NULL) {
-                        BISON_ABORT_IFERR(plc_verify_into_clause(decl->cursor.ogx->context, &line->into, @1.loc));
+                    yychar = YYEMPTY;
+                    if (tok == LEX_ERROR_TOKEN) {
+                        YYABORT;
                     }
+                    plsql_push_back_token(tok, yyscanner);
+                    BISON_ABORT_IFERR(compile_fetch_into_stmt(yyscanner, $2, @2.loc, @1.loc));
                 }
             | K_FETCH T_DATUM K_BULK
                 {
@@ -1197,26 +1205,6 @@ stmt_close:
                     BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_close_t), LINE_CLOSE, @1.loc,
                         (pl_line_ctrl_t **)&line));
                     line->vid = decl->vid;
-                }
-        ;
-
-into_var_list:
-            T_DATUM
-                {
-                    galist_t *list = NULL;
-                    pl_compiler_t *compiler =
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
-
-                    BISON_ABORT_IFERR(plc_init_galist(compiler, &list));
-                    BISON_ABORT_IFERR(compile_into_var_list(compiler, list, $1, @1.loc));
-                    $$ = list;
-                }
-            | into_var_list ',' T_DATUM
-                {
-                    BISON_ABORT_IFERR(compile_into_var_list(
-                        (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler,
-                        $1, $3, @3.loc));
-                    $$ = $1;
                 }
         ;
 
@@ -2035,7 +2023,7 @@ decl_datatype:
                         word_t typword = { 0 };
                         typword.text.str = typename;
                         typword.text.len = (uint32)strlen(typename);
-                        if (is_name_typemode || lex_try_match_datatype_bison(&typword) != OG_SUCCESS) {
+                        if (is_name_typemode || lex_try_match_datatype_bison(&typword, compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
                             parser_yyerror("array element must be a built-in datatype");
                         }
                     }
@@ -2383,8 +2371,7 @@ static int yyreport_syntax_error(const yypcontext_t *ctx, core_yyscan_t yyscanne
 
 static void plsql_yyerror(const YYLTYPE *yylloc, core_yyscan_t yyscanner, const char* message)
 {
-    /* YYMALLOC can have already reported the allocation failure. */
-    if (strcmp(message, "memory exhausted") == 0 && cm_get_error_code() != 0) {
+    if (bison_report_stack_exhaustion(message)) {
         return;
     }
     /* A fatal scanner token already owns its diagnostic. */
@@ -3427,6 +3414,26 @@ static status_t compile_assign_left_from_sql(sql_stmt_t *stmt, text_t *src, expr
     return OG_SUCCESS;
 }
 
+static status_t compile_assignment(core_yyscan_t yyscanner, expr_node_t *left, source_location_t loc)
+{
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+    pl_line_normal_t *line = NULL;
+    text_t *expr_src = read_sql_expression(';', yyscanner);
+
+    if (expr_src == NULL) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_normal_t), LINE_SETVAL, loc,
+        (pl_line_ctrl_t **)&line));
+    line->left = left;
+    OG_RETURN_IFERR(plc_check_var_as_left(compiler, left, loc, NULL));
+    OG_RETURN_IFERR(parse_expr_from_sql(stmt, expr_src, line));
+    OG_RETURN_IFERR(plc_clone_expr_node(compiler, &line->left));
+    OG_RETURN_IFERR(pl_bison_clone_expr_tree(compiler, &line->expr));
+    return pl_bison_clone_cond_tree(compiler, &line->cond);
+}
+
 static status_t parse_expr_from_sql(sql_stmt_t *stmt, text_t *src, pl_line_normal_t *line)
 {
     pl_compiler_t *compiler = stmt->pl_compiler;
@@ -3842,6 +3849,45 @@ static bool32 pl_bison_next_word_is(text_t *src, uint32 *pos, const char *word)
     return OG_TRUE;
 }
 
+/* Scan Bison SQL for local temporary table identifiers. */
+static status_t pl_bison_scan_sql(sql_stmt_t *stmt, text_t *src, source_location_t loc, bool32 *has_ltt)
+{
+    base_yy_extra_type yyextra = { 0 };
+    core_YYSTYPE token_value;
+    YYLTYPE token_loc;
+    core_yyscan_t scanner;
+    sql_text_t sql_text = { 0 };
+    sql_text_t parser_text_bak = stmt->parser_text;
+    bool32 parser_text_valid_bak = stmt->parser_text_valid;
+    status_t status = OG_SUCCESS;
+    int token;
+
+    *has_ltt = OG_FALSE;
+    sql_text.value = *src;
+    sql_text.loc = loc;
+    OGSQL_SAVE_STACK(stmt);
+    scanner = scanner_init(&sql_text, &yyextra.core_yy_extra, &ScanKeywords, ScanKeywordTokens, stmt);
+    if (scanner == NULL) {
+        status = OG_ERROR;
+    } else {
+        /* Continue to EOF even after finding a temporary table, so later lexical errors are not hidden. */
+        while ((token = core_yylex(&token_value, &token_loc, scanner)) != 0) {
+            if (token == LEX_ERROR_TOKEN) {
+                status = OG_ERROR;
+                break;
+            }
+            if (token == IDENT && token_value.str != NULL && knl_is_llt_by_name2(token_value.str[0])) {
+                *has_ltt = OG_TRUE;
+            }
+        }
+        scanner_finish(scanner);
+    }
+    stmt->parser_text = parser_text_bak;
+    stmt->parser_text_valid = parser_text_valid_bak;
+    OGSQL_RESTORE_STACK(stmt);
+    return status;
+}
+
 static bool32 pl_bison_find_top_word(text_t *src, const char *word, uint32 start, uint32 *pos)
 {
     int32 depth = 0;
@@ -4173,7 +4219,7 @@ static status_t compile_static_sql_context(sql_stmt_t *stmt, text_t *src, key_wi
 
     OGSQL_SAVE_STACK(stmt);
     key_wid = pl_bison_leading_sql_keyword(&sql, key_wid);
-    pl_bison_static_sql_arg_t arg = { context, &sql, key_wid, &loc, &entity->sqls, input, src };
+    pl_bison_static_sql_arg_t arg = { context, &sql, key_wid, &loc, &entity->sqls, input, src, NULL };
     if (pl_bison_parse_static_sql(stmt, &arg) != OG_SUCCESS) {
         OGSQL_RESTORE_STACK(stmt);
         return OG_ERROR;
@@ -4220,7 +4266,7 @@ static status_t compile_static_cursor_sql_context(pl_compiler_t *compiler, text_
      */
     set_cursor_args_visible(decl, OG_TRUE);
     pl_bison_static_sql_arg_t arg = {
-        &decl->cursor.ogx->context, &sql, key_wid, &loc, &entity->sqls, decl->cursor.input, src
+        &decl->cursor.ogx->context, &sql, key_wid, &loc, &entity->sqls, decl->cursor.input, src, NULL
     };
     status = pl_bison_parse_static_sql(stmt, &arg);
     set_cursor_args_visible(decl, OG_FALSE);
@@ -4236,12 +4282,46 @@ static status_t compile_static_cursor_sql_context(pl_compiler_t *compiler, text_
     return sql_append_references(&entity->ref_list, decl->cursor.ogx->context);
 }
 
+/* Probe DML, including WITH queries, for local temporary table identifiers. */
+static status_t pl_bison_sql_has_ltt(sql_stmt_t *stmt, text_t *src, key_wid_t key_wid, source_location_t loc,
+    bool32 *has_ltt)
+{
+    *has_ltt = OG_FALSE;
+    /* Cursor SQL keeps its existing static compilation path. */
+    switch (key_wid) {
+        case KEY_WORD_SELECT:
+        case KEY_WORD_INSERT:
+        case KEY_WORD_UPDATE:
+        case KEY_WORD_DELETE:
+        case KEY_WORD_MERGE:
+        case KEY_WORD_REPLACE:
+        case KEY_WORD_WITH:
+            return pl_bison_scan_sql(stmt, src, loc, has_ltt);
+        default:
+            return OG_SUCCESS;
+    }
+}
+
 static status_t compile_static_sql_line(sql_stmt_t *stmt, text_t *src, key_wid_t key_wid, source_location_t loc,
     pl_line_sql_t *line)
 {
     pl_compiler_t *compiler = stmt->pl_compiler;
     pl_entity_t *entity = compiler->entity;
+    bool32 has_ltt;
 
+    OG_RETURN_IFERR(pl_bison_sql_has_ltt(stmt, src, key_wid, loc, &has_ltt));
+    if (has_ltt) {
+        /* Resolve the table at execution time, after any preceding dynamic CREATE has run. */
+        text_t sql = { 0 };
+        OG_RETURN_IFERR(pl_bison_prepare_static_sql(stmt, src, key_wid, &line->into, loc, &sql));
+        pl_bison_static_sql_arg_t arg = {
+            &line->context, &sql, key_wid, &loc, &entity->sqls, line->input, src, line
+        };
+        OGSQL_SAVE_STACK(stmt);
+        status_t status = pl_bison_parse_static_sql(stmt, &arg);
+        OGSQL_RESTORE_STACK(stmt);
+        return status;
+    }
     line->is_dynamic_sql = OG_FALSE;
     OG_RETURN_IFERR(compile_static_sql_context(stmt, src, key_wid, loc, line->input, &line->into, &line->context));
     if (IS_DML_INTO_PL_VAR(line->context->type) && line->context->rs_columns != NULL) {
@@ -4840,6 +4920,24 @@ static status_t compile_refcur_using_clause(core_yyscan_t yyscanner, pl_compiler
     }
 }
 
+static status_t compile_open_for_static_query(pl_compiler_t *compiler, pl_line_open_t *line, plv_decl_t *decl,
+    text_t *src, source_location_t query_loc)
+{
+    sql_stmt_t *stmt = compiler->stmt;
+
+    line->is_dynamic_sql = OG_FALSE;
+    OG_RETURN_IFERR(plc_init_galist(compiler, &line->input));
+    decl->cursor.input = line->input;
+    if (compile_static_sql_context(stmt, src, KEY_WORD_SELECT, query_loc, line->input, NULL,
+        &line->context) != OG_SUCCESS) {
+        decl->cursor.input = NULL;
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(sql_append_references(&((pl_entity_t *)compiler->entity)->ref_list, line->context));
+    decl->cursor.input = NULL;
+    return OG_SUCCESS;
+}
+
 static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
     source_location_t stmt_loc)
 {
@@ -4866,7 +4964,40 @@ static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *curs
         return OG_ERROR;
     }
     query_loc = PLSQL_YYLLOC(yyscanner)->loc;
-    if (tok == K_SELECT) {
+    if (tok == '(') {
+        YYLTYPE opening_loc = *PLSQL_YYLLOC(yyscanner);
+        int first_token = PLSQL_YYLEX(yyscanner);
+
+        if (first_token == LEX_ERROR_TOKEN) {
+            return OG_ERROR;
+        }
+        /* (SELECT ...) is static SQL. Native peels one bracket pair before compiling. */
+        if (first_token == K_SELECT) {
+            query_loc = PLSQL_YYLLOC(yyscanner)->loc;
+            src = read_sql_construct_from(PLSQL_YYLLOC(yyscanner)->offset, ')', 0, 0, 0, 0, 0, yyscanner,
+                &endtoken);
+            if (src == NULL) {
+                return OG_ERROR;
+            }
+            if (endtoken != ')') {
+                return pl_expected_token_error(yyscanner, loc, "')'", endtoken);
+            }
+            endtoken = PLSQL_YYLEX(yyscanner);
+            if (endtoken == LEX_ERROR_TOKEN) {
+                return OG_ERROR;
+            }
+            if (endtoken != ';') {
+                return pl_expected_token_error(yyscanner, loc, "';'", endtoken);
+            }
+            return compile_open_for_static_query(compiler, line, decl, src, query_loc);
+        }
+
+        /* The opening '(' is already consumed. Keep it in the dynamic expression text. */
+        if (read_sql_construct_core(opening_loc.offset, first_token, K_USING, ';', 0, 0, 0, 0, yyscanner, &src,
+            &endtoken, NULL) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+    } else if (tok == K_SELECT) {
         src = read_sql_construct_from(PLSQL_YYLLOC(yyscanner)->offset, ';', 0, 0, 0, 0, 0, yyscanner, &endtoken);
         if (src == NULL) {
             return OG_ERROR;
@@ -4874,28 +5005,18 @@ static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *curs
         if (endtoken != ';') {
             return pl_expected_token_error(yyscanner, loc, "';'", endtoken);
         }
-        line->is_dynamic_sql = OG_FALSE;
-        OG_RETURN_IFERR(plc_init_galist(compiler, &line->input));
-        decl->cursor.input = line->input;
-        if (compile_static_sql_context(stmt, src, KEY_WORD_SELECT, query_loc, line->input, NULL,
-            &line->context) != OG_SUCCESS) {
-            decl->cursor.input = NULL;
-            return OG_ERROR;
-        }
-        OG_RETURN_IFERR(sql_append_references(&((pl_entity_t *)compiler->entity)->ref_list, line->context));
-        decl->cursor.input = NULL;
-        return OG_SUCCESS;
-    }
-
-    if (tok == YYEOF) {
+        return compile_open_for_static_query(compiler, line, decl, src, query_loc);
+    } else if (tok == YYEOF) {
         OG_SRC_THROW_ERROR(loc, ERR_PL_EXPECTED_FAIL_FMT, "cursor query", "EOF");
         return OG_ERROR;
+    } else {
+        src = read_sql_construct_from(PLSQL_YYLLOC(yyscanner)->offset, K_USING, ';', 0, 0, 0, 0, yyscanner,
+            &endtoken);
+        if (src == NULL) {
+            return OG_ERROR;
+        }
     }
 
-    src = read_sql_construct_from(PLSQL_YYLLOC(yyscanner)->offset, K_USING, ';', 0, 0, 0, 0, yyscanner, &endtoken);
-    if (src == NULL) {
-        return OG_ERROR;
-    }
     line->is_dynamic_sql = OG_TRUE;
     OG_RETURN_IFERR(get_valid_expr_tree(stmt, src, &line->dynamic_sql));
     OG_RETURN_IFERR(plc_verify_expr(compiler, line->dynamic_sql));
@@ -4905,6 +5026,31 @@ static status_t compile_open_for_stmt(core_yyscan_t yyscanner, expr_node_t *curs
     }
     if (endtoken != ';') {
         return pl_expected_token_error(yyscanner, loc, "';'", endtoken);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t compile_fetch_into_stmt(core_yyscan_t yyscanner, expr_node_t *cursor_node, source_location_t loc,
+    source_location_t stmt_loc)
+{
+    pl_line_fetch_t *line = NULL;
+    plv_decl_t *decl = NULL;
+    text_t *src = NULL;
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
+
+    OG_RETURN_IFERR(find_cursor_decl_by_node(compiler, cursor_node, loc, &decl));
+    OG_RETURN_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_fetch_t), LINE_FETCH,
+        stmt_loc, (pl_line_ctrl_t **)&line));
+    line->vid = decl->vid;
+    src = read_sql_construct(';', 0, 0, 0, 0, 0, yyscanner, NULL);
+    if (src == NULL) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(pl_bison_compile_into_targets(stmt, src, &line->into, OG_FALSE, stmt_loc));
+    line->into.prefetch_rows = INTO_COMMON_PREFETCH_COUNT;
+    if (decl->cursor.ogx->is_sysref == OG_FALSE && decl->cursor.ogx->context != NULL) {
+        return plc_verify_into_clause(decl->cursor.ogx->context, &line->into, stmt_loc);
     }
     return OG_SUCCESS;
 }

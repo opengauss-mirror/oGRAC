@@ -228,7 +228,27 @@ SQL> drop profile bison_ddl_profile;
 
 Succeed.
 
+SQL>
+SQL> create table bison_ddl_pctfree(id int) pctfree 81;
+
+OG-00601, [1:48]Sql syntax error: pctfree must between 0 and 80
+SQL> create table bison_ddl_pctfree(
+  2     c varchar(2000) default 'a' on update cast(cast('c' as char(4000)) as char(4001)) primary key
+  3 ) pctfree 85;
+
+OG-00601, [3:11]Sql syntax error: pctfree must between 0 and 80
+SQL> create table bison_ddl_pctfree(id int) pctfree 80;
+
+Succeed.
+
+SQL> drop table bison_ddl_pctfree;
+
+Succeed.
+
 SQL> 
+SQL> create table bison_ddl_tab(id int, unique(id,id)); --error
+
+OG-00604, Duplicate column name ID
 SQL> create table bison_ddl_tab(id int, val int);
 
 Succeed.
@@ -374,6 +394,30 @@ SQL> drop table if exists bison_ddl_auto_tab;
 Succeed.
 
 SQL> 
+SQL> create table bison_ddl_auto_tab(id bigint primary key auto_increment, val int) auto_increment = 2147483648;
+
+Succeed.
+
+SQL> insert into bison_ddl_auto_tab(val) values (1);
+
+1 rows affected.
+
+SQL> select id from bison_ddl_auto_tab;
+
+ID
+--------------------
+2147483648
+
+1 rows fetched.
+
+SQL> drop table bison_ddl_auto_tab;
+
+Succeed.
+
+SQL> create table bison_ddl_auto_tab(id int primary key auto_increment, val int) auto_increment = 2147483648;
+
+OG-00659, INTEGER out of range
+SQL>
 SQL> create table bison_ddl_part_tab(id int, val int)
   2 partition by range(id) (
   3     partition p1 values less than (10),
@@ -433,6 +477,61 @@ SQL> drop table if exists bison_ddl_part_tab;
 Succeed.
 
 SQL> 
+SQL> create table bison_step_bound(n int) partition by range(n) interval(4)
+  2 (partition p0 values less than (4),
+  3  partition p1 values less than (maxvalue));
+
+OG-00601, [3:32]Sql syntax error: Maxvalue partition cannot be specified for interval partitioned
+SQL> create table bison_step_copy partition by range(n) interval(4)
+  2 (partition p0 values less than (maxvalue)) as select 1 n from sys_dummy;
+
+OG-00601, [2:33]Sql syntax error: Maxvalue partition cannot be specified for interval partitioned
+SQL> select count(*) as remaining_tables from my_tables where table_name in ('BISON_STEP_BOUND','BISON_STEP_COPY');
+
+REMAINING_TABLES
+--------------------
+0
+
+1 rows fetched.
+
+SQL> create table bison_step_finite(n int, sub_key int) partition by range(n) interval(4)
+  2 subpartition by range(sub_key)
+  3 (partition p0 values less than (4) (subpartition sp0 values less than (maxvalue)));
+
+Succeed.
+
+SQL> insert into bison_step_finite values (1, 9), (7, 9);
+
+2 rows affected.
+
+SQL> select n from bison_step_finite order by n;
+
+N
+------------
+1
+7
+
+2 rows fetched.
+
+SQL> drop table bison_step_finite purge;
+
+Succeed.
+
+SQL>
+SQL> create table bison_date_bound(d date) partition by range(d) interval(numtodsinterval(1, 'DAY'))
+  2 (partition p0 values less than (cast(null as date))); --error
+
+OG-01103, [2:33]Invalid (sub)partition key, datetime interval partition bound cannot be NULL
+SQL> create table bison_date_bound partition by range(d) interval(numtodsinterval(1, 'DAY'))
+  2 (partition p0 values less than (date '2024-01-02')) as select date '2024-01-03' d from sys_dummy;
+
+Succeed.
+
+SQL> drop table bison_date_bound purge;
+
+Succeed.
+
+SQL>
 SQL> create table bison_ddl_hash_tab(id int, val int)
   2 partition by hash(id) partitions 4;
 
@@ -1404,6 +1503,13 @@ SQL> drop table bison_ddl_issue269_basic;
 Succeed.
 
 SQL> 
+SQL> create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt), trim(trailing from txt)); --error
+
+OG-00604, Duplicate column name trim(trailing from txt)
+SQL> create index bison_ddl_trim on bison_ddl_tab(trim(leading from txt), trim(trailing from txt));
+
+Succeed.
+
 SQL> drop trigger if exists bison_ddl_trig_stmt;
 
 Succeed.
@@ -1627,7 +1733,19 @@ SQL> create table bison_diag_loc_ctas as select 1 a, 'd';
 OG-00601, [1:49]Sql syntax error: must name expression with a column alias
 SQL> create table bison_diag_loc_ctas(a nosuchtype, b int) as select 1, 2;
 
-OG-00601, [1:50]Sql syntax error: may not specify column datatypes in CREATE TABLE
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'nosuchtype'
+SQL> create table bison_diag_loc_ctas(a cursor[]);
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'cursor'
+SQL> create table bison_diag_loc_ctas(a cursor[]) as select 1 from sys_dummy;
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'cursor'
+SQL> create table bison_diag_loc_ctas(id tinyints not null, age tinyint, name varchar2(10));
+
+OG-00601, [1:37]Sql syntax error: datatype expected, but got 'tinyints'
+SQL> create table bison_diag_loc_ctas(a tinyints not null) as select 1 from sys_dummy;
+
+OG-00601, [1:36]Sql syntax error: datatype expected, but got 'tinyints'
 SQL> create table bison_diag_loc_ctas(primary key(a)) as select 1;
 
 OG-00601, [1:60]Sql syntax error: must name expression with a column alias

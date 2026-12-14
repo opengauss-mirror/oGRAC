@@ -1,33 +1,22 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co., Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_ckpt.c
- *
- *
- * IDENTIFICATION
- * src/kernel/persist/knl_ckpt.c
- *
- * -------------------------------------------------------------------------
  */
+#include "ub_pool_lifecycle.h"
 #include <semaphore.h>
 #include "cm_debug.h"
 #include "cm_defs.h"
 #include "cm_thread.h"
 #include "cm_types.h"
 #include "knl_common.h"
+#include "cm_malloc.h"
 #include "knl_context.h"
 #include "knl_database.h"
 #include "knl_log_persistent.h"
@@ -45,19 +34,41 @@
 #include "zstd.h"
 #include "knl_space_ddl.h"
 #include "dtc_database.h"
+#include "dtc_recovery.h"
+#include "dtc_switchover.h"
+#include "knl_redo_mailbox.h"
 #include "dtc_dls.h"
 #include "dtc_dcs.h"
 #include "dtc_ckpt.h"
+#include "dtc_remote_lock.h"
 #include "knl_rbp.h"
 #include "knl_ckpt.h"
+#include "repl_log_replay.h"
+#include "knl_recovery.h"
+#include "dtc_remote_buffer.h"
+#include "dtc_gbp_recovery.h"
+#include "dtc_gbp_server_fault.h"
+#include "cm_ub_fault.h"
+#include "dtc_remote_lock.h"
+
+/* Only accelerate the physical standby's PP persistence while its switchover
+ * request waits for primary demotion. No new lifecycle state survives cancel/failure. */
+static bool32 ckpt_switchover_pp_chase(knl_session_t *session)
+{
+    return db_dual_cluster_standby(session) &&
+        session->kernel->attr.rcy_page_parallel != RCY_PAGE_PARALLEL_OFF &&
+        dtc_lrpl_async_checkpoint_active() && session->kernel->ckpt_ctx.ckpt_enabled &&
+        dtc_lrpl_can_recover(session) && dtc_switch_in_demote_wait();
+}
 
 #define NEED_SYNC_LOG_INFO(ogx) ((ogx)->timed_task != CKPT_MODE_IDLE || (ogx)->trigger_task == CKPT_TRIGGER_FULL)
 
 #define CKPT_WAIT_ENABLE_MS 2
 #define CKPT_FLUSH_WAIT_MS 10
+#define CKPT_PARA_FULL_EXTRA_PASS 3
+
 #define CKPT_QUICK_GROUP_COUNT 2
 #define CKPT_REFORM_WAIT_GROUP_IDLE_MS 200
-extern dtc_rcy_replay_paral_node_t g_replay_paral_mgr;
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
 bool32 g_crc_verify = 0;
 
@@ -77,7 +88,12 @@ static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat);
 /* GBP-backed ctrl may have DRC lock_mode NULL after load-from-gbp; still flush local copy. */
 static inline bool32 ckpt_need_check_owner(knl_session_t *session, buf_ctrl_t *ctrl)
 {
-    return (bool32)(!session->kernel->attr.enable_ubsmem || (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL));
+    /* A page deliberately detached from a crashed GBP home has no owner claim
+     * to prove; its LBP image is the only surviving copy and is flushed as an
+     * ordinary dirty page.  The flag is only meaningful with _ENABLE_GBP_RC. */
+    return (bool32)(!session->kernel->attr.enable_gbp ||
+        (!ctrl->is_in_gbp && ctrl->shmem_page_meta == NULL &&
+         !(session->kernel->attr.enable_gbp_rc && ctrl->gbp_sf_detached)));
 }
 
 static bool32 ckpt_ctrl_in_buffer_pool(knl_session_t *session, const buf_ctrl_t *ctrl)
@@ -126,6 +142,8 @@ static inline void ckpt_init_sort_item(ckpt_sort_item *item, buf_ctrl_t *ctrl, u
     item->buf_id = buf_id;
     item->need_punch = need_punch;
     item->gbp_ckpt_mark = gbp_ckpt_mark;
+    item->gbp_ckpt_meta = (gbp_ckpt_mark && SECUREC_UNLIKELY(dtc_gbp_rc_enabled())) ?
+        ctrl->shmem_page_meta : NULL;
     item->gbp_ckpt_lsn = gbp_ckpt_lsn;
     item->gbp_claimed_state = gbp_claimed_state;
     item->gbp_old_state = gbp_old_state;
@@ -136,21 +154,62 @@ static inline void ckpt_init_sort_item(ckpt_sort_item *item, buf_ctrl_t *ctrl, u
 static bool32 ckpt_gbp_read_stable_lsn(buf_ctrl_t *ctrl, uint64 *remote_lsn)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
-    uint64 remote_head_lsn;
-    uint64 remote_tail_lsn;
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+    uint32 home;
+    bool32 guarded;
 
-    if (shmem_page_meta == NULL) {
+    if (shmem_page_meta == NULL || gbp_meta_home_down(shmem_page_meta) || ctrl->shmem_page_addr == NULL) {
         return OG_FALSE;
     }
-
-    if (shmem_page_meta->file_id != ctrl->page_id.file || shmem_page_meta->page_id != ctrl->page_id.page) {
-        OG_LOG_RUN_WAR("[DTC-GBP-CKPT][%u-%u]: meta page mismatch, remote page %u-%u",
-            ctrl->page_id.file, ctrl->page_id.page, shmem_page_meta->file_id, shmem_page_meta->page_id);
+    home = dtc_ub_gbp_rc_enabled() ? dtc_ub_address_node(shmem_page_meta) : DTC_UB_POOL_NODES;
+    guarded = (bool32)(dtc_ub_gbp_rc_enabled() && dtc_gbp_sf_enabled() && home < DTC_UB_POOL_NODES &&
+        g_instance != NULL && home != (uint32)g_instance->kernel.id);
+    if (guarded && !cm_ub_guard_available()) {
         return OG_FALSE;
     }
-
-    remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
-    remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, g_dtc->kernel->attr.page_size);
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt stable lsn SIGBUS");
+            return OG_FALSE;
+        }
+        remote_head_lsn = *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN);
+    }
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + g_dtc->kernel->attr.page_size - 1));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt stable tail SIGBUS");
+            return OG_FALSE;
+        }
+        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, g_dtc->kernel->attr.page_size);
+    }
     if (remote_head_lsn != remote_tail_lsn) {
         OG_LOG_DEBUG_WAR("[DTC-GBP-CKPT][%u-%u]: head/tail lsn mismatch, head lsn(%llu), tail lsn(%llu)",
             ctrl->page_id.file, ctrl->page_id.page, remote_head_lsn, remote_tail_lsn);
@@ -166,24 +225,342 @@ static void ckpt_gbp_rollback_claim(remote_page_info_t *shmem_page_meta, uint64 
     (void)gbp_ckpt_cas_state(shmem_page_meta, claimed_state, old_state);
 }
 
-ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
+static bool32 ckpt_gbp_store_fence_active(remote_page_info_t *shmem_page_meta)
+{
+    uint64 lock_ptr = 0;
+    uint32 home;
+    bool32 guarded;
+    bool32 readonly = OG_FALSE;
+
+    if (shmem_page_meta == NULL) {
+        return OG_FALSE;
+    }
+    if (SECUREC_LIKELY(!dtc_ub_gbp_rc_enabled())) {
+        /* Switch-off path: the master fence check, no pool walk. */
+        lock_ptr = shmem_page_meta->lock_ptr;
+        return (lock_ptr == 0) ? OG_FALSE :
+            ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)lock_ptr);
+    }
+    if (gbp_meta_home_down(shmem_page_meta)) {
+        return OG_FALSE;
+    }
+    home = dtc_ub_address_node(shmem_page_meta);
+    guarded = (bool32)(home < DTC_UB_POOL_NODES && g_instance != NULL &&
+        home != (uint32)g_instance->kernel.id);
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt fence meta SIGBUS");
+            return OG_FALSE;
+        }
+        lock_ptr = shmem_page_meta->lock_ptr;
+    }
+    if (lock_ptr == 0) {
+        return OG_FALSE;
+    }
+    {
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO((const void *)(uintptr_t)lock_ptr),
+                CM_UB_OBJ_HI((const void *)(uintptr_t)lock_ptr, UB_RW_LOCK_SIZE));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "ckpt fence SIGBUS");
+            return OG_FALSE;
+        }
+        readonly = ub_rw_lock_get_readonly((ub_rw_lock_t *)(uintptr_t)lock_ptr);
+    }
+    return readonly;
+}
+
+/*
+ * Pull local body up to stable remote head before any GBP ckpt claim.
+ * No claim is held yet, so failure paths do not need rollback.
+ */
+static ckpt_gbp_prepare_result_t ckpt_gbp_catchup_local_to_remote(knl_session_t *session, buf_ctrl_t *ctrl,
+    uint64 remote_lsn)
+{
+    bool32 is_load = OG_FALSE;
+    status_t ret = OG_SUCCESS;
+
+    if (ctrl->page->lsn >= remote_lsn) {
+        return CKPT_GBP_PREPARE_FLUSHABLE;
+    }
+
+    ret = dtc_buf_check_local_page(session, ctrl, LATCH_MODE_S, &is_load);
+    if (ret != OG_SUCCESS) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: check local page failed before load from gbp, local_lsn(%llu), "
+            "remote_lsn(%llu), ret(%d)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
+        if (session->kernel->attr.enable_gbp_rc &&
+            (ret == DTC_GBP_RETRY || ret == DTC_GBP_HOME_DOWN || ret == DTC_GBP_GUARD_UNAVAILABLE)) {
+            /* Server-fault retry statuses carry no cm error code; classify them as
+             * retryable instead of a permanent error that pins the page forever.
+             * With the recovery switch off the upstream EAGAIN handling below is
+             * the only classifier. */
+            return ctrl->shmem_page_meta == NULL ? CKPT_GBP_PREPARE_SKIP : CKPT_GBP_PREPARE_RETRY;
+        }
+        if (cm_get_error_code() == ERR_GBP_MSG_EAGAIN || cm_get_error_code() == ERR_DCS_MSG_EAGAIN) {
+            if (ctrl->shmem_page_meta == NULL) {
+                return CKPT_GBP_PREPARE_SKIP;
+            }
+            return CKPT_GBP_PREPARE_RETRY;
+        }
+        return CKPT_GBP_PREPARE_ERROR;
+    }
+
+    if (is_load || ctrl->page->lsn < remote_lsn) {
+        ret = dtc_buf_try_load_from_gbp(session, ctrl, LATCH_MODE_S);
+    }
+    if (cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) > 0) {
+        (void)dtc_buf_gbp_unhold(session, ctrl, LATCH_MODE_S);
+    }
+    if (ret != OG_SUCCESS) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: load from gbp failed before checkpoint flush, local_lsn(%llu), "
+            "remote_lsn(%llu), ret(%d)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
+        if (session->kernel->attr.enable_gbp_rc &&
+            (ret == DTC_GBP_RETRY || ret == DTC_GBP_HOME_DOWN || ret == DTC_GBP_GUARD_UNAVAILABLE)) {
+            return ctrl->shmem_page_meta == NULL ? CKPT_GBP_PREPARE_SKIP : CKPT_GBP_PREPARE_RETRY;
+        }
+        if (cm_get_error_code() == ERR_GBP_MSG_EAGAIN || cm_get_error_code() == ERR_DCS_MSG_EAGAIN) {
+            if (ctrl->shmem_page_meta == NULL) {
+                return CKPT_GBP_PREPARE_SKIP;
+            }
+            return CKPT_GBP_PREPARE_RETRY;
+        }
+        return CKPT_GBP_PREPARE_ERROR;
+    }
+    if (ctrl->page->lsn < remote_lsn) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because local page is still stale after load from gbp, "
+            "local_lsn(%llu), remote_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+    return CKPT_GBP_PREPARE_FLUSHABLE;
+}
+
+/* Evicted generation: slot image is already durable; drop local dirty/ckpt and do not write the slot. */
+static void ckpt_drop_retired_gbp_ctrl(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl)
+{
+    if (ctrl->in_ckpt) {
+        if (ogx->batch_end == ctrl) {
+            ogx->batch_end = ctrl->ckpt_prev;
+        }
+        ckpt_pop_page(session, ogx, ctrl);
+    }
+    ctrl->is_dirty = 0;
+    ctrl->is_remote_dirty = 0;
+    ctrl->is_in_gbp = OG_FALSE;
+    ctrl->is_hot = OG_FALSE;
+    ctrl->shmem_page_meta = NULL;
+    ctrl->shmem_page_addr = NULL;
+    ctrl->gbp_slot_generation = 0;
+    ctrl->force_request = 1;
+    ctrl->lock_mode = DRC_LOCK_NULL;
+}
+
+/*
+ * Drop stale dirty that must not write datafile: leftover without a live mapping, or behind
+ * the eviction barrier_lsn. Leftover origins: (1) promote/migrate without local meta;
+ * (2) post-eviction residual — see dtc_buf_gbp_leftover.
+ */
+static void ckpt_gbp_drop_forbidden_dirty(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
+    const char *reason, uint64 barrier_lsn, bool32 page_in_gbp)
+{
+    (void)reason;
+    (void)barrier_lsn;
+    (void)page_in_gbp;
+    if (ctrl->in_ckpt) {
+        if (ogx->batch_end == ctrl) {
+            ogx->batch_end = ctrl->ckpt_prev;
+        }
+        ckpt_pop_page(session, ogx, ctrl);
+    }
+    ctrl->is_dirty = 0;
+    ctrl->is_remote_dirty = 0;
+    ctrl->force_request = 1;
+}
+
+/*
+ * meta==NULL + GBP leftover only (same gate as try_local / dtc_buf_gbp_leftover):
+ *
+ * 1) Promote/migrate leftover: DRC still is_in_gbp → SKIP (page_still_in_gbp). Local dirty
+ *    must not baseline-flush while the page is hot in GBP without a slot mapping.
+ * 2) Post-eviction leftover: DRC already cold; require page->lsn >= barrier_lsn (buf_res->lsn
+ *    set at eviction) or SKIP (behind_barrier).
+ *
+ * No finish-time raise needed.
+ */
+static ckpt_gbp_prepare_result_t ckpt_gbp_enforce_drc_barrier(knl_session_t *session, ckpt_context_t *ogx,
+    buf_ctrl_t *ctrl, bool32 allow_catchup_retry)
+{
+    uint64 barrier_lsn = 0;
+    bool32 page_in_gbp = OG_FALSE;
+
+    (void)allow_catchup_retry;
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
+        return CKPT_GBP_PREPARE_FLUSHABLE;
+    }
+    /* Same leftover gate as try_local: ordinary dirty (no GBP flags) must not query DRC. */
+    if (!ctrl->is_in_gbp && !ctrl->is_hot && ctrl->disk_expect_lsn == 0) {
+        return CKPT_GBP_PREPARE_FLUSHABLE;
+    }
+    if (dcs_gbp_get_page_ckpt_guard(session, ctrl->page_id, &barrier_lsn, &page_in_gbp) != OG_SUCCESS) {
+        /*
+         * The guard query talks to the page's DRC master.  During a server
+         * fault that master may be the departed node and every retry fails
+         * until remaster, while remaster itself waits for this checkpoint:
+         * retrying here spins the checkpoint forever.  With the peer pool down
+         * and no shared binding left, no remote owner can hold or flush the
+         * page, so the local dirty image is the only surviving copy; flush it
+         * as an ordinary dirty page instead of waiting for the dead master.
+         */
+        if (dtc_gbp_sf_local_authority(ctrl)) {
+            return CKPT_GBP_PREPARE_FLUSHABLE;
+        }
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because ckpt guard query failed, local_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+    if (page_in_gbp) {
+        /* Case 1: still hot in GBP (often right after migrate; meta never installed). */
+        ckpt_gbp_drop_forbidden_dirty(session, ogx, ctrl, "page_still_in_gbp", barrier_lsn, page_in_gbp);
+        return CKPT_GBP_PREPARE_SKIP;
+    }
+    if (barrier_lsn == 0 || ctrl->page->lsn >= barrier_lsn) {
+        return CKPT_GBP_PREPARE_FLUSHABLE;
+    }
+    /* Case 2: cold after eviction but local body still behind the eviction floor. */
+    ckpt_gbp_drop_forbidden_dirty(session, ogx, ctrl, "behind_barrier", barrier_lsn, page_in_gbp);
+    return CKPT_GBP_PREPARE_SKIP;
+}
+
+/*
+ * GBP ckpt prepare:
+ * - meta==NULL + leftover: case1 DRC is_in_gbp → SKIP; case2 cold → page->lsn >= barrier_lsn
+ *   (see ckpt_gbp_enforce_drc_barrier / dtc_buf_gbp_leftover). Ordinary dirty flushes as 18a6dbac.
+ * - live mapping: store fence / catchup / slot watermark only (no DRC raise on finish)
+ * - expect_lsn = page->lsn only; never MAX(..., flushed) above body
+ * - expect < flushed => RETRY; == => FLUSHABLE; > => CLAIMED
+ */
+static ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush_inner(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
     uint64 *gbp_ckpt_lsn, uint64 *gbp_claimed_state, uint64 *gbp_old_state)
 {
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
     uint64 remote_lsn;
-    uint64 local_lsn;
-    uint64 target_lsn;
+    uint64 expect_lsn;
     uint64 state;
     uint64 flushed_lsn;
     uint64 claimed_state;
-    bool32 is_load = OG_FALSE;
-    status_t ret;
+    ckpt_gbp_prepare_result_t catchup_ret;
 
     *gbp_ckpt_lsn = 0;
     *gbp_claimed_state = 0;
     *gbp_old_state = 0;
-    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_ubsmem || shmem_page_meta == NULL) {
+    if (!DB_IS_CLUSTER(session) || !session->kernel->attr.enable_gbp) {
         return CKPT_GBP_PREPARE_FLUSHABLE;
+    }
+    if (shmem_page_meta == NULL) {
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+            /*
+             * A promoted old owner must bind the shared metadata before its dirty
+             * image can be flushed. It cannot fall back to an unserialized write.
+             * Server fault is the exception: the promoted binding is unreachable
+             * and RETRY here would spin the checkpoint (and block reform) forever;
+             * keep the only surviving copy and flush it as an ordinary dirty page.
+             */
+            bool32 sf_peer_down = OG_FALSE;
+            for (uint32 n = 0; n < DTC_UB_POOL_NODES; n++) {
+                if (n != (uint32)session->kernel->id && dtc_ub_pool_is_down(n)) {
+                    sf_peer_down = OG_TRUE;
+                }
+            }
+            if (ctrl->is_in_gbp && sf_peer_down) {
+                ctrl->is_in_gbp = OG_FALSE;
+                ctrl->is_hot = OG_FALSE;
+                ctrl->force_request = 1;
+                return CKPT_GBP_PREPARE_FLUSHABLE;
+            }
+            return ctrl->is_in_gbp ? CKPT_GBP_PREPARE_RETRY : CKPT_GBP_PREPARE_FLUSHABLE;
+        }
+        /* meta==NULL: only leftover asks DRC (promote or post-evict). Ordinary dirty → 18a6dbac. */
+        return ckpt_gbp_enforce_drc_barrier(session, ogx, ctrl, OG_FALSE);
+    }
+
+    bool32 identity_match;
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        uint32 id_home = dtc_ub_address_node(shmem_page_meta);
+        bool32 id_guarded = (bool32)(dtc_gbp_sf_enabled() && id_home < DTC_UB_POOL_NODES &&
+            id_home != (uint32)session->kernel->id);
+        bool32 fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (id_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(shmem_page_meta),
+                CM_UB_OBJ_HI(shmem_page_meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (fault) {
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(id_home, "ckpt identity SIGBUS");
+            return CKPT_GBP_PREPARE_RETRY;
+        }
+        identity_match = (bool32)(shmem_page_meta->file_id == ctrl->page_id.file &&
+            shmem_page_meta->page_id == ctrl->page_id.page &&
+            shmem_page_meta->generation == ctrl->gbp_slot_generation);
+    } else {
+        /* Switch-off path: the master identity compare, no pool walk. */
+        identity_match = (bool32)(shmem_page_meta->file_id == ctrl->page_id.file &&
+            shmem_page_meta->page_id == ctrl->page_id.page &&
+            shmem_page_meta->generation == ctrl->gbp_slot_generation);
+    }
+    if (!identity_match) {
+        ckpt_drop_retired_gbp_ctrl(session, ogx, ctrl);
+        return CKPT_GBP_PREPARE_SKIP;
+    }
+
+    /*
+     * Live GBP mapping: rely on slot watermark / fence / catchup only.
+     * Do not query DRC buf_res->lsn here — that RPC contends with hot migrate/access.
+     * §6 barrier stays on meta==NULL (and compress-all-null) paths.
+     */
+    if (ckpt_gbp_store_fence_active(shmem_page_meta)) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because gbp store fence is active, local_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn);
+        return CKPT_GBP_PREPARE_RETRY;
     }
 
     if (!ckpt_gbp_read_stable_lsn(ctrl, &remote_lsn)) {
@@ -193,64 +570,87 @@ ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_co
         return CKPT_GBP_PREPARE_RETRY;
     }
 
+    catchup_ret = ckpt_gbp_catchup_local_to_remote(session, ctrl, remote_lsn);
+    if (catchup_ret != CKPT_GBP_PREPARE_FLUSHABLE) {
+        return catchup_ret;
+    }
+
+    if (ckpt_gbp_store_fence_active(shmem_page_meta)) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because gbp store fence became active after catchup, local_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+
+    if (!ckpt_gbp_read_stable_lsn(ctrl, &remote_lsn)) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because gbp lsn became unstable after catchup, local_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+    if (ctrl->page->lsn < remote_lsn) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: retry because local fell behind remote after catchup, "
+            "local_lsn(%llu), remote_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+
+    expect_lsn = ctrl->page->lsn;
+
     for (;;) {
-        local_lsn = ctrl->page->lsn;
-        target_lsn = MAX(remote_lsn, local_lsn);
         state = gbp_ckpt_get_state(shmem_page_meta);
         if (gbp_ckpt_state_is_marked(state)) {
             OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DTC-GBP-CKPT][%u-%u]: retry because remote ckpt mark is set, local_lsn(%llu), "
+                "[DTC-GBP-CKPT][%u-%u]: retry because remote ckpt mark is set, expect_lsn(%llu), "
                 "remote_lsn(%llu), mark_lsn(%llu), state(%llu)",
-                ctrl->page_id.file, ctrl->page_id.page, (uint64)local_lsn, (uint64)remote_lsn,
+                ctrl->page_id.file, ctrl->page_id.page, (uint64)expect_lsn, (uint64)remote_lsn,
                 (uint64)gbp_ckpt_state_lsn(state), (uint64)state);
             return CKPT_GBP_PREPARE_RETRY;
         }
 
         flushed_lsn = gbp_ckpt_state_lsn(state);
-        target_lsn = MAX(target_lsn, flushed_lsn);
+        if (expect_lsn < flushed_lsn) {
+            OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DTC-GBP-CKPT][%u-%u]: retry because local body is behind flushed watermark, "
+                "expect_lsn(%llu), flushed_lsn(%llu), remote_lsn(%llu)",
+                ctrl->page_id.file, ctrl->page_id.page, (uint64)expect_lsn, (uint64)flushed_lsn,
+                (uint64)remote_lsn);
+            return CKPT_GBP_PREPARE_RETRY;
+        }
+        if (expect_lsn == flushed_lsn) {
+            OG_LOG_DEBUG_INF("[DTC-GBP-CKPT][%u-%u]: gbp watermark already covers body, flush without claim, "
+                "expect_lsn(%llu), flushed_lsn(%llu)",
+                ctrl->page_id.file, ctrl->page_id.page, (uint64)expect_lsn, (uint64)flushed_lsn);
+            return CKPT_GBP_PREPARE_FLUSHABLE;
+        }
 
-        claimed_state = gbp_ckpt_pack_state(OG_TRUE, target_lsn);
+        claimed_state = gbp_ckpt_pack_state(OG_TRUE, expect_lsn);
         if (gbp_ckpt_cas_state(shmem_page_meta, state, claimed_state)) {
             break;
         }
     }
 
-    if (ctrl->page->lsn < remote_lsn) {
-        ret = dtc_buf_check_local_page(session, ctrl, LATCH_MODE_S, &is_load);
-        if (ret != OG_SUCCESS) {
-            OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DTC-GBP-CKPT][%u-%u]: check local page failed before load from gbp, local_lsn(%llu), "
-                "remote_lsn(%llu), ret(%d)",
-                ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
-            ckpt_gbp_rollback_claim(shmem_page_meta, claimed_state, state);
-            return CKPT_GBP_PREPARE_ERROR;
-        }
-
-        if (is_load || ctrl->page->lsn < remote_lsn) {
-            ret = dtc_buf_try_load_from_gbp(session, ctrl, LATCH_MODE_S);
-        }
-        if (ctrl->gbp_lock_count > 0) {
-            (void)dtc_buf_gbp_unhold(session, ctrl, LATCH_MODE_S);
-        }
-        if (ret != OG_SUCCESS) {
-            OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DTC-GBP-CKPT][%u-%u]: load from gbp failed before checkpoint flush, local_lsn(%llu), "
-                "remote_lsn(%llu), ret(%d)",
-                ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn, ret);
-            ckpt_gbp_rollback_claim(shmem_page_meta, claimed_state, state);
-            return CKPT_GBP_PREPARE_ERROR;
-        }
-        if (ctrl->page->lsn < remote_lsn) {
-            OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DTC-GBP-CKPT][%u-%u]: retry because local page is still stale after load from gbp, "
-                "local_lsn(%llu), remote_lsn(%llu)",
-                ctrl->page_id.file, ctrl->page_id.page, (uint64)ctrl->page->lsn, (uint64)remote_lsn);
-            ckpt_gbp_rollback_claim(shmem_page_meta, claimed_state, state);
-            return CKPT_GBP_PREPARE_RETRY;
-        }
+    if (ckpt_gbp_store_fence_active(shmem_page_meta) || ctrl->page->lsn != expect_lsn) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: rollback claim after fence/body change, expect_lsn(%llu), "
+            "local_lsn(%llu), fence(%u)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)expect_lsn, (uint64)ctrl->page->lsn,
+            (uint32)ckpt_gbp_store_fence_active(shmem_page_meta));
+        ckpt_gbp_rollback_claim(shmem_page_meta, claimed_state, state);
+        return CKPT_GBP_PREPARE_RETRY;
     }
 
-    *gbp_ckpt_lsn = target_lsn;
+    if (!ckpt_gbp_read_stable_lsn(ctrl, &remote_lsn) || expect_lsn < remote_lsn) {
+        OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC-GBP-CKPT][%u-%u]: rollback claim because remote advanced past expect, "
+            "expect_lsn(%llu), remote_lsn(%llu)",
+            ctrl->page_id.file, ctrl->page_id.page, (uint64)expect_lsn, (uint64)remote_lsn);
+        ckpt_gbp_rollback_claim(shmem_page_meta, claimed_state, state);
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+
+    *gbp_ckpt_lsn = expect_lsn;
     *gbp_claimed_state = claimed_state;
     *gbp_old_state = state;
     OG_LOG_DEBUG_INF("[DTC-GBP-CKPT][%u-%u]: gbp page need flush, flush_lsn(%llu), state(%llu)",
@@ -259,17 +659,82 @@ ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_co
     return CKPT_GBP_PREPARE_CLAIMED;
 }
 
-static void ckpt_gbp_finish_remote_flush(ckpt_sort_item *item)
+ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
+    uint64 *gbp_ckpt_lsn, uint64 *gbp_claimed_state, uint64 *gbp_old_state)
+{
+    remote_page_info_t *meta = ctrl->shmem_page_meta;
+    if (SECUREC_LIKELY(!session->kernel->attr.enable_gbp_rc)) {
+        /* Switch-off path: the master prepare flow, without the recovery pin. */
+        return ckpt_gbp_prepare_flush_inner(session, ogx, ctrl, gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
+    }
+    /*
+     * Resolve the dead-home state before any dereference.  A ctrl still bound
+     * to the dead peer pool must detach below instead of reading the pool.
+     */
+    bool32 home_down = (bool32)(meta != NULL && gbp_meta_home_down(meta));
+    if (home_down) {
+        /*
+         * Server fault: the shared home is gone, so its flush/claim protocol
+         * can never complete.  Keeping the local image and flushing it as an
+         * ordinary dirty page is the only durable path; returning RETRY here
+         * only spins the checkpoint (and blocks reform) forever.  Do this
+         * before entering the UB scope: a dead pool must not gate the detach.
+         */
+        status_t status = dtc_gbp_sf_detach_ctrl(session, ctrl, dtc_ub_address_node(meta),
+            "checkpoint home down");
+        return (status == OG_SUCCESS) ? CKPT_GBP_PREPARE_FLUSHABLE : CKPT_GBP_PREPARE_RETRY;
+    }
+    DTC_UB_SCOPE_OR_RETURN(CKPT_GBP_PREPARE_RETRY);
+    if (!dtc_gbp_ckpt_begin(meta)) {
+        return CKPT_GBP_PREPARE_RETRY;
+    }
+    ckpt_gbp_prepare_result_t result = ckpt_gbp_prepare_flush_inner(session, ogx, ctrl,
+        gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
+    if (result != CKPT_GBP_PREPARE_CLAIMED) {
+        dtc_gbp_ckpt_end(meta);
+    }
+    return result;
+}
+
+static void ckpt_gbp_finish_remote_flush(knl_session_t *session, ckpt_sort_item *item)
 {
     remote_page_info_t *shmem_page_meta = NULL;
     uint64 state;
     uint64 new_state;
+    bool32 rc_enabled = dtc_gbp_rc_enabled();
 
-    if (!item->gbp_ckpt_mark || item->ctrl == NULL || item->ctrl->shmem_page_meta == NULL) {
+    if (!item->gbp_ckpt_mark) {
         return;
     }
-
-    shmem_page_meta = item->ctrl->shmem_page_meta;
+    if (SECUREC_LIKELY(!rc_enabled)) {
+        /* Switch-off path: use the live ctrl binding and revalidate the slot identity. */
+        if (item->ctrl == NULL || item->ctrl->shmem_page_meta == NULL) {
+            return;
+        }
+        shmem_page_meta = item->ctrl->shmem_page_meta;
+        if (shmem_page_meta->generation != item->ctrl->gbp_slot_generation ||
+            shmem_page_meta->file_id != item->ctrl->page_id.file ||
+            shmem_page_meta->page_id != item->ctrl->page_id.page) {
+            OG_LOG_DEBUG_INF("[DTC-GBP-CKPT][%u-%u]: skip finish, slot=%u-%u gen=%u ctrl_gen=%u",
+                item->ctrl->page_id.file, item->ctrl->page_id.page, shmem_page_meta->file_id,
+                shmem_page_meta->page_id, shmem_page_meta->generation, item->ctrl->gbp_slot_generation);
+            item->gbp_ckpt_mark = OG_FALSE;
+            return;
+        }
+    } else {
+        shmem_page_meta = item->gbp_ckpt_meta;
+        if (shmem_page_meta == NULL) {
+            return;
+        }
+        if (gbp_meta_home_down(shmem_page_meta)) {
+            /* The pool died while the I/O was in flight; the claim mark is gone
+             * with it and cannot be cleared.  Release the local pin only. */
+            item->gbp_ckpt_mark = OG_FALSE;
+            item->gbp_ckpt_meta = NULL;
+            dtc_gbp_ckpt_end(shmem_page_meta);
+            return;
+        }
+    }
     for (;;) {
         state = gbp_ckpt_get_state(shmem_page_meta);
         if (!gbp_ckpt_state_is_marked(state)) {
@@ -285,21 +750,22 @@ static void ckpt_gbp_finish_remote_flush(ckpt_sort_item *item)
 
         new_state = gbp_ckpt_pack_state(OG_FALSE, item->gbp_ckpt_lsn);
         if (gbp_ckpt_cas_state(shmem_page_meta, item->gbp_claimed_state, new_state)) {
-            OG_LOG_DEBUG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DTC-GBP-CKPT][%u-%u]: flushed gbp page, flush_lsn(%llu), old_state(%llu), new_state(%llu)",
-                item->ctrl->page_id.file, item->ctrl->page_id.page, (uint64)item->gbp_ckpt_lsn,
-                (uint64)item->gbp_claimed_state, (uint64)new_state);
+            /* No finish raise: while is_in_gbp, meta==NULL flush is forbidden; eviction sets lsn. */
             break;
         }
     }
 
     item->gbp_ckpt_mark = OG_FALSE;
+    if (SECUREC_UNLIKELY(rc_enabled)) {
+        item->gbp_ckpt_meta = NULL;
+        dtc_gbp_ckpt_end(shmem_page_meta);
+    }
 }
 
 static inline void ckpt_finish_flushed_item(knl_session_t *session, ckpt_sort_item *item)
 {
-    if (session->kernel->attr.enable_ubsmem) {
-        ckpt_gbp_finish_remote_flush(item);
+    if (session->kernel->attr.enable_gbp) {
+        ckpt_gbp_finish_remote_flush(session, item);
     }
     item->ctrl->is_marked = 0;
 }
@@ -450,6 +916,7 @@ status_t ckpt_init(knl_session_t *session)
     ogx->ckpt_enabled = OG_TRUE;
     ogx->trigger_task = CKPT_MODE_IDLE;
     ogx->timed_task = CKPT_MODE_IDLE;
+    ogx->trigger_completion = NULL;
     ogx->trigger_finish_num = 0;
     ogx->stat.proc_wait_cnt = 0;
     ogx->full_trigger_active_num = 0;
@@ -530,17 +997,191 @@ void ckpt_close(knl_session_t *session)
 #endif
 }
 
+static void ckpt_para_heap_swap(ckpt_queue_t *queue, uint32 i, uint32 j)
+{
+    buf_ctrl_t *a = queue->para_trunc_heap[i];
+    buf_ctrl_t *b = queue->para_trunc_heap[j];
+
+    queue->para_trunc_heap[i] = b;
+    queue->para_trunc_heap[j] = a;
+    b->para_trunc_heap_idx = i;
+    a->para_trunc_heap_idx = j;
+}
+
+static void ckpt_para_heap_up(ckpt_queue_t *queue, uint32 i)
+{
+    while (i > 1) {
+        uint32 parent = i / 2;
+        if (queue->para_trunc_heap[parent]->trunc_point.lsn <= queue->para_trunc_heap[i]->trunc_point.lsn) {
+            break;
+        }
+        ckpt_para_heap_swap(queue, parent, i);
+        i = parent;
+    }
+}
+
+static void ckpt_para_heap_down(ckpt_queue_t *queue, uint32 i)
+{
+    uint32 n = queue->para_trunc_heap_n;
+
+    for (;;) {
+        uint32 left = i * 2;
+        uint32 right = left + 1;
+        uint32 best = i;
+
+        if (left <= n && queue->para_trunc_heap[left]->trunc_point.lsn < queue->para_trunc_heap[best]->trunc_point.lsn) {
+            best = left;
+        }
+        if (right <= n &&
+            queue->para_trunc_heap[right]->trunc_point.lsn < queue->para_trunc_heap[best]->trunc_point.lsn) {
+            best = right;
+        }
+        if (best == i) {
+            break;
+        }
+        ckpt_para_heap_swap(queue, i, best);
+        i = best;
+    }
+}
+
+static bool32 ckpt_para_heap_grow(ckpt_queue_t *queue)
+{
+    uint32 cap = (queue->para_trunc_heap_cap == 0) ? 1024 : queue->para_trunc_heap_cap * 2;
+    uint32 i;
+    buf_ctrl_t **mem = (buf_ctrl_t **)cm_malloc(sizeof(buf_ctrl_t *) * ((size_t)cap + 1));
+
+    if (mem == NULL) {
+        return OG_FALSE;
+    }
+    for (i = 1; i <= queue->para_trunc_heap_n; i++) {
+        mem[i] = queue->para_trunc_heap[i];
+    }
+    if (queue->para_trunc_heap != NULL) {
+        cm_free(queue->para_trunc_heap);
+    }
+    queue->para_trunc_heap = mem;
+    queue->para_trunc_heap_cap = cap;
+    return OG_TRUE;
+}
+
+static void ckpt_para_heap_push(ckpt_queue_t *queue, buf_ctrl_t *ctrl)
+{
+    uint32 n;
+
+    if (queue->para_trunc_heap_broken) {
+        ctrl->para_trunc_heap_idx = 0;
+        return;
+    }
+    if (queue->para_trunc_heap_n == queue->para_trunc_heap_cap && !ckpt_para_heap_grow(queue)) {
+        queue->para_trunc_heap_broken = OG_TRUE;
+        ctrl->para_trunc_heap_idx = 0;
+        return;
+    }
+
+    n = ++queue->para_trunc_heap_n;
+    queue->para_trunc_heap[n] = ctrl;
+    ctrl->para_trunc_heap_idx = n;
+    ckpt_para_heap_up(queue, n);
+}
+
+static void ckpt_para_heap_remove(ckpt_queue_t *queue, buf_ctrl_t *ctrl)
+{
+    uint32 i = ctrl->para_trunc_heap_idx;
+    uint32 n;
+    buf_ctrl_t *moved;
+
+    ctrl->para_trunc_heap_idx = 0;
+    if (queue->para_trunc_heap_broken || i == 0 || queue->para_trunc_heap == NULL || i > queue->para_trunc_heap_n) {
+        return;
+    }
+
+    n = queue->para_trunc_heap_n;
+    if (i == n) {
+        queue->para_trunc_heap_n = n - 1;
+        return;
+    }
+
+    moved = queue->para_trunc_heap[n];
+    queue->para_trunc_heap[i] = moved;
+    moved->para_trunc_heap_idx = i;
+    queue->para_trunc_heap_n = n - 1;
+    if (i > 1 && moved->trunc_point.lsn < queue->para_trunc_heap[i / 2]->trunc_point.lsn) {
+        ckpt_para_heap_up(queue, i);
+    } else {
+        ckpt_para_heap_down(queue, i);
+    }
+}
+
+/*
+ * Partial restart may finish once every page pinned at or before snapshot_lsn
+ * is gone. FIFO order is not lsn order, so the oldest pin is the trunc heap
+ * minimum. This does not choose which page is written. A broken heap cannot
+ * prove the oldest pin, and the caller keeps waiting until the queue is empty.
+ */
+bool32 ckpt_para_prcy_flushed(knl_session_t *session, uint64 snapshot_lsn)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    ckpt_queue_t *queue = &ogx->queue;
+    bool32 done = OG_FALSE;
+    uint64 oldest;
+
+    cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (queue->count == 0) {
+        done = OG_TRUE;
+    } else if (snapshot_lsn != 0 && !queue->para_trunc_heap_broken && queue->para_trunc_heap != NULL &&
+               queue->para_trunc_heap_n > 0) {
+        oldest = queue->para_trunc_heap[1]->trunc_point.lsn;
+        done = (bool32)(oldest > snapshot_lsn);
+    }
+    cm_spin_unlock(&queue->lock);
+    return done;
+}
+
+static void ckpt_para_protect_locked(ckpt_queue_t *queue, log_point_t *trunc_point)
+{
+    uint64 pin;
+
+    if (queue->para_trunc_heap_broken || queue->para_trunc_heap_n == 0 || queue->para_trunc_heap == NULL) {
+        trunc_point->asn = 0;
+        trunc_point->block_id = 0;
+        trunc_point->rst_id = 0;
+        trunc_point->lfn = 0;
+        trunc_point->lsn = 0;
+        return;
+    }
+
+    *trunc_point = queue->para_trunc_heap[1]->trunc_point;
+    pin = trunc_point->lsn;
+    if (pin <= 1) {
+        trunc_point->lsn = 0;
+        trunc_point->lfn = 0;
+    } else {
+        trunc_point->lsn = pin - 1;
+        trunc_point->lfn = pin - 1;
+    }
+}
+
 static inline void ckpt_assign_page_trunc_point(knl_session_t *session, buf_ctrl_t *ctrl,
                                                   const log_point_t *queue_trunc)
 {
     /*
-     * Parallel must not use page->lsn as trunc. That LSN is stamped in para_log_write when
-     * redo is only copied to the WAL buffer; using it as rcy skips groups that still apply
-     * to unflushed sibling pages (typically undo). Same as serial: pin the page to the
-     * already-durable queue trunc (lgwr advances it via ckpt_set_trunc_point).
+     * Serial: pin the page to the already-durable queue trunc (lgwr advances it).
+     * Parallel: a per-lane flush high-water is not a prefix. Pin to this page's
+     * dirty_redo_lsn. ckpt_enque_page raises that to the kernel lsn before the
+     * atomic op's redo is assigned, so a long DDL cannot publish a stale
+     * session curr_lsn and pull rcy backwards.
      */
     ctrl->trunc_point = *queue_trunc;
-    (void)session;
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        uint64 pin = ctrl->dirty_redo_lsn;
+
+        if (pin == 0) {
+            pin = (session->curr_lsn != 0) ? session->curr_lsn : 1;
+            ctrl->dirty_redo_lsn = pin;
+        }
+        ctrl->trunc_point.lsn = pin;
+        ctrl->trunc_point.lfn = pin;
+    }
 }
 
 // Parallel: safe point is global commit prefix (compare by lsn); serial: compare by original log_point.
@@ -557,25 +1198,37 @@ static bool32 ckpt_get_valid_trunc_point(knl_session_t *session, ckpt_group_t *g
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
 
-    if (group->trunc_point_valid) {
-        *trunc_point = group->trunc_point;
-        return OG_TRUE;
+    if (!ENABLE_PARA_LOG_FLUSH(session)) {
+        if (group->trunc_point_valid) {
+            *trunc_point = group->trunc_point;
+            return OG_TRUE;
+        }
+
+        cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+        if (ogx->queue.count != 0) {
+            *trunc_point = ogx->queue.first->trunc_point;
+            cm_spin_unlock(&ogx->queue.lock);
+            return OG_TRUE;
+        }
+        cm_spin_unlock(&ogx->queue.lock);
+
+        return OG_FALSE;
     }
 
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
-    if (ogx->queue.count != 0) {
-        *trunc_point = ogx->queue.first->trunc_point;
+    if (ogx->queue.count == 0) {
         cm_spin_unlock(&ogx->queue.lock);
-        return OG_TRUE;
+        return OG_FALSE;
     }
+    ckpt_para_protect_locked(&ogx->queue, trunc_point);
     cm_spin_unlock(&ogx->queue.lock);
-
-    return OG_FALSE;
+    return OG_TRUE;
 }
 
 static inline bool32 ckpt_rbp_private_lsn_enabled(knl_session_t *session)
 {
-    return (bool32)(KNL_RBP_ENABLE(session->kernel) && !cm_dbs_is_enable_dbs());
+    return ckpt_rbp_strips_private_lsn((bool32)KNL_RBP_ENABLE(session->kernel), cm_dbs_is_enable_dbs(),
+                                       (bool32)ENABLE_PARA_LOG_FLUSH(session));
 }
 
 static inline bool32 ckpt_same_log_point(log_point_t *left, log_point_t *right)
@@ -588,6 +1241,11 @@ static inline void ckpt_strip_rbp_private_lsn(knl_session_t *session, log_point_
 {
     if (ckpt_rbp_private_lsn_enabled(session)) {
         point->lsn = 0;
+        return;
+    }
+    if (ENABLE_PARA_LOG_FLUSH(session) && KNL_RBP_ENABLE(session->kernel) && point->lsn != 0) {
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                             "[CKPT][PARA RBP] keep rcy curr_lsn=%llu lfn=%llu", point->lsn, (uint64)point->lfn);
     }
 }
 
@@ -654,6 +1312,86 @@ static void ckpt_set_rbp_reset_from_lrp(knl_session_t *session, log_point_t *lrp
     cm_spin_unlock(&ogx->queue.lock);
 }
 
+/* True when a session still holds redo that log_atomic_op_end has not enqueued. */
+static bool32 ckpt_para_session_redo_pending(knl_instance_t *kernel)
+{
+    uint32 i;
+
+    for (i = 0; i < OG_MAX_SESSIONS; i++) {
+        knl_session_t *se = kernel->sessions[i];
+
+        if (se == NULL) {
+            continue;
+        }
+        if (se->atomic_op || se->dirty_count > 0 || se->changed_count > 0 || se->rbp_dirty_count > 0) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+/*
+ * Queue empty does not mean lrp is a safe trunc point: parallel curr_lsn is not a
+ * dense prefix, and lrp may still be the recovery end. log_atomic_op_end enqueues
+ * dirty pages before it assigns the new curr_lsn. Once the queue is empty and no
+ * session is inside an atomic op, kernel->lsn is the last completed redo.
+ * Called only from the parallel branch, and only after the queue was observed empty.
+ */
+static void ckpt_para_publish_idle_rcy(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    dtc_node_ctrl_t *ctrl = dtc_my_ctrl(session);
+    log_point_t point;
+    uint64 target;
+    uint64 prev;
+
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    target = (uint64)cm_atomic_get(&session->kernel->lsn);
+    cm_spin_unlock(&ogx->queue.lock);
+    if (target == 0 || target <= ctrl->rcy_point.lsn) {
+        return;
+    }
+    if (ckpt_para_session_redo_pending(session->kernel)) {
+        return;
+    }
+
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0 || (uint64)cm_atomic_get(&session->kernel->lsn) != target) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    cm_spin_unlock(&ogx->queue.lock);
+    if (ckpt_para_session_redo_pending(session->kernel)) {
+        return;
+    }
+    cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ogx->queue.count != 0) {
+        cm_spin_unlock(&ogx->queue.lock);
+        return;
+    }
+    cm_spin_unlock(&ogx->queue.lock);
+
+    prev = ctrl->rcy_point.lsn;
+    point = ctrl->rcy_point;
+    point.asn = 0;
+    point.block_id = 0;
+    point.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    point.lfn = target;
+    point.lsn = target;
+    ctrl->rcy_point = point;
+    if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &ogx->lrp_point, &ctrl->rcy_point) < 0) {
+        ogx->lrp_point = ctrl->rcy_point;
+        ctrl->lrp_point = ctrl->rcy_point;
+        ckpt_set_rbp_lrp_point(session, &point, target);
+    }
+    ckpt_set_rbp_reset_point(session, &point, target);
+    OG_LOG_RUN_INF("[CKPT][PARA] empty ckpt queue, publish rcy curr_lsn=%llu prev=%llu", target, prev);
+}
+
 static void ckpt_update_log_point(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
@@ -666,6 +1404,16 @@ static void ckpt_update_log_point(knl_session_t *session)
      * of the file to recover in queue.
      */
     if (IS_FILE_RECOVER(session)) {
+        return;
+    }
+
+    /*
+     * Parallel replay leaves the new heap and index images in the buffer and keeps
+     * rcy_point at the pre-recovery checkpoint. Moving rcy from a partial flush makes
+     * the next crash skip redo for whichever of those pages is not on disk yet.
+     * ckpt_publish_rcy_to_lrp advances rcy once the buffer is clean.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && DB_NOT_READY(session)) {
         return;
     }
 
@@ -689,7 +1437,8 @@ static void ckpt_update_log_point(knl_session_t *session)
      * Serial mode may promote rcy to lrp after recovery is finished (DB ready or
      * recover_for_restore). Parallel LSN is not a dense prefix: empty-queue must
      * not copy lrp (recovered_end) into rcy. rcy advances from trunc_point of
-     * pages this ckpt wrote, or from ckpt_publish_rcy_to_lrp() after a waited FULL.
+     * pages this ckpt wrote, from the idle publish below when no atomic op is in
+     * progress, or from ckpt_publish_rcy_to_lrp() after a waited FULL.
      */
     if (!DB_NOT_READY(session) || session->kernel->db.recover_for_restore) {
         if (ENABLE_PARA_LOG_FLUSH(session)) {
@@ -710,6 +1459,9 @@ static void ckpt_update_log_point(knl_session_t *session)
                 ckpt_cmp_point(session, &group->trunc_point_snapshot, &ogx->lrp_point) < 0) {
                 dtc_my_ctrl(session)->rcy_point = group->trunc_point_snapshot;
                 return;
+            }
+            if (!DB_NOT_READY(session)) {
+                ckpt_para_publish_idle_rcy(session);
             }
             return;
         } else {
@@ -743,6 +1495,253 @@ static void ckpt_update_log_point(knl_session_t *session)
     }
 }
 
+/*
+ * A dual-cluster physical standby replays independent source streams into one
+ * checkpoint queue.  The single queue.trunc_point/curr_node_idx pair cannot
+ * describe each source's own safe RCY.  The replay side records a per-source
+ * completed point together with the checkpoint enqueue sequence reached at
+ * that moment; publish a source's point only after every page enqueued before
+ * it has left the checkpoint queue.
+ *
+ */
+static bool32 ckpt_uses_per_source_rcy(knl_session_t *session)
+{
+    database_t *db = &session->kernel->db;
+    /* The recovery cycle arms this flag only for a multi-source physical
+     * standby.  Recheck the deployment here because a promoted primary or a
+     * recycled recovery context can carry a stale in-memory flag. */
+    return db_dual_cluster_standby(session) && session->kernel->ckpt_ctx.per_source_rcy_enabled &&
+        DB_IS_CLUSTER(session) && DB_IS_OPEN(session) &&
+        (DB_CLUSTER_NO_CMS || dtc_lrpl_can_recover(session)) &&
+        db->ctrl.core.node_count > 1 && !cm_dbs_is_enable_dbs() &&
+        !db->recover_for_restore && !KNL_RECOVERY_WITH_RBP(session->kernel);
+}
+
+/* Same-source ordering only; coordinates of different streams never compare. */
+static bool32 ckpt_rcy_point_after(const log_point_t *next, const log_point_t *previous)
+{
+    if (next->lfn != previous->lfn) {
+        return next->lfn > previous->lfn;
+    }
+    if (next->rst_id != previous->rst_id) {
+        return next->rst_id > previous->rst_id;
+    }
+    if (next->asn != previous->asn) {
+        return next->asn > previous->asn;
+    }
+    return next->block_id > previous->block_id;
+}
+
+
+/* Capture before another group can dequeue pages. Flush groups commit in order. */
+static void ckpt_capture_source_rcy(knl_session_t *session, ckpt_group_t *group)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    ckpt_queue_t *queue = &ckpt->queue;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    group->source_rcy_snapshot.source_rcy_generation = 0;
+    if (!ckpt_uses_per_source_rcy(session) || count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (queue->first != NULL && queue->first->ckpt_enqueue_seq == 0) {
+        cm_spin_unlock(&queue->lock);
+        return;
+    }
+    uint64 ready_seq = queue->first == NULL ? queue->enqueue_seq : queue->first->ckpt_enqueue_seq - 1;
+    group->source_rcy_snapshot.source_rcy_generation = ckpt->source_rcy_generation;
+    for (uint32 i = 0; i < count; i++) {
+        group->source_rcy_snapshot.source_rcy_epochs[i] = 0;
+        group->source_rcy_snapshot.source_rcy_scns[i] = 0;
+        rcy_ckpt_progress_t *progress = &rcy->node_ckpt_progress[i];
+        if (!progress->target.valid) {
+            progress->target = progress->latest;
+            progress->latest = (rcy_ckpt_mark_t){ 0 };
+        }
+        if (!progress->target.valid || progress->target.seq > ready_seq) {
+            continue;
+        }
+
+        /* If this group covers both marks, it can publish the newer one. */
+        if (progress->latest.valid && progress->latest.seq <= ready_seq) {
+            progress->latest.scn = MAX(progress->target.scn, progress->latest.scn);
+            progress->target = progress->latest;
+            progress->latest = (rcy_ckpt_mark_t){ 0 };
+        }
+        group->source_rcy_snapshot.source_rcy_points[i] = progress->target.point;
+        group->source_rcy_snapshot.source_rcy_scns[i] = progress->target.scn;
+        group->source_rcy_snapshot.source_rcy_epochs[i] = rcy->node_current_owner_epoch[i];
+        group->source_rcy_snapshot.source_rcy_configs[i] = rcy->node_current_configuration[i];
+
+        /* Keep the next target fixed while replay continues advancing latest. */
+        progress->target = progress->latest;
+        progress->latest = (rcy_ckpt_mark_t){ 0 };
+    }
+    cm_spin_unlock(&queue->lock);
+}
+
+static bool32 ckpt_source_rcy_pending(knl_session_t *session)
+{
+    if (!ckpt_uses_per_source_rcy(session)) {
+        return OG_FALSE;
+    }
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    bool32 pending = OG_FALSE;
+    cm_spin_lock(&ckpt->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    for (uint32 i = 0; i < session->kernel->db.ctrl.core.node_count; i++) {
+        if (rcy->node_ckpt_progress[i].target.valid || rcy->node_ckpt_progress[i].latest.valid) {
+            pending = OG_TRUE;
+            break;
+        }
+    }
+    cm_spin_unlock(&ckpt->queue.lock);
+    return pending;
+}
+
+static bool32 ckpt_source_rcy_snapshot_matches(const ckpt_source_rcy_snapshot_t *snapshot,
+    const rcy_context_t *rcy, uint32 node_id)
+{
+    return snapshot->source_rcy_epochs[node_id] != 0 &&
+        snapshot->source_rcy_epochs[node_id] == rcy->node_current_owner_epoch[node_id] &&
+        snapshot->source_rcy_configs[node_id] == rcy->node_current_configuration[node_id];
+}
+
+/* Called only after this group's pages have been flushed successfully. */
+static void ckpt_stage_flushed_source_rcy(knl_session_t *session, ckpt_group_t *group)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    ckpt_source_rcy_snapshot_t *snapshot = &group->source_rcy_snapshot;
+    ckpt_source_rcy_snapshot_t *ready = &ckpt->source_rcy_ready;
+    uint32 count = session->kernel->db.ctrl.core.node_count;
+    if (snapshot->source_rcy_generation == 0 || count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_latch_x(&ckpt->source_rcy_latch, session->id, NULL);
+    if (ckpt_uses_per_source_rcy(session) && snapshot->source_rcy_generation == ckpt->source_rcy_generation) {
+        if (ready->source_rcy_generation != snapshot->source_rcy_generation) {
+            *ready = (ckpt_source_rcy_snapshot_t){ 0 };
+            ready->source_rcy_generation = snapshot->source_rcy_generation;
+        }
+        for (uint32 i = 0; i < count; i++) {
+            if (!ckpt_source_rcy_snapshot_matches(snapshot, rcy, i)) {
+                continue;
+            }
+            if (!ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+                ready->source_rcy_points[i] = snapshot->source_rcy_points[i];
+                ready->source_rcy_scns[i] = snapshot->source_rcy_scns[i];
+                ready->source_rcy_epochs[i] = snapshot->source_rcy_epochs[i];
+                ready->source_rcy_configs[i] = snapshot->source_rcy_configs[i];
+                continue;
+            }
+            if (ckpt_rcy_point_after(&snapshot->source_rcy_points[i], &ready->source_rcy_points[i])) {
+                ready->source_rcy_points[i] = snapshot->source_rcy_points[i];
+            }
+            ready->source_rcy_scns[i] = MAX(ready->source_rcy_scns[i], snapshot->source_rcy_scns[i]);
+        }
+    }
+    snapshot->source_rcy_generation = 0;
+    cm_unlatch(&ckpt->source_rcy_latch, NULL);
+}
+
+static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target)
+{
+    return rcy->lfn >= target->lfn && rcy->rst_id >= target->rst_id &&
+        (rcy->rst_id > target->rst_id || rcy->asn > target->asn ||
+        (rcy->asn == target->asn && rcy->block_id > target->block_id));
+}
+
+static void ckpt_publish_source_rcy(knl_session_t *session)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    database_t *db = &session->kernel->db;
+    rcy_context_t *rcy = &session->kernel->rcy_ctx;
+    uint32 count = db->ctrl.core.node_count;
+    ckpt_source_rcy_snapshot_t *ready = &ckpt->source_rcy_ready;
+    if (count > OG_MAX_INSTANCES) {
+        return;
+    }
+
+    cm_latch_x(&ckpt->source_rcy_latch, session->id, NULL);
+    if (!ckpt_uses_per_source_rcy(session) || ready->source_rcy_generation == 0 ||
+        ready->source_rcy_generation != ckpt->source_rcy_generation) {
+        cm_unlatch(&ckpt->source_rcy_latch, NULL);
+        return;
+    }
+    knl_scn_t scn = 0;
+    bool32 advances = OG_FALSE;
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    for (uint32 i = 0; i < count; i++) {
+        if (ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+            dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+            advances |= ckpt_rcy_point_after(&ready->source_rcy_points[i], &ctrl->rcy_point);
+            scn = MAX(scn, ready->source_rcy_scns[i]);
+        }
+    }
+    cm_spin_unlock(&db->ctrl_lock);
+    if (!advances) {
+        ready->source_rcy_generation = 0;
+        cm_unlatch(&ckpt->source_rcy_latch, NULL);
+        return;
+    }
+    /* Any standby instance may restart from its own node control page. Save
+     * the covered SCN on all those pages before any RCY can release redo. */
+    if (scn != 0) {
+        for (uint32 i = 0; i < count; i++) {
+            cm_spin_lock(&db->ctrl_lock, NULL);
+            dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+            ctrl->scn = MAX(ctrl->scn, scn);
+            cm_spin_unlock(&db->ctrl_lock);
+            if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
+                cm_unlatch(&ckpt->source_rcy_latch, NULL);
+                KNL_SESSION_CLEAR_THREADID(session);
+                CM_ABORT(0, "ABORT INFO: save replay SCN failed before publishing per-source RCY");
+            }
+        }
+    }
+    for (uint32 i = 0; i < count; i++) {
+        if (!ckpt_source_rcy_snapshot_matches(ready, rcy, i)) {
+            continue;
+        }
+        cm_spin_lock(&db->ctrl_lock, NULL);
+        dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
+        bool32 forward = ckpt_rcy_point_after(&ready->source_rcy_points[i], &ctrl->rcy_point);
+        if (forward) {
+            ctrl->rcy_point = ready->source_rcy_points[i];
+            if (ckpt->standby_async_rcy) {
+                ctrl->consistent_lfn = MAX(ctrl->consistent_lfn, ctrl->rcy_point.lfn);
+                ctrl->lfn = MAX(ctrl->lfn, (atomic_t)ctrl->rcy_point.lfn);
+                ctrl->lsn = MAX(ctrl->lsn, (atomic_t)ctrl->rcy_point.lsn);
+            }
+        }
+        cm_spin_unlock(&db->ctrl_lock);
+        if (!forward) {
+            continue;
+        }
+        if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
+            cm_unlatch(&ckpt->source_rcy_latch, NULL);
+            KNL_SESSION_CLEAR_THREADID(session);
+            CM_ABORT(0, "ABORT INFO: save core control file failed when publishing per-source RCY");
+        }
+        const log_point_t *point = &ready->source_rcy_points[i];
+        cm_spin_lock(&ckpt->lock, NULL);
+        if (ckpt->reuse_pending[i] && ckpt_reuse_covered(point, &ckpt->reuse_targets[i])) {
+            ckpt->reuse_pending[i] = OG_FALSE;
+        }
+        cm_spin_unlock(&ckpt->lock);
+        OG_LOG_RUN_INF("[RCY-PERSIST] node_id=%u rst_id=%u asn=%u end_block=%u lfn=%llu "
+                       "owner_epoch=%llu configuration=%llu persisted_mono_us=%llu",
+                       i, (uint32)point->rst_id, point->asn, point->block_id, (uint64)point->lfn,
+                       ready->source_rcy_epochs[i], ready->source_rcy_configs[i], (uint64)cm_monotonic_now());
+    }
+    ready->source_rcy_generation = 0;
+    cm_unlatch(&ckpt->source_rcy_latch, NULL);
+}
+
 void ckpt_update_log_point_slave_role(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
@@ -756,19 +1755,26 @@ void ckpt_update_log_point_slave_role(knl_session_t *session)
         return;
     }
 
+    if (ogx->per_source_rcy_enabled) {
+        ckpt_publish_source_rcy(session);
+        return;
+    }
+
     if (ogx->trigger_task == CKPT_TRIGGER_FULL_STANDBY) {
         for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
             dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, i);
-            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, &g_replay_paral_mgr.rcy_point[i], &ctrl->rcy_point) > 0) {
-                ctrl->rcy_point = g_replay_paral_mgr.rcy_point[i];
+            log_point_t *applied = &session->kernel->rcy_ctx.node_applied_point[i];
+
+            if (DB_IS_CLUSTER(session) && ckpt_cmp_point(session, applied, &ctrl->rcy_point) > 0) {
+                ctrl->rcy_point = *applied;
                 if (dtc_save_ctrl(session, i) != OG_SUCCESS) {
                     KNL_SESSION_CLEAR_THREADID(session);
                     CM_ABORT(0, "ABORT INFO: save core control file failed when ckpt update log point");
                 }
             }
-            OG_LOG_RUN_INF("[CKPT_TRIGGER_FULL_STANDBY] node: %d, ctrl->lfn: %llu, ctrl->lsn: %llu, g_replay_paral_mgr.lfn: %llu, g_replay_paral_mgr.lsn: %llu",
+            OG_LOG_RUN_INF("[CKPT_TRIGGER_FULL_STANDBY] node: %d, ctrl->lfn: %llu, ctrl->lsn: %llu, applied.lfn: %llu, applied.lsn: %llu",
                            i, (uint64)ctrl->rcy_point.lfn, ctrl->rcy_point.lsn,
-                               (uint64)g_replay_paral_mgr.rcy_point[i].lfn, g_replay_paral_mgr.rcy_point[i].lsn);
+                               (uint64)applied->lfn, applied->lsn);
         }
         return;
     }
@@ -801,12 +1807,135 @@ void ckpt_reset_point(knl_session_t *session, log_point_t *point)
     ckpt_set_rbp_reset_point(session, point, 0);
 }
 
+static bool32 ckpt_para_page_dirty_unqueued(knl_session_t *session)
+{
+    buf_context_t *buf_ctx = &session->kernel->buf_ctx;
+    uint32 set_id;
+
+    for (set_id = 0; set_id < buf_ctx->buf_set_count; set_id++) {
+        buf_set_t *set = &buf_ctx->buf_set[set_id];
+        uint32 i;
+
+        for (i = 0; i < set->hwm; i++) {
+            buf_ctrl_t *ctrl = &set->ctrls[i];
+
+            if (!ctrl->is_dirty || ctrl->in_ckpt || ctrl->bucket_id == OG_INVALID_ID32) {
+                continue;
+            }
+            if (ctrl->page == NULL || ctrl->page->size_units == 0) {
+                continue;
+            }
+            if (ctrl->page_id.file >= OG_MAX_DATA_FILES) {
+                continue;
+            }
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+static void ckpt_para_requeue_dirty(knl_session_t *session)
+{
+    buf_context_t *buf_ctx = &session->kernel->buf_ctx;
+    uint32 set_id;
+
+    for (set_id = 0; set_id < buf_ctx->buf_set_count; set_id++) {
+        buf_set_t *set = &buf_ctx->buf_set[set_id];
+        uint32 i;
+
+        for (i = 0; i < set->hwm; i++) {
+            buf_ctrl_t *ctrl = &set->ctrls[i];
+
+            if (!ctrl->is_dirty || ctrl->in_ckpt || ctrl->is_marked || ctrl->bucket_id == OG_INVALID_ID32) {
+                continue;
+            }
+            if (ctrl->page == NULL || ctrl->page->size_units == 0) {
+                continue;
+            }
+            if (ctrl->page_id.file >= OG_MAX_DATA_FILES || ctrl->ckpt_prev != NULL || ctrl->ckpt_next != NULL) {
+                continue;
+            }
+            ckpt_enque_one_page(session, ctrl);
+        }
+    }
+}
+
+static bool32 ckpt_para_rcy_publish_safe(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+
+    if (ogx->queue.count != 0 || ckpt_para_session_redo_pending(session->kernel)) {
+        return OG_FALSE;
+    }
+    if (ckpt_para_page_dirty_unqueued(session)) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
+bool32 ckpt_para_replay_durable(knl_session_t *session)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+
+    /*
+     * Only crash recovery, before the database is open, may refuse to publish.
+     * Partial recovery and shutdown already waited for their own checkpoint and
+     * still have to move rcy; a clean-buffer test there drops the new point or
+     * trips the shutdown equality check.
+     */
+    if (!ENABLE_PARA_LOG_FLUSH(session) || !DB_NOT_READY(session)) {
+        return OG_TRUE;
+    }
+    if (!ckpt_para_rcy_publish_safe(session) && !ckpt_para_session_redo_pending(session->kernel)) {
+        ckpt_para_requeue_dirty(session);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
+    }
+    if (!ckpt_para_rcy_publish_safe(session)) {
+        /*
+         * Pages already in the ckpt queue keep rcy behind their pin after open.
+         * Only a dirty page outside that queue still needs a shutdown requeue.
+         * Do not freeze rcy here: after open, user atomic ops also look unqueued.
+         */
+        if (ckpt_para_page_dirty_unqueued(session)) {
+            ogx->para_hold_rcy = OG_TRUE;
+        }
+        return OG_FALSE;
+    }
+    ogx->para_hold_rcy = OG_FALSE;
+    return OG_TRUE;
+}
+
 void ckpt_publish_rcy_to_lrp(knl_session_t *session)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     dtc_node_ctrl_t *ctrl = dtc_my_ctrl(session);
 
     if (ckpt_cmp_point(session, &ctrl->rcy_point, &ogx->lrp_point) > 0) {
+        return;
+    }
+
+    /*
+     * Shutdown is the only caller once the database is open. Background work is
+     * already stopped, so stragglers can be queued and flushed before rcy moves.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !DB_NOT_READY(session) && ogx->para_hold_rcy &&
+        !ckpt_para_session_redo_pending(session->kernel)) {
+        ckpt_para_requeue_dirty(session);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
+        if (!ckpt_para_page_dirty_unqueued(session)) {
+            ogx->para_hold_rcy = OG_FALSE;
+        }
+    }
+
+    /*
+     * lrp may already be recovered_end while the replayed heap page is on disk and the
+     * index page is only in the buffer. Publishing that lrp drops the index redo.
+     * Flush the leftovers first. If any page is still dirty, keep the old rcy.
+     * This refusal applies only while the database is still in recovery.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !ckpt_para_replay_durable(session)) {
+        OG_LOG_RUN_WAR("[CKPT][PARA] keep rcy=%llu lrp=%llu queue=%u, dirty pages are not durable",
+                       ctrl->rcy_point.lsn, ogx->lrp_point.lsn, ogx->queue.count);
         return;
     }
 
@@ -927,9 +2056,11 @@ static inline void ckpt_wait_flush_group(ckpt_group_t *group)
 /*
  * trigger full checkpoint to promote rcy point to current point
  */
-static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
+static status_t ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    status_t result = OG_ERROR;
+    uint32 para_pass = 0;
     ogx->batch_end = NULL;
     OG_LOG_RUN_INF("start trigger full checkpoint, expect process pages %d", ogx->queue.count);
     uint64 curr_flush_count = stat->flush_pages;
@@ -937,7 +2068,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
     uint64 task_begin = KNL_NOW(session);
     stat->ckpt_begin_time = (date_t)task_begin;
     for (;;) {
-        if (ogx->thread.closed || (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE)) {
+        if (ogx->thread.closed || (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session))) {
             break;
         }
 
@@ -998,10 +2129,26 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
             ckpt_wait_flush_group(&ogx->group[ogx->fid]);
         }
 
+        /*
+         * batch_end is the tail from the previous pass. Pages queued after that tail
+         * are still dirty. A few extra passes cover them. Stop even if the queue is
+         * still shrinking: after open, new redo keeps arriving and this checkpoint
+         * has to return. Leftover queued pages keep rcy behind their pin.
+         */
+        if (ENABLE_PARA_LOG_FLUSH(session) && ogx->queue.count != 0 && para_pass < CKPT_PARA_FULL_EXTRA_PASS) {
+            para_pass++;
+            ogx->batch_end = NULL;
+            continue;
+        }
+        if (ENABLE_PARA_LOG_FLUSH(session) && ogx->queue.count != 0) {
+            OG_LOG_RUN_WAR("[CKPT][PARA] full checkpoint left %u pages queued", ogx->queue.count);
+        }
+
         if (ckpt_save_ctrl(session) != OG_SUCCESS) {
             KNL_SESSION_CLEAR_THREADID(session);
             CM_ABORT(0, "[CKPT] ABORT INFO: save core control file failed when perform checkpoint");
         }
+        result = OG_SUCCESS;
         break;
     }
     ckpt_remove_clean_page_all_set(session);
@@ -1011,6 +2158,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
     OG_LOG_RUN_INF("Finish trigger full checkpoint, Flush pages %llu, Clean edp count %llu, cost time(us) %llu",
         stat->flush_pages - curr_flush_count,
         stat->clean_edp_count - curr_clean_edp_count, task_end - task_begin);
+    return result;
 }
 
 /*
@@ -1019,7 +2167,7 @@ static void ckpt_full_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat
 static void ckpt_inc_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     uint64 task_begin = KNL_NOW(session);
@@ -1082,6 +2230,11 @@ static void ckpt_inc_checkpoint(knl_session_t *session, ckpt_stat_items_t *stat)
 void ckpt_pop_page(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl)
 {
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        ckpt_para_heap_remove(&ogx->queue, ctrl);
+        ctrl->dirty_redo_lsn = 0;
+        para_log_retire_page_redo(session, ctrl);
+    }
     ogx->queue.count--;
 
     if (ogx->queue.count == 0) {
@@ -1114,18 +2267,31 @@ void ckpt_pop_page(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl
     cm_spin_unlock(&ogx->queue.lock);
 }
 
-static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *task_desc)
+static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *task_desc,
+    ckpt_completion_t *completion)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     uint64_t snap_num = 0;
 
+    if (completion != NULL) {
+        completion->result = OG_ERROR;
+        __atomic_store_n(&completion->done, OG_FALSE, __ATOMIC_RELEASE);
+    }
     /* To ensure the trigger_task action is valid, we use white list for debugging */
     for (;;) {
         cm_spin_lock(&ogx->lock, &session->stat->spin_stat.stat_ckpt);
+        if (completion != NULL && (ogx->thread.closed || !ogx->ckpt_enabled ||
+            !DB_TO_RECOVERY(session) || (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)))) {
+            cm_spin_unlock(&ogx->lock);
+            (void)cm_atomic_dec(&ogx->full_trigger_active_num);
+            __atomic_store_n(&completion->done, OG_TRUE, __ATOMIC_RELEASE);
+            return;
+        }
         if (ogx->trigger_task == CKPT_MODE_IDLE && ogx->ckpt_enabled) {
             /* We don not assign inc trigger if there is full_trigger running or waiting */
             if (task_desc->mode != CKPT_TRIGGER_INC || ogx->full_trigger_active_num == 0) {
                 snap_num = ogx->trigger_finish_num;
+                ogx->trigger_completion = completion;
                 ogx->trigger_task = task_desc->mode;
                 cm_spin_unlock(&ogx->lock);
                 break; // success
@@ -1145,9 +2311,10 @@ static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *tas
         /* We will try again until success.
          * Doing the next try when contition satisfied to decrease lock competition.
          */
-        while (ogx->trigger_task != CKPT_MODE_IDLE || !ogx->ckpt_enabled) {
+        while (completion == NULL && (ogx->trigger_task != CKPT_MODE_IDLE || !ogx->ckpt_enabled)) {
             cm_sleep(1);
         }
+        if (completion != NULL) { cm_sleep(1); }
     }
 
     cm_release_cond_signal(&ogx->ckpt_cond); /* send a signal whatever */
@@ -1156,7 +2323,8 @@ static void ckpt_assign_trigger_task(knl_session_t *session, trigger_task_t *tas
      * Note that this is only meaningful for inc and full ckpt task,
      * while clean task always comes with no wait.
      */
-    while (task_desc->wait && snap_num == ogx->trigger_finish_num) {
+    while (task_desc->wait && (completion != NULL ?
+        !__atomic_load_n(&completion->done, __ATOMIC_ACQUIRE) : snap_num == ogx->trigger_finish_num)) {
         cm_release_cond_signal(&ogx->ckpt_cond);
         cm_sleep(1);
     }
@@ -1202,7 +2370,22 @@ void ckpt_trigger(knl_session_t *session, bool32 wait, ckpt_mode_t mode)
     }
 
     task.mode = mode;
-    ckpt_assign_trigger_task(session, &task);
+    ckpt_assign_trigger_task(session, &task, NULL);
+}
+
+/* Completion belongs to this request, not the next global finish counter. */
+status_t ckpt_trigger_full_checked(knl_session_t *session, ckpt_mode_t mode)
+{
+    if (mode != CKPT_TRIGGER_FULL && mode != CKPT_TRIGGER_FULL_STANDBY) { return OG_ERROR; }
+    trigger_task_t task;
+    task.guarantee = OG_TRUE;
+    task.join = OG_FALSE;
+    task.wait = OG_TRUE;
+    task.mode = mode;
+    ckpt_completion_t completion;
+    (void)cm_atomic_inc(&session->kernel->ckpt_ctx.full_trigger_active_num);
+    ckpt_assign_trigger_task(session, &task, &completion);
+    return completion.result;
 }
 
 static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, date_t *clean_time, date_t *ckpt_time)
@@ -1213,15 +2396,16 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
 
     knl_panic (CKPT_IS_TRIGGER(ogx->trigger_task));
     ckpt_stat_items_t *stat = &ogx->stat.stat_items[ogx->trigger_task];
+    status_t result = OG_SUCCESS;
     switch (ogx->trigger_task) {
         case CKPT_TRIGGER_FULL:
-            ckpt_full_checkpoint(session, stat);
+            result = ckpt_full_checkpoint(session, stat);
 
             (void)cm_atomic_dec(&ogx->full_trigger_active_num);
             *ckpt_time = KNL_NOW(session);
             break;
         case CKPT_TRIGGER_FULL_STANDBY:
-            ckpt_full_checkpoint(session, stat);
+            result = ckpt_full_checkpoint(session, stat);
 
             (void)cm_atomic_dec(&ogx->full_trigger_active_num);
             *ckpt_time = KNL_NOW(session);
@@ -1241,6 +2425,12 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
     }
 
     cm_spin_lock(&ogx->lock, &session->stat->spin_stat.stat_ckpt);
+    if (ogx->trigger_completion != NULL) {
+        ckpt_completion_t *completion = ogx->trigger_completion;
+        ogx->trigger_completion = NULL;
+        completion->result = result;
+        __atomic_store_n(&completion->done, OG_TRUE, __ATOMIC_RELEASE);
+    }
     ogx->trigger_finish_num++;
     ogx->trigger_task = CKPT_MODE_IDLE;
     ogx->group[ogx->wid].trigger_task = CKPT_MODE_IDLE;
@@ -1248,9 +2438,45 @@ static void ckpt_do_trigger_task(knl_session_t *session, ckpt_context_t *ogx, da
 }
 
 
+status_t ckpt_request_reuse(knl_session_t *session, uint32 node_id, const log_point_t *target)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    dtc_node_ctrl_t saved;
+    if (node_id >= OG_MAX_INSTANCES) {
+        return OG_ERROR;
+    }
+    if (target != NULL) {
+        OG_RETURN_IFERR(redo_mailbox_read_node(session, node_id, &saved));
+    }
+    bool32 pending = target != NULL && !ckpt_reuse_covered(&saved.rcy_point, target);
+    cm_spin_lock(&ckpt->lock, NULL);
+    ckpt->reuse_pending[node_id] = pending;
+    if (pending) {
+        ckpt->reuse_targets[node_id] = *target;
+        ckpt->reuse_generations[node_id] = ckpt->source_rcy_generation;
+    }
+    cm_spin_unlock(&ckpt->lock);
+    if (pending) {
+        cm_release_cond_signal(&ckpt->ckpt_cond);
+    }
+    return OG_SUCCESS;
+}
+
+static bool32 ckpt_reuse_pending(knl_session_t *session)
+{
+    ckpt_context_t *ckpt = &session->kernel->ckpt_ctx;
+    bool32 pending = OG_FALSE;
+    cm_spin_lock(&ckpt->lock, NULL);
+    for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
+        pending |= ckpt->reuse_pending[i] && ckpt->reuse_generations[i] == ckpt->source_rcy_generation;
+    }
+    cm_spin_unlock(&ckpt->lock);
+    return pending;
+}
+
 static void ckpt_do_timed_task(knl_session_t *session, ckpt_context_t *ogx, date_t *clean_time, date_t *ckpt_time)
 {
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     knl_attr_t *attr = &session->kernel->attr;
@@ -1267,9 +2493,11 @@ static void ckpt_do_timed_task(knl_session_t *session, ckpt_context_t *ogx, date
         }
     }
 
-    if (ogx->queue.count + ogx->remote_edp_group.count >= attr->ckpt_interval ||
+    if ((ckpt_switchover_pp_chase(session) && ogx->queue.count != 0) ||
+        ogx->queue.count + ogx->remote_edp_group.count >= attr->ckpt_interval ||
         ogx->remote_edp_group.count + ogx->local_edp_clean_group.count >= OG_CKPT_EDP_GROUP_SIZE(session) ||
-        KNL_NOW(session) - (*ckpt_time) >= (date_t)attr->ckpt_timeout * MICROSECS_PER_SECOND) {
+        KNL_NOW(session) - (*ckpt_time) >= (date_t)attr->ckpt_timeout * MICROSECS_PER_SECOND ||
+        ckpt_source_rcy_pending(session)) {
         if (ckpt_assign_timed_task(session, ogx, CKPT_TIMED_INC) == OG_SUCCESS) {
             stat = &ogx->stat.stat_items[CKPT_TIMED_INC];
             ckpt_inc_checkpoint(session, stat);
@@ -1309,6 +2537,14 @@ void ckpt_proc(thread_t *thread)
     }
 
     while (!thread->closed) {
+        /* Retain receiver demand across busy trigger slots. Prioritize its
+         * incremental flush over timed cleaning until durable RCY covers it. */
+        if (ogx->per_source_rcy_enabled && ckpt_uses_per_source_rcy(session) && ckpt_reuse_pending(session)) {
+            ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
+            ckpt_do_trigger_task(session, ogx, &clean_time, &ckpt_time);
+            (void)cm_wait_cond(&ogx->ckpt_cond, CKPT_WAIT_MS);
+            continue;
+        }
         ckpt_do_trigger_task(session, ogx, &clean_time, &ckpt_time);
         ckpt_do_timed_task(session, ogx, &clean_time, &ckpt_time);
 
@@ -1318,7 +2554,9 @@ void ckpt_proc(thread_t *thread)
         }
 
         /* Quicly go the next schedul if dirty queue satisfies timed schedule */
-        if (ogx->queue.count >= attr->ckpt_interval && ogx->ckpt_enabled) {
+        /* Continue below the normal dirty-page threshold only while work remains. */
+        if (ogx->ckpt_enabled && (ogx->queue.count >= attr->ckpt_interval ||
+            (ogx->queue.count != 0 && ckpt_switchover_pp_chase(session)))) {
             continue;
         }
 
@@ -1598,6 +2836,182 @@ bool32 ckpt_try_latch_group(knl_session_t *session, buf_ctrl_t *ctrl)
     return OG_TRUE;
 }
 
+static void ckpt_log_pcn_abnormal_diag(knl_session_t *session, buf_ctrl_t *ctrl)
+{
+    DTC_UB_SCOPE_OR_RETURN();
+    remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    bool32 meta_down = (bool32)(shmem_page_meta != NULL && gbp_meta_home_down(shmem_page_meta));
+    uint64 lock_ptr = (shmem_page_meta != NULL && !meta_down) ? shmem_page_meta->lock_ptr : 0;
+    int32 atomic_state = 0;
+    int32 x_owner_node = -1;
+    int32 write_waiters = 0;
+    int32 owner_tid = -1;
+    int32 readonly = 0;
+    int32 readonly_owner_node = -1;
+    int32 readonly_owner_tid = -1;
+    uint64 remote_head_lsn = 0;
+    uint64 remote_tail_lsn = 0;
+    uint64 ckpt_state = 0;
+    uint32 head_pcn = 0;
+    uint32 tail_pcn = 0;
+
+    if (ctrl->page != NULL) {
+        head_pcn = (uint32)ctrl->page->pcn;
+        tail_pcn = (uint32)PAGE_TAIL(ctrl->page)->pcn;
+    }
+
+    if (shmem_page_meta != NULL && !meta_down) {
+        remote_head_lsn = shmem_page_meta->head_lsn;
+        if (ctrl->shmem_page_addr != NULL) {
+            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        }
+        ckpt_state = gbp_ckpt_get_state(shmem_page_meta);
+    }
+    drc_gbp_lock_info_debug_snapshot(lock_ptr, &atomic_state, &x_owner_node, &write_waiters, &owner_tid,
+        &readonly, &readonly_owner_node, &readonly_owner_tid);
+
+    OG_LOG_RUN_ERR("[DTC-GBP-CKPT-PCN][%u-%u] page pcn abnormal before copy, head_pcn:%u, tail_pcn:%u, type:%u",
+        ctrl->page_id.file, ctrl->page_id.page, head_pcn, tail_pcn,
+        (ctrl->page != NULL) ? (uint32)ctrl->page->type : 0U);
+    OG_LOG_RUN_ERR("[DTC-GBP-CKPT-PCN-DIAG][%u-%u] inst:%u, is_owner:%u, need_check_owner:%u, "
+        "load_status:%u, dirty:%u, remote_dirty:%u, edp:%u, in_ckpt:%u, marked:%u, ctrl_readonly:%u, "
+        "ctrl_lock_mode:%u, gbp_lock_mode:%u, gbp_s_ref:%d, is_in_gbp:%u, gbp_store_pending:%u, "
+        "reload:%u, reload_sid:%u, reload_gen:%u, local_lsn:%llu, remote[%u-%u], "
+        "remote_head_lsn:%llu, remote_tail_lsn:%llu, ckpt_marked:%u, ckpt_state_lsn:%llu, "
+        "ckpt_state:%llu, lock_ptr:%llu, lock_state:%d, x_owner_node:%d, write_waiters:%d, "
+        "owner_tid:%d, readonly:%d, readonly_owner_node:%d, readonly_owner_tid:%d, sid:%u, tid:%d",
+        ctrl->page_id.file, ctrl->page_id.page, (uint32)DCS_SELF_INSTID(session),
+        (uint32)DCS_BUF_CTRL_IS_OWNER(session, ctrl), (uint32)ckpt_need_check_owner(session, ctrl),
+        (uint32)ctrl->load_status, (uint32)ctrl->is_dirty, (uint32)ctrl->is_remote_dirty,
+        (uint32)ctrl->is_edp, (uint32)ctrl->in_ckpt, (uint32)ctrl->is_marked,
+        (uint32)ctrl->is_readonly, (uint32)ctrl->lock_mode, (uint32)ctrl->gbp_lock_mode,
+        (int32)cm_atomic32_get(&ctrl->gbp_lock_local.s_ref), (uint32)ctrl->is_in_gbp,
+        (uint32)ctrl->gbp_store_pending, (uint32)ctrl->gbp_reload_in_progress,
+        (uint32)ctrl->gbp_reload_sid, ctrl->gbp_reload_generation,
+        (ctrl->page != NULL) ? (uint64)ctrl->page->lsn : 0ULL,
+        (shmem_page_meta != NULL && !meta_down) ? (uint32)shmem_page_meta->file_id : 0U,
+        (shmem_page_meta != NULL && !meta_down) ? shmem_page_meta->page_id : 0U,
+        remote_head_lsn, remote_tail_lsn,
+        (uint32)gbp_ckpt_state_is_marked(ckpt_state), (uint64)gbp_ckpt_state_lsn(ckpt_state),
+        ckpt_state, lock_ptr, atomic_state, x_owner_node, write_waiters, owner_tid,
+        readonly, readonly_owner_node, readonly_owner_tid, session->id,
+        (int32)cm_get_current_thread_id());
+}
+
+typedef struct st_ckpt_src_pre {
+    int32 seq;
+    uint64 lsn;
+    uint32 head_pcn;
+    uint32 tail_pcn;
+    uint32 type;
+    uint32 size_units;
+    uint32 load_status;
+    bool32 version_valid;
+    uint32 version_owner;
+    uint64 version_lsn;
+} ckpt_src_pre_t;
+
+static uint32 ckpt_page_tail_pcn_safe(page_head_t *page, uint32 max_size)
+{
+    uint32 size = (uint32)PAGE_SIZE(*page);
+    if (size < PAGE_TAIL_SIZE || size > max_size) {
+        return 0;
+    }
+    return (uint32)PAGE_TAIL(page)->pcn;
+}
+
+static void ckpt_take_src_pre(knl_session_t *session, buf_ctrl_t *src, ckpt_src_pre_t *pre)
+{
+    pre->seq = cm_atomic32_get(&src->gbp_version_seq);
+    pre->lsn = (src->page != NULL) ? (uint64)src->page->lsn : 0ULL;
+    pre->head_pcn = (src->page != NULL) ? (uint32)src->page->pcn : 0U;
+    pre->tail_pcn = (src->page != NULL) ? ckpt_page_tail_pcn_safe(src->page, DEFAULT_PAGE_SIZE(session)) : 0U;
+    pre->type = (src->page != NULL) ? (uint32)src->page->type : 0U;
+    pre->size_units = (src->page != NULL) ? (uint32)src->page->size_units : 0U;
+    pre->load_status = (uint32)src->load_status;
+    pre->version_valid = src->gbp_version_valid;
+    pre->version_owner = (uint32)src->gbp_version_owner;
+    pre->version_lsn = src->gbp_version_lsn;
+}
+
+/* A checkpoint copies the page under S, so local writers are excluded.  A GBP
+ * install also runs under S and rewrites head and tail in separate stores, so a
+ * copy overlapping an install can tear.  Log the whole scene: the group image,
+ * the source ctrl sampled before and after the copy, its GBP version seqlock,
+ * the shared meta and the latches. */
+static void ckpt_log_group_pcn_diag(knl_session_t *session, ckpt_context_t *ogx, ckpt_group_t *group,
+    uint32 idx, buf_ctrl_t *src, const ckpt_src_pre_t *pre, int32 seq_after, const char *where)
+{
+    page_head_t *page = (page_head_t *)(group->buf + (uint64)DEFAULT_PAGE_SIZE(session) * idx);
+    remote_page_info_t *meta = (src != NULL) ? src->shmem_page_meta : NULL;
+    bool32 meta_down = (bool32)(meta != NULL && gbp_meta_home_down(meta));
+
+    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[CKPT-PCN][%s] group page %u-%u type:%u size_units:%u lsn:%llu head_pcn:%u tail_pcn:%u "
+        "fid:%u wid:%u count:%u idx:%u has_src:%u",
+        where, AS_PAGID(page).file, AS_PAGID(page).page, (uint32)page->type, (uint32)page->size_units,
+        (uint64)page->lsn, (uint32)page->pcn, ckpt_page_tail_pcn_safe(page, DEFAULT_PAGE_SIZE(session)),
+        (uint32)ogx->fid, (uint32)ogx->wid, group->count, idx, (uint32)(src != NULL));
+
+    if (src == NULL || pre == NULL) {
+        return;
+    }
+
+    OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+        "[CKPT-PCN][%s] src ctrl %u-%u pre[seq:%d->%d lsn:%llu head_pcn:%u tail_pcn:%u type:%u "
+        "size_units:%u load:%u valid:%u owner:%u version_lsn:%llu] now[lsn:%llu head_pcn:%u "
+        "tail_pcn:%u load:%u dirty:%u rdirty:%u in_ckpt:%u marked:%u readonly:%u lock_mode:%u "
+        "gbp_lock_mode:%u in_gbp:%u store_pending:%u reload:%u reload_sid:%u reload_gen:%u "
+        "valid:%u owner:%u timeline:%llu version_lsn:%llu] meta[owner:%u head_lsn:%llu "
+        "ckpt_state:%llu] latch[stat:%u sid:%u shared:%u] ref_num:%u sid:%u tid:%d",
+        where, src->page_id.file, src->page_id.page, pre->seq, seq_after,
+        pre->lsn, pre->head_pcn, pre->tail_pcn, pre->type, pre->size_units, pre->load_status,
+        (uint32)pre->version_valid, pre->version_owner, pre->version_lsn,
+        (src->page != NULL) ? (uint64)src->page->lsn : 0ULL,
+        (src->page != NULL) ? (uint32)src->page->pcn : 0U,
+        (src->page != NULL) ? ckpt_page_tail_pcn_safe(src->page, DEFAULT_PAGE_SIZE(session)) : 0U,
+        (uint32)src->load_status, (uint32)src->is_dirty, (uint32)src->is_remote_dirty,
+        (uint32)src->in_ckpt, (uint32)src->is_marked, (uint32)src->is_readonly,
+        (uint32)src->lock_mode, (uint32)src->gbp_lock_mode, (uint32)src->is_in_gbp,
+        (uint32)src->gbp_store_pending, (uint32)src->gbp_reload_in_progress,
+        (uint32)src->gbp_reload_sid, src->gbp_reload_generation,
+        (uint32)src->gbp_version_valid, (uint32)src->gbp_version_owner,
+        src->gbp_version_timeline, src->gbp_version_lsn,
+        (meta != NULL && !meta_down) ? (uint32)meta->xlog_owner_node : 0U,
+        (meta != NULL && !meta_down) ? meta->head_lsn : 0ULL,
+        (meta != NULL) ? gbp_ckpt_get_state(meta) : 0ULL,
+        (uint32)src->latch.stat, (uint32)src->latch.sid, (uint32)src->latch.shared_count,
+        (uint32)src->ref_num, (uint32)session->id, (int32)cm_get_current_thread_id());
+}
+
+static bool32 ckpt_group_page_ok(knl_session_t *session, ckpt_context_t *ogx, ckpt_group_t *group, uint32 idx,
+    buf_ctrl_t *src, const ckpt_src_pre_t *pre, int32 seq_after, const char *where)
+{
+    page_head_t *page = (page_head_t *)(group->buf + (uint64)DEFAULT_PAGE_SIZE(session) * idx);
+    uint32 size = (uint32)PAGE_SIZE(*page);
+
+    if (!IS_SAME_PAGID(AS_PAGID(page), src->page_id) || size < PAGE_TAIL_SIZE ||
+        size > DEFAULT_PAGE_SIZE(session)) {
+        ckpt_log_group_pcn_diag(session, ogx, group, idx, src, pre, seq_after, where);
+        return OG_FALSE;
+    }
+
+    if ((pre->seq & 1) || pre->seq != seq_after) {
+        /* An install was in flight or completed while copying. The image can
+         * even look consistent while the version fields describe a newer body;
+         * keep the evidence and retry from a clean sample. */
+        ckpt_log_group_pcn_diag(session, ogx, group, idx, src, pre, seq_after, where);
+        return OG_FALSE;
+    }
+
+    if (!CHECK_PAGE_PCN(page)) {
+        ckpt_log_group_pcn_diag(session, ogx, group, idx, src, pre, seq_after, where);
+        return OG_FALSE;
+    }
+
+    return OG_TRUE;
+}
+
 static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_t *to_flush_ctrl)
 {
     rbp_context_t *rbp_ctx = &session->kernel->rbp_context;
@@ -1623,18 +3037,27 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
         "page id %u-%u type %u", to_flush_ctrl->page_id.file, to_flush_ctrl->page_id.page,
         to_flush_ctrl->page->type, AS_PAGID(to_flush_ctrl->page->id).file,
         AS_PAGID(to_flush_ctrl->page->id).page, to_flush_ctrl->page->type);
+    if (!CHECK_PAGE_PCN(to_flush_ctrl->page)) {
+        ckpt_log_pcn_abnormal_diag(session, to_flush_ctrl);
+    }
     knl_panic_log(CHECK_PAGE_PCN(to_flush_ctrl->page), "page pcn is abnormal, panic info: page %u-%u type %u",
         to_flush_ctrl->page_id.file, to_flush_ctrl->page_id.page, to_flush_ctrl->page->type);
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         knl_begin_session_wait(session, CKPT_GBP_PREPARE_FLUSH, OG_TRUE);
         gbp_result = ckpt_gbp_prepare_flush(session, ogx, to_flush_ctrl, &gbp_ckpt_lsn, &gbp_claimed_state,
             &gbp_old_state);
         knl_end_session_wait(session, CKPT_GBP_PREPARE_FLUSH);
         if (gbp_result == CKPT_GBP_PREPARE_RETRY || gbp_result == CKPT_GBP_PREPARE_SKIP) {
+            if (rbp_lock_id != OG_INVALID_ID32) {
+                cm_spin_unlock(&rbp_ctx->buf_read_lock[rbp_lock_id]);
+            }
             return OG_FALSE;
         }
         if (gbp_result == CKPT_GBP_PREPARE_ERROR) {
+            if (rbp_lock_id != OG_INVALID_ID32) {
+                cm_spin_unlock(&rbp_ctx->buf_read_lock[rbp_lock_id]);
+            }
             return OG_FALSE;
         }
     }
@@ -1649,9 +3072,31 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
     }
 
     /* DEFAULT_PAGE_SIZE is 8192,  ogx->group.count <= OG_CKPT_GROUP_SIZE(4096), integers cannot cross bounds */
+    ckpt_src_pre_t src_pre;
+    bool32 rc_enabled = dtc_gbp_rc_enabled();
+    if (SECUREC_UNLIKELY(rc_enabled)) {
+        ckpt_take_src_pre(session, to_flush_ctrl, &src_pre);
+    }
     ret = memcpy_sp(group->buf + DEFAULT_PAGE_SIZE(session) * group->count, DEFAULT_PAGE_SIZE(session),
         to_flush_ctrl->page, DEFAULT_PAGE_SIZE(session));
     knl_securec_check(ret);
+    int32 gbp_seq_after = SECUREC_UNLIKELY(rc_enabled) ?
+        cm_atomic32_get(&to_flush_ctrl->gbp_version_seq) : 0;
+
+    if (SECUREC_UNLIKELY(rc_enabled) && !ckpt_group_page_ok(session, ogx, group, group->count, to_flush_ctrl,
+        &src_pre, gbp_seq_after, "copy_item")) {
+        /* The group slot is not a publishable image. Release the GBP ckpt claim
+         * so peers are not blocked by an item that will never be flushed, and
+         * leave the ctrl queued for the next group. */
+        if (gbp_result == CKPT_GBP_PREPARE_CLAIMED && to_flush_ctrl->shmem_page_meta != NULL) {
+            ckpt_gbp_rollback_claim(to_flush_ctrl->shmem_page_meta, gbp_claimed_state, gbp_old_state);
+            dtc_gbp_ckpt_end(to_flush_ctrl->shmem_page_meta);
+        }
+        if (SECUREC_UNLIKELY(rbp_lock_id != OG_INVALID_ID32)) {
+            cm_spin_unlock(&rbp_ctx->buf_read_lock[rbp_lock_id]);
+        }
+        return OG_FALSE;
+    }
 
     if (SECUREC_UNLIKELY(local_guard_active)) {
         rbp_knl_record_ckpt_local_guard(session, to_flush_ctrl->page_id, PAGE_GET_LSN(to_flush_ctrl->page));
@@ -1681,7 +3126,7 @@ static bool32 ckpt_copy_item(knl_session_t *session, buf_ctrl_t *ctrl, buf_ctrl_
     group->items[group->count].buf_id = group->count;
     group->items[group->count].need_punch = OG_FALSE;
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         ckpt_init_sort_item(&group->items[group->count], to_flush_ctrl, group->count, OG_FALSE,
             (bool8)(gbp_result == CKPT_GBP_PREPARE_CLAIMED), gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
     }
@@ -1729,7 +3174,7 @@ status_t ckpt_prepare_compress(knl_session_t *session, ckpt_context_t *ogx, buf_
     }
 
     first_page_id = page_first_group_id(session, curr_ctrl->page_id);
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         to_flush_pageid = first_page_id;
         for (uint16 i = 0; i < PAGE_GROUP_COUNT; i++) {
             to_flush_pageid.page = first_page_id.page + i;
@@ -1864,7 +3309,7 @@ static status_t ckpt_prepare_normal(knl_session_t *session, ckpt_context_t *ogx,
                     (uint32)to_flush_ctrl->lock_mode, (uint64)to_flush_ctrl->page->lsn);
             }
 
-            if (session->kernel->attr.enable_ubsmem) {
+            if (session->kernel->attr.enable_gbp) {
                 need_remote_clean = to_flush_ctrl->is_remote_dirty;
                 if (need_remote_clean && ogx->remote_edp_clean_group.count >= OG_CKPT_GROUP_SIZE(session)) {
                     buf_unlatch(session, to_flush_ctrl, OG_FALSE);
@@ -1897,7 +3342,7 @@ static status_t ckpt_prepare_normal(knl_session_t *session, ckpt_context_t *ogx,
             continue;
         }
 
-        if (session->kernel->attr.enable_ubsmem && need_remote_clean) {
+        if (session->kernel->attr.enable_gbp && need_remote_clean) {
             (void)dtc_add_to_edp_group(session, &ogx->remote_edp_clean_group, OG_CKPT_GROUP_SIZE(session),
                 to_flush_ctrl->page_id, to_flush_ctrl->page->lsn);
         }
@@ -2334,7 +3779,19 @@ static status_t dbwr_flush_async_io(knl_session_t *session, dbwr_context_t *dbwr
         asyncio_ctx->datafiles[latch_cnt] = DATAFILE_GET(session, page_id->file);
         asyncio_ctx->handles[latch_cnt] = &dbwr->datafiles[page_id->file];
         asyncio_ctx->offsets[latch_cnt] = (uint64)page_id->page * DEFAULT_PAGE_SIZE(session);
-        knl_panic(page_compress(session, AS_PAGID(page)) || CHECK_PAGE_PCN(page));
+        if (!page_compress(session, AS_PAGID(page)) && !CHECK_PAGE_PCN(page)) {
+            ckpt_log_group_pcn_diag(session, ogx, group, buf_id, item->ctrl, NULL, 0, "flush");
+            knl_panic_log(0, "[CKPT-PCN][flush] page pcn is abnormal, page %u-%u type:%u size_units:%u lsn:%llu "
+                "head_pcn:%u tail_pcn:%u fid:%u wid:%u count:%u i:%u buf_id:%u need_punch:%u gbp_mark:%u "
+                "gbp_lsn:%llu ctrl:%u-%u in_ckpt:%u marked:%u load:%u version_seq:%d",
+                page_id->file, page_id->page, (uint32)page->type, (uint32)page->size_units, (uint64)page->lsn,
+                (uint32)page->pcn, ckpt_page_tail_pcn_safe(page, DEFAULT_PAGE_SIZE(session)),
+                (uint32)ogx->fid, (uint32)ogx->wid, group->count, (uint32)i, buf_id,
+                (uint32)item->need_punch, (uint32)item->gbp_ckpt_mark, item->gbp_ckpt_lsn,
+                item->ctrl->page_id.file, item->ctrl->page_id.page, (uint32)item->ctrl->in_ckpt,
+                (uint32)item->ctrl->is_marked, (uint32)item->ctrl->load_status,
+                cm_atomic32_get(&item->ctrl->gbp_version_seq));
+        }
 
         if (*asyncio_ctx->handles[latch_cnt] == -1) {
             if (spc_open_datafile(session, asyncio_ctx->datafiles[latch_cnt],
@@ -2651,7 +4108,7 @@ static uint32 ckpt_adjust_io_capacity(knl_session_t *session, ckpt_group_t *grou
     atomic_t curr_io_read = cm_atomic_get(&session->kernel->total_io_read);
 
     /* adjust io capacity */
-    if (group->trigger_task != CKPT_MODE_IDLE) {
+    if (group->trigger_task != CKPT_MODE_IDLE || ckpt_switchover_pp_chase(session)) {
         /* triggered, max capacity */
         ckpt_io_capacity = group->count;
     } else if (ogx->prev_io_read == curr_io_read || /* no read, max capacity */
@@ -2836,10 +4293,16 @@ static status_t ckpt_flush_prepare(knl_session_t *session, ckpt_context_t *ogx)
         rbp_knl_notify_disk_guard_before_ckpt(session, group);
     }
 
-    if ((group->count != 0) && ogx->double_write) {
+    bool32 doublewrite = group->count != 0 && ogx->double_write;
+    if (doublewrite) {
         if (ckpt_double_write(session, ogx) != OG_SUCCESS) {
             return OG_ERROR;
         }
+    }
+    /* The DW copy is durable. Publish its window with the recovery target
+     * before DBWR can overwrite any of this group's data pages. */
+    if (dtc_rcy_uses_standby_recovery_lrp(session) && dtc_lrpl_can_recover(session)) {
+        OG_RETURN_IFERR(dtc_ckpt_publish_standby_lrp(session, doublewrite));
     }
 
     return ckpt_flush_save_ctrl_info(session, ogx, group);
@@ -2880,10 +4343,14 @@ static status_t ckpt_flush_group(knl_session_t *session)
     }
 
     if ((group->count == 0) && !dtc_need_empty_ckpt(session)) {
+        if (dtc_rcy_uses_standby_recovery_lrp(session) && dtc_lrpl_can_recover(session)) {
+            OG_RETURN_IFERR(dtc_ckpt_save_standby_recovery_lrp(session));
+        }
         if (DB_IS_CLUSTER(session) && KNL_RBP_ENABLE(session->kernel)) {
             rbp_knl_notify_disk_guard_before_ckpt(session, group);
         }
         dcs_clean_edp(session, ogx);
+        ckpt_stage_flushed_source_rcy(session, group);
         return OG_SUCCESS;
     }
 
@@ -2909,6 +4376,7 @@ static status_t ckpt_flush_group(knl_session_t *session)
         CM_ABORT(0, "[CKPT] ABORT INFO: save core control file failed when perform checkpoint");
     }
 
+    ckpt_stage_flushed_source_rcy(session, group);
     return OG_SUCCESS;
 }
 
@@ -2930,6 +4398,7 @@ static status_t ckpt_perform(knl_session_t *session, ckpt_stat_items_t *stat)
     dcs_notify_owner_for_ckpt(session, ogx);
     stat->flush_pages += group->count;
 
+    ckpt_capture_source_rcy(session, group);
     if (session->kernel->attr.enable_quick_ckpt) {
         ckpt_switch_group(session, ogx);
         return OG_SUCCESS;
@@ -2956,6 +4425,37 @@ void ckpt_enque_page(knl_session_t *session)
 
     cm_spin_lock(&queue->lock, &session->stat->spin_stat.stat_ckpt_queue);
 
+    /*
+     * A dirty page preserved by the server-fault detach keeps the checkpoint
+     * queue entry it had before the fault.  Recovery replay may still modify
+     * that page and add it to this batch; enqueueing it twice breaks the
+     * queue and trips the assertion below.  The existing entry already
+     * guarantees the dirty image is flushed, so drop the duplicates under the
+     * queue lock (one-page enqueue uses the same lock to set in_ckpt).
+     */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && OGRAC_SESSION_IN_RECOVERY(session)) {
+        uint32 keep = 0;
+        for (i = 0; i < session->dirty_count; i++) {
+            buf_ctrl_t *ctrl = session->dirty_pages[i];
+            if (ctrl->in_ckpt) {
+                continue;
+            }
+            session->dirty_pages[keep] = ctrl;
+            ctrl->ckpt_prev = (keep == 0) ? NULL : session->dirty_pages[keep - 1];
+            if (keep > 0) {
+                session->dirty_pages[keep - 1]->ckpt_next = ctrl;
+            }
+            keep++;
+        }
+        if (keep == 0) {
+            cm_spin_unlock(&queue->lock);
+            session->dirty_count = 0;
+            return;
+        }
+        session->dirty_pages[keep - 1]->ckpt_next = NULL;
+        session->dirty_count = keep;
+    }
+
     if (queue->count == 0) {
         queue->first = session->dirty_pages[0];
         session->dirty_pages[0]->ckpt_prev = NULL;
@@ -2968,6 +4468,23 @@ void ckpt_enque_page(knl_session_t *session)
     queue->last->ckpt_next = NULL;
     queue->count += session->dirty_count;
 
+    /*
+     * buf_leave_page records session->curr_lsn, which is this session's previous
+     * redo. These pages are not on the queue until now, and log_write assigns
+     * their redo just after this enqueue. Pin to the kernel lsn already issued:
+     * the record about to be written is above it, and rcy already published from
+     * other pages stays put.
+     */
+    if (ENABLE_PARA_LOG_FLUSH(session) && !DB_NOT_READY(session)) {
+        uint64 issued = (uint64)cm_atomic_get(&session->kernel->lsn);
+
+        for (i = 0; i < session->dirty_count; i++) {
+            if (issued > session->dirty_pages[i]->dirty_redo_lsn) {
+                session->dirty_pages[i]->dirty_redo_lsn = issued;
+            }
+        }
+    }
+
     /** set log truncate point for every dirty page in current session */
     for (i = 0; i < session->dirty_count; i++) {
         knl_panic_log(session->dirty_pages[i]->in_ckpt == OG_FALSE,
@@ -2979,7 +4496,11 @@ void ckpt_enque_page(knl_session_t *session)
         if (!DB_IS_PRIMARY(&session->kernel->db)) {
             session->dirty_pages[i]->curr_node_idx = queue->curr_node_idx;
         }
+        session->dirty_pages[i]->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
         ckpt_assign_page_trunc_point(session, session->dirty_pages[i], &queue->trunc_point);
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            ckpt_para_heap_push(queue, session->dirty_pages[i]);
+        }
         session->dirty_pages[i]->ckpt_enque_time = enque_time;
         session->dirty_pages[i]->in_ckpt = OG_TRUE;
     }
@@ -3019,7 +4540,11 @@ void ckpt_enque_one_page(knl_session_t *session, buf_ctrl_t *ctrl)
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
         ctrl->curr_node_idx = queue->curr_node_idx;
     }
+    ctrl->ckpt_enqueue_seq = ckpt->per_source_rcy_enabled ? ++queue->enqueue_seq : 0;
     ckpt_assign_page_trunc_point(session, ctrl, &queue->trunc_point);
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        ckpt_para_heap_push(queue, ctrl);
+    }
     ctrl->in_ckpt = OG_TRUE;
     cm_spin_unlock(&queue->lock);
 }
@@ -3079,10 +4604,13 @@ void ckpt_set_trunc_point_slave_role(knl_session_t *session, log_point_t *point,
     cm_spin_lock(&ogx->queue.lock, &session->stat->spin_stat.stat_ckpt_queue);
     ogx->queue.trunc_point = *point;
     ogx->queue.curr_node_idx = curr_node_idx;
-    g_replay_paral_mgr.rcy_point[curr_node_idx] =
-        log_cmp_point(&g_replay_paral_mgr.rcy_point[curr_node_idx], point) > 0 ?
-        g_replay_paral_mgr.rcy_point[curr_node_idx] :
-        *point;
+    {
+        log_point_t *applied = &session->kernel->rcy_ctx.node_applied_point[curr_node_idx];
+
+        if (log_cmp_point(applied, point) <= 0) {
+            *applied = *point;
+        }
+    }
     cm_spin_unlock(&ogx->queue.lock);
 }
 
@@ -3699,7 +5227,14 @@ static status_t ckpt_recover_pages(knl_session_t *session, ckpt_context_t *ogx, 
 
     cm_pop(session->stack);
     group->count = 0;
+    uint32 dw_start = ogx->dw_ckpt_start;
     ogx->dw_ckpt_start = ogx->dw_ckpt_end;
+    if (dtc_use_shared_standby_ctrl(session)) {
+        if (dtc_finish_standby_doublewrite(session, node_id, dw_start, ogx->dw_ckpt_end) != OG_SUCCESS) {
+            CM_ABORT(0, "[CKPT] ABORT INFO: failed to save standby doublewrite recovery");
+        }
+        return OG_SUCCESS;
+    }
     node->dw_start = ogx->dw_ckpt_end;
 
     if (dtc_save_ctrl(session, node_id) != OG_SUCCESS) {
@@ -3714,8 +5249,17 @@ status_t ckpt_recover_partial_write_node(knl_session_t *session, uint32 node_id)
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     dtc_node_ctrl_t *node = dtc_get_ctrl(session, node_id);
 
-    ogx->dw_ckpt_start = node->dw_start;
-    ogx->dw_ckpt_end = node->dw_end;
+    if (dtc_use_shared_standby_ctrl(session)) {
+        dtc_node_ctrl_t persisted;
+        if (redo_mailbox_read_node(session, node_id, &persisted) != OG_SUCCESS) {
+            CM_ABORT(0, "[CKPT] ABORT INFO: failed to read standby doublewrite range");
+        }
+        ogx->dw_ckpt_start = persisted.dw_start;
+        ogx->dw_ckpt_end = persisted.dw_end;
+    } else {
+        ogx->dw_ckpt_start = node->dw_start;
+        ogx->dw_ckpt_end = node->dw_end;
+    }
 
     if (ogx->dw_ckpt_start == ogx->dw_ckpt_end) {
         return OG_SUCCESS;
@@ -3746,7 +5290,10 @@ status_t ckpt_recover_partial_write(knl_session_t *session)
     }
 
     for (uint32 i = 0; i < node_count; i++) {
-        ckpt_recover_partial_write_node(session, i);
+        status_t status = ckpt_recover_partial_write_node(session, i);
+        if (status != OG_SUCCESS && dtc_has_shared_standby_ctrl(session)) {
+            return status;
+        }
     }
 
     ogx->dw_ckpt_start = node->dw_start;
@@ -3757,11 +5304,16 @@ status_t ckpt_recover_partial_write(knl_session_t *session)
 }
 
 /* Forbidden others to set new task, and then wait the running task to finish */
-void ckpt_disable(knl_session_t *session)
+void ckpt_disable_with_hold(knl_session_t *session, bool32 *held)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
     cm_spin_lock(&ogx->disable_lock, NULL);
-    ogx->disable_cnt++;
+    if (held == NULL || !*held) {
+        ogx->disable_cnt++;
+    }
+    if (held != NULL) {
+        *held = OG_TRUE;
+    }
     ogx->ckpt_enabled = OG_FALSE;
     cm_spin_unlock(&ogx->disable_lock);
     while ((ogx->trigger_task != CKPT_MODE_IDLE ||
@@ -3770,6 +5322,11 @@ void ckpt_disable(knl_session_t *session)
             ogx->group[ogx->fid].timed_task != CKPT_MODE_IDLE) && !ogx->ckpt_blocked) {
         cm_sleep(10);
     }
+}
+
+void ckpt_disable(knl_session_t *session)
+{
+    ckpt_disable_with_hold(session, NULL);
 }
 
 /*
@@ -3799,6 +5356,20 @@ void ckpt_enable(knl_session_t *session)
     cm_spin_unlock(&ogx->disable_lock);
 }
 
+void ckpt_release_hold(knl_session_t *session, bool32 *held)
+{
+    ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    cm_spin_lock(&ogx->disable_lock, NULL);
+    if (*held) {
+        *held = OG_FALSE;
+        knl_panic(ogx->disable_cnt > 0);
+        if (--ogx->disable_cnt == 0) {
+            ogx->ckpt_enabled = OG_TRUE;
+        }
+    }
+    cm_spin_unlock(&ogx->disable_lock);
+}
+
 void ckpt_disable_update_point(knl_session_t *session)
 {
     ckpt_disable(session);
@@ -3818,11 +5389,15 @@ void ckpt_enable_update_point(knl_session_t *session)
     {
         ogx->disable_update_point_cnt--;
     }
+    bool32 resume = !ogx->ckpt_enable_update_point && ogx->disable_update_point_cnt == 0;
     if (ogx->disable_update_point_cnt == 0)
     {
         ogx->ckpt_enable_update_point = OG_TRUE;
     }
     cm_spin_unlock(&ogx->disable_lock);
+    if (resume && ckpt_uses_per_source_rcy(session)) {
+        ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_INC);
+    }
 }
 
 /*
@@ -3906,9 +5481,19 @@ static status_t ckpt_clean_prepare_compress(knl_session_t *session, ckpt_context
         return OG_SUCCESS; // continue the next
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         for (i = 0; i < PAGE_GROUP_COUNT; i++) {
             if (ctrl_group[i]->shmem_page_meta != NULL) {
+                for (j = 0; j < PAGE_GROUP_COUNT; j++) {
+                    buf_unlatch(session, ctrl_group[j], OG_FALSE);
+                }
+                return OG_SUCCESS;
+            }
+        }
+        /* All meta NULL: still enforce DRC buf_res->lsn before baseline compress flush (§6). */
+        for (i = 0; i < PAGE_GROUP_COUNT; i++) {
+            if (ckpt_gbp_enforce_drc_barrier(session, ogx, ctrl_group[i], OG_FALSE) !=
+                CKPT_GBP_PREPARE_FLUSHABLE) {
                 for (j = 0; j < PAGE_GROUP_COUNT; j++) {
                     buf_unlatch(session, ctrl_group[j], OG_FALSE);
                 }
@@ -3950,7 +5535,7 @@ static status_t ckpt_clean_prepare_compress(knl_session_t *session, ckpt_context
         group->items[group->count].buf_id = group->count;
         group->items[group->count].need_punch = OG_FALSE;
 
-        if (session->kernel->attr.enable_ubsmem) {
+        if (session->kernel->attr.enable_gbp) {
             ckpt_init_sort_item(&group->items[group->count], ctrl_group[i], group->count, OG_FALSE,
                 OG_FALSE, 0, 0, 0);
         }
@@ -4012,7 +5597,7 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
                 "page_lsn(%llu)", shift->page_id.file, shift->page_id.page, (uint32)shift->lock_mode,
                 (uint64)shift->page->lsn);
         }
-        if (session->kernel->attr.enable_ubsmem) {
+        if (session->kernel->attr.enable_gbp) {
             need_remote_clean = shift->is_remote_dirty;
             if (need_remote_clean && ogx->remote_edp_clean_group.count >= OG_CKPT_GROUP_SIZE(session)) {
                 buf_unlatch(session, shift, OG_FALSE);
@@ -4034,7 +5619,7 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
         shift->page->type, AS_PAGID(shift->page->id).file,
         AS_PAGID(shift->page->id).page, shift->page->type);
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         knl_begin_session_wait(session, CKPT_GBP_PREPARE_FLUSH, OG_TRUE);
         gbp_result = ckpt_gbp_prepare_flush(session, ogx, shift, &gbp_ckpt_lsn, &gbp_claimed_state, &gbp_old_state);
         knl_end_session_wait(session, CKPT_GBP_PREPARE_FLUSH);
@@ -4049,9 +5634,25 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
     }
 
     /* copy page from buffer to ckpt group */
+    ckpt_src_pre_t src_pre;
+    bool32 rc_enabled = dtc_gbp_rc_enabled();
+    if (SECUREC_UNLIKELY(rc_enabled)) {
+        ckpt_take_src_pre(session, shift, &src_pre);
+    }
     errno_t ret = memcpy_sp(group->buf + DEFAULT_PAGE_SIZE(session) * group->count,
         DEFAULT_PAGE_SIZE(session), shift->page, DEFAULT_PAGE_SIZE(session));
     knl_securec_check(ret);
+    int32 gbp_seq_after = SECUREC_UNLIKELY(rc_enabled) ? cm_atomic32_get(&shift->gbp_version_seq) : 0;
+
+    if (SECUREC_UNLIKELY(rc_enabled) && !ckpt_group_page_ok(session, ogx, group, group->count, shift, &src_pre,
+        gbp_seq_after, "clean_normal")) {
+        if (gbp_result == CKPT_GBP_PREPARE_CLAIMED && shift->shmem_page_meta != NULL) {
+            ckpt_gbp_rollback_claim(shift->shmem_page_meta, gbp_claimed_state, gbp_old_state);
+            dtc_gbp_ckpt_end(shift->shmem_page_meta);
+        }
+        buf_unlatch(session, shift, OG_FALSE);
+        return OG_SUCCESS;
+    }
 
     ckpt_pop_page(session, ogx, shift);
 
@@ -4069,12 +5670,12 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
     group->items[group->count].buf_id = group->count;
     group->items[group->count].need_punch = OG_FALSE;
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         ckpt_init_sort_item(&group->items[group->count], shift, group->count, OG_FALSE,
             (bool8)(gbp_result == CKPT_GBP_PREPARE_CLAIMED), gbp_ckpt_lsn, gbp_claimed_state, gbp_old_state);
     }
 
-    if (session->kernel->attr.enable_ubsmem && need_remote_clean) {
+    if (session->kernel->attr.enable_gbp && need_remote_clean) {
         (void)dtc_add_to_edp_group(session, &ogx->remote_edp_clean_group, OG_CKPT_GROUP_SIZE(session),
             shift->page_id, shift->page->lsn);
     }
@@ -4434,7 +6035,7 @@ static void ckpt_page_clean(knl_session_t *session, ckpt_stat_items_t *stat)
     buf_context_t *buf_ctx = &session->kernel->buf_ctx;
     ckpt_context_t *ckpt_ctx = &session->kernel->ckpt_ctx;
     page_clean_t clean_mode = session->kernel->attr.page_clean_mode;
-    if (!DB_IS_PRIMARY(&session->kernel->db) && rc_is_master() == OG_FALSE) {
+    if (!DB_IS_PRIMARY(&session->kernel->db) && !dtc_lrpl_can_recover(session)) {
         return;
     }
     uint64 task_begin = KNL_NOW(session);
@@ -4535,8 +6136,8 @@ static status_t ckpt_perform_clean_page(knl_session_t *session)
         return OG_ERROR;
     }
 
-    ckpt_flush_pages(session);
-    return OG_SUCCESS;
+    status_t status = ckpt_flush_pages(session);
+    return ogx->per_source_rcy_enabled ? status : OG_SUCCESS;
 }
 
 void ckpt_prepare_proc(thread_t *thread)

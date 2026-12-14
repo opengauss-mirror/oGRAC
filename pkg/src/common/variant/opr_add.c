@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * opr_add.c
- *
- *
- * IDENTIFICATION
- * src/common/variant/opr_add.c
- *
- * -------------------------------------------------------------------------
  */
 #include "opr_add.h"
 
@@ -324,6 +311,15 @@ static inline status_t add_real_real(opr_operand_set_t *op_set)
 
 static inline status_t add_real_number(opr_operand_set_t *op_set)
 {
+    /* infinity and NaN cannot be represented as decimal: promote NUMBER to REAL
+     * and use the real+real operator instead of converting the special value. */
+    if (isinf(OP_LEFT(op_set)->v_real) || isnan(OP_LEFT(op_set)->v_real)) {
+        variant_t right = *OP_RIGHT(op_set);
+        right.type = OG_TYPE_REAL;
+        right.v_real = cm_dec_to_real(&OP_RIGHT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, OP_LEFT(op_set), &right, op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER;
     return cm_real_add_dec(OP_LEFT(op_set)->v_real, &OP_RIGHT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }
@@ -332,6 +328,13 @@ static inline status_t add_real_number(opr_operand_set_t *op_set)
 
 static inline status_t add_real_number2(opr_operand_set_t *op_set)
 {
+    if (isinf(OP_LEFT(op_set)->v_real) || isnan(OP_LEFT(op_set)->v_real)) {
+        variant_t right = *OP_RIGHT(op_set);
+        right.type = OG_TYPE_REAL;
+        right.v_real = cm_dec_to_real(&OP_RIGHT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, OP_LEFT(op_set), &right, op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER2;
     return cm_real_add_dec(OP_LEFT(op_set)->v_real, &OP_RIGHT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }
@@ -398,6 +401,14 @@ static inline status_t add_number_bigint(opr_operand_set_t *op_set)
 
 static inline status_t add_number_real(opr_operand_set_t *op_set)
 {
+    /* Mirror add_real_number: a special REAL must not be converted to decimal. */
+    if (isinf(OP_RIGHT(op_set)->v_real) || isnan(OP_RIGHT(op_set)->v_real)) {
+        variant_t left = *OP_LEFT(op_set);
+        left.type = OG_TYPE_REAL;
+        left.v_real = cm_dec_to_real(&OP_LEFT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, &left, OP_RIGHT(op_set), op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER;
     return cm_real_add_dec(OP_RIGHT(op_set)->v_real, &OP_LEFT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }
@@ -487,6 +498,13 @@ static inline status_t add_number2_bigint(opr_operand_set_t *op_set)
 
 static inline status_t add_number2_real(opr_operand_set_t *op_set)
 {
+    if (isinf(OP_RIGHT(op_set)->v_real) || isnan(OP_RIGHT(op_set)->v_real)) {
+        variant_t left = *OP_LEFT(op_set);
+        left.type = OG_TYPE_REAL;
+        left.v_real = cm_dec_to_real(&OP_LEFT(op_set)->v_dec);
+        opr_operand_set_t real_set = { op_set->nls, &left, OP_RIGHT(op_set), op_set->result };
+        return add_real_real(&real_set);
+    }
     OP_RESULT(op_set)->type = OG_TYPE_NUMBER2;
     return cm_real_add_dec(OP_RIGHT(op_set)->v_real, &OP_LEFT(op_set)->v_dec, &OP_RESULT(op_set)->v_dec);
 }

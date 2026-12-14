@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 set +x
 CURRENT_PATH=$(dirname $(readlink -f $0))
 PKG_PATH=${CURRENT_PATH}/../..
@@ -406,7 +416,7 @@ function cluster_upgrade_status_check() {
 
 function start_ogracd_by_cms() {
     logAndEchoInfo "begin to start cms"
-    sh "${CURRENT_PATH}"/../cms/appctl.sh start
+    bash "${CURRENT_PATH}"/../cms/appctl.sh start
     if [ $? -ne 0 ]; then
         logAndEchoError "start cms when upgrade failed"
         exit 1
@@ -446,7 +456,7 @@ function modify_sys_tables() {
         logAndEchoInfo "modify sys tables start"
         sys_password=`cat ${DORADO_CONF_PATH}/${SYS_PASS}`
         chown "${ograc_user}":"${ograc_group}" "${old_initdb_sql}"
-        echo -e "${sys_password}" | su -s /bin/bash - "${ograc_user}" -c "sh ${CURRENT_PATH}/upgrade_systable.sh "127.0.0.1" ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home}"
+        echo -e "${sys_password}" | su -s /bin/bash - "${ograc_user}" -c "bash ${CURRENT_PATH}/upgrade_systable.sh "127.0.0.1" ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home}"
         if [ $? -ne 0 ];then
             logAndEchoError "modify sys tables failed"
             touch "${modify_sys_tables_failed}" && chmod 600 "${modify_sys_tables_failed}"

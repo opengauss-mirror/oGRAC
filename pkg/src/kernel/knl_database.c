@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_database.c
- *
- *
- * IDENTIFICATION
- * src/kernel/knl_database.c
- *
- * -------------------------------------------------------------------------
  */
 #include <pwd.h>
 #include "cm_common_module.h"
@@ -35,7 +22,13 @@
 #include "knl_ctrl_restore.h"
 #include "knl_space_ddl.h"
 #include "dtc_database.h"
+#include "dtc_recovery.h"
+#include "dtc_reform.h"
+#include "dtc_switchover.h"
 #include "dtc_dls.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
+#include "repl_log_replay.h"
 #include "dtc_drc.h"
 #include "dtc_rbp_rt_aly.h"
 #include "cm_dbs_intf.h"
@@ -55,11 +48,27 @@ extern "C" {
 
 static status_t db_start_daemon(knl_session_t *session);
 static char *db_get_role(database_t *db);
+static void db_wait_repl_ready(knl_session_t *session);
 
 uint32 g_local_inst_id = OG_INVALID_ID32;
 bool8 g_local_set_disaster_cluster_role = OG_FALSE;
 bool32 g_get_role_from_dbs = OG_FALSE;
 bool8 g_standby_will_promote = OG_FALSE;
+
+bool32 db_dual_cluster_enabled(knl_session_t *session)
+{
+    return DB_ATTR_CLUSTER(session) && session->kernel->attr.enable_dual_cluster;
+}
+
+bool32 db_dual_cluster_primary(knl_session_t *session)
+{
+    return db_dual_cluster_enabled(session) && DB_IS_PRIMARY(&session->kernel->db);
+}
+
+bool32 db_dual_cluster_standby(knl_session_t *session)
+{
+    return db_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
+}
 
 /*
  * Initialize member of database
@@ -84,6 +93,7 @@ status_t db_init(knl_session_t *session)
     dls_init_latch(&(db->ddl_latch), DR_TYPE_DDL, DR_ID_DDL_OP, 0);
     dls_init_latch(&(db->ctrl_latch), DR_TYPE_DDL, DR_ID_DATABASE_CTRL, 0);
     db->disk_write_protected = OG_FALSE;
+    redo_source_init(session);
 
     OG_LOG_RUN_INF("[DB INIT] db init start.");
     if (cm_aligned_malloc((int64)size, "ctrl", &db->ctrl.buf) != OG_SUCCESS) {
@@ -432,12 +442,22 @@ void db_close_log_files(knl_session_t *session)
 
 void db_close(knl_session_t *session, bool32 need_ckpt)
 {
+    if (DB_IS_CLUSTER(session)) {
+        dtc_switch_close();
+    }
     log_point_t *rcy_point = &dtc_my_ctrl(session)->rcy_point;
     log_point_t *lrp_point = &dtc_my_ctrl(session)->lrp_point;
+    bool32 standby_checkpoint = need_ckpt && DB_IS_OPEN(session) && dtc_rcy_uses_standby_recovery_lrp(session);
+    bool32 owns_replay = standby_checkpoint &&
+        __atomic_load_n(&session->kernel->lrpl_ctx.reform_replay_owner, __ATOMIC_ACQUIRE);
 
     if (!DB_IS_PRIMARY(&session->kernel->db)) {
         rbp_aly_close(session);
-        lrpl_close(session);
+        if (owns_replay) {
+            dtc_lrpl_stop_for_reform(session);
+        } else {
+            lrpl_close(session);
+        }
         lftc_clt_close(session);
     }
 
@@ -477,7 +497,11 @@ void db_close(knl_session_t *session, bool32 need_ckpt)
                        session->kernel->redo_ctx.flushed_lfn);
     }
 
-    if (DB_TO_RECOVERY(session) && need_ckpt) {
+    if (owns_replay) {
+        __atomic_store_n(&session->kernel->lrpl_ctx.reform_replay_owner, OG_TRUE, __ATOMIC_RELEASE);
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+        __atomic_store_n(&session->kernel->lrpl_ctx.reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
+    } else if (DB_TO_RECOVERY(session) && need_ckpt && !standby_checkpoint) {
         OG_LOG_RUN_INF("begin full checkpoint");
         ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL);
         if (ENABLE_PARA_LOG_FLUSH(session)) {
@@ -719,7 +743,7 @@ status_t db_mount(knl_session_t *session)
     }
 
     if (DB_ATTR_CLUSTER(session)) {
-        if (kernel->attr.enable_ubsmem) {
+        if (kernel->attr.enable_gbp) {
             uint32 self_id = kernel->dtc_attr.inst_id;
             uint64 old_timeline_id = db->ctrl.core.instance_timeline_id[self_id];
             if (old_timeline_id == 0) {
@@ -752,6 +776,11 @@ status_t db_mount(knl_session_t *session)
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;
     }
+    if (lrcv_build_handoff(session) != OG_SUCCESS) {
+        cm_spin_unlock(&kernel->lock);
+        return OG_ERROR;
+    }
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_TRUE, __ATOMIC_RELEASE);
 
     if (dc_preload(session, DB_STATUS_MOUNT) != OG_SUCCESS) {
         cm_spin_unlock(&kernel->lock);
@@ -924,6 +953,12 @@ static status_t db_switchover_proc_init(knl_session_t *session)
     }
 
     if (DB_IS_PRIMARY(db) || DB_IS_PHYSICAL_STANDBY(db)) {
+        /*
+         * N-to-M redo replication: every primary cluster node pushes its own
+         * redo stream to the standby cluster (each stream is identified by the
+         * source node id), so log senders are started on every node, not only
+         * on the reform master.
+         */
         if (lsnd_init(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -1087,7 +1122,7 @@ static status_t db_mount_to_recovery(knl_session_t *session, db_open_opt_t *opti
         OG_LOG_RUN_INF("[DB OPEN] dtc_wait_reform finished");
     }
 
-    if (session->kernel->attr.enable_ubsmem) {
+    if (session->kernel->attr.enable_gbp) {
         uint64 my_timeline_id = session->kernel->db.ctrl.core.instance_timeline_id[g_rc_ctx->self_id];
         drc_set_node_timeline_id(&DRC_RES_CTX->remote_sga, my_timeline_id);
 
@@ -1227,6 +1262,30 @@ static status_t db_check_terminate_lfn(knl_session_t *session, uint64 lfn)
     return OG_SUCCESS;
 }
 
+/*
+ * Dispatch a recovery cycle to whoever drives it.
+ *
+ * A clustered database runs the cross-node recovery in the cluster module
+ * (dtc_recover), a single-instance database runs the local replay engine.  The
+ * per-cycle replay state is prepared by the executor first, so both paths start
+ * from exactly the same points -- the executor itself (rcy_recover) no longer
+ * needs to know which deployment it is running under.
+ *
+ * The other two dtc_recover() callers are deliberately not routed through here:
+ * knl_abr.c (page-level ABR repair) and repl_log_replay.c (the standby LRPL
+ * loop) drive further cycles of an already-open database and prepare their own
+ * state.
+ */
+static status_t db_recover_dispatch(knl_session_t *session)
+{
+    rcy_prepare_recover_cycle(session);
+
+    if (session->kernel->attr.clustered) {
+        return dtc_recover(session);
+    }
+    return rcy_recover(session);
+}
+
 static status_t db_recovery_to_initphase2(knl_session_t *session, bool32 has_offline)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
@@ -1243,12 +1302,15 @@ static status_t db_recovery_to_initphase2(knl_session_t *session, bool32 has_off
         OG_LOG_RUN_INF("The last shutdown is inconsistent");
     }
 
-    if (rcy_recover(session) != OG_SUCCESS) {
+    db->opening_for_recovery = OG_TRUE;
+    status_t status = db_recover_dispatch(session);
+    db->opening_for_recovery = OG_FALSE;
+    if (status != OG_SUCCESS) {
         session->kernel->rcy_ctx.is_working = OG_FALSE;
         return OG_ERROR;
     }
 
-    if (kernel->lrcv_ctx.is_building) {
+    if (kernel->backup_ctx.bak.is_building) {
         if (rst_truncate_datafile(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -1521,10 +1583,15 @@ status_t db_recover(knl_session_t *session, knl_scn_t max_recover_scn, uint64 ma
 
     ckpt_load(session);
 
+    if (lrcv_build_handoff(session) != OG_SUCCESS) {
+        cm_spin_unlock(&kernel->lock);
+        return OG_ERROR;
+    }
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_TRUE, __ATOMIC_RELEASE);
     db->status = DB_STATUS_RECOVERY;
     session->kernel->rcy_ctx.max_scn = max_recover_scn;
     session->kernel->rcy_ctx.max_lrp_lsn = max_recover_lrp_lsn;
-    if (rcy_recover(session) != OG_SUCCESS) {
+    if (db_recover_dispatch(session) != OG_SUCCESS) {
         session->kernel->rcy_ctx.is_working = OG_FALSE;
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;
@@ -1593,8 +1660,19 @@ static void db_build_set_role(database_t *db, build_type_t build_type)
 
 static bool32 db_build_check_peer_role(knl_session_t *session, build_type_t build_type)
 {
-    lrcv_context_t *lrcv = &session->kernel->lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     uint32 retry_count = OG_BACKUP_RETRY_COUNT;
+
+    // cluster standby build is decoupled from redo transport (build first, configure
+    // LOG_ARCHIVE_DEST_n later), so there is no need to wait for the log shipping handshake
+    if (db_dual_cluster_enabled(session)) {
+        return OG_TRUE;
+    }
+
+    if (lrcv == NULL) {
+        OG_THROW_ERROR(ERR_PRI_NOT_CONNECT, "peer role");
+        return OG_FALSE;
+    }
 
     while (lrcv->peer_role == PEER_UNKNOWN) {
         if (retry_count == 0) {
@@ -1621,10 +1699,30 @@ static status_t db_build_restore_precheck(knl_session_t *session, knl_build_def_
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     database_t *db = &kernel->db;
+    if (DB_ATTR_CLUSTER(session) && kernel->attr.primary_repl_addr[0] != '\0' &&
+        !kernel->attr.enable_dual_cluster) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ",dual-cluster BUILD requires ENABLE_DUAL_CLUSTER=TRUE; enable it on every primary and standby "
+            "instance and restart before BUILD (PRIMARY_REPL_ADDR is configured)");
+        return OG_ERROR;
+    }
     if (DB_IS_RAFT_ENABLED(session->kernel)) {
         OG_THROW_ERROR(ERR_INVALID_OPERATION,
                        ",RAFT: build not supported when raft is enabled, please use builddb.sh instead.");
         return OG_ERROR;
+    }
+
+    if (db_dual_cluster_enabled(session)) {
+        // cluster build is only supported on standby cluster node 0, full build only
+        if (session->kernel->id != 0) {
+            OG_THROW_ERROR(ERR_INVALID_OPERATION, ",cluster build can only be executed on node 0");
+            return OG_ERROR;
+        }
+        if (def->param_ctrl.is_increment || def->param_ctrl.is_repair) {
+            OG_THROW_ERROR(ERR_INVALID_OPERATION,
+                ",increment or repair build is not supported in cluster mode");
+            return OG_ERROR;
+        }
     }
 
     if (def->param_ctrl.is_increment || def->param_ctrl.is_repair) {
@@ -1659,6 +1757,10 @@ static status_t db_build_restore_precheck(knl_session_t *session, knl_build_def_
         return OG_ERROR;
     }
 
+    OG_LOG_RUN_INF("[DB] build restore precheck passed, clustered:%u, node_id:%u, build_type:%u, increment:%u, "
+                   "repair:%u", db_dual_cluster_enabled(session), session->kernel->id, def->build_type,
+                   def->param_ctrl.is_increment, def->param_ctrl.is_repair);
+
     return OG_SUCCESS;
 }
 
@@ -1668,20 +1770,28 @@ static status_t db_build_restore(knl_session_t *session, knl_build_def_t *def)
     database_t *db = &kernel->db;
     status_t status = OG_ERROR;
     bak_t *bak = &kernel->backup_ctx.bak;
+    lrcv_context_t *lrcv = NULL;
 
     if (db_build_restore_precheck(session, def) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
-    if (def->build_type != BUILD_AUTO) {
-        session->kernel->lrcv_ctx.role_spec_building = OG_TRUE;
+    lrcv = lrcv_get_local_stream(session);
+
+    if (lrcv != NULL && def->build_type != BUILD_AUTO) {
+        lrcv->role_spec_building = OG_TRUE;
+    }
+    if (lrcv != NULL) {
+        lrcv->is_building = OG_TRUE;
     }
 
-    kernel->lrcv_ctx.is_building = OG_TRUE;
+    __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_FALSE, __ATOMIC_RELEASE);
     db->status = def->param_ctrl.is_increment || def->param_ctrl.is_repair ? db->status : DB_STATUS_CREATING;
     db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
     bak->build_retry_time = BAK_BUILD_INIT_RETRY_TIME;
     def->param_ctrl.base_lsn = OG_INVALID_LSN;
+    OG_LOG_RUN_INF("[DB] build restore start, clustered:%u, node_id:%u", DB_ATTR_CLUSTER(session),
+        session->kernel->id);
     do {
         cm_reset_error();
         status = bak_build_restore(session, &def->param_ctrl);
@@ -1690,7 +1800,9 @@ static status_t db_build_restore(knl_session_t *session, knl_build_def_t *def)
 
     if (status != OG_SUCCESS) {
         db->status = DB_STATUS_NOMOUNT;
-        kernel->lrcv_ctx.is_building = OG_FALSE;
+        if (lrcv != NULL) {
+            lrcv->is_building = OG_FALSE;
+        }
         OG_LOG_RUN_ERR("[DB] failed to backup database");
         return OG_ERROR;
     }
@@ -1704,10 +1816,14 @@ status_t db_build_baseline(knl_session_t *session, knl_build_def_t *def)
     database_t *db = &kernel->db;
     bool32 no_wait = OG_FALSE;
     errno_t err;
+    lrcv_context_t *lrcv = NULL;
 
     if (db_build_restore(session, def) != OG_SUCCESS) {
         return OG_ERROR;
     }
+
+    /* The source stream may bind while the restore is in progress. */
+    lrcv = lrcv_get_local_stream(session);
 
     OG_LOG_RUN_INF("[DB] database backup successfully");
 
@@ -1722,36 +1838,66 @@ status_t db_build_baseline(knl_session_t *session, knl_build_def_t *def)
         CM_ABORT(0, "[DB] ABORT INFO: failed to save core control file when build baseline");
     }
 
+    OG_LOG_RUN_INF("[DB] build baseline ctrl fields, clustered:%u, node_count:%u, db_role:%u, "
+                   "build_completed:%u, log_mode:%u", DB_ATTR_CLUSTER(session), db->ctrl.core.node_count,
+                   db->ctrl.core.db_role, db->ctrl.core.build_completed, db->ctrl.core.log_mode);
+
+    if (def->on_baseline != NULL) {
+        def->on_baseline(def->on_baseline_arg);
+    }
+
     if (!def->param_ctrl.is_increment && !def->param_ctrl.is_repair) {
         if (db_mount(session) != OG_SUCCESS) {
-            kernel->lrcv_ctx.is_building = OG_FALSE;
+            if (lrcv != NULL) {
+                lrcv->is_building = OG_FALSE;
+            }
             return OG_ERROR;
         }
     }
 
-    kernel->lrcv_ctx.reconnected = OG_FALSE;
+    lrcv_set_reconnected(session, OG_FALSE);
 
     /*
      * If one node connects to primary and wants to build a cascaded standby, the primary will disconnect
      * with it after build successfully. So in this scenario, there is no need to wait log receiver to become prepared.
      */
-    no_wait = (bool32)(DB_IS_CASCADED_PHYSICAL_STANDBY(db) && kernel->lrcv_ctx.role_spec_building &&
-                       kernel->lrcv_ctx.peer_role == PEER_PRIMARY);
+    no_wait = (bool32)(DB_IS_CASCADED_PHYSICAL_STANDBY(db) && lrcv != NULL && lrcv->role_spec_building &&
+                       lrcv->peer_role == PEER_PRIMARY);
 
     db_open_opt_t open_options = { OG_FALSE,      OG_FALSE, OG_FALSE, OG_FALSE, OG_TRUE, DB_OPEN_STATUS_NORMAL,
                                    OG_INVALID_LFN };
     if (db_open(session, &open_options) != OG_SUCCESS) {
-        kernel->lrcv_ctx.is_building = OG_FALSE;
+        if (lrcv != NULL) {
+            lrcv->is_building = OG_FALSE;
+        }
         return OG_ERROR;
     }
 
     if (!no_wait) {
-        lrcv_wait_status_prepared(session);
+        db_wait_repl_ready(session);
     }
 
-    kernel->lrcv_ctx.is_building = OG_FALSE;
+    if (lrcv != NULL) {
+        lrcv->is_building = OG_FALSE;
+    }
+    if (db->ctrl.core.redo_build_phase == REDO_BUILD_HANDOFF) {
+        db->ctrl.core.redo_build_phase = REDO_BUILD_COMPLETE;
+        OG_RETURN_IFERR(db_save_core_ctrl(session));
+    }
     OG_LOG_RUN_INF("database build successfully");
     return OG_SUCCESS;
+}
+
+static void db_wait_repl_ready(knl_session_t *session)
+{
+    if (db_dual_cluster_enabled(session)) {
+        // cluster standby build is decoupled from redo transport (build first, configure
+        // LOG_ARCHIVE_DEST_n later), so do not wait for the log receiver to become prepared
+        OG_LOG_RUN_INF("[DB] cluster standby build finished, skip waiting log receiver prepared");
+        return;
+    }
+
+    lrcv_wait_status_prepared(session);
 }
 
 static char *db_get_role(database_t *db)
@@ -1793,7 +1939,6 @@ char *db_get_condition(knl_session_t *session)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
-    lrcv_context_t *lrcv = &kernel->lrcv_ctx;
     lftc_clt_ctx_t *lftc_clt = &kernel->lftc_client_ctx;
 
     switch (ctrl->request) {
@@ -1816,12 +1961,12 @@ char *db_get_condition(knl_session_t *session)
     }
 
     // for other scenarios, check log receiver in standby role
-    if (lrcv->status == LRCV_NEED_REPAIR || lftc_clt->arch_lost || kernel->rcy_ctx.log_decrypt_failed ||
+    if (lrcv_has_status(session, LRCV_NEED_REPAIR) || lftc_clt->arch_lost || kernel->rcy_ctx.log_decrypt_failed ||
         lrpl_replay_blocked(session)) {
         return "NEED REPAIR";
-    } else if (lrcv->state == REP_STATE_WAITING_DEMOTE) {
+    } else if (lrcv_has_state(session, REP_STATE_WAITING_DEMOTE)) {
         return "WAIT TO PROMOTE";
-    } else if (lrcv->status < LRCV_PREPARE) {
+    } else if (!lrcv_has_active_session(session) || lrcv_has_unready_stream(session)) {
         return "DISCONNECTED";
     } else {
         return "NORMAL";
@@ -1831,11 +1976,14 @@ char *db_get_condition(knl_session_t *session)
 char *db_get_needrepair_reason(knl_session_t *session)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
-    lrcv_context_t *lrcv = &kernel->lrcv_ctx;
     lftc_clt_ctx_t *lftc_clt = &kernel->lftc_client_ctx;
 
     if (DB_IS_PRIMARY(&kernel->db)) {
         return "NONE";
+    }
+
+    if (lrpl_recovery_need_repair(session)) {
+        return "REDO RECOVERY FAILED";
     }
 
     if (lrpl_replay_blocked(session)) {
@@ -1850,7 +1998,7 @@ char *db_get_needrepair_reason(knl_session_t *session)
         return "LOG DECRYPT FAILED";
     }
 
-    if (lrcv->status == LRCV_NEED_REPAIR) {
+    if (lrcv_has_status(session, LRCV_NEED_REPAIR)) {
         return "OTHER REASONS";
     }
 
@@ -2868,6 +3016,32 @@ static status_t db_promote_undo_rollback(knl_session_t *session)
     return OG_SUCCESS;
 }
 
+static status_t db_adopt_promote_redo(knl_session_t *session)
+{
+    if (!db_dual_cluster_enabled(session)) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(arch_pause_primary(session));
+    /* Replay and receivers are stopped by the caller. Drain the independent
+     * control-merge poll before installing the primary layout; db_role is
+     * still STANDBY until rollback/checkpoint and archive setup complete. */
+    redo_mailbox_pause_merge(session);
+    uint64 epoch = session->kernel->db.ctrl.core.cluster_epoch;
+    for (;;) {
+        if (session->killed || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db) ||
+            session->kernel->db.ctrl.core.cluster_epoch != epoch) {
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] redo handover interrupted or replication history changed");
+            return OG_ERROR;
+        }
+        status_t status = lrpl_reset_logfile_for_promote(session);
+        if (status != OG_EAGAIN) {
+            return status;
+        }
+        OG_LOG_RUN_INF_LIMIT(10, "[INST] [SWITCHOVER] waiting for redo writer handover or stable cluster view");
+        cm_sleep(STANDBY_WAIT_SLEEP_TIME);
+    }
+}
+
 static void db_promote_cluster_role_follower(knl_session_t *session, DbsRoleInfo role_info)
 {
     knl_instance_t *kernel = session->kernel;
@@ -2877,6 +3051,7 @@ static void db_promote_cluster_role_follower(knl_session_t *session, DbsRoleInfo
     DbsDisasterRecoveryRole cur_role = role_info.curRole;
 
     if (last_role == DBS_DISASTER_RECOVERY_SLAVE && cur_role == DBS_DISASTER_RECOVERY_MASTER) {
+        bool32 reform_owned_ckpt = dtc_lrpl_uses_reform_owner(session);
         // update undo set
         if (dtc_slave_load_my_undo() != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to update undo");
@@ -2890,8 +3065,19 @@ static void db_promote_cluster_role_follower(knl_session_t *session, DbsRoleInfo
             knl_panic(0);
             return;
         }
-        if (arch_update_arch_ctrl(session->kernel->id) != OG_SUCCESS ||
-            arch_start_proc_primary(session) != OG_SUCCESS) {
+        if (arch_update_arch_ctrl(session->kernel->id) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to read archive controls for node=%u", session->kernel->id);
+            knl_panic(0);
+            return;
+        }
+        if (!cm_dbs_is_enable_dbs() && !dtc_failover_active()) {
+            lrpl_close(session);
+            lrcv_close(session);
+            if (db_adopt_promote_redo(session) != OG_SUCCESS) {
+                CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] failed to adopt follower redo layout");
+            }
+        }
+        if (arch_start_proc_primary(session) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to read arch ctrl page or start arch proc for node=%u",
                            session->kernel->id);
             knl_panic(0);
@@ -2906,38 +3092,171 @@ static void db_promote_cluster_role_follower(knl_session_t *session, DbsRoleInfo
 
         // cloese lrpl
         lrpl_close(session);
+        dtc_failover_commit_epoch(session);
         // set disaster cluster role, readonly -> readwrite
         kernel->db.ctrl.core.db_role = REPL_ROLE_PRIMARY;
         kernel->db.is_readonly = OG_FALSE;
         kernel->db.readonly_reason = PRIMARY_SET;
         kernel->db.ctrl.core.db_role = REPL_ROLE_PRIMARY;
-        ckpt_enable(session);
+        if (reform_owned_ckpt) {
+            rc_release_standby_follower_ckpt(session);
+        } else {
+            ckpt_enable(session);
+        }
         g_standby_will_promote = OG_FALSE;
         lrpl->is_promoting = OG_FALSE;
+        /*
+         * Redo-stream replication: the promoted follower must start its log
+         * senders so the other side (now standby) receives this node's stream.
+         */
+        if (lsnd_init(session) != OG_SUCCESS) {
+            OG_LOG_RUN_WAR("[INST] [SWITCHOVER] failed to start log sender after follower promote");
+        }
+        if (dtc_failover_done(session) != OG_SUCCESS) {
+            CM_ABORT_REASONABLE(0, "[INST] failed to report cluster failover completion");
+        }
         OG_LOG_RUN_INF("[INST] [SWITCHOVER] promote completed, running as primary");
     }
 }
 
-static void db_wait_lrpl_done(knl_session_t *session)
+static status_t db_failover_wait_core(knl_session_t *session, uint32 epoch)
+{
+    while (!dtc_failover_core_committed()) {
+        if (!dtc_failover_same_view()) {
+            return OG_ERROR;
+        }
+        cm_sleep(DTC_SWITCH_POLL_INTERVAL);
+    }
+    aligned_buf_t page;
+    OG_RETURN_IFERR(cm_aligned_malloc((int64)session->kernel->db.ctrlfiles.items[0].block_size,
+        "failover core ctrl", &page));
+    status_t status = OG_ERROR;
+    while (dtc_read_core_ctrl(session, (ctrl_page_t *)page.aligned_buf) == OG_SUCCESS) {
+        core_ctrl_t *core = (core_ctrl_t *)((ctrl_page_t *)page.aligned_buf)->buf;
+        if (core->db_role == REPL_ROLE_PRIMARY && core->cluster_epoch == epoch) {
+            status = OG_SUCCESS;
+            break;
+        }
+        if (!dtc_failover_same_view()) {
+            break;
+        }
+        cm_sleep(RC_RETRY_SLEEP);
+    }
+    cm_aligned_free(&page);
+    return status;
+}
+
+static status_t db_promote_explicit_failover(knl_session_t *session)
+{
+    knl_instance_t *kernel = session->kernel;
+    database_t *db = &kernel->db;
+    bool32 reformer = dtc_failover_is_reformer(session);
+    bool32 reform_owned_ckpt = dtc_lrpl_uses_reform_owner(session);
+    if (!dtc_failover_same_view()) {
+        return OG_ERROR;
+    }
+    db->is_readonly = OG_TRUE;
+    lrcv_close(session);
+    lrpl_close(session);
+    OG_RETURN_IFERR(dtc_failover_drain_ddl(session));
+    if (reformer) {
+        arch_deinit_proc_standby();
+    }
+    OG_RETURN_IFERR(dtc_read_node_ctrl(session, kernel->id));
+    if (!cm_dbs_is_enable_dbs()) {
+        OG_RETURN_IFERR(db_adopt_promote_redo(session));
+    }
+    /* Keep scheduled checkpoints from observing the staged local role before release. */
+    ckpt_disable(session);
+    cm_spin_lock(&db->ctrl_lock, NULL);
+    db->ctrl.core.db_role = REPL_ROLE_PRIMARY;
+    cm_spin_unlock(&db->ctrl_lock);
+    OG_RETURN_IFERR(dtc_failover_prepared(session));
+    if (reformer) {
+        if (!dtc_failover_commit_allowed(session)) {
+            return OG_ERROR;
+        }
+        ckpt_enable(session);
+        if (reform_owned_ckpt) {
+            rc_release_standby_follower_ckpt(session);
+        }
+        if (!kernel->ckpt_ctx.ckpt_enabled) {
+            OG_THROW_ERROR(ERR_INVALID_SWITCH_REQUEST, "cluster failover reformer checkpoint remains disabled");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(db_promote_undo_rollback(session));
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+        if (!dtc_failover_commit_allowed(session)) {
+            return OG_ERROR;
+        }
+        dtc_failover_commit_epoch(session);
+        db->ctrl.core.inc_backup_block = OG_TRUE;
+        OG_RETURN_IFERR(db_save_failover_core_ctrl(session));
+        OG_RETURN_IFERR(dtc_failover_publish_commit(session));
+    } else {
+        OG_RETURN_IFERR(db_failover_wait_core(session, db->ctrl.core.cluster_epoch + 1));
+        OG_RETURN_IFERR(dtc_slave_load_my_undo());
+        OG_RETURN_IFERR(arch_update_arch_ctrl(kernel->id));
+        log_context_t *redo = &kernel->redo_ctx;
+        DB_SET_LFN(&redo->lfn, dtc_get_ctrl(session, kernel->id)->rcy_point.lfn);
+        redo->buf_lfn[0] = redo->lfn + 1;
+        redo->buf_lfn[1] = redo->lfn + 2;
+        dtc_failover_commit_epoch(session);
+        db->ctrl.core.inc_backup_block = OG_TRUE;
+        ckpt_enable(session);
+        if (reform_owned_ckpt) {
+            rc_release_standby_follower_ckpt(session);
+        } else {
+            ckpt_enable(session);
+        }
+    }
+    OG_RETURN_IFERR(arch_start_proc_primary(session));
+    g_standby_will_promote = OG_FALSE;
+    if (lsnd_init(session) != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("[INST] [SWITCHOVER] failed to start log sender after promote");
+    }
+    OG_RETURN_IFERR(dtc_failover_done(session));
+    OG_LOG_RUN_INF("[INST] [SWITCHOVER] promote completed, running as primary");
+    return OG_SUCCESS;
+}
+
+static status_t db_wait_lrpl_done(knl_session_t *session)
 {
     lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
     if (lrpl->is_closing) {
+        if (dtc_lrpl_uses_reform_owner(session)) {
+            OG_LOG_RUN_ERR("[SWITCHOVER] LRPL is already closing; do not continue promotion");
+            return OG_ERROR;
+        }
         CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] lrpl is closing");
     } else {
-        lrpl_close(session);
+        dtc_lrpl_stop_for_promote(session);
         lrpl->is_closing = OG_TRUE;
-        while (lrpl->is_done != OG_TRUE) {
+        /*
+         * Join the replayer (retaining ownership for file-based dual-cluster
+         * promotion); an in-flight
+         * replay cycle (including its synchronous full checkpoint) completes
+         * before the thread exits, so is_replaying is the only condition
+         * worth waiting on here.  Do not wait for is_done: the standby LRPL
+         * loop re-arms is_done to FALSE after every cycle, so an idle,
+         * fully-caught-up standby would otherwise hang the promote forever.
+         * Correctness of "all streams drained" is guaranteed by the caller's
+         * readiness gate (dtc_switch_wait_drained).
+         */
+        while (lrpl->is_replaying) {
             cm_sleep(STANDBY_WAIT_SLEEP_TIME);
         }
         OG_LOG_RUN_INF("[INST] [SWITCHOVER] lrpl is done");
     }
+    return OG_SUCCESS;
 }
 
-void db_promote_cluster_role(thread_t *thread)
+static void db_promote_cluster_role_impl(thread_t *thread)
 {
     knl_instance_t *kernel = &g_instance->kernel;
     knl_session_t *session = kernel->sessions[SESSION_ID_KERNEL];
     lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    bool32 checked_ckpt = dtc_lrpl_uses_reform_owner(session);
     DbsRoleInfo role_info;
     role_info.lastRole = DBS_DISASTER_RECOVERY_SLAVE;
     role_info.curRole = DBS_DISASTER_RECOVERY_MASTER;
@@ -2945,24 +3264,42 @@ void db_promote_cluster_role(thread_t *thread)
     while (!DB_IS_OPEN(session)) {
         cm_sleep(RC_WAIT_DB_OPEN_TIME);
     }
+    if (dtc_failover_active()) {
+        lrpl->is_promoting = OG_TRUE;
+        if (db_promote_explicit_failover(session) != OG_SUCCESS) {
+            CM_ABORT_REASONABLE(0, "[INST] failed to complete cluster failover promotion");
+        }
+        lrpl->is_promoting = OG_FALSE;
+        return;
+    }
     if (!rc_is_master()) {
         lrpl->is_promoting = OG_TRUE;
-        ctrl_page_t *page = (ctrl_page_t *)cm_push(session->stack, kernel->db.ctrlfiles.items[0].block_size);
-        while (dtc_read_core_ctrl(session, page) == OG_SUCCESS) {
-            if (((core_ctrl_t *)&page->buf[0])->db_role == REPL_ROLE_PRIMARY) {
+        /*
+         * The DSS/DBStor device layer requires a 512-byte aligned buffer; a
+         * session-stack buffer is not guaranteed aligned, so read the core
+         * ctrl page into an aligned buffer (the follower promote path).
+         */
+        aligned_buf_t core_page;
+        if (cm_aligned_malloc((int64)kernel->db.ctrlfiles.items[0].block_size, "promote core ctrl",
+                              &core_page) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to alloc aligned buffer for follower promote");
+            return;
+        }
+        while (dtc_read_core_ctrl(session, (ctrl_page_t *)core_page.aligned_buf) == OG_SUCCESS) {
+            if (((core_ctrl_t *)((ctrl_page_t *)core_page.aligned_buf)->buf)->db_role == REPL_ROLE_PRIMARY) {
                 kernel->db.ctrl.core.inc_backup_block = OG_TRUE;
                 db_promote_cluster_role_follower(session, role_info);
-                cm_pop(session->stack);
+                cm_aligned_free(&core_page);
                 return;
             }
             if (rc_is_master()) {
-                cm_pop(session->stack);
+                cm_aligned_free(&core_page);
                 OG_LOG_RUN_WAR("[INST] [SWITCHOVER] follower become reformer, go reformer promote");
                 goto reformerpromote;
             }
             cm_sleep(RC_RETRY_SLEEP);
         }
-        cm_pop(session->stack);
+        cm_aligned_free(&core_page);
         OG_LOG_RUN_ERR("[INST] [SWITCHOVER] follower inst start promote failed");
         knl_panic(0);
         return;
@@ -2979,7 +3316,26 @@ reformerpromote:
     arch_deinit_proc_standby();
 
     // step1 wait redo replay
-    db_wait_lrpl_done(session);
+    if (db_wait_lrpl_done(session) != OG_SUCCESS) {
+        return;
+    }
+
+    if (!cm_dbs_is_enable_dbs()) {
+        lrcv_close(session);
+        /* Persist every source's applied frontier before deciding which old
+         * files are disposable. CKPT remains running after LRPL is joined. */
+        if (checked_ckpt) {
+            if (ckpt_trigger_full_checked(session, CKPT_TRIGGER_FULL_STANDBY) != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[SWITCHOVER] required checkpoint did not complete; primary role not committed");
+                return;
+            }
+        } else {
+            ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+        }
+        if (db_adopt_promote_redo(session) != OG_SUCCESS) {
+            CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] failed to adopt primary redo layout");
+        }
+    }
 
     // step2 undo rollback
     if (db_promote_undo_rollback(session) != OG_SUCCESS) {
@@ -2987,8 +3343,15 @@ reformerpromote:
     }
     OG_LOG_RUN_INF("[INST] [SWITCHOVER] undo rollback is done");
 
-    // step3 ckpt all node rcy_point, stop standby arch proc and start primary arch proc
-    ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+    // step3 flush dirty pages and publish all node recovery points
+    if (checked_ckpt) {
+        if (ckpt_trigger_full_checked(session, CKPT_TRIGGER_FULL_STANDBY) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[SWITCHOVER] required checkpoint did not complete; primary role not committed");
+            return;
+        }
+    } else {
+        ckpt_trigger(session, OG_TRUE, CKPT_TRIGGER_FULL_STANDBY);
+    }
     OG_LOG_RUN_INF("[INST] [SWITCHOVER] CKPT_TRIGGER_FULL_STANDBY is done");
 
     if (arch_start_proc_primary(session) != OG_SUCCESS) {
@@ -2996,10 +3359,16 @@ reformerpromote:
     }
 
     // step4 set disaster cluster role, save ctrl
+    dtc_failover_commit_epoch(session);
     kernel->db.ctrl.core.inc_backup_block = OG_TRUE;
     kernel->db.ctrl.core.db_role = REPL_ROLE_PRIMARY;
     if (db_save_core_ctrl(session) != OG_SUCCESS) {
         CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] ABORT INFO: save core control file failed when switch role");
+    }
+
+    if (checked_ckpt) {
+        /* PRIMARY is durable: standby replay authority must not survive into a later demote. */
+        __atomic_store_n(&lrpl->reform_replay_owner, OG_FALSE, __ATOMIC_RELEASE);
     }
 
     // step5 cloese lrpl, modify readonly
@@ -3008,6 +3377,20 @@ reformerpromote:
     kernel->db.is_readonly = OG_FALSE;
     kernel->db.readonly_reason = PRIMARY_SET;
     OG_LOG_RUN_INF("[INST] [SWITCHOVER] promote completed, running as primary");
+}
+
+/* Always finish the local worker lifecycle, including a rejected checkpoint.
+ * Failure keeps the database read-only; it does not roll back a committed remote demote. */
+void db_promote_cluster_role(thread_t *thread)
+{
+    lrpl_context_t *lrpl = &g_instance->kernel.lrpl_ctx;
+    bool32 managed = dtc_lrpl_uses_reform_owner(g_instance->kernel.sessions[SESSION_ID_KERNEL]);
+    db_promote_cluster_role_impl(thread);
+    if (managed) {
+        bool32 failed = !DB_IS_PRIMARY(&g_instance->kernel.db);
+        __atomic_store_n(&lrpl->promote_failed, failed, __ATOMIC_RELEASE);
+        lrpl->is_promoting = OG_FALSE;
+    }
 }
 
 status_t db_switch_role(DbsRoleInfo role_info)

@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_xa.c
- *
- *
- * IDENTIFICATION
- * src/kernel/xact/knl_xa.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_xact_module.h"
 #include "knl_xa.h"
@@ -730,6 +717,9 @@ static void xa_commit_phase1(knl_session_t *session, knl_scn_t phase1_scn)
 
     buf_enter_page(session, PAGID_U2N(page_id), LATCH_MODE_X, ENTER_PAGE_RESIDENT);
     cm_spin_lock(&tx_item->lock, &session->stat->spin_stat.stat_txn);
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        dtc_txn_hot_invalidate_item_locked(session, tx_item);
+    }
     txn->scn = tx_inc_scn(session, rm->tx_id.seg_id, txn, phase1_scn);
     txn->status = (uint8)XACT_PHASE1;
     cm_spin_unlock(&tx_item->lock);
@@ -741,6 +731,10 @@ static void xa_commit_phase1(knl_session_t *session, knl_scn_t phase1_scn)
 
     log_atomic_op_end(session);
     dtc_txn_hot_publish_item(session, tx_item, txn, session->curr_lsn);
+    /* Match tx_end: publish HOT PHASE1 before shared SCN publish. */
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        KNL_SET_UB_SCN(DB_CURR_SCN_PTR(session), txn->scn);
+    }
 
     if (session->kernel->attr.serialized_commit) {
         cm_spin_unlock(&area->seri_lock);

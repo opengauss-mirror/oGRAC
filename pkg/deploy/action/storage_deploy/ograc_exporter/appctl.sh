@@ -1,4 +1,14 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 ################################################################################
 # 【功能说明】
 # 1.appctl.sh由管控面调用
@@ -57,7 +67,7 @@ function do_deploy()
         logAndEchoError "${COMPONENT_NAME} ${script_name_param} is not exist. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         return 1
     fi
-    su -s /bin/bash - ${ograc_user} -c "sh ${CURRENT_PATH}/${script_name_param}"
+    su -s /bin/bash - ${ograc_user} -c "bash ${CURRENT_PATH}/${script_name_param}"
     ret=$?
 
     if [ $ret -ne 0 ]; then

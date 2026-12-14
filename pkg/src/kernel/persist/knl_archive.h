@@ -177,7 +177,8 @@ typedef enum st_arch_data_type {
     ARCH_DATA_TYPE_FILE = 0,
     ARCH_DATA_TYPE_DBSTOR = 1,
     ARCH_DATA_TYPE_DBSTOR_STANDBY = 2,
-    ARCH_DATA_TYPE_END = 2,
+    ARCH_DATA_TYPE_PARA = 3,
+    ARCH_DATA_TYPE_END = 3,
 } arch_data_type_t;
 
 typedef struct st_arch_proc_context {
@@ -186,6 +187,8 @@ typedef struct st_arch_proc_context {
     bool32 enabled;
     thread_t read_thread;
     thread_t write_thread;
+    bool32 role_pause_requested;
+    bool32 role_paused;
     knl_session_t *session;
     char arch_dest[OG_FILE_NAME_BUFFER_SIZE];
     arch_dest_state_t dest_status;
@@ -315,6 +318,9 @@ status_t arch_record_archinfo(knl_session_t *session, const char *file_name,
                               log_file_head_t *log_head, arch_proc_context_t *proc_ctx);
 status_t arch_try_record_archinfo(knl_session_t *session, uint32 dest_pos, const char *file_name,
     log_file_head_t *head);
+/* Caller retains ownership of the temporary buffer throughout synchronous promotion archiving. */
+status_t arch_try_record_promote_archinfo(knl_session_t *session, uint32 dest_pos, const char *file_name,
+    log_file_head_t *head, aligned_buf_t *head_buf);
 status_t arch_set_dest(arch_context_t *arch_ctx, char *value, uint32 pos);
 status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 cur_pos, bool32 notify);
 status_t arch_set_format(arch_context_t *arch_ctx, char *value);
@@ -342,6 +348,8 @@ status_t arch_try_regist_archive(knl_session_t *session, uint32 rst_id, uint32 *
 bool32 arch_dest_state_match_role(knl_session_t *session, arch_attr_t *arch_attr);
 status_t arch_check_dest_service(void *attr, arch_attr_t *arch_attr, uint32 slot);
 bool32 arch_has_valid_arch_dest(knl_session_t *session);
+status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_id, log_point_t point);
+bool32 arch_build_handoff(knl_session_t *session, uint64 build_id);
 void arch_reset_archfile(knl_session_t *session, uint32 replay_asn);
 bool32 arch_log_not_archived(knl_session_t *session, uint32 req_rstid, uint32 req_asn);
 void arch_get_bind_host(knl_session_t *session, const char *srv_host, char *bind_host, uint32 buf_size);
@@ -393,7 +401,7 @@ status_t arch_force_archive_file(knl_session_t *session, uint32 node_id, int32 b
                                  device_type_t type, int32 handle);
 void arch_dbstor_do_archive(knl_session_t *session, arch_proc_context_t *proc_ctx);
 status_t arch_get_tmp_file_last_lsn(char *buf, int32 size_read, uint64 *lsn, uint32 *data_size);
-void arch_set_first_scn(void *buf, knl_scn_t *scn);
+void arch_set_first_scn(void *buf, uint32 data_size, knl_scn_t *scn);
 status_t arch_flush_head(device_type_t arch_file_type, const char *dst_name, arch_proc_context_t *proc_ctx,
                          log_file_t *file, log_file_head_t *head);
 status_t arch_check_log_valid(int32 data_size, char *buf);
@@ -517,6 +525,9 @@ log_file_t *arch_get_proc_logfile(arch_proc_context_t *proc_ctx);
 uint32 arch_get_proc_node_id(arch_proc_context_t *proc_ctx);
 void arch_log_recycle_file(arch_proc_context_t *proc_ctx, uint32 node_id);
 status_t arch_start_proc_primary(knl_session_t *session);
+/* File archive workers retain their resources across a role handover. */
+status_t arch_pause_primary(knl_session_t *session);
+void arch_resume_primary(knl_session_t *session);
 status_t arch_open_logfile_dbstor(knl_session_t *session, log_file_t *logfile, uint32 inst_id);
 device_type_t arch_get_device_type(const char *name);
 #ifdef __cplusplus

@@ -1,26 +1,13 @@
 /*
- * Copyright (c) 2024 Huawei Technologies Co., Ltd. All rights reserved.
- * This file is part of the oGRAC project.
- *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_ubs_mock_mem.c
- *
- *
- * IDENTIFICATION
- *      src/common/cm_ubs_mock_mem.c
- *
- * -------------------------------------------------------------------------
  */
 
 #ifdef IN_CONTAINER
@@ -184,6 +171,16 @@ SHMEM_API int ubsmem_shmem_allocate(
     // real error
     OG_LOG_RUN_ERR("open file %s failed: %s\n", path, strerror(errno));
     return -1;
+}
+
+/* -------------------------------------------------
+ * Allocate with provider (mock: ignore provider, reuse allocate)
+ * ------------------------------------------------- */
+SHMEM_API int ubsmem_shmem_allocate_with_provider(const ubs_mem_provider_t *provider, const char *name, size_t size,
+    mode_t mode, uint64_t flags)
+{
+    (void)provider;
+    return ubsmem_shmem_allocate("shm_pool_0", name, size, mode, flags);
 }
 
 /* -------------------------------------------------

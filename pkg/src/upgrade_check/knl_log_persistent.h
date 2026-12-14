@@ -25,6 +25,8 @@
 #ifndef __KNL_LOG_PERSISTENT_H__
 #define __KNL_LOG_PERSISTENT_H__
 
+#include "knl_log_point.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -60,14 +62,6 @@ typedef struct st_reset_log {
     uint64 last_lfn;
     uint64 last_lsn;
 } reset_log_t;
-
-typedef struct st_log_point {
-    uint32 asn;  // log file id
-    uint32 block_id;
-    uint64 rst_id : 18;
-    uint64 lfn : 46;
-    uint64 lsn;
-} log_point_t;
 
 typedef struct st_log_batch_id {
     uint64 magic_num;   // for checking batch is completed or not

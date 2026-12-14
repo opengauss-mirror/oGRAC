@@ -182,10 +182,10 @@ uint16 btree_max_allowed_size(knl_session_t *session, knl_index_desc_t *index_de
 bool32 btree_get_index_shadow(knl_session_t *session, knl_cursor_t *cursor, knl_handle_t shadow_handle);
 status_t btree_segment_dump(knl_session_t *session, page_head_t *page_head, cm_dump_t *dump);
 
-void btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void btree_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
-void btree_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t btree_drop_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t btree_drop_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t btree_truncate_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
+status_t btree_truncate_part_garbage_segment(knl_session_t *session, knl_seg_desc_t *seg);
 bool32 bt_recycle_leaf_reusable(knl_session_t *session, knl_scn_t rec_scn, knl_scn_t min_scn);
 status_t btree_create_entry(knl_session_t *session, btree_t *btree);
 status_t btree_create_part_entry(knl_session_t *session, btree_t *btree, index_part_t *index_part,
@@ -205,9 +205,9 @@ status_t btree_create_segment(knl_session_t *session, index_t *index);
 status_t btree_create_part_segment(knl_session_t *session, index_part_t *index_part);
 void btree_truncate_segment(knl_session_t *session, knl_index_desc_t *desc, bool32 reuse_storage);
 void btree_truncate_part_segment(knl_session_t *session, knl_index_part_desc_t *desc, bool32 reuse_storage);
-void btree_drop_segment(knl_session_t *session, index_t *index);
-void btree_drop_part_segment(knl_session_t *session, index_part_t *index_part);
-void btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc);
+status_t btree_drop_segment(knl_session_t *session, index_t *index);
+status_t btree_drop_part_segment(knl_session_t *session, index_part_t *index_part);
+status_t btree_purge_segment(knl_session_t *session, knl_seg_desc_t *desc);
 status_t btree_purge_prepare(knl_session_t *session, knl_rb_desc_t *desc);
 
 bool32 btree_need_extend(knl_session_t *session, btree_segment_t *segment);

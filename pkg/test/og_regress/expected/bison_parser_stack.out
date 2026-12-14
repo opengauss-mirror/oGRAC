@@ -1,0 +1,134 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> -- 395 parentheses and 200 ABS calls used to fail while growing the parser stack.
+SQL> SELECT
+  2     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  3     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  4     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  5     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  6     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  7     (((((
+  8     1
+  9     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 10     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 11     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 12     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 13     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 14     )))))
+ 15 FROM SYS_DUMMY;
+
+((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+----------------------------------------------------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> SELECT
+  2     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  3     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  4     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  5     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  6     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  7     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  8     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+  9     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+ 10     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+ 11     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+ 12     ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+ 13     1
+ 14     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 15     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 16     ))))))))))))))))))))))))))))))))))))))))))))
+ 17 FROM SYS_DUMMY;
+
+ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(ABS(
+----------------------------------------------------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> -- 128 SELECTs: a scalar subquery with 126 nested derived tables.
+SQL> SELECT 1 FROM SYS_DUMMY WHERE 1 = (
+  2     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  3     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  4     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  5     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  6     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  7     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  8     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+  9     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 10     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 11     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 12     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 13     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 14     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 15     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 16     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 17     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 18     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 19     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 20     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 21     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 22     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 23     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 24     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 25     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 26     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 27     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 28     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 29     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 30     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 31     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 32     SELECT N FROM (SELECT N FROM (SELECT N FROM (SELECT N FROM (
+ 33     SELECT N FROM (SELECT N FROM (
+ 34     SELECT 1 AS N FROM SYS_DUMMY
+ 35     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 36     )))))))))))))))))))))))))))))))))))))))))))))))));
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> -- The parser must also clean up if a syntax error occurs after stack growth.
+SQL> SELECT
+  2     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  3     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  4     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  5     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  6     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
+  7     (((((
+  8     1
+  9     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 10     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 11     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 12     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 13     ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+ 14     ))))) +
+ 15 FROM SYS_DUMMY;
+
+OG-00601, [15:1]Sql syntax error: unexpected FROM
+SQL>
+SQL> SELECT 1 FROM SYS_DUMMY;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

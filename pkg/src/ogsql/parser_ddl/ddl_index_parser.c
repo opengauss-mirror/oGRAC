@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ddl_index_parser.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/parser_ddl/ddl_index_parser.c
- *
- * -------------------------------------------------------------------------
  */
 
 #include "ddl_index_parser.h"
@@ -1292,30 +1279,77 @@ status_t sql_parse_create_indexes(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+static status_t bison_index_trim_key(visit_assist_t *va, expr_node_t **expr)
+{
+    expr_node_t *node = *expr;
+    if (node->type != EXPR_NODE_FUNC) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(visit_func_node(va, node, bison_index_trim_key));
+    if (sql_get_func(&node->value.v_func)->builtin_func_id == ID_FUNC_ITEM_TRIM) {
+        va->result0 = OG_TRUE;
+        if (va->result1) {
+            /* Include the direction in the comparison copy's arguments. */
+            expr_tree_t *direction = NULL;
+            OG_RETURN_IFERR(sql_create_int_const_expr(va->stmt, &direction, node->ext_args, node->loc));
+            direction->next = node->argument;
+            node->argument = direction;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t bison_index_comparison_key(sql_stmt_t *stmt, knl_index_col_def_t *column, knl_index_col_def_t **key)
+{
+    visit_assist_t va;
+    sql_init_visit_assist(&va, stmt, NULL);
+    va.excl_flags = VA_EXCL_FUNC;
+    va.result0 = OG_FALSE; /* found TRIM */
+    va.result1 = OG_FALSE; /* comparison copy */
+    OG_RETURN_IFERR(visit_expr_tree(&va, column->func_expr, bison_index_trim_key));
+    if (!va.result0) {
+        return OG_SUCCESS;
+    }
+
+    OG_RETURN_IFERR(sql_stack_alloc(stmt, sizeof(knl_index_col_def_t), (void **)key));
+    **key = *column;
+    expr_tree_t *expr = NULL;
+    OG_RETURN_IFERR(sql_clone_expr_tree(stmt, column->func_expr, &expr, sql_stack_alloc));
+    va.result1 = OG_TRUE;
+    OG_RETURN_IFERR(visit_expr_tree(&va, expr, bison_index_trim_key));
+    (*key)->func_expr = expr;
+    return OG_SUCCESS;
+}
+
 status_t og_parse_column_list(sql_stmt_t *stmt, galist_t *columns, bool32 *is_func, galist_t *column_list)
 {
-    knl_index_col_def_t *column = NULL;
-    status_t status;
-
     cm_galist_init(columns, stmt->context, sql_alloc_mem);
+    galist_t keys = *columns;
+    bool32 has_comparison_copy = OG_FALSE;
     if (is_func != NULL) {
         *is_func = OG_FALSE;
     }
 
     for (uint32 i = 0; i < column_list->count; i++) {
-        column = (knl_index_col_def_t*)cm_galist_get(column_list, i);
-        status = sql_check_duplicate_index_column(stmt, columns, column);
-        OG_BREAK_IF_ERROR(status);
-
-        status = cm_galist_insert(columns, column);
-        OG_BREAK_IF_ERROR(status);
-
+        knl_index_col_def_t *column = (knl_index_col_def_t *)cm_galist_get(column_list, i);
+        knl_index_col_def_t *key = column;
         if (is_func != NULL && column->is_func) {
+            OG_RETURN_IFERR(sql_verify_index_column_expr(stmt, column));
             *is_func = OG_TRUE;
-            status = sql_verify_index_column_expr(stmt, column);
-            OG_BREAK_IF_ERROR(status);
+            if (column_list->count > 1) {
+                OG_RETURN_IFERR(bison_index_comparison_key(stmt, column, &key));
+                has_comparison_copy |= (key != column);
+            }
+        }
+        OG_RETURN_IFERR(sql_check_duplicate_index_column(stmt, &keys, key));
+        OG_RETURN_IFERR(cm_galist_insert(&keys, key));
+    }
+    if (has_comparison_copy) {
+        for (uint32 i = 0; i < keys.count; i++) {
+            cm_galist_set(&keys, i, cm_galist_get(column_list, i));
         }
     }
+    *columns = keys;
     return OG_SUCCESS;
 }
 
@@ -1347,10 +1381,8 @@ static status_t og_parse_part_index(sql_stmt_t *stmt, knl_index_def_t *def, gali
         part_def->support_csf = OG_FALSE;
         part_def->exist_subparts = def->part_def->is_composite ? OG_TRUE : OG_FALSE;
 
-        if (part_parse_info->opts != NULL) {
-            status = og_parse_partition_attrs(part_def, part_parse_info->opts);
-            OG_BREAK_IF_ERROR(status);
-        }
+        status = og_parse_partition_attrs(part_def, part_parse_info->opts);
+        OG_BREAK_IF_ERROR(status);
 
         if (part_parse_info->subparts != NULL) {
             def->part_def->is_composite = OG_TRUE;
@@ -1367,11 +1399,10 @@ status_t og_parse_index_attrs(sql_stmt_t *stmt, knl_index_def_t *index_def, gali
     status_t status = OG_SUCCESS;
     createidx_opt *opt = NULL;
 
+    /* A constraint may already have set PARALLEL or REVERSE before USING INDEX. */
     index_def->cr_mode = OG_INVALID_ID8;
     index_def->online = OG_FALSE;
     index_def->pctfree = OG_INVALID_ID32;
-    index_def->parallelism = 0;
-    index_def->is_reverse = OG_FALSE;
 
     for (uint32 i = 0; index_opts != NULL && i < index_opts->count; i++) {
         opt = (createidx_opt*)cm_galist_get(index_opts, i);
@@ -1417,14 +1448,16 @@ status_t og_parse_index_attrs(sql_stmt_t *stmt, knl_index_def_t *index_def, gali
                 break;
             case CREATEIDX_OPT_PARALLEL:
                 if (index_def->parallelism != 0) {
-                    OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "duplicate parallel specification");
+                    OG_SRC_THROW_ERROR_EX(opt->keyword.loc, ERR_SQL_SYNTAX_ERROR, "duplicate %s specification",
+                        T2S(&opt->keyword.value));
                     return OG_ERROR;
                 }
                 index_def->parallelism = opt->size;
                 break;
             case CREATEIDX_OPT_REVERSE:
                 if (index_def->is_reverse) {
-                    OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "duplicate reverse specification");
+                    OG_SRC_THROW_ERROR_EX(opt->keyword.loc, ERR_SQL_SYNTAX_ERROR, "duplicate %s specification",
+                        T2S(&opt->keyword.value));
                     return OG_ERROR;
                 }
                 index_def->is_reverse = OG_TRUE;
@@ -1469,6 +1502,8 @@ status_t og_parse_create_index(sql_stmt_t *stmt, knl_index_def_t **index_def, na
         return OG_ERROR;
     }
     def = *index_def;
+    def->parallelism = 0;
+    def->is_reverse = OG_FALSE;
 
     def->name = index_name->name;
     if (table_name->owner.len == 0) {

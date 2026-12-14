@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_select.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/ogsql_select.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_select.h"
 #include "ogsql_mtrl.h"
@@ -36,6 +23,7 @@
 #include "ogsql_distinct.h"
 #include "ogsql_nl_join.h"
 #include "ogsql_limit.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_connect.h"
 #include "ogsql_filter.h"
 #include "ogsql_minus.h"
@@ -55,6 +43,9 @@
 
 static inline status_t sql_check_node_pending(sql_cursor_t *parent_cursor, uint32 tab, bool32 *pending)
 {
+    if (parent_cursor->row_limit_ctx != NULL && parent_cursor->row_limit_ctx->output.valid) {
+        return OG_SUCCESS;
+    }
     sql_table_cursor_t *table_cur = &parent_cursor->tables[tab];
 
     if (parent_cursor->table_count > 1 && table_cur->table->plan_id > parent_cursor->last_table) {
@@ -1079,22 +1070,32 @@ static status_t sql_execute_for_update(sql_stmt_t *stmt, sql_cursor_t *cursor, p
     return mtrl_open_rs_cursor(&stmt->mtrl, cursor->mtrl.for_update, &cursor->mtrl.cursor);
 }
 
-static void pad_cursor_row_for_update(sql_table_cursor_t *table_cur, mtrl_cursor_t *mtrl_cursor)
+static status_t pad_cursor_row_for_update(sql_table_cursor_t *table_cur, mtrl_cursor_t *mtrl_cursor)
 {
     if (OG_IS_SUBSELECT_TABLE(table_cur->table->type)) {
         mtrl_row_t *row = &table_cur->sql_cur->mtrl.cursor.row;
         row->data = mtrl_cursor->row.data;
         cm_decode_row(mtrl_cursor->row.data, row->offsets, row->lens, NULL);
-        return;
+        return OG_SUCCESS;
     }
 
     knl_cursor_t *knl_cur = table_cur->knl_cur;
     knl_cur->row = (row_head_t *)mtrl_cursor->row.data;
-    cm_decode_row(mtrl_cursor->row.data, knl_cur->offsets, knl_cur->lens, NULL);
     if (table_cur->table->type == NORMAL_TABLE) {
-        uint32 rs_row_size = ((row_head_t *)knl_cur->row)->size;
-        knl_cur->rowid = *(rowid_t *)(knl_cur->row + rs_row_size - KNL_ROWID_LEN);
+        if (table_cur->table->subslct_tab_usage == SUBSELECT_4_NORMAL_JOIN) {
+            uint32 rs_row_size = knl_cur->row->size;
+            if (rs_row_size < sizeof(row_head_t) + KNL_ROWID_LEN) {
+                OG_THROW_ERROR(ERR_INVALID_ROWID);
+                return OG_ERROR;
+            }
+            const char *rowid_data = mtrl_cursor->row.data + rs_row_size - KNL_ROWID_LEN;
+            MEMS_RETURN_IFERR(memcpy_s(&knl_cur->rowid, KNL_ROWID_LEN, rowid_data, KNL_ROWID_LEN));
+        } else {
+            knl_cur->rowid = INVALID_ROWID;
+        }
     }
+    cm_decode_row(mtrl_cursor->row.data, knl_cur->offsets, knl_cur->lens, NULL);
+    return OG_SUCCESS;
 }
 
 static status_t mtrl_move_cursor_for_update(mtrl_context_t *ogx, mtrl_cursor_t *mtrl_cursor)
@@ -1138,7 +1139,7 @@ static status_t sql_fetch_mtrl_row_for_update(mtrl_context_t *ogx, sql_cursor_t 
         } else {
             OG_RETURN_IFERR(mtrl_move_cursor_for_update(ogx, mtrl_cursor));
         }
-        pad_cursor_row_for_update(table_cur, mtrl_cursor);
+        OG_RETURN_IFERR(pad_cursor_row_for_update(table_cur, mtrl_cursor));
     }
     return OG_SUCCESS;
 }
@@ -1287,6 +1288,10 @@ status_t sql_execute_query(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *
 {
     plan_node_t *next = plan->query.next;
 
+    if (next->type == PLAN_NODE_QUERY_LIMIT && next->limit.row_limit != NULL) {
+        return sql_execute_query_limit(stmt, cursor, next);
+    }
+
     OG_RETURN_IFERR(sql_open_query_cursor(stmt, cursor, plan->query.ref));
 
     return sql_execute_query_plan(stmt, cursor, next);
@@ -1351,6 +1356,9 @@ sql_send_row_func_t sql_get_send_row_func(sql_stmt_t *stmt, plan_node_t *plan)
 
         case PLAN_NODE_SELECT_LIMIT:
         case PLAN_NODE_QUERY_LIMIT:
+            if (plan->limit.row_limit != NULL) {
+                return sql_send_row;
+            }
             return sql_get_send_row_func(stmt, plan->limit.next);
 
         case PLAN_NODE_REMOTE_SCAN:

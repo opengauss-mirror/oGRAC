@@ -1,29 +1,17 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_context.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_context.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_cluster_module.h"
 #include "dtc_context.h"
+#include "dtc_ub_reclaim.h"
 #include "mes_func.h"
 #include "mes_config.h"
 #include "dtc_drc.h"
@@ -43,12 +31,15 @@
 #include "dtc_reform.h"
 #include "dtc_smon.h"
 #include "dtc_rbp_rt_aly.h"
+#include "dtc_switchover.h"
+#include "repl_log_recv.h"
 #include "cm_io_record.h"
 #include "tms_monitor.h"
 #include "cs_ub.h"
 #include "cm_ubs_mem.h"
 #include "dtc_remote_buffer.h"
 #include "dtc_shmem_scn.h"
+#include "dtc_gbp_drop.h"
 
 #define DTC_BUFFER_POOL_NUM (4)
 #define DTC_MSG_BUFFER_QUEUE_NUM (8)
@@ -392,6 +383,8 @@ static status_t dtc_register_proc(void)
         dtc_register_proc_func(MES_CMD_ARCH_SET_REQ, dcs_process_arch_set_request, OG_TRUE, "arch set req"));
     knl_securec_check(
         dtc_register_proc_func(MES_CMD_TIME_BROADCAST, dtc_process_time_broadcast, OG_FALSE, "TIME broadcast"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_SHMEM_SCN_FALLBACK_NOTIFY, NULL, OG_FALSE,
+                                             "SHMEM SCN fallback notify"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_SET_INCREMENT_UNBLOCK, dtc_bak_process_set_inc_unblock, OG_TRUE,
         "set bak increment unblock"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_SET_INCREMENT_UNBLOCK_ACK, mes_process_msg_ack, OG_FALSE,
@@ -404,6 +397,27 @@ static status_t dtc_register_proc(void)
     knl_securec_check(dtc_register_proc_func(MES_CMD_MASTER_ACK_ALREADY_IN_GBP, mes_process_msg_ack, OG_FALSE,
                                              "notify requester get page from gbp"));
 
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_DEMOTE_REQ, dtc_switch_process_demote_req,
+                                             OG_TRUE, "cluster switch demote req"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_DEMOTE_ACK, dtc_switch_process_demote_ack,
+                                             OG_TRUE, "cluster switch demote ack"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_PREPARE_ACK, dtc_switch_process_prepare_ack,
+                                             OG_TRUE, "cluster switch mailbox prepare ack"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_DEMOTE_DECISION,
+                                             dtc_switch_process_demote_decision, OG_TRUE,
+                                             "cluster switch demote decision"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_PROMOTE_NOTIFY, dtc_switch_process_promote_notify,
+                                             OG_TRUE, "cluster switch promote notify"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_COORDINATE_REQ, dtc_switch_process_coordinate_req,
+                                             OG_TRUE, "cluster switch coordinate req"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_REQUEST_REPLY, dtc_switch_process_request_reply,
+                                             OG_TRUE, "cluster switch request reply"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_STANDBY_CHECK, dtc_switch_process_standby_check,
+                                             OG_TRUE, "cluster switch standby check"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_DTC_SWITCH_CANCEL, dtc_switch_process_cancel,
+                                             OG_TRUE, "cluster switch cancel"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_GBP_DROP_PAGE, dtc_process_gbp_drop_page, OG_TRUE,
+                                             "gbp drop page"));
     for (uint32 i = 0; i < MES_CMD_CEIL; i++) {
         mes_set_msg_enqueue(i, g_processors[i].is_enqueue);
     }
@@ -564,11 +578,13 @@ status_t dtc_startup(void)
     g_dtc->profile.inst_id = kernel->dtc_attr.inst_id;
     g_dtc->profile.node_count = kernel->db.ctrl.core.node_count;
 
-    if (kernel->attr.enable_ubsmem && ub_init_ubsm_mem() != OG_SUCCESS) {
-        OG_LOG_RUN_WAR("UB shared memory is unavailable, _ENABLE_UBSMEM disabled for this instance");
-        kernel->attr.enable_ubsmem = OG_FALSE;
-        kernel->attr.enable_remote_distribute_lock = OG_FALSE;
+    if ((kernel->attr.enable_gbp || kernel->attr.enable_scn_ubsmem) &&
+        ub_init_ubsm_mem() != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("UB shared memory is unavailable, disable GBP/SCN UB features for this instance");
+        kernel->attr.enable_gbp = OG_FALSE;
+        kernel->attr.enable_scn_ubsmem = OG_FALSE;
     }
+    dtc_switch_init();
 
     if (drc_init() != OG_SUCCESS) {
         OG_LOG_RUN_ERR("drc_init failed.");
@@ -577,6 +593,11 @@ status_t dtc_startup(void)
 
     if (shmem_scn_init() != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[SHMEM-SCN] init failed.");
+        return OG_ERROR;
+    }
+
+    if (shmem_scn_prepare_persist() != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[SHMEM-SCN] prepare persist file failed");
         return OG_ERROR;
     }
 
@@ -620,8 +641,15 @@ status_t dtc_startup(void)
         return OG_ERROR;
     }
 
-    if (g_instance->kernel.attr.enable_ubsmem && shmem_scn_sync_to_ub() != OG_SUCCESS) {
+    if ((g_instance->kernel.attr.enable_gbp || g_instance->kernel.attr.enable_scn_ubsmem) &&
+        shmem_scn_sync_to_ub() != OG_SUCCESS) {
         OG_LOG_RUN_WAR("[SHMEM-SCN] sync to UB deferred at startup, will retry at db open");
+    }
+
+    if ((g_instance->kernel.attr.enable_gbp || g_instance->kernel.attr.enable_scn_ubsmem) &&
+        shmem_scn_start_persist() != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[SHMEM-SCN] start persist thread failed");
+        return OG_ERROR;
     }
 
     OG_LOG_RUN_INF("dtc_startup finish, memory usage=%lu", cm_print_memory_usage());
@@ -631,7 +659,13 @@ status_t dtc_startup(void)
 static int drc_unmap_shm(remote_sga_t *remote_sga, uint32 inst_count)
 {
     bool all_unmap = true;
-    uint64 data_buf_size = remote_sga->remote_buf_alloc_size;
+    /* Match dtc_mmap_remote_data_buf(): the mapping also contains locks, queues,
+     * flush LSNs and the SCN/transaction regions beyond the page-buffer area.
+     * The switch-off path unmapped remote_buf_alloc_size, which never matches the mapped
+     * length: ubsmem_shmem_unmap fails with 6010 and the pool survives shutdown,
+     * so the next restart refuses the existing allocation. Keep the mapped
+     * length unconditionally (base bug fix). */
+    uint64 data_buf_size = remote_sga->remote_total_pool_size;
 
     for (uint32 i = 0; i < inst_count; i++) {
         if (remote_sga->map_success[i] == OG_FALSE) {
@@ -697,13 +731,52 @@ void dtc_shutdown(knl_session_t *session, bool32 need_ckpt)
 
     drc_res_ctx_t *ogx = DRC_RES_CTX;
 
-    shmem_scn_cleanup();
-    if (session->kernel->attr.enable_ubsmem &&
-        drc_deinit_ubsm_mem(&ogx->remote_sga, g_dtc->profile.node_count) != OG_SUCCESS) {
-        OG_LOG_RUN_ERR("failed to deinit ubsm_mem");
+    if (session->kernel->attr.enable_gbp && !session->kernel->attr.enable_gbp_rc) {
+        /* Switch-off teardown while the recovery engine is off. */
+        shmem_scn_cleanup();
+        if (drc_deinit_ubsm_mem(&ogx->remote_sga, g_dtc->profile.node_count) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("failed to deinit ubsm_mem");
+        }
+        free_dtc_rc();
+        dmon_close();
+    } else if (session->kernel->attr.enable_gbp) {
+        dtc_ub_reclaim_prepare_shutdown();
+        /* Shutdown owns its final detach. A background collector must not
+         * unmap our SGA before GC/SCN and other remaining users are stopped. */
+        dtc_ub_reclaim_stop();
+        if (need_ckpt && g_rc_ctx != NULL && g_rc_ctx->started) {
+            /* Keep the pools, remaster workers and channels alive through LEAVE. */
+            rc_reform_trigger_enable();
+            free_cms_rc(OG_FALSE);
+        }
+        dmon_close();
+        cm_close_thread(&g_drc_res_ctx.gc_thread);
+        shmem_scn_cleanup();
+        (void)dtc_ub_reclaim_shutdown(session, need_ckpt);
+        free_dtc_rc();
+        /* Pool tasks exclusively own unmap; legacy teardown must not retry an
+         * SDK result whose outcome is unknown or delete a surviving allocation. */
+        if (need_ckpt && dtc_ub_local_state(session->kernel->id) == UB_LOCAL_DEALLOCATED) {
+            (void)ub_delete_shm_region(session->kernel->id);
+        }
+        if (need_ckpt && dtc_ub_local_state(session->kernel->id) == UB_LOCAL_DEALLOCATED &&
+            !ogx->remote_sga.map_success[0] && !ogx->remote_sga.map_success[1]) {
+            (void)ubsmem_finalize();
+        }
+    } else if (session->kernel->attr.enable_scn_ubsmem) {
+        /* SCN-only dedicated UB: region already torn down in shmem_scn_cleanup. */
+        shmem_scn_cleanup();
+        if (ubsmem_finalize() != UBSM_OK) {
+            OG_LOG_RUN_ERR("ubsmem_finalize failed for SCN-only UB");
+        }
+        free_dtc_rc();
+        dmon_close();
+    } else {
+        /* Switch-off path: no GBP and no SCN-UB region to tear down. */
+        shmem_scn_cleanup();
+        free_dtc_rc();
+        dmon_close();
     }
-    free_dtc_rc();
-    dmon_close();
     mes_clean();
     if (!DB_CLUSTER_NO_CMS) {
         cms_res_inst_unregister();

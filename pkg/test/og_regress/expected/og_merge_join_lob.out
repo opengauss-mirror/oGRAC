@@ -1,0 +1,67 @@
+
+
+SQL> -- Merge join sort keys must use LOB contents, including nullable inputs.
+SQL> CREATE TABLE mj_lob_a (id INT, text_lob CLOB, binary_lob BLOB);
+
+Succeed.
+
+SQL> CREATE TABLE mj_lob_b (id INT, text_lob CLOB, binary_lob BLOB);
+
+Succeed.
+
+SQL> INSERT INTO mj_lob_a VALUES (1,'a','0101'), (2,'b','0202'), (3,NULL,NULL), (4,'c','0101');
+
+4 rows affected.
+
+SQL> INSERT INTO mj_lob_b VALUES (10,'a','0101'), (20,'b','0202'), (30,NULL,NULL), (40,'d','0404');
+
+4 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL>
+SQL> SELECT /*+ ORDERED USE_MERGE(a,b) */ a.id AS left_id, b.id AS right_id
+  2 FROM mj_lob_a a JOIN mj_lob_b b ON a.text_lob > b.text_lob
+  3 ORDER BY a.id, b.id;
+
+LEFT_ID      RIGHT_ID
+------------ ------------
+2            10
+4            10
+4            20
+
+3 rows fetched.
+
+SQL>
+SQL> -- Disable hash join so the BLOB equality exercises merge join.
+SQL> ALTER SYSTEM SET ENABLE_HASH_JOIN = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SELECT /*+ ORDERED USE_MERGE(a,b) */ a.id AS left_id, b.id AS right_id
+  2 FROM mj_lob_a a JOIN mj_lob_b b ON a.binary_lob = b.binary_lob
+  3 ORDER BY a.id, b.id;
+
+LEFT_ID      RIGHT_ID
+------------ ------------
+1            10
+2            20
+4            10
+
+3 rows fetched.
+
+SQL> ALTER SYSTEM SET ENABLE_HASH_JOIN = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> DROP TABLE mj_lob_b PURGE;
+
+Succeed.
+
+SQL> DROP TABLE mj_lob_a PURGE;
+
+Succeed.
+
+SQL>

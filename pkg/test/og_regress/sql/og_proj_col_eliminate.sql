@@ -83,3 +83,10 @@ select id,c_int from
     (select a.id,a.id+a.c_int c_int, cast (lag(a.c_int,0,null) OVER(PARTITION BY a.id,a.c_int order by a.id) as bigint)
      from t_proj_over_limit a order by 1,2 limit 10) order by id;
 drop table if exists t_proj_over_limit;
+
+-- Projection pruning can skip an outer column while visiting an unused expression.
+select (select count(*) from (select o.a from sys_dummy) q) as outer_count
+from (select 1 as a from sys_dummy) o;
+
+select (select count(*) from (select o.a + i.b from (select 2 as b from sys_dummy) i) q) as mixed_count
+from (select 1 as a from sys_dummy) o;

@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """oGRAC core controller."""
 
 import argparse
@@ -22,6 +32,9 @@ PKG_DIR = os.path.abspath(os.path.join(CUR_DIR, "../.."))
 
 if CUR_DIR not in sys.path:
     sys.path.insert(0, CUR_DIR)
+# append: keep ograc/ ahead of action/ so local config/log_config are preferred
+if PKG_ACTION_DIR not in sys.path:
+    sys.path.append(PKG_ACTION_DIR)
 
 from config import get_config, get_value
 from log_config import get_logger
@@ -292,7 +305,7 @@ class DeployParams:
         self.interconnect_port = dp.get("interconnect_port", "1601,1602").strip()
         self.max_arch_files_size = dp.get("MAX_ARCH_FILES_SIZE", "").strip()
         self.cluster_id = dp.get("cluster_id", "0").strip()
-        self.ubs_cluster_hosts = dp.get("ubs_cluster_hosts", "node01,node02").strip()
+        self.gbp_ubs_cluster_hosts = dp.get("gbp_ubs_cluster_hosts", "node01,node02").strip()
         self.install_type = dp.get("install_type", "0").strip()
         self.auto_tune = dp.get("auto_tune", "")
 
@@ -385,7 +398,7 @@ def _execute_sql(sql, message="execute sql", timeout=600):
     return stdout
 
 
-def _execute_sql_file(sql_file, timeout=3600):
+def _execute_sql_file(sql_file, timeout=None):
     """Execute SQL file via ogsql sysdba."""
     ogsql = _find_ogsql_bin()
     cmd = f"source ~/.bashrc && {ogsql} / as sysdba -q -D {data_path} -f {sql_file}"
@@ -606,6 +619,20 @@ def _build_ogracd_configs(dp):
     is_uc = dp.mes_type in ("UC", "UC_RDMA")
     is_file_mode = dp.deploy_mode == "file"
     node_addr = dp.cms_ip.split(";")[dp.node_id] if dp.cms_ip else "127.0.0.1"
+    lsnr_addr = f"127.0.0.1,{node_addr}"
+    remote_listener = ""
+    try:
+        from ograc_common.vip_utils import get_vip_for_node, validate_scan_params
+        _vip = get_vip_for_node(_cfg.deploy.raw_params, dp.node_id)
+        if _vip:
+            lsnr_addr = f"{lsnr_addr},{_vip}"
+        _scan = validate_scan_params(_cfg.deploy.raw_params)
+        if _scan:
+            remote_listener = ",".join(
+                f"{vip}:{_scan['scan_port']}" for vip in _scan["scan_vips"]
+            )
+    except Exception as _vip_exc:
+        LOG.warning("skip VIP/SCAN in LSNR_ADDR/REMOTE_LISTENER: %s", _vip_exc)
 
     c = {
         "CHECKPOINT_IO_CAPACITY": 4096,
@@ -691,17 +718,18 @@ def _build_ogracd_configs(dp):
         "_OPTIM_SUBQUERY_REWRITE": "TRUE",
         "LOG_HOME": log_dir,
         "INTERCONNECT_ADDR": dp.cms_ip,
-        "LSNR_ADDR": f"127.0.0.1,{node_addr}",
+        "LSNR_ADDR": lsnr_addr,
         "LSNR_PORT": str(dp.ograc_port),
+        "REMOTE_LISTENER": remote_listener,
         "MES_SSL_SWITCH": str(dp.mes_ssl_switch).upper(),
         "ARCHIVE_DEST_1": dp.archive_location,
         "MAX_ARCH_FILES_SIZE": dp.max_arch_files_size,
         "CLUSTER_ID": dp.cluster_id,
-        "_ENABLE_REMOTE_DISTRIBUTE_LOCK": "FALSE",
-        "_ENABLE_UBSMEM": "FALSE",
-        "UBS_CLUSTER_HOSTS": dp.ubs_cluster_hosts,
-        "_UB_PAGE_HOT_THRESHOLD": 100,
-        "_UB_PAGE_HOT_TIMEOUT": 2,
+        "_ENABLE_GBP": "FALSE",
+        "_ENABLE_GBP_STATS": "FALSE",
+        "GBP_UBS_CLUSTER_HOSTS": dp.gbp_ubs_cluster_hosts,
+        "_GBP_PAGE_HOT_THRESHOLD": 100,
+        "_GBP_PAGE_HOT_TIMEOUT": 2,
     }
 
     if dp.cluster_strict_check in ("FALSE", "TRUE"):
@@ -959,7 +987,13 @@ def _start_ogracd_process(dp, ogracd_configs):
 
     script = INSTALL_SCRIPT
     running_mode = dp.running_mode.lower()
-    cmd = f"sh {script} -P ogracd -M {start_mode} -T {running_mode} >> {log_file} 2>&1"
+    cmd = (
+        f'export OGDB_HOME="{install_path}"; '
+        f'export PATH="{install_path}/bin":$PATH; '
+        f'export LD_LIBRARY_PATH="{install_path}/lib":"{install_path}/add-ons":$LD_LIBRARY_PATH; '
+        f'export OGDB_DATA="{data_path}";'
+        f'bash {script} -P ogracd -M {start_mode} -T {running_mode} >> {log_file} 2>&1'
+    )
     LOG.info("Starting ogracd: mode=%s, running=%s", start_mode, running_mode)
 
     start_timeout = _cfg.timeout.get("start") or 7200
@@ -996,17 +1030,6 @@ def _patch_create_sql(sql_file, dp):
             LOG.info("ENABLE_PARA_LOG_FLUSH=TRUE, hw_groups=%s, redo files per node=%s",
                      groups, n)
         _patch_redo_config(sql_file, n, redo_size)
-
-    if para_flush:
-        with open(sql_file, "r", encoding="utf-8") as f:
-            sql_content = f.read()
-        patched = re.sub(r"\barchivelog\b", "noarchivelog", sql_content, count=1, flags=re.IGNORECASE)
-        if patched != sql_content:
-            flags = os.O_WRONLY | os.O_TRUNC | os.O_CREAT
-            modes = stat.S_IWUSR | stat.S_IRUSR
-            with os.fdopen(os.open(sql_file, flags, modes), "w", encoding="utf-8") as f:
-                f.write(patched)
-            LOG.info("ENABLE_PARA_LOG_FLUSH=TRUE, create database with noarchivelog")
 
     if dp.use_gss:
         _sed_replace(sql_file, "dbfiles1", "+vg1")

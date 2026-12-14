@@ -1,30 +1,20 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * srv_instance.c
- *
- *
- * IDENTIFICATION
- * src/server/srv_instance.c
- *
- * -------------------------------------------------------------------------
  */
 #include "srv_module.h"
+#include "knl_database.h"
 #include "cm_file.h"
 #include "srv_instance.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
 #include "cm_cpu.h"
 #include "load_others.h"
 #include "load_kernel.h"
@@ -47,6 +37,7 @@
 #include "ogsql_serial.h"
 #include "ogsql_cond.h"
 #include "srv_emerg.h"
+#include "srv_scan_register.h"
 #include "ogsql_dependency.h"
 #include "ogsql_update.h"
 #include "ddl_executor.h"
@@ -62,9 +53,13 @@
 #include "dtc_context.h"
 #include "dtc_dls.h"
 #include "dtc_database.h"
+#include "dtc_shmem_scn_sigbus.h"
+#include "cm_ub_fault.h"
 #include "rc_reform.h"
 #include "knl_ckpt.h"
 #include "cm_debug.h"
+#include "dtc_reform.h"
+#include "dtc_switchover.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -418,6 +413,7 @@ static bool32 srv_demote_approved(knl_instance_t *kernel)
 {
     lsnd_context_t *ogx = &kernel->lsnd_ctx;
     lsnd_t *lsnd = NULL;
+    uint64 request_id = dtc_switch_in_progress() ? dtc_switch_request_id() : 0;
 
     cm_latch_s(&ogx->latch, SESSION_ID_KERNEL, OG_FALSE, NULL);
 
@@ -426,7 +422,8 @@ static bool32 srv_demote_approved(knl_instance_t *kernel)
             continue;
         }
 
-        if (ogx->lsnd[i]->state == REP_STATE_DEMOTE_REQUEST) {
+        if (ogx->lsnd[i]->state == REP_STATE_DEMOTE_REQUEST &&
+            (request_id == 0 || ogx->lsnd[i]->cluster_switch_id == request_id)) {
             ogx->lsnd[i]->state = REP_STATE_PROMOTE_APPROVE;
             lsnd = ogx->lsnd[i];
             break;
@@ -459,6 +456,38 @@ static inline void srv_reset_switch_request(switch_ctrl_t *ctrl)
     ctrl->keep_sid = 0;
     ctrl->handling = OG_FALSE;
     cm_spin_unlock(&ctrl->lock);
+}
+
+static void srv_abort_cluster_demote(knl_session_t *session, switch_ctrl_t *ctrl)
+{
+    bool32 coordinator = dtc_switch_am_coordinator();
+    (void)dtc_switch_report_prepared(session, OG_FALSE);
+    if (dtc_switch_demote_committed()) {
+        /* Some members may already be standbys. Never restore writes after
+         * a committed role change, including a failed reply relay. */
+        srv_reset_switch_request(ctrl);
+        OG_LOG_RUN_ERR("[INST] [SWITCHOVER] committed demote needs recovery; writes remain stopped");
+        return;
+    }
+    arch_resume_primary(session);
+    dtc_switch_restore_readonly(session);
+    if (ctrl->handling && ctrl->state == SWITCH_WAIT_SESSIONS) {
+        reactor_resume_pool();
+        srv_resume_lsnr(LSNR_TYPE_SERVICE);
+    }
+    /* Deliver ABORT before the request owner may report cancellation complete. */
+    if (coordinator) {
+        (void)dtc_switch_release_peers(session, OG_FALSE);
+    }
+    if (dtc_switch_is_requester()) {
+        if (lsnd_reject_cluster_switch(session, dtc_switch_request_id()) != OG_SUCCESS) {
+            lsnd_reset_state(session);
+        }
+    } else if (coordinator) {
+        (void)dtc_switch_reply_requester(session, OG_FALSE);
+    }
+    dtc_switch_reset_local();
+    srv_reset_switch_request(ctrl);
 }
 
 static bool32 srv_killed_session_flush_end(bool32 demote)
@@ -526,6 +555,32 @@ static void srv_process_demote_request_core(knl_session_t *session, knl_instance
         CM_ABORT(0, "[INST] [SWITCHOVER] ABORT INFO: failed to save ctrlfile, demote failed");
     }
 
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session)) {
+        /*
+         * Cluster standby replay is DTC-driven: the rcy buffers are owned by
+         * the recovery cycle (dtc_rcy_init_replay_proc allocates them and the
+         * cycle frees them), so do not re-run rcy_init_proc here - it would
+         * memset a freed page_bucket and crash.  Mirrors db_switchover_proc_init.
+         *
+         * Do NOT start lsnd here: the demoted cluster is the redo receiver in
+         * the new topology, and its stale ARCH_DEST still points at the old
+         * standby.  A sender started at demote time would immediately connect
+         * out to the peer that is itself mid-switchover, rebind as a "primary"
+         * source for the same stream and flip the peer into a bogus cascaded
+         * standby, which stalls the peer's replay and deadlocks the sync wait
+         * (observed under load as a switchover timeout).  The new primary
+         * pushes redo to this side after promote; no local sender is needed.
+         */
+        if (dtc_standby_prepare_txn_info(session) != OG_SUCCESS) {
+            CM_ABORT(0, "[INST] ABORT INFO: failed to prepare standby transaction lookup, demote failed");
+        }
+        redo_mailbox_resume_merge(session);
+        if (lrpl_init(session) != OG_SUCCESS) {
+            CM_ABORT(0, "[INST] ABORT INFO: failed to create lrpl thread, demote failed");
+        }
+        return;
+    }
+
     if (KNL_RBP_ENABLE(kernel)) {
         if (rbp_aly_init(session) != OG_SUCCESS) {
             CM_ABORT(0, "[INST] ABORT INFO: failed to create rbp analyze thread");
@@ -550,6 +605,7 @@ static void srv_process_demote_request(void)
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
     knl_session_t *session = kernel->sessions[SESSION_ID_KERNEL];
     database_t *db = &kernel->db;
+    bool32 cluster_demote = dtc_switch_in_progress();
 
     if (db_check_backgroud_blocked(session, OG_TRUE, g_instance->sync_doing)) {
         return;
@@ -560,27 +616,135 @@ static void srv_process_demote_request(void)
     }
 
     OG_RETVOID_IFTRUE(KNL_RBP_ENABLE(kernel) && KNL_RECOVERY_WITH_RBP(kernel));
+    if (cluster_demote && dtc_switch_demote_aborted()) {
+        srv_abort_cluster_demote(session, ctrl);
+        cm_spin_unlock(&db->lock);
+        return;
+    }
     if (!srv_killed_session_flush_end(OG_TRUE)) {
+        if (cluster_demote && dtc_switch_demote_aborted()) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_WAR("[INST] [SWITCHOVER] cluster demote aborted while draining local sessions");
+            return;
+        }
         cm_spin_unlock(&db->lock);
         return;
     }
 
+    if (cluster_demote) {
+        /*
+         * Freeze new writes before the log-sync wait: the demote kills active
+         * sessions, but a background writer would keep opening new sessions
+         * and advancing the redo tail, so the sync point would never be
+         * reached (the standby can never catch up to a moving target).
+         */
+        dtc_switch_save_readonly(session);
+        db->is_readonly = OG_TRUE;
+        db->readonly_reason = PHYSICAL_STANDBY_SET;
+    }
+
     if (ctrl->state == SWITCH_WAIT_LOG_SYNC) {
         if (srv_wait_sync_log(kernel)) {
+            if (cluster_demote && dtc_switch_demote_aborted()) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
+                OG_LOG_RUN_WAR("[INST] [SWITCHOVER] cluster demote aborted while waiting handshake stream sync");
+                return;
+            }
             cm_spin_unlock(&db->lock);
             return;
         }
     }
 
-    if (!srv_demote_approved(kernel)) {
-        srv_reset_switch_request(ctrl);
-        cm_spin_unlock(&db->lock);
-        lsnd_reset_state(session);
-        OG_LOG_RUN_INF("[INST] [SWITCHOVER] demote failed, running as primary still");
-        return;
+    if (cluster_demote) {
+        /*
+         * Cluster demote: sync and persist this node's receiver baseline,
+         * then let the coordinator commit only after every primary node is
+         * prepared. The coordinator waits for peer role changes before it
+         * approves the standby through the existing lsnd path.
+         */
+        if (dtc_switch_wait_local_sync(session) != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: local stream sync failed or aborted");
+            return;
+        }
+
+        if (arch_pause_primary(session) != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            return;
+        }
+        status_t mailbox_status = lrcv_switchover_handoff(session);
+        if (mailbox_status != OG_SUCCESS || dtc_switch_report_prepared(session, OG_TRUE) != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: mailbox baseline preparation");
+            return;
+        }
+        if (dtc_switch_am_coordinator()) {
+            if (dtc_switch_wait_peers_prepared() != OG_SUCCESS ||
+                dtc_switch_release_peers(session, OG_TRUE) != OG_SUCCESS) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
+                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: peer mailbox preparation/commit");
+                return;
+            }
+            if (dtc_switch_wait_peers_demoted() != OG_SUCCESS) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
+                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: a peer aborted demote");
+                return;
+            }
+            bool32 approved;
+            if (dtc_switch_is_requester()) {
+                approved = srv_demote_approved(kernel);
+            } else {
+                /* Other peers are down. Release the request owner to send
+                 * approval over its still-live LSND, then wait for its demote. */
+                approved = dtc_switch_reply_requester(session, OG_TRUE) == OG_SUCCESS &&
+                    dtc_switch_wait_peers_demoted() == OG_SUCCESS;
+            }
+            if (!approved) {
+                srv_abort_cluster_demote(session, ctrl);
+                cm_spin_unlock(&db->lock);
+                OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: not approved");
+                return;
+            }
+        } else if (dtc_switch_wait_demote_decision() != OG_SUCCESS) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] cluster demote failed: coordinator aborted commit");
+            return;
+        } else if (dtc_switch_is_requester() &&
+            (dtc_switch_wait_request_reply() != OG_SUCCESS || !srv_demote_approved(kernel))) {
+            srv_abort_cluster_demote(session, ctrl);
+            cm_spin_unlock(&db->lock);
+            OG_LOG_RUN_ERR("[INST] [SWITCHOVER] failed to relay reformer approval to standby");
+            return;
+        }
+    } else {
+        if (!srv_demote_approved(kernel)) {
+            srv_reset_switch_request(ctrl);
+            cm_spin_unlock(&db->lock);
+            lsnd_reset_state(session);
+            OG_LOG_RUN_INF("[INST] [SWITCHOVER] demote failed, running as primary still");
+            return;
+        }
     }
 
-    kernel->lrcv_ctx.reconnected = OG_TRUE;
+    if (!cluster_demote && arch_pause_primary(session) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[INST] [SWITCHOVER] failed to pause archive before demote");
+        return;
+    }
+    lrcv_set_reconnected(session, OG_TRUE);
+    /* A primary becoming a standby starts a different source lifetime.
+     * Reset before the role is visible and before standby writers/replay start. */
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && rc_is_master() && redo_source_reset_frontiers(session) != OG_SUCCESS) {
+        CM_ABORT_REASONABLE(0, "[INST] failed to reset redo frontier mailbox during demote");
+        return;
+    }
     db->is_readonly = OG_TRUE;
     db->readonly_reason = PHYSICAL_STANDBY_SET;
     db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
@@ -591,11 +755,24 @@ static void srv_process_demote_request(void)
 
     btree_cache_reset(session);
 
+    /*
+     * Reset the switch request before starting the standby-side threads: in
+     * cluster demote the new primary connects only after this handshake
+     * completes, so lsnd_init's "wait for primary connection in switchover"
+     * path must not block the demote completion (it would deadlock the peer
+     * ack aggregation on the coordinator).
+     */
+    if (cluster_demote) {
+        srv_reset_switch_request(ctrl);
+    }
     srv_process_demote_request_core(session, kernel);
 
-    srv_reset_switch_request(ctrl);
+    if (!cluster_demote) {
+        srv_reset_switch_request(ctrl);
+    }
     cm_spin_unlock(&db->lock);
 
+    dtc_switch_notify_demote_done(session);
     OG_LOG_RUN_INF("[INST] [SWITCHOVER] demote completed, running as standby");
 }
 
@@ -778,8 +955,13 @@ static void srv_promote_get_peer_url(promote_record_t *promote_record)
 {
     knl_session_t *session = g_instance->kernel.sessions[SESSION_ID_KERNEL];
     switch_ctrl_t *ctrl = &g_instance->kernel.switch_ctrl;
-    lrcv_context_t *lrcv = &g_instance->kernel.lrcv_ctx;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     errno_t err;
+
+    if (lrcv == NULL) {
+        promote_record->peer_url[0] = '\0';
+        return;
+    }
 
     err = snprintf_s(promote_record->peer_url, sizeof(promote_record->peer_url), sizeof(promote_record->peer_url) - 1,
         "%s:%u", lrcv->primary_host, (uint32)ctrl->peer_repl_port);
@@ -981,7 +1163,7 @@ static void srv_process_force_promote_request(void)
     }
     knl_securec_check(err);
 
-    if ((force && kernel->lrcv_ctx.session != NULL) || !cm_spin_try_lock(&db->lock)) {
+    if ((force && lrcv_has_active_session(session)) || !cm_spin_try_lock(&db->lock)) {
         return;
     }
 
@@ -1207,9 +1389,12 @@ static status_t srv_adjust_log_sender(void)
         return OG_SUCCESS;
     }
 
+    bool32 cluster_primary = db_dual_cluster_primary(session) && DB_IS_CLUSTER(session);
+    // Leave changes arriving during the close scan for the next cluster-primary pass.
+    bool32 cluster_state_changed = cluster_primary && ogx->arch_dest_state_changed;
     lsnd_close_disabled_thread(session);
 
-    if (ogx->arch_dest_state_changed) {
+    if (cluster_primary ? cluster_state_changed : ogx->arch_dest_state_changed) {
         if (lsnd_init(session) != OG_SUCCESS) {
             ogx->arch_dest_state_changed = OG_FALSE;
             return OG_ERROR;
@@ -1387,6 +1572,9 @@ static void srv_process_record_backup_task(void)
     if (cm_current_time() - ogx->keep_live_start_time > build_keep_alive_timeout || ogx->bak.build_stopped) {
         knl_panic(!ogx->bak.need_retry);
         ogx->bak_condition = NOT_RUNNING;
+        // invalidate the break-point context: a standby that resumes with the stale
+        // progress must detect the mismatch and restart the build from scratch
+        ogx->bak.progress.build_progress.start_time = 0;
         OG_LOG_RUN_INF("[BUILD] cancel keep alive condition while reaching timeout "
             "or build cancelled: %u",
             ogx->bak.build_stopped);
@@ -1484,6 +1672,16 @@ status_t srv_instance_loop(void)
         OG_RETURN_IFERR(srv_adjust_log_sender());
 
         srv_process_record_backup_task();
+        knl_session_t *mailbox_session = g_instance->kernel.sessions[SESSION_ID_KERNEL];
+        if (db_dual_cluster_standby(mailbox_session) && DB_IS_CLUSTER(mailbox_session) &&
+            mailbox_session->kernel->db.status >= DB_STATUS_MOUNT && rc_is_master() &&
+            redo_mailbox_poll(mailbox_session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[INST] redo mailbox control merge failed");
+        }
+        if (db_dual_cluster_enabled(mailbox_session) &&
+            redo_source_retry_final_frontiers(mailbox_session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[INST] final redo frontier publication still pending");
+        }
         srv_instance_request();
 
         cm_sleep(5);
@@ -2085,6 +2283,9 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
         OG_LOG_RUN_ERR("failed to start lsnr");
         return OG_ERROR;
     }
+    if (srv_scan_register_start() != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("SCAN register start failed (non-fatal)");
+    }
     // avoid to rewriting privilege file, when same socket listen conflict. init sysdba must after start lsnr
     if (srv_sysdba_privilege() != OG_SUCCESS) {
         return OG_ERROR;
@@ -2134,6 +2335,24 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
         OG_LOG_RUN_ERR("Failed to initialize SIGSEGV func");
         return OG_ERROR;
     }
+
+    /*
+     * sigcap_handle_reg() above overwrites SIGBUS with blackbox. If SHMEM-SCN
+     * already installed its labeled handler in dtc_startup(), put it back on top.
+     */
+    if (shmem_scn_sigbus_ensure_registered() != OG_SUCCESS) {
+        srv_instance_destroy();
+        OG_LOG_RUN_ERR("[SHMEM-SCN] Failed to reinstall SIGBUS handler after blackbox");
+        return OG_ERROR;
+    }
+
+    /*
+     * The SCN registration above may have replaced SIGBUS with its own
+     * handler.  Keep the generic UB fault dispatcher in front of it so GBP
+     * pool faults are recovered before SCN degrades and chains to blackbox.
+     * With _ENABLE_GBP_RC=FALSE the master handler chain is left untouched.
+     */
+    cm_ub_fault_init(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
 #endif
 
     OG_LOG_RUN_INF("instance started, memory usage(%lu)", cm_print_memory_usage());
@@ -2159,6 +2378,7 @@ void srv_instance_destroy(void)
     g_instance->shutdown_ctx.phase = SHUTDOWN_PHASE_INPROGRESS;
     g_instance->shutdown_ctx.session = NULL;
     g_instance->shutdown_ctx.mode = SHUTDOWN_MODE_ABORT;
+    srv_scan_register_stop();
 
     if (OG_SUCCESS != srv_wait_agents_done()) {
         OG_LOG_RUN_INF("kill canceled, all listener resumed");
@@ -2193,7 +2413,7 @@ status_t srv_stop_all_session(shutdown_context_t *ogx)
             }
 
             // If log receiver thread has been created, need to first stop it.
-            if (session->kernel->lrcv_ctx.session != NULL) {
+            if (lrcv_has_active_session(session)) {
                 lrcv_close(session);
             }
 

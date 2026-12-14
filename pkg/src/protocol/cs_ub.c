@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2026 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cs_ub.c
- *
- *
- * IDENTIFICATION
- * src/protocol/cs_ub.c
- *
- * -------------------------------------------------------------------------
  */
 
 #include "cm_log.h"
@@ -29,6 +16,10 @@
 #include "cm_ubs_mem.h"
 #include "cm_ub_sdk.h"
 #include "cm_system.h"
+#ifndef WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,7 +96,7 @@ static status_t ub_get_cluster_host(const char *cluster_hosts, uint32 host_idx,
     char *host, uint32 host_size)
 {
     if (cluster_hosts == NULL || cluster_hosts[0] == '\0') {
-        OG_LOG_RUN_ERR("[UBS] UBS_CLUSTER_HOSTS is not configured");
+        OG_LOG_RUN_ERR("[UBS] GBP_UBS_CLUSTER_HOSTS is not configured");
         return OG_ERROR;
     }
 
@@ -130,7 +121,7 @@ static status_t ub_get_cluster_host(const char *cluster_hosts, uint32 host_idx,
         token = strtok_s(NULL, ",", &saveptr);
     }
 
-    OG_LOG_RUN_ERR("[UBS] host index %u not found in UBS_CLUSTER_HOSTS, config: %s",
+    OG_LOG_RUN_ERR("[UBS] host index %u not found in GBP_UBS_CLUSTER_HOSTS, config: %s",
         host_idx, cluster_hosts);
     return OG_ERROR;
 }
@@ -178,7 +169,9 @@ status_t ub_create_shm_region(uint32 host_id, uint32 inst_count, const char *clu
 
     ret = ubsmem_create_region(region_name, 0, &region);
     if (ret == UBSM_ERR_ALREADY_EXIST) {
-        OG_LOG_RUN_WAR("ubsmem region %s already exist, ret: %d", region_name, ret);
+        /* Leftover after unclean stop: reuse region; data buffer path still decides fresh vs refuse. */
+        OG_LOG_RUN_WAR("ubsmem region %s already exist, ret: %d, reuse existing region", region_name, ret);
+        return OG_SUCCESS;
     } else if (ret != EOK) {
         OG_LOG_RUN_ERR("ubsmem_create_region %s failed. error:%d", region_name, ret);
         return OG_ERROR;
@@ -206,7 +199,13 @@ status_t ub_delete_shm_region(uint32 host_id)
 status_t ub_delete_shm(uint32 host_id)
 {
     char data_buf_name[MAX_REGION_NAME_DESC_LENGTH] = {0};
-    int ret = sprintf_s(data_buf_name, sizeof(data_buf_name), "data_buf_part_%d", host_id);
+    struct passwd *pwd = getpwuid(getuid());
+    if (pwd == NULL || pwd->pw_name == NULL) {
+        OG_LOG_RUN_ERR("Failed to resolve uid for data buffer name");
+        return OG_ERROR;
+    }
+    /* Must match allocate/mmap name: <user>_data_buf_part_<id> */
+    int ret = sprintf_s(data_buf_name, sizeof(data_buf_name), "%s_data_buf_part_%d", pwd->pw_name, host_id);
     if (ret < EOK) {
         OG_LOG_RUN_ERR("Failed to format data buffer name, error:%d", ret);
         return OG_ERROR;

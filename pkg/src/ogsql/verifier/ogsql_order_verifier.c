@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_order_verifier.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/verifier/ogsql_order_verifier.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_func.h"
 #include "srv_instance.h"
@@ -528,6 +515,9 @@ static status_t sql_verify_sort_item(sql_verifier_t *verif, sql_query_t *query, 
 
 static inline bool32 if_query_order_can_eliminate(sql_query_t *sql_qry, uint32 old_aggr_count)
 {
+    if (sql_qry->limit.row_limit != NULL) {
+        return OG_FALSE;
+    }
     // Has aggr func but no group, order can be eliminated
     if (old_aggr_count > 0 && sql_qry->group_sets->count == 0) {
         return OG_TRUE;

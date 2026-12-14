@@ -1,4 +1,13 @@
 #!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
 
 CURRNT_PATH=$(cd $(dirname $0); pwd);
 cd ${CURRNT_PATH}
@@ -103,6 +112,10 @@ if [ "$?" != "0" ]; then
 fi
 echo
 echo "run server_test success!"
+
+if ! timeout 5s "${OGDB_CODE_PATH}/output/bin/explain_width_test" >> "${GTEST_RUN_LOG}" 2>&1; then
+    error "run explain_width_test error!"
+fi
 
 echo
 echo -n "run common_test ..."

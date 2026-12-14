@@ -197,7 +197,7 @@ status_t lex_try_fetch_variant(lex_t *lex, word_t *word, bool32 *result);
 status_t lex_try_fetch_variant_excl(lex_t *lex, word_t *word, uint32 excl, bool32 *result);
 status_t lex_try_fetch_database_link(lex_t *lex, word_t *word, bool32 *result);
 status_t lex_skip_comments(lex_t *lex, word_t *word);
-status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found);
+status_t lex_try_fetch_datatype(lex_t *lex, word_t *typword, bool32 *is_found, char dbcompatibility);
 bool32 lex_match_head(sql_text_t *text, const char *word, uint32 *len);
 status_t lex_expected_fetch_1ofn(lex_t *lex, uint32 *matched_id, int num, ...);
 status_t lex_fetch_to_char(lex_t *lex, word_t *word, char c);

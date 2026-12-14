@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * pivot_parser.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/parser/pivot_parser.c
- *
- * -------------------------------------------------------------------------
  */
 #include "pivot_parser.h"
 #include "srv_instance.h"
@@ -698,19 +685,6 @@ status_t sql_parse_pivot_in_list(pivot_items_t *pivot_items, galist_t *in_list)
         OG_RETURN_IFERR(cm_galist_insert(pivot_items->alias, &pivot_expr->alias));
     }
 
-    return OG_SUCCESS;
-}
-
-status_t sql_parse_pivot_clause_list(sql_stmt_t *stmt, sql_query_t *query, galist_t *pivot_list)
-{
-    if (pivot_list == NULL) {
-        return OG_SUCCESS;
-    }
-    pivot_items_t *pivot_item = NULL;
-    for (uint32 i = 0; i < pivot_list->count; i++) {
-        pivot_item = (pivot_items_t*)cm_galist_get(pivot_list, i);
-        OG_RETURN_IFERR(sql_create_pivot_sub_select(stmt, NULL, query, pivot_item));
-    }
     return OG_SUCCESS;
 }
 

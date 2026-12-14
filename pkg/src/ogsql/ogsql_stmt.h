@@ -315,6 +315,7 @@ typedef struct st_sql_stmt {
     param_info_t param_info;
     vm_stat_t vm_stat;               // vm pages statistical info
     void *hash_views;                // for in condition optimized by hash table
+    struct st_quantified_subquery_cache *quantified_subqueries;
     void *withass;                   // list of materialized withas context (withas_mtrl_ctx_t)
     void *vm_view_ctx_array;         // array of materialized vm view context
     knl_cursor_t *direct_knl_cursor; // kernel cursor to calculate function index column and check

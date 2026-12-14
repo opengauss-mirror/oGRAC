@@ -40,7 +40,7 @@ extern "C" {
 
 /* by Liu Liang on XXXX.XX.XX */
 #ifndef LIMIT_CLAUSE_OCCUR
-#define LIMIT_CLAUSE_OCCUR(limit) ((limit)->count != NULL || (limit)->offset != NULL)
+#define LIMIT_CLAUSE_OCCUR(limit) ((limit)->count != NULL || (limit)->offset != NULL || (limit)->row_limit != NULL)
 #endif
 
 typedef enum en_sql_special_word {
@@ -59,6 +59,7 @@ bool32 sql_check_procedures(sql_stmt_t *stmt, galist_t *dc_lst);
 status_t sql_compile_synonym_by_user(sql_stmt_t *stmt, text_t *schema_name, bool32 compile_all);
 status_t sql_compile_view_by_user(sql_stmt_t *stmt, text_t *schema_name, bool32 compile_all);
 status_t sql_parse_dml_directly(sql_stmt_t *stmt, key_wid_t key_wid, sql_text_t *sql_text);
+status_t sql_parse_dml_syntax(sql_stmt_t *stmt, key_wid_t key_wid, sql_text_t *sql_text);
 status_t sql_parse_bison_anonymous_directly(sql_stmt_t *stmt, sql_text_t *sql_text);
 bool32 sql_compile_view_sql(sql_stmt_t *stmt, knl_dictionary_t *view_dc, text_t *owner);
 bool32 sql_check_equal_join_cond(join_cond_t *join_cond);
@@ -84,6 +85,7 @@ void sql_prepare_context_ctrl(sql_stmt_t *stmt, uint32 hash_value, context_bucke
 void sql_parse_set_context_procinfo(sql_stmt_t *stmt);
 uint32 sql_has_special_word(sql_stmt_t *stmt, text_t *sql_text);
 status_t raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context);
+bool32 pl_bison_take_stored_error_frame(sql_stmt_t *stmt);
 /* Bison entry for catalog PL source fragments with a prepared PL entity. */
 status_t raw_parser_pl_source(sql_stmt_t *stmt, sql_text_t *sql, void **context);
 

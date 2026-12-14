@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cm_file.c
- *
- *
- * IDENTIFICATION
- * src/common/cm_file.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_common_module.h"
 #include "cm_file.h"
@@ -779,24 +766,38 @@ status_t cm_pwrite_file(int32 file, const char *buf, int32 size, int64 offset)
     }
 #else
     int32 write_size;
+    int32 total_size = 0;
     int32 try_times = 0;
+    int32 saved_errno;
 
-    while (try_times < OG_WRITE_TRY_TIMES) {
-        write_size = pwrite64(file, buf, size, offset);
-        if (write_size == 0) {
-            cm_sleep(5);
-            try_times++;
+    while (total_size < size) {
+        write_size = pwrite64(file, buf + total_size, size - total_size, offset + total_size);
+        if (write_size > 0) {
+            total_size += write_size;
+            try_times = 0;
             continue;
-        } else if (write_size == -1) {
-            OG_THROW_ERROR(ERR_WRITE_FILE, errno);
-            return OG_ERROR;
-        } else {
-            break;
         }
+        if (write_size == 0) {
+            try_times++;
+            if (try_times >= OG_WRITE_TRY_TIMES) {
+                break;
+            }
+            cm_sleep(5);
+            continue;
+        }
+
+        saved_errno = errno;
+        if (saved_errno == EINTR) {
+            continue;
+        }
+        OG_THROW_ERROR(ERR_WRITE_FILE, saved_errno);
+        OG_LOG_RUN_ERR("pwrite64 failed: file %d, offset %lld, size %d, written %d, errno %d(%s)", file,
+                       (long long)(offset + total_size), size, total_size, saved_errno, strerror(saved_errno));
+        return OG_ERROR;
     }
 
-    if (write_size != size) {
-        OG_THROW_ERROR(ERR_WRITE_FILE_PART_FINISH, write_size, size);
+    if (total_size != size) {
+        OG_THROW_ERROR(ERR_WRITE_FILE_PART_FINISH, total_size, size);
         return OG_ERROR;
     }
 #endif

@@ -1,32 +1,21 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * dtc_dc.c
- *
- *
- * IDENTIFICATION
- * src/cluster/dtc_dc.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_cluster_module.h"
 #include "dtc_dc.h"
 #include "dtc_dcs.h"
 #include "dtc_dls.h"
 #include "dtc_context.h"
+#include "dtc_reform.h"
+#include "dtc_gbp_recovery.h"
 #include "knl_datafile.h"
 #include "knl_buflatch.h"
 
@@ -79,6 +68,10 @@ static status_t dtc_send_sync_ddl_msg(knl_handle_t knl_session, char *logic_log_
     info.log_len = logic_log_size;
     mes_init_send_head(&info.head, MES_CMD_DDL_BROADCAST, (uint16)(sizeof(msg_ddl_info_t) + logic_log_size),
         OG_INVALID_ID32, session->kernel->dtc_attr.inst_id, 0, session->id, OG_INVALID_ID16);
+    if (db_dual_cluster_standby(session)) {
+        /* Zero identifies ordinary DDL. Tag standby replay with its original epoch. */
+        info.head.unused = (uint64)session->kernel->db.ctrl.core.cluster_epoch + 1;
+    }
     uint64 target_bits = 0;
     status_t status = dtc_get_alive_bitmap(&target_bits);
     if (status != OG_SUCCESS) {
@@ -393,6 +386,32 @@ status_t dtc_process_btree_splitting(knl_session_t *session, char *data, uint8 s
 status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_part_locate_t part_loc,
                                     bool8 *is_splitting)
 {
+    uint8 self = (uint8)session->kernel->id;
+    uint8 dst_id = (self == 0) ? 1 : 0;
+    uint64 reform_version = DRC_GET_CURR_REFORM_VERSION;
+    cluster_view_t view;
+    if (dtc_gbp_rc_enabled()) {
+        /* Include JOINING/LEAVING nodes: absence from the ordinary joined bitmap
+         * does not prove that a peer has stopped accessing its index structure. */
+        rc_get_cluster_view4reform(&view);
+        *is_splitting = OG_TRUE;
+        if (!rc_bitmap64_exist(&view.bitmap, self)) {
+            return OG_ERROR;
+        }
+        if (!rc_bitmap64_exist(&view.bitmap, dst_id)) {
+            /* The trigger publishes a new view before the reform thread freezes.
+             * An old DONE status must not authorize access in that window. OPEN
+             * for this view permits business while checkpoint is still finishing. */
+            bool32 current_open = g_rc_ctx->status == REFORM_OPEN && g_rc_ctx->info.next_version == view.version;
+            if (g_rc_ctx->status < REFORM_OPEN || (!view.is_stable && !current_open) ||
+                reform_version != DRC_GET_CURR_REFORM_VERSION) {
+                return OG_ERROR;
+            }
+            *is_splitting = OG_FALSE;
+            return OG_SUCCESS;
+        }
+    }
+
     msg_broadcast_data_t bcast;
     msg_broadcast_btree_data_t btree_data;
 
@@ -404,7 +423,6 @@ status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_
     btree_data.split_status = btree->is_splitting;
 
     uint16 msg_size = sizeof(msg_broadcast_data_t) + sizeof(msg_broadcast_btree_data_t);
-    uint8 dst_id = (session->kernel->id == 0) ? 1 : 0;
     /* A downed peer cannot be inside pcrb_split_page. An alive peer that does not answer can. */
     if (session->kernel->attr.clustered && dtc_is_inst_fault(dst_id) == OG_SUCCESS) {
         *is_splitting = OG_FALSE;
@@ -423,14 +441,24 @@ status_t dtc_get_btree_split_status(knl_session_t *session, btree_t *btree, knl_
         return OG_ERROR;
     }
 
-    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK)) {
+    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK ||
+        msg.head->size != sizeof(msg_btree_split_status_t))) {
         mes_release_message_buf(msg.buffer);
         return OG_ERROR;
     }
 
     msg_btree_split_status_t *split_ack = (msg_btree_split_status_t *)(msg.buffer);
-    *is_splitting = split_ack->is_splitting;
+    bool8 peer_splitting = split_ack->is_splitting;
     mes_release_message_buf(msg.buffer);
+    if (dtc_gbp_rc_enabled()) {
+        cluster_view_t current;
+        rc_get_cluster_view4reform(&current);
+        if (current.version != view.version || current.bitmap != view.bitmap ||
+            reform_version != DRC_GET_CURR_REFORM_VERSION) {
+            return OG_ERROR;
+        }
+    }
+    *is_splitting = peer_splitting;
 
     OG_LOG_DEBUG_INF("[DTC][get btree split status]: uid/table_id/part/subpart:[%d-%d-%u-%u], split_owner:%d, "
         "split_status:%d, struct version:%llu, result split status:%d", btree_data.uid, btree_data.table_id,
@@ -445,6 +473,7 @@ void dtc_process_btree_split_status(knl_session_t *session, mes_message_t *req_m
     msg_btree_split_status_t msg;
     knl_dictionary_t dc;
     bool32 dc_opened = OG_FALSE;
+    bool32 is_dual_cluster = db_dual_cluster_enabled(session);
 
     /*
      * Unknown status is reported as splitting. Dropping the ack makes the requester time out and
@@ -454,34 +483,60 @@ void dtc_process_btree_split_status(knl_session_t *session, mes_message_t *req_m
     msg.is_splitting = OG_TRUE;
 
     if (knl_try_open_dc_by_id(session, bcast->uid, bcast->table_id, &dc) != OG_SUCCESS) {
-        cm_reset_error();
-        OG_LOG_RUN_ERR("[DTC] failed to open dc user id %u, table id %u, index id %u", bcast->uid, bcast->table_id,
-                       bcast->index_id);
-    } else {
-        dc_entity_t *entity = DC_ENTITY(&dc);
-        if (entity == NULL) {
+        if (!is_dual_cluster) {
             cm_reset_error();
-            OG_LOG_RUN_WAR("[DTC] broadcast btree entity is null, uid/table_id/index_id/part/subpart:[%d-%d-%d-%u-%u]",
-                           bcast->uid, bcast->table_id, bcast->index_id, bcast->part_loc.part_no,
-                           bcast->part_loc.subpart_no);
-            msg.is_splitting = OG_FALSE;
-        } else {
-            btree_t *btree = dc_get_btree_by_id(session, entity, bcast->index_id, bcast->part_loc, bcast->is_shadow);
-            dc_opened = OG_TRUE;
-            if (btree == NULL) {
-                OG_LOG_RUN_ERR("[DTC] failed to get btree by id, part_no %u is_shadow %u, index id %u",
-                               bcast->part_loc.part_no, bcast->is_shadow, bcast->index_id);
-            } else {
-                msg.split_owner = btree->split_owner;
-                msg.is_splitting = btree->is_splitting;
-            }
+            OG_LOG_RUN_ERR("[DTC] failed to open dc user id %u, table id %u, index id %u", bcast->uid,
+                           bcast->table_id, bcast->index_id);
+            goto reply;
         }
+        /*
+         * The broadcast races with the local dc: the entry of another node's table may not be
+         * loaded/ready here yet (this node never touched the table itself), or the worker may
+         * lose the non blocking entry trylock against a concurrent load.  That is a normal
+         * race, not an impossible state - asserting here used to take the whole instance down
+         * (the peer loop back on node0 then finds node1 dead).  Answer conservatively and
+         * always send the ack back so the requester does not wait for its timeout:
+         *   - the object is really unknown on this node: it cannot be splitting it, say no;
+         *   - the open only failed on the entry trylock: the state is unknown, say yes so the
+         *     requester keeps its hands off the btree for this round (it asks again later).
+         */
+        int32 err_code = cm_get_error_code();
+        cm_reset_error();
+        msg.split_owner = OG_INVALID_ID8;
+        msg.is_splitting = (err_code == ERR_TABLE_ID_NOT_EXIST) ? OG_FALSE : OG_TRUE;
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC] failed to open dc user id %u, table id %u, index id %u, error %d, "
+            "reply split status %d", bcast->uid, bcast->table_id, bcast->index_id, err_code, msg.is_splitting);
+        goto reply;
     }
 
+    dc_opened = OG_TRUE;
+    dc_entity_t *entity = DC_ENTITY(&dc);
+    if (entity == NULL) {
+        cm_reset_error();
+        OG_LOG_RUN_WAR("[DTC] broadcast btree entity is null, uid/table_id/index_id/part/subpart:[%d-%d-%d-%u-%u]",
+                       bcast->uid, bcast->table_id, bcast->index_id, bcast->part_loc.part_no,
+                       bcast->part_loc.subpart_no);
+        msg.split_owner = OG_INVALID_ID8;
+        msg.is_splitting = OG_FALSE;
+    } else {
+        btree_t *btree = dc_get_btree_by_id(session, entity, bcast->index_id, bcast->part_loc, bcast->is_shadow);
+        if (btree == NULL) {
+            /* Dual-cluster replay reports no local split when the btree is absent.
+             * Ordinary clusters retain the conservative unknown-as-splitting reply. */
+            OG_LOG_RUN_ERR("[DTC] failed to get btree by id, part_no %u is_shadow %u, index id %u",
+                           bcast->part_loc.part_no, bcast->is_shadow, bcast->index_id);
+            msg.split_owner = OG_INVALID_ID8;
+            msg.is_splitting = is_dual_cluster ? OG_FALSE : OG_TRUE;
+        } else {
+            msg.split_owner = btree->split_owner;
+            msg.is_splitting = btree->is_splitting;
+        }
+    }
     if (dc_opened) {
         dc_close(&dc);
     }
-
+reply:
     mes_init_ack_head(req_msg->head, &msg.head, MES_CMD_BROADCAST_DATA_ACK,
                       sizeof(msg_btree_split_status_t), session->id);
     mes_release_message_buf(req_msg->buffer);
@@ -555,10 +610,25 @@ status_t dtc_process_heap_extend(knl_session_t *session, char *data, uint8 src_i
     SYNC_POINT_GLOBAL_END;
 
     if (knl_try_open_dc_by_id(session, bcast->uid, bcast->table_id, &dc) != OG_SUCCESS) {
+        if (!db_dual_cluster_enabled(session)) {
+            cm_reset_error();
+            OG_LOG_RUN_ERR("[DTC] process heap extend, failed to open dc user id %u, table id %u",
+                           bcast->uid, bcast->table_id);
+            CM_ASSERT(0);
+            return OG_SUCCESS;
+        }
+        /*
+         * Same race as in dtc_process_btree_split_status: the entry of a table this node never
+         * opened itself may still be loading, or the non blocking entry trylock is lost against
+         * a concurrent load.  The remote heap is not marked as extending, which is exactly what
+         * this function does when the entity is unknown - so keep that behaviour instead of
+         * asserting and killing the instance.
+         */
+        int32 err_code = cm_get_error_code();
         cm_reset_error();
-        OG_LOG_RUN_ERR("[DTC] process heap extend, failed to open dc user id %u, table id %u",
-                       bcast->uid, bcast->table_id);
-        CM_ASSERT(0);
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC] process heap extend, failed to open dc user id %u, table id %u, error %d",
+            bcast->uid, bcast->table_id, err_code);
         return OG_SUCCESS;
     }
 
@@ -601,6 +671,31 @@ status_t dtc_process_heap_extend(knl_session_t *session, char *data, uint8 src_i
 #define DTC_GET_HEAP_EXTEND_STATUS_TIMEOUT (1000)
 status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_part_locate_t part_loc, bool8 *extending)
 {
+    uint8 self = (uint8)session->kernel->id;
+    uint8 dst_id = (self == 0) ? 1 : 0;
+    uint64 reform_version = DRC_GET_CURR_REFORM_VERSION;
+    cluster_view_t view;
+    if (dtc_gbp_rc_enabled()) {
+        /* JOINING/LEAVING peers may still extend their heaps. Use the reform
+         * membership, without waiting for a stable view while holding heap->lock. */
+        rc_get_cluster_view4reform(&view);
+        *extending = OG_TRUE;
+        if (!rc_bitmap64_exist(&view.bitmap, self)) {
+            return OG_ERROR;
+        }
+        if (!rc_bitmap64_exist(&view.bitmap, dst_id)) {
+            /* A newly published view with the previous reform's DONE is not yet
+             * recovered. The current OPEN permits business during final checkpoint. */
+            bool32 current_open = g_rc_ctx->status == REFORM_OPEN && g_rc_ctx->info.next_version == view.version;
+            if (g_rc_ctx->status < REFORM_OPEN || (!view.is_stable && !current_open) ||
+                reform_version != DRC_GET_CURR_REFORM_VERSION) {
+                return OG_ERROR;
+            }
+            *extending = OG_FALSE;
+            return OG_SUCCESS;
+        }
+    }
+
     msg_broadcast_data_t bcast;
     msg_broadcast_heap_data_t heap_data;
 
@@ -611,7 +706,6 @@ status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_pa
     heap_data.compacting = heap->compacting;
 
     uint16 msg_size = sizeof(msg_broadcast_data_t) + sizeof(msg_broadcast_heap_data_t);
-    uint8 dst_id = (session->kernel->id == 0) ? 1 : 0;
     mes_init_send_head(&bcast.head, MES_CMD_BROADCAST_DATA, msg_size, OG_INVALID_ID32, session->kernel->id,
                        dst_id, session->id, OG_INVALID_ID16);
     bcast.type = HEAP_EXTEND_STATUS;
@@ -628,17 +722,28 @@ status_t dtc_get_heap_extend_status(knl_session_t *session, heap_t *heap, knl_pa
         return OG_ERROR;
     }
 
-    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK)) {
+    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BROADCAST_DATA_ACK ||
+        msg.head->size != sizeof(msg_heap_extend_status_t))) {
         mes_release_message_buf(msg.buffer);
         return OG_ERROR;
     }
 
     msg_heap_extend_status_t *extend_ack = (msg_heap_extend_status_t *)(msg.buffer);
-    *extending = extend_ack->is_extending;
-    if (extend_ack->is_extending) {
-        heap->extend_owner = extend_ack->extend_owner;
-    }
+    bool8 peer_extending = extend_ack->is_extending;
+    uint8 peer_owner = extend_ack->extend_owner;
     mes_release_message_buf(msg.buffer);
+    if (dtc_gbp_rc_enabled()) {
+        cluster_view_t current;
+        rc_get_cluster_view4reform(&current);
+        if (current.version != view.version || current.bitmap != view.bitmap ||
+            reform_version != DRC_GET_CURR_REFORM_VERSION) {
+            return OG_ERROR;
+        }
+    }
+    *extending = peer_extending;
+    if (peer_extending) {
+        heap->extend_owner = peer_owner;
+    }
 
     OG_LOG_DEBUG_INF("[DTC][get heap extend status]: uid/table_id/part/subpart:[%d-%d-%u-%u], "
         "exend owner=%d, result extending:%d",
@@ -729,8 +834,17 @@ void dtc_process_user_status(knl_session_t * session, char *data)
     if (dtc_modify_drop_uid(session, user_data->uid) != OG_SUCCESS ||
         dc_open_user_by_id(session, user_data->uid, &user) != OG_SUCCESS) {
         cm_reset_error();
-        OG_LOG_RUN_ERR("[DDL] failed to open user id %u", user_data->uid);
-        CM_ASSERT(0);
+        if (!db_dual_cluster_enabled(session)) {
+            OG_LOG_RUN_ERR("[DDL] failed to open user id %u", user_data->uid);
+            CM_ASSERT(0);
+            return;
+        }
+        /*
+         * The user may not be loaded on this node yet (or at all) while a drop-user broadcast
+         * arrives; a debug build used to turn that race into an instance crash.  The caller
+         * still sends the broadcast ack, so just report it.
+         */
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[DDL] failed to open user id %u", user_data->uid);
         return;
     }
 
@@ -855,6 +969,23 @@ void dtc_process_broadcast_data(void *sess, mes_message_t * msg)
 
     if (!DC_IS_READY(session)) {
         OG_LOG_RUN_INF("[DTC] process broadcast data, dc not ready, status=%d", DB_STATUS(session));
+        if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) && bcast->type == HEAP_EXTEND_STATUS) {
+            /*
+             * A peer whose DB is not open yet cannot be extending a heap.  Answer
+             * the typed status request instead of a generic ack so the survivor
+             * is not stuck retrying this node during its rejoin DB open.
+             */
+            msg_heap_extend_status_t status_msg;
+            mes_init_ack_head(msg->head, &status_msg.head, MES_CMD_BROADCAST_DATA_ACK,
+                              sizeof(msg_heap_extend_status_t), session->id);
+            status_msg.is_extending = OG_FALSE;
+            status_msg.extend_owner = OG_INVALID_ID8;
+            mes_release_message_buf(msg->buffer);
+            if (mes_send_data(&status_msg) != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[DTC] failed to send heap extend status while dc not ready");
+            }
+            return;
+        }
         dtc_broadcast_data_send_ack(session, msg, ret);
         return;
     }

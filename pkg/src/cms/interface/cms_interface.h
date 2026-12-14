@@ -41,6 +41,8 @@ extern "C"
 #define CMS_RES_TYPE_DB             "DB"
 #define CMS_RES_TYPE_DSS             "DSS"
 #define CMS_RES_TYPE_RBPS            "RBPS"
+#define CMS_RES_TYPE_VIP             "VIP"
+#define CMS_RES_TYPE_SCANVIP         "SCANVIP"
 #define CMS_MAX_RES_SLOT_COUNT      8
 #define CMS_CLI_HB_INTERVAL         (MICROSECS_PER_SECOND * 2)
 #define CMS_CLI_UDS_SEND_TMOUT      1000
@@ -95,6 +97,10 @@ status_t cms_get_res_data(uint32 slot_id, char* data, uint32 max_size, uint32* s
 status_t cms_env_init(void);
 void cms_res_inst_register_upgrade(cms_upgrade_op_t upgrade_func);
 void CmsResInstRegisterWriteProtect(cms_write_protect_op_t writeProtectFunc);
+
+/* DB registers this to stop UB SCN (SIGBUS-like degrade) on cms stop-ub notify. */
+typedef void (*cms_xalarm_stop_ub_cb_t)(uint32 alarm_id, uint32 alarm_node_id);
+void cms_cli_set_xalarm_stop_ub_cb(cms_xalarm_stop_ub_cb_t cb);
 
 #ifdef __cplusplus
 }

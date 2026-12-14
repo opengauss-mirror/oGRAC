@@ -317,11 +317,11 @@ status_t lex_match_hint_keyword(struct st_lex *lex, word_t *word);
 bool32 lex_match_subset(key_word_t *word_set, int32 count, word_t *word);
 bool32 lex_match_datetime_unit(word_t *word);
 const datatype_word_t *lex_match_datatype_words(const datatype_word_t *word_set, int32 count, word_t *word);
-status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matched);
+status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matched, char dbcompatibility);
 bool32 lex_check_datatype(struct st_lex *lex, word_t *typword);
 status_t lex_get_word_typmode(word_t *word, typmode_t *typmod);
 bool32 lex_match_coll_method_name(sql_text_t *method_name, uint8 *method_id);
-status_t lex_try_match_datatype_bison(word_t *word);
+status_t lex_try_match_datatype_bison(word_t *word, char dbcompatibility);
 bool32 lex_match_reserved_keyword_bison(word_t *word);
 
 #ifdef __cplusplus

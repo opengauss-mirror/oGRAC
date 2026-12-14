@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_insert.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/executor/ogsql_insert.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_insert.h"
 #include "ogsql_update.h"
@@ -1455,6 +1442,12 @@ status_t sql_calc_part_print(sql_stmt_t *stmt, char *buf, uint32 size)
 
 status_t sql_prepare_view_row_insteadof(sql_stmt_t *stmt, sql_table_cursor_t *tab_cursor, knl_cursor_t *knl_cursor)
 {
+    /* This path requires base-row identity, which a row-limit output frame
+     * does not provide. Do not dereference its non-existent table cursors. */
+    if (tab_cursor->sql_cur->row_limit_ctx != NULL) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "INSTEAD OF view DML with OFFSET/FETCH");
+        return OG_ERROR;
+    }
     rs_column_t *rs_column = NULL;
     variant_t value;
     sql_cursor_t *cursor = tab_cursor->sql_cur;

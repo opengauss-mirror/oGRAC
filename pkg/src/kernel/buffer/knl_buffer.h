@@ -34,6 +34,7 @@
 #include "knl_page.h"
 #include "knl_session.h"
 #include "knl_buffer_persistent.h"
+#include "ub_rw_lock_local.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +49,8 @@ extern "C" {
 #define ENTER_PAGE_HIGH_AGE       (uint8)0x20  // decrease possibility to be recycled of page
 #define ENTER_PAGE_TRY_PREFETCH (uint8)0x40    // try to prefetch for heap noread
 #define ENTER_PAGE_FROM_REMOTE (uint8)0x80     // remote access mode
+/* GBP migrate: one bounded recycle attempt; return NULL instead of spinning (uint32 options). */
+#define ENTER_PAGE_GBP_TRY        (uint32)0x100
 
 #define RD_ENTER_PAGE_MASK        (~(ENTER_PAGE_PINNED | ENTER_PAGE_NO_READ | ENTER_PAGE_TRY | ENTER_PAGE_RESIDENT))
 #define BUF_IS_RESIDENT(ctrl)     ((ctrl)->is_resident)
@@ -171,7 +174,10 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     page_head_t *page;
     struct st_buf_ctrl *compress_group[PAGE_GROUP_COUNT];
     struct st_buf_rbp_ctrl *rbp_ctrl;
-    uint8 lookup_pad[24];
+    uint8 lookup_pad[23];
+    /* LBP body detached from a crashed peer GBP home: keep it as the local
+     * authority instead of replacing it by a possibly older disk image. */
+    volatile uint8 gbp_sf_detached;
 
     buf_latch_t latch;  // for page operations
     atomic32_t ref_num;
@@ -192,11 +198,18 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     volatile uint8 in_ckpt;
     volatile uint8 lock_mode;  // used only in DTC, 0: Null, 1: Shared lock, 2: Exclusive lock
     volatile uint8 gbp_lock_mode;
-    volatile uint16 gbp_lock_count; /* outstanding GBP locks on this page (multi-session S) */
     volatile uint8 gbp_store_pending; /* leave(changed) raised writeWaiters, cleared after store commit */
+    volatile uint16 gbp_store_owner_sid; /* RC only: session that set gbp_store_pending and must publish/clear it */
+    volatile uint64 gbp_dml_base_lsn; /* page lsn when the pending change left the page (base version) */
+    ub_rw_lock_local_t gbp_lock_local; /* node-local S/WW ref counts + edge spinlocks for the GBP lock */
     volatile uint8 gbp_reload_in_progress; /* GBP->LBP reload in progress, readers must wait */
     volatile uint16 gbp_reload_sid; /* session id that owns reload, OG_INVALID_ID16 if none */
     volatile uint32 gbp_reload_generation; /* incremented after each successful GBP reload */
+    bool8 gbp_version_valid;
+    atomic32_t gbp_version_seq;
+    uint16 gbp_version_owner;
+    uint64 gbp_version_timeline;
+    uint64 gbp_version_lsn;
 
     volatile uint8 is_edp;  // used only in DTC, 0: no, 1: yes, this page is old version, can be discard only after
                             // latest version in other instance is cleaned. Not dirty, but stale.
@@ -213,6 +226,9 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
 
     log_point_t trunc_point;
     uint64 lastest_lfn;
+    /* Monotonic position in the standby checkpoint queue, assigned at enqueue.
+     * Used to order per-source replay-completion watermarks against page flush. */
+    uint64 ckpt_enqueue_seq;
 
     volatile uint8 is_fixed;  // true means this control has been fixed according to buf res after recovery
                               // reset to 0 when get page ownership
@@ -226,12 +242,23 @@ typedef struct __attribute__((aligned(128))) st_buf_ctrl
     remote_page_info_t *shmem_page_meta;  // points to the metadata of a compound page in shared memory
     page_head_t *shmem_page_addr;
     bool32 is_in_gbp;
+    uint32 gbp_slot_generation; /* generation this ctrl was bound to; 0 means unbound */
+    uint64 disk_expect_lsn;     /* lower bound left by eviction; 0 means no bound */
 
     struct st_buf_ctrl *ckpt_prev;
     struct st_buf_ctrl *ckpt_next;
-    struct st_buf_ctrl *prev;  // for LRU queue or free control list
-    struct st_buf_ctrl *next;  // for LRU queue or free control list
-    knl_scn_t edp_scn;         // set when become edp
+    struct st_buf_ctrl *prev;       // for LRU queue or free control list
+    struct st_buf_ctrl *next;       // for LRU queue or free control list
+    knl_scn_t edp_scn;   // set when become edp
+    /* Parallel only: first redo of this dirty period, and 1-based min-heap index (0 = not in heap). */
+    uint64 dirty_redo_lsn;
+    uint32 para_trunc_heap_idx;
+    /*
+     * Latest copied redo of this page (parallel WAL). Published before the next
+     * modifier runs, so a later group on another lane is not flushed first.
+     * 0 means none. Layout is private to knl_parallel_log.c.
+     */
+    volatile uint64 para_redo_pub;
 } buf_ctrl_t;
 
 typedef struct st_buf_rbp_ctrl {
@@ -421,8 +448,10 @@ buf_ctrl_t *buf_alloc_compress(knl_session_t *session, page_id_t wanted_page, la
 buf_ctrl_t *buf_try_alloc_compress(knl_session_t *session, page_id_t wanted_page, latch_mode_t mode, uint32 options,
                                    buf_add_pos_t add_pos);
 /** Evict a page from shmem: invalidate metadata, remove from hash, and demote in LRU. */
-status_t buf_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, remote_page_info_t *out_shmem_page_meta,
+status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, remote_page_info_t *out_shmem_page_meta,
                          bool32 list_locked);
+/* Join remaster: flush + evict a GBP page whose partition moved to another master. */
+status_t buf_gbp_demote_for_remaster(knl_session_t *session, page_id_t page_id);
 void buf_lru_add_ctrl(buf_lru_list_t *list, buf_ctrl_t *ctrl, buf_add_pos_t pos);
 void buf_stash_marked_page(buf_set_t *set, buf_lru_list_t *list, buf_ctrl_t *ctrl);
 void buf_balance_set_list(buf_set_t *set);

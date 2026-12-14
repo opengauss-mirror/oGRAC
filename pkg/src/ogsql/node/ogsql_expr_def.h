@@ -347,6 +347,7 @@ typedef enum en_optmz_mode {
     OPTIMIZE_AS_PARAM,
     OPTIMIZE_AS_CONST,
     OPTMZ_AS_HASH_TABLE,
+    OPTMZ_QUANTIFIED_SUBQUERY,
     OPTMZ_INVAILD = 100
 } optmz_mode_t;
 
@@ -413,7 +414,9 @@ typedef struct st_expr_node {
     bool8 parent_ref : 1;     // true means is already added to parent refs
     bool8 is_pkg : 1;         // if in user defined pkg
     uint8 lang_type;          // for proc/func lang type
-    uint8 unused[2];
+    uint8 ident_quoted : 1;   // name from a quoted identifier, keep its case
+    uint8 unused : 7;
+    uint8 unused2;
 
     json_func_attr_t json_func_attr; // for json_value/json_query/json_mergepatch
     distinct_t dis_info;
@@ -600,6 +603,7 @@ static inline bool32 chk_if_reserved_word_constant(reserved_wid_t type)
 #define VA_EXCL_PROC     0x00000008
 #define VA_EXCL_CASE     0x00000010
 #define VA_EXCL_ARRAY    0x00000020
+#define VA_EXCL_ROOT     0x00000040
 
 #define ANCESTOR_IDX 0
 #define PARENT_IDX 1

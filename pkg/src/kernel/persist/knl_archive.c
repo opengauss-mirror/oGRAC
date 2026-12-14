@@ -1,29 +1,19 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * knl_archive.c
- *
- *
- * IDENTIFICATION
- * src/kernel/persist/knl_archive.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_archive_module.h"
+#include "knl_database.h"
+#include "knl_redo_mailbox.h"
 #include "knl_archive.h"
+#include "knl_para_archive.h"
 #include "cm_file.h"
 #include "knl_context.h"
 #include "knl_ctrl_restore.h"
@@ -36,6 +26,7 @@
 #include "dtc_backup.h"
 #include "knl_lrepl_meta.h"
 #include "cm_malloc.h"
+#include "cm_checksum.h"
 
 #define OG_MIN_FREE_LOGS 2
 
@@ -62,6 +53,8 @@ const arch_func_context g_arch_func[] = {
     {"ARCHIVE_FORMAT_WITH_LSN_STANDBY", DBSTOR_ARCH_RW_BUF_NUM, arch_proc_init_dbstor, arch_need_archive_dbstor,
      arch_dbstor_archive, arch_check_cont_archived_log_dbstor, arch_write_proc_dbstor, arch_log_point_dbstor,
      arch_auto_clean_standby},
+    {"ARCHIVE_FORMAT", ARCH_RW_BUF_NUM, arch_proc_init_file, arch_need_archive_para, arch_para_archive,
+     arch_check_cont_archived_log_file, arch_write_proc_file, arch_log_point_para, arch_auto_clean_para},
 };
 
 typedef struct st_arch_file_attr {
@@ -94,6 +87,9 @@ void arch_set_arch_end(knl_session_t *session, uint32 end, uint32 node_id)
 
 status_t arch_save_node_ctrl(knl_session_t *session, uint32 node_id, uint32 start_asn, uint32 end_asn)
 {
+    if (dtc_use_shared_standby_ctrl(session)) {
+        return dtc_save_standby_archive_range(session, node_id, start_asn, end_asn);
+    }
     if (session->kernel->attr.clustered) {
         ctrlfile_t *ctrlfile = NULL;
         database_t *db = &session->kernel->db;
@@ -766,14 +762,14 @@ status_t arch_create_open_file(arch_proc_context_t *proc_ctx, const char *file_n
     return OG_SUCCESS;
 }
 
-void arch_set_first_scn(void *buf, knl_scn_t *scn)
+void arch_set_first_scn(void *buf, uint32 data_size, knl_scn_t *scn)
 {
     log_batch_t *batch = (log_batch_t *)(buf);
     if (batch == NULL) {
         OG_LOG_RUN_ERR("[DTC RCY] batch is null");
         return;
     }
-    if (!dtc_rcy_validate_batch(batch)) {
+    if (!dtc_rcy_validate_batch(batch, data_size)) {
         return;
     }
     *scn = batch->scn;
@@ -792,10 +788,10 @@ status_t arch_check_log_valid(int32 data_size, char *buf)
                 data_size, invalide_size);
             return OG_ERROR;
         }
-        if (buffer_size < batch->size) {
+        if (buffer_size < batch->size || buffer_size < batch->space_size) {
             break;
         }
-        if (!dtc_rcy_validate_batch(batch)) {
+        if (!dtc_rcy_validate_batch(batch, (uint32)buffer_size)) {
             OG_LOG_RUN_ERR("[ARCH] batch is invalidate, read_size[%d], invalide_size[%u]",
                 data_size, invalide_size);
             return OG_ERROR;
@@ -1041,7 +1037,7 @@ status_t arch_flush_head(device_type_t arch_file_type, const char *dst_name, arc
         return OG_ERROR;
     }
  
-    arch_set_first_scn(arch_buf->aligned_buf, &first_scn);
+    arch_set_first_scn(arch_buf->aligned_buf, (uint32)data_size, &first_scn);
     head->first = first_scn;
     head->last = OG_INVALID_ID64;
     head->first_lsn = proc_ctx->last_archived_log_record.start_lsn;
@@ -1053,8 +1049,7 @@ status_t arch_flush_head(device_type_t arch_file_type, const char *dst_name, arc
     head->block_size = head_size;
     head->dbid = session->kernel->db.ctrl.core.dbid;
     head->rcy_off = 0;
-    ret = memset_sp(head->unused, OG_LOG_HEAD_RESERVED_BYTES, 0, OG_LOG_HEAD_RESERVED_BYTES);
-    knl_securec_check(ret);
+    log_head_clear_unused_preserve_file_id(head);
 
     log_calc_head_checksum(session, head);
     if (cm_write_device(arch_file_type, dst_file, 0, head, head_size) != OG_SUCCESS) {
@@ -1288,7 +1283,7 @@ static status_t arch_write_arch_file_nocompress(knl_session_t *session, aligned_
     device_type_t arch_file_type = arch_get_device_type(arch_files->arch_file_name);
 
     read_size = CM_CALC_ALIGN(sizeof(log_file_head_t), logfile->ctrl->block_size);
-    if (cm_read_device_nocheck(arch_file_type, arch_files->src_file,
+    if (cm_read_device_nocheck(logfile->ctrl->type, arch_files->src_file,
         file_offset, buf.aligned_buf, read_size, &data_size) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[ARCHIVE] failed to read archive log file %s offset size %llu actual read size %u",
             arch_files->src_name, logfile->head.write_pos - left_size, read_size);
@@ -1296,6 +1291,10 @@ static status_t arch_write_arch_file_nocompress(knl_session_t *session, aligned_
     }
 
     log_file_head_t *arch_log_head = (log_file_head_t *)buf.aligned_buf;
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
+        *arch_log_head = logfile->head;
+    }
+    log_head_set_file_id(arch_log_head, logfile->ctrl->file_id);
     arch_log_head->dbid = session->kernel->db.ctrl.core.dbid;
     log_calc_head_checksum(session, arch_log_head);
 
@@ -1417,6 +1416,10 @@ static status_t arch_write_arch_file_compress(knl_session_t *session, aligned_bu
 
     // Update archived logfile head if compression needed
     log_file_head_t *arch_log_head = (log_file_head_t *)buf.aligned_buf;
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
+        *arch_log_head = logfile->head;
+    }
+    log_head_set_file_id(arch_log_head, logfile->ctrl->file_id);
     arch_log_head->dbid = session->kernel->db.ctrl.core.dbid;
     if (logfile->head.cmp_algorithm != COMPRESS_LZ4) {
         arch_log_head->cmp_algorithm = DEFAULT_ARCH_COMPRESS_ALGO;
@@ -1669,8 +1672,7 @@ status_t arch_flush_head_by_arch_ctrl(knl_session_t *session, arch_ctrl_t *arch_
     head->real_size = arch_ctrl->real_size;
     head->rcy_off = 0;
 
-    ret = memset_sp(head->unused, OG_LOG_HEAD_RESERVED_BYTES, 0, OG_LOG_HEAD_RESERVED_BYTES);
-    knl_securec_check(ret);
+    log_head_clear_unused_preserve_file_id(head);
  
     log_calc_head_checksum(session, head);
     if (cm_write_device(arch_file_type, dst_file, 0, head, head_size) != OG_SUCCESS) {
@@ -1709,8 +1711,8 @@ void arch_record_arch_ctrl(knl_session_t *session, arch_ctrl_record_info_t *arch
     }
 }
 
-status_t arch_save_archinfo(knl_session_t *session, arch_ctrl_record_info_t *arch_ctrl_record_info,
-                            uint32 archived_start, uint32 archived_end, uint32 end_pos)
+static status_t arch_save_archinfo_with_buf(knl_session_t *session, arch_ctrl_record_info_t *arch_ctrl_record_info,
+    uint32 archived_start, uint32 archived_end, uint32 end_pos, aligned_buf_t *head_buf)
 {
     log_file_head_t *log_head = arch_ctrl_record_info->log_head;
     int64 real_file_size = arch_ctrl_record_info->real_file_size;
@@ -1724,7 +1726,7 @@ status_t arch_save_archinfo(knl_session_t *session, arch_ctrl_record_info_t *arc
     proc_ctx->curr_arch_size += real_file_size;
 
     int32 head_size = CM_CALC_ALIGN(sizeof(log_file_head_t), arch_ctrl->block_size);
-    aligned_buf_t *arch_buf = &proc_ctx->arch_rw_buf.aligned_buf;
+    aligned_buf_t *arch_buf = head_buf != NULL ? head_buf : &proc_ctx->arch_rw_buf.aligned_buf;
     if (arch_flush_head_by_arch_ctrl(session, arch_ctrl, head_size, arch_buf) != OG_SUCCESS) {
         cm_spin_unlock(&proc_ctx->record_lock);
         OG_LOG_RUN_ERR("[ARCH] failed to flush file head by arch_ctrl.");
@@ -1751,8 +1753,14 @@ status_t arch_save_archinfo(knl_session_t *session, arch_ctrl_record_info_t *arc
     return OG_SUCCESS;
 }
 
-status_t arch_record_archinfo(knl_session_t *session, const char *file_name,
-                              log_file_head_t *log_head, arch_proc_context_t *proc_ctx)
+status_t arch_save_archinfo(knl_session_t *session, arch_ctrl_record_info_t *arch_ctrl_record_info,
+    uint32 archived_start, uint32 archived_end, uint32 end_pos)
+{
+    return arch_save_archinfo_with_buf(session, arch_ctrl_record_info, archived_start, archived_end, end_pos, NULL);
+}
+
+static status_t arch_record_archinfo_with_buf(knl_session_t *session, const char *file_name,
+    log_file_head_t *log_head, arch_proc_context_t *proc_ctx, aligned_buf_t *head_buf)
 {
     arch_context_t *arch_ctx = &session->kernel->arch_ctx;
     uint32 node_id = arch_get_proc_node_id(proc_ctx);
@@ -1779,7 +1787,8 @@ status_t arch_record_archinfo(knl_session_t *session, const char *file_name,
     cm_spin_lock(&proc_ctx->record_lock, NULL);
     arch_ctrl_record_info_t arch_ctrl_record_info = {real_file_size, 0, node_id, 0,
                                                      NULL, file_name, log_head, proc_ctx};
-    if (arch_save_archinfo(session, &arch_ctrl_record_info, archived_start, archived_end, end_pos) != OG_SUCCESS) {
+    if (arch_save_archinfo_with_buf(session, &arch_ctrl_record_info, archived_start, archived_end, end_pos,
+        head_buf) != OG_SUCCESS) {
         cm_spin_unlock(&proc_ctx->record_lock);
         CM_ABORT(0,
                  "[ARCH] ABORT INFO: save core control file failed when record archive log file %s for "
@@ -1788,6 +1797,28 @@ status_t arch_record_archinfo(knl_session_t *session, const char *file_name,
     }
     cm_spin_unlock(&proc_ctx->record_lock);
     return OG_SUCCESS;
+}
+
+status_t arch_record_archinfo(knl_session_t *session, const char *file_name,
+    log_file_head_t *log_head, arch_proc_context_t *proc_ctx)
+{
+    return arch_record_archinfo_with_buf(session, file_name, log_head, proc_ctx, NULL);
+}
+
+/* Cluster file-redo promotion runs before primary archive buffers are initialized. */
+status_t arch_try_record_promote_archinfo(knl_session_t *session, uint32 dest_pos, const char *file_name,
+    log_file_head_t *head, aligned_buf_t *head_buf)
+{
+    if (head_buf == NULL || head_buf->aligned_buf == NULL || head->block_size == 0 ||
+        head_buf->buf_size < CM_CALC_ALIGN(sizeof(log_file_head_t), head->block_size)) {
+        OG_LOG_RUN_ERR("[ARCH] invalid temporary archive head buffer during cluster promotion");
+        return OG_ERROR;
+    }
+    if (arch_archive_log_recorded(session, head->rst_id, head->asn, dest_pos, session->kernel->id)) {
+        return OG_SUCCESS;
+    }
+    arch_proc_context_t *proc_ctx = &session->kernel->arch_ctx.arch_proc[dest_pos - 1];
+    return arch_record_archinfo_with_buf(session, file_name, head, proc_ctx, head_buf);
 }
 
 status_t arch_try_record_archinfo(knl_session_t *session, uint32 dest_pos, const char *file_name,
@@ -2277,6 +2308,145 @@ bool32 arch_can_be_cleaned(arch_check_log_point check_log_point_func, arch_ctrl_
     return check_log_point_func(curr_rcy_point, rcy_point, backup_rcy, def->force_delete);
 }
 
+typedef struct st_arch_build_hold {
+    uint32 checksum;
+    uint32 dbid;
+    uint64 build_id;
+    log_point_t point;
+    uint32 history;
+    char peer_host[OG_HOST_NAME_BUFFER_SIZE];
+} arch_build_hold_t;
+
+/* All source instances use the same control file path. Keep the handoff
+ * records on that storage so the build coordinator can protect remote redo. */
+static status_t arch_build_hold_io(knl_session_t *session, uint32 node_id, const char *suffix,
+    arch_build_hold_t *hold, bool32 write)
+{
+    char path[OG_FILE_NAME_BUFFER_SIZE];
+    const char *ctrl = session->kernel->db.ctrlfiles.items[0].name;
+    if (snprintf_s(path, sizeof(path), sizeof(path) - 1, "%s.build_%u_%s", ctrl, node_id, suffix) < 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "build archive hold path");
+        return OG_ERROR;
+    }
+    device_type_t type = cm_device_type(path);
+    bool32 exists = cm_exist_device(type, path);
+    if (!write && !exists) {
+        hold->build_id = 0;
+        return OG_SUCCESS;
+    }
+
+    aligned_buf_t buf = {0};
+    OG_RETURN_IFERR(cm_aligned_malloc(OG_DFLT_CTRL_BLOCK_SIZE, "build archive hold", &buf));
+    int32 handle = OG_INVALID_HANDLE;
+    uint32 flags = O_BINARY | O_SYNC | (write ? O_RDWR : O_RDONLY);
+    status_t status = write && !exists ? cm_create_device(path, type, flags | O_EXCL, &handle) :
+        cm_open_device(path, type, flags, &handle);
+    if (status == OG_SUCCESS) {
+        arch_build_hold_t *data = (arch_build_hold_t *)buf.aligned_buf;
+        if (write) {
+            errno_t ret = memset_s(data, OG_DFLT_CTRL_BLOCK_SIZE, 0, OG_DFLT_CTRL_BLOCK_SIZE);
+            knl_securec_check(ret);
+            data->dbid = hold->dbid;
+            data->build_id = hold->build_id;
+            data->point = hold->point;
+            data->history = hold->history;
+            ret = memcpy_s(data->peer_host, sizeof(data->peer_host), hold->peer_host, sizeof(hold->peer_host));
+            knl_securec_check(ret);
+            data->checksum = cm_get_checksum(&data->dbid, sizeof(*data) - sizeof(data->checksum));
+            status = cm_write_device(type, handle, 0, data, OG_DFLT_CTRL_BLOCK_SIZE);
+            if (status == OG_SUCCESS) {
+                status = cm_fdatasync_device(type, handle);
+            }
+        } else {
+            status = cm_read_device(type, handle, 0, data, OG_DFLT_CTRL_BLOCK_SIZE);
+            if (status == OG_SUCCESS) {
+                if (data->checksum != cm_get_checksum(&data->dbid, sizeof(*data) - sizeof(data->checksum)) ||
+                    data->peer_host[sizeof(data->peer_host) - 1] != '\0') {
+                    OG_LOG_RUN_ERR("[ARCH] invalid build archive hold record %s", path);
+                    status = OG_ERROR;
+                } else {
+                    *hold = *data;
+                }
+            }
+        }
+        cm_close_device(type, &handle);
+    }
+    cm_aligned_free(&buf);
+    return status;
+}
+
+static status_t arch_build_pending(knl_session_t *session, uint32 node_id, arch_build_hold_t *hold)
+{
+    OG_RETURN_IFERR(arch_build_hold_io(session, node_id, "hold", hold, OG_FALSE));
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    if (hold->build_id == 0 || hold->dbid != core->dbid || hold->history != core->resetlogs.rst_id) {
+        hold->build_id = 0;
+        return OG_SUCCESS;
+    }
+    arch_build_hold_t ack = {0};
+    /* The coordinator owns the hold and the source sender owns the ACK.
+     * A late ACK can never remove a newer hold written by the coordinator. */
+    if (arch_build_hold_io(session, node_id, "ack", &ack, OG_FALSE) != OG_SUCCESS) {
+        /* An unreadable acknowledgment is equivalent to no handoff. */
+        cm_reset_error();
+    } else if (ack.build_id == hold->build_id && ack.dbid == hold->dbid && ack.history == hold->history) {
+        hold->build_id = 0;
+    }
+    return OG_SUCCESS;
+}
+
+status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_id, log_point_t point)
+{
+    if (!db_dual_cluster_primary(session)) {
+        return OG_SUCCESS;
+    }
+    if (point.asn == OG_INVALID_ASN || build_id == 0) {
+        OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "invalid redo point for archive retention");
+        return OG_ERROR;
+    }
+    arch_build_hold_t previous = {0};
+    OG_RETURN_IFERR(arch_build_pending(session, node_id, &previous));
+    const char *peer_host = session->kernel->backup_ctx.bak.peer_host;
+    if (previous.build_id != 0) {
+        if (strcmp(previous.peer_host, peer_host) != 0) {
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "another standby has a pending BUILD archive handoff");
+            return OG_ERROR;
+        }
+        if (LOG_POINT_FILE_LT(previous.point, point)) {
+            /* Until the replacement build attaches, preserve the older range. */
+            point = previous.point;
+        }
+    }
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    arch_build_hold_t hold = { .dbid = core->dbid, .build_id = build_id, .point = point,
+        .history = core->resetlogs.rst_id };
+    errno_t ret = strcpy_s(hold.peer_host, sizeof(hold.peer_host), peer_host);
+    knl_securec_check(ret);
+    OG_RETURN_IFERR(arch_build_hold_io(session, node_id, "hold", &hold, OG_TRUE));
+    OG_LOG_RUN_INF("[ARCH] retain BUILD %llu node %u from resetlog %u ASN %u",
+        (unsigned long long)build_id, node_id, point.rst_id, point.asn);
+    return OG_SUCCESS;
+}
+
+bool32 arch_build_handoff(knl_session_t *session, uint64 build_id)
+{
+    uint32 node_id = session->kernel->id;
+    arch_build_hold_t hold = {0};
+    if (arch_build_pending(session, node_id, &hold) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    if (hold.build_id != build_id) {
+        return OG_TRUE;
+    }
+    if (arch_build_hold_io(session, node_id, "ack", &hold, OG_TRUE) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_FALSE;
+    }
+    OG_LOG_RUN_INF("[ARCH] hand off BUILD %llu node %u to redo sender", (unsigned long long)build_id, node_id);
+    return OG_TRUE;
+}
+
 static bool32 arch_needed_by_backup(knl_session_t *session, uint32 asn)
 {
     bak_context_t *backup_ctx = &session->kernel->backup_ctx;
@@ -2328,6 +2498,16 @@ status_t arch_do_real_clean(knl_session_t *session, arch_proc_context_t *proc_ct
 
     cm_spin_lock(&proc_ctx->record_lock, NULL);
 
+    arch_build_hold_t hold = {0};
+    /* A durable BUILD hold outlives the transport switch. Keep its archives
+     * until the matching handoff ACK, even if dual-cluster mode is disabled. */
+    if (DB_ATTR_CLUSTER(session) && DB_IS_PRIMARY(&session->kernel->db) &&
+        proc_ctx->data_type == ARCH_DATA_TYPE_FILE &&
+        arch_build_pending(session, session->kernel->id, &hold) != OG_SUCCESS) {
+        cm_spin_unlock(&proc_ctx->record_lock);
+        return OG_ERROR;
+    }
+
     arch_get_files_num(session, proc_ctx->arch_id - 1, session->kernel->id, &arch_num);
     OG_LOG_RUN_INF("[ARCH] current arch file num %u, start %u, end %u, size %lld",
                    arch_num, archived_start, archived_end, proc_ctx->curr_arch_size);
@@ -2342,6 +2522,14 @@ status_t arch_do_real_clean(knl_session_t *session, arch_proc_context_t *proc_ct
             if (!clean_skip) {
                 clean_num++;
             }
+            continue;
+        }
+
+        log_point_t archive_point = {0};
+        archive_point.rst_id = arch_ctrl->rst_id;
+        archive_point.asn = arch_ctrl->asn;
+        if (hold.build_id != 0 && !LOG_POINT_FILE_LT(archive_point, hold.point)) {
+            clean_skip = OG_TRUE;
             continue;
         }
 
@@ -2825,7 +3013,11 @@ void arch_check_cont_archived_log_file(arch_proc_context_t *proc_ctx)
         return;
     }
 
-    log_point_t *contflush_point = &session->kernel->lrcv_ctx.contflush_point;
+    lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+    if (lrcv == NULL) {
+        return;
+    }
+    log_point_t *contflush_point = &lrcv->contflush_point;
     if (LOG_POINT_FILE_LT(*contflush_point, rcy_point)) {
         contflush_point->rst_id = rcy_point.rst_id;
         contflush_point->asn = rcy_point.asn;
@@ -2940,6 +3132,16 @@ static void arch_proc(thread_t *thread)
     cm_set_thread_name("arch_proc");
     KNL_SESSION_SET_CURR_THREADID(session, cm_get_current_thread_id());
     while (!thread->closed) {
+        if (__atomic_load_n(&proc_ctx->role_pause_requested, __ATOMIC_ACQUIRE)) {
+            /* Acknowledge only between complete archive/cleanup iterations. */
+            __atomic_store_n(&proc_ctx->role_paused, OG_TRUE, __ATOMIC_RELEASE);
+            while (!thread->closed &&
+                __atomic_load_n(&proc_ctx->role_pause_requested, __ATOMIC_ACQUIRE)) {
+                cm_sleep(10);
+            }
+            __atomic_store_n(&proc_ctx->role_paused, OG_FALSE, __ATOMIC_RELEASE);
+            continue;
+        }
         if (!DB_IS_PRIMARY(&session->kernel->db) || DB_NOT_READY(session) || !proc_ctx->enabled) {
             cm_sleep(2000);
             continue;
@@ -3576,7 +3778,8 @@ status_t arch_init(knl_session_t *session)
     arch_ctx->force_archive_param.force_archive = OG_FALSE;
     arch_ctx->force_archive_param.end_lsn = OG_INVALID_ID64;
     arch_ctx->force_archive_param.failed = OG_FALSE;
-    arch_ctx->data_type = cm_dbs_is_enable_dbs() == OG_TRUE ? ARCH_DATA_TYPE_DBSTOR : ARCH_DATA_TYPE_FILE;
+    arch_ctx->data_type = para_arch_select_data_type(cm_dbs_is_enable_dbs() == OG_TRUE,
+                                                     ENABLE_PARA_LOG_FLUSH(session));
     value = cm_get_config_value(config, g_arch_func[arch_ctx->data_type].archive_format_name);
     if (arch_set_format(arch_ctx, value)) {
         return OG_ERROR;
@@ -3606,6 +3809,10 @@ status_t arch_init(knl_session_t *session)
     }
 
     arch_ctx->initialized = OG_TRUE;
+    if (arch_ctx->data_type == ARCH_DATA_TYPE_PARA) {
+        OG_LOG_RUN_INF("[PARA ARCH] mode data_type=PARA node=%u dest=%s", session->kernel->id,
+                       arch_ctx->arch_proc[0].arch_dest);
+    }
     OG_LOG_RUN_INF("[ARCH] Initialization complete");
     return OG_SUCCESS;
 }
@@ -3788,19 +3995,59 @@ status_t arch_set_dest(arch_context_t *arch_ctx, char *value, uint32 pos)
     return OG_SUCCESS;
 }
 
+/* Called with dest_lock held, before publishing a destination state change. */
+static status_t arch_check_protection_dest_state(knl_session_t *session, uint32 cur_pos,
+    arch_dest_state_t dest_status)
+{
+    knl_attr_t *attr = &session->kernel->attr;
+    arch_attr_t *dest = &attr->arch_attr[cur_pos];
+    if (!DB_IS_PRIMARY(&session->kernel->db) || !MODE_MAX_PROTECTION(&session->kernel->db) ||
+        dest_status == STATE_ENABLE || !dest->enable || dest->dest_mode != LOG_ARCH_DEST_SERVICE ||
+        !arch_dest_state_match_role(session, dest)) {
+        return OG_SUCCESS;
+    }
+
+    uint32 standby_count = 0;
+    uint32 sync_count = 0;
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        arch_attr_t *other = &attr->arch_attr[i];
+        if (i == cur_pos || !other->enable || other->dest_mode != LOG_ARCH_DEST_SERVICE ||
+            !arch_dest_state_match_role(session, other)) {
+            continue;
+        }
+        standby_count++;
+        if (other->net_mode == LOG_NET_TRANS_MODE_SYNC) {
+            sync_count++;
+        }
+    }
+
+    if (attr->quorum_any == 0 && sync_count == 0) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", cannot disable the last enabled SYNC destination in maximum protection mode");
+        return OG_ERROR;
+    }
+    if (attr->quorum_any > standby_count) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION,
+            ", cannot disable destination: maximum protection mode requires enough enabled standbys for QUORUM ANY");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 cur_pos, bool32 notify)
 {
     arch_context_t *arch_ctx = &session->kernel->arch_ctx;
     arch_proc_context_t *proc_ctx = &arch_ctx->arch_proc[cur_pos];
     knl_attr_t *attr = &session->kernel->attr;
+    arch_dest_state_t dest_status;
 
     cm_spin_lock(&arch_ctx->dest_lock, NULL);
     if (cm_strcmpi(value, "DEFER") == 0) {
-        proc_ctx->dest_status = STATE_DEFER;
+        dest_status = STATE_DEFER;
     } else if (cm_strcmpi(value, "ALTERNATE") == 0) {
-        proc_ctx->dest_status = STATE_ALTERNATE;
+        dest_status = STATE_ALTERNATE;
     } else if (cm_strcmpi(value, "ENABLE") == 0) {
-        proc_ctx->dest_status = STATE_ENABLE;
+        dest_status = STATE_ENABLE;
     } else {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "archive_dest_state_n");
         cm_spin_unlock(&arch_ctx->dest_lock);
@@ -3808,18 +4055,25 @@ status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 c
     }
 
     if (!notify) {
+        proc_ctx->dest_status = dest_status;
         cm_spin_unlock(&arch_ctx->dest_lock);
         return OG_SUCCESS;
     }
 
+    if (arch_check_protection_dest_state(session, cur_pos, dest_status) != OG_SUCCESS) {
+        cm_spin_unlock(&arch_ctx->dest_lock);
+        return OG_ERROR;
+    }
+
     bool32 enable_orig = attr->arch_attr[cur_pos].enable;
-    attr->arch_attr[cur_pos].enable = (bool32)(proc_ctx->dest_status == STATE_ENABLE);
+    attr->arch_attr[cur_pos].enable = (bool32)(dest_status == STATE_ENABLE);
     if (arch_check_dest_service(attr, &attr->arch_attr[cur_pos], cur_pos) != OG_SUCCESS) {
         attr->arch_attr[cur_pos].enable = enable_orig;
         cm_spin_unlock(&arch_ctx->dest_lock);
         return OG_ERROR;
     }
 
+    proc_ctx->dest_status = dest_status;
     arch_ctx->arch_dest_state_changed = OG_TRUE;
     OG_LOG_RUN_INF("ARCHIVE_DEST_STATE_%d is changed to %s", cur_pos + 1,
                    attr->arch_attr[cur_pos].enable ? "ENABLE" : "DISABLE");
@@ -4003,7 +4257,10 @@ char *arch_get_dest_type(knl_session_t *session, uint32 id, arch_attr_t *attr, b
     }
 
     if (attr->enable) {
-        lrcv_context_t *lrcv = &session->kernel->lrcv_ctx;
+        lrcv_context_t *lrcv = lrcv_get_local_stream(session);
+        if (lrcv == NULL) {
+            return "UNKNOWN";
+        }
         if (lrcv->status == LRCV_DISCONNECTED || lrcv->status == LRCV_NEED_REPAIR ||
             lrcv_get_primary_server(session, 0, host, OG_HOST_NAME_BUFFER_SIZE, &port) != OG_SUCCESS) {
             return "UNKNOWN";
@@ -4474,7 +4731,8 @@ status_t arch_process_existed_archfile(knl_session_t *session, const char *arch_
     dtc_node_ctrl_t *node_ctrl = dtc_my_ctrl(session);
     for (uint32 i = node_ctrl->archived_start; i != node_ctrl->archived_end;) {
         arch_ctrl = db_get_arch_ctrl(session, i, session->kernel->id);
-        if (arch_ctrl->asn == head.asn && arch_ctrl->rst_id == head.rst_id) {
+        if (arch_ctrl->asn == head.asn && arch_ctrl->rst_id == head.rst_id &&
+            strcmp(arch_ctrl->name, arch_name) == 0) {
             proc_ctx->curr_arch_size -= (int64)arch_ctrl->blocks * arch_ctrl->block_size;
             arch_ctrl->recid = 0;
             if (db_save_arch_ctrl(session, i, session->kernel->id,
@@ -4492,6 +4750,9 @@ status_t arch_process_existed_archfile(knl_session_t *session, const char *arch_
 
 static status_t log_try_get_file_offset(knl_session_t *session, log_file_t *logfile, aligned_buf_t *buf)
 {
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        return OG_SUCCESS;
+    }
     uint64 size = (uint64)logfile->ctrl->size - logfile->head.write_pos;
     size = (size > buf->buf_size) ? buf->buf_size : size;
 
@@ -4527,6 +4788,19 @@ status_t arch_archive_redo(knl_session_t *session, log_file_t *logfile, aligned_
 {
     char arch_file_name[OG_FILE_NAME_BUFFER_SIZE] = { 0 };
     bool32 ignore_data = OG_FALSE;
+
+    if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        redo_mb_snapshot_t snapshot;
+        bool32 exists = OG_FALSE;
+        OG_RETURN_IFERR(redo_mailbox_load(session, logfile->ctrl->node_id, &snapshot, &exists));
+        uint32 file_id = (uint32)logfile->ctrl->file_id;
+        if (exists && (file_id >= snapshot.file_hwm ||
+            (snapshot.files[file_id].flags & (REDO_MB_FILE_READY | REDO_MB_FILE_SEALED)) !=
+            (REDO_MB_FILE_READY | REDO_MB_FILE_SEALED))) {
+            *is_continue = OG_TRUE;
+            return OG_SUCCESS;
+        }
+    }
 
     if (log_init_file_head(session, logfile) != OG_SUCCESS) {
         return OG_ERROR;
@@ -5044,6 +5318,7 @@ status_t arch_get_tmp_file_last_lsn(char *buf, int32 size_read, uint64 *lsn, uin
     int32 buffer_size = size_read;
     uint32 invalide_size = 0;
     log_batch_t *batch = NULL;
+    log_batch_t *last_valid_batch = NULL;
     while (buffer_size >= sizeof(log_batch_t)) {
         batch = (log_batch_t *)(buf + invalide_size);
         if (batch == NULL) {
@@ -5051,22 +5326,23 @@ status_t arch_get_tmp_file_last_lsn(char *buf, int32 size_read, uint64 *lsn, uin
                            size_read, invalide_size);
             return OG_ERROR;
         }
-        if (buffer_size < batch->size) {
+        if (buffer_size < batch->size || buffer_size < batch->space_size) {
             break;
         }
-        if (!dtc_rcy_validate_batch(batch)) {
+        if (!dtc_rcy_validate_batch(batch, (uint32)buffer_size)) {
             OG_LOG_RUN_ERR("[DTC RCY] batch is invalidate, read_size[%d], invalide_size[%u]",
                            size_read, invalide_size);
             return OG_ERROR;
         }
+        last_valid_batch = batch;
         invalide_size += batch->space_size;
         buffer_size -= batch->space_size;
     }
-    if (batch == NULL) {
+    if (last_valid_batch == NULL) {
         OG_LOG_RUN_ERR("[DTC RCY] batch is null, read_size[%d]", size_read);
         return OG_ERROR;
     }
-    *lsn = batch->lsn;
+    *lsn = last_valid_batch->lsn;
     *data_size = invalide_size;
     return OG_SUCCESS;
 }
@@ -5604,6 +5880,80 @@ status_t arch_init_proc_standby()
     return OG_SUCCESS;
 }
 
+status_t arch_pause_primary(knl_session_t *session)
+{
+    if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || cm_dbs_is_enable_dbs()) {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i < OG_MAX_ARCH_DEST; i++) {
+        arch_proc_context_t *proc = &session->kernel->arch_ctx.arch_proc[i];
+        if (proc->read_thread.id == 0) {
+            continue;
+        }
+        __atomic_store_n(&proc->role_pause_requested, OG_TRUE, __ATOMIC_RELEASE);
+        for (;;) {
+            if (proc->read_thread.closed) {
+                OG_LOG_RUN_ERR("[ARCH] archive worker closed during role handover, dest=%u", i + 1);
+                return OG_ERROR;
+            }
+            if (__atomic_load_n(&proc->role_paused, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            cm_sleep(10);
+        }
+    }
+    return OG_SUCCESS;
+}
+
+void arch_resume_primary(knl_session_t *session)
+{
+    if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || cm_dbs_is_enable_dbs()) {
+        return;
+    }
+    for (uint32 i = 0; i < OG_MAX_ARCH_DEST; i++) {
+        __atomic_store_n(&session->kernel->arch_ctx.arch_proc[i].role_pause_requested,
+            OG_FALSE, __ATOMIC_RELEASE);
+    }
+}
+
+static status_t arch_start_file_procs_primary(knl_session_t *session)
+{
+    arch_context_t *ctx = &session->kernel->arch_ctx;
+    OG_RETURN_IFERR(arch_pause_primary(session));
+    OG_RETURN_IFERR(arch_update_arch_ctrl(session->kernel->id));
+    for (uint32 i = 0; i < OG_MAX_ARCH_DEST; i++) {
+        arch_proc_context_t *proc = &ctx->arch_proc[i];
+        if (proc->arch_dest[0] == '\0') {
+            continue;
+        }
+        /* The old worker is parked. Discard its former layout cursor, not its
+         * buffers, compression context or thread handles. Reload durable state. */
+        proc->last_file_id = OG_INVALID_ID32;
+        proc->next_file_id = OG_INVALID_ID32;
+        proc->curr_arch_size = 0;
+        proc->last_archived_log.arch_log = 0;
+        proc->is_force_archive = OG_FALSE;
+        proc->write_failed = OG_FALSE;
+        arch_init_arch_files_size(session, i);
+        arch_set_tmp_filename(proc->tmp_file_name, proc, session->kernel->id);
+        OG_RETURN_IFERR(arch_clear_tmp_file(arch_get_device_type(proc->arch_dest), proc->tmp_file_name));
+        if (!proc->enabled || proc->read_thread.id != 0) {
+            continue;
+        }
+        proc->data_type = ctx->data_type;
+        OG_RETURN_IFERR(arch_init_proc_resource(session, proc));
+        if (arch_create_proc(proc) != OG_SUCCESS) {
+            /* Creation may already have started the reader. Join before freeing. */
+            cm_close_thread(&proc->read_thread);
+            cm_close_thread(&proc->write_thread);
+            arch_release_proc_resource(proc);
+            return OG_ERROR;
+        }
+    }
+    arch_resume_primary(session);
+    return OG_SUCCESS;
+}
+
 status_t arch_start_proc_primary(knl_session_t *session)
 {
     arch_context_t *arch_ctx = &session->kernel->arch_ctx;
@@ -5615,9 +5965,12 @@ status_t arch_start_proc_primary(knl_session_t *session)
         OG_LOG_RUN_INF("[ARCH] log archive function is disabled");
         return OG_SUCCESS;
     }
-    
+    if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && !cm_dbs_is_enable_dbs()) {
+        return arch_start_file_procs_primary(session);
+    }
+
     proc_ctx = &arch_ctx->arch_proc[ARCH_DEFAULT_DEST - 1];
-    proc_ctx->data_type = ARCH_DATA_TYPE_DBSTOR;
+    proc_ctx->data_type = arch_ctx->data_type;
     if (arch_update_arch_ctrl(node_id) != OG_SUCCESS) {
         return OG_ERROR;
     }

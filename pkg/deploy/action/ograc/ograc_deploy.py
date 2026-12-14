@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGRAC is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """
 oGRAC deploy orchestrator (runs as root).
 
@@ -25,7 +35,7 @@ from config import get_config
 from config_validation_runner import validate_config_params_or_raise
 from log_diagnostics import emit_failure_diagnostics
 from log_config import get_logger
-from utils import ensure_dir, ensure_file, run_python_as_user, CommandError
+from utils import ensure_dir, ensure_file, exec_popen, run_python_as_user, CommandError
 from common.cgroup import (
     ensure_cgroup_dir, remove_cgroup_dir, attach_ogracd_pid,
     set_memory_limit_mb, list_ogracd_pids,
@@ -84,6 +94,12 @@ class OgracDeploy:
         ensure_dir(install_base, 0o755)
         self._ensure_owned_dir_chain(self.paths.log_dir, 0o750)
         self._ensure_owned_dir_chain(self.paths.ograc_root, 0o750)
+        if os.path.isfile(self.paths.rpm_flag):
+            rc, _, err = exec_popen(
+                f"chown -hR {self.user_and_group} {self.paths.ograc_root}")
+            if rc:
+                raise RuntimeError(
+                    f"chown {self.paths.ograc_root} to {self.user_and_group} failed: {err}")
         ensure_file(self.paths.log_file, 0o640, self.user_and_group)
 
     def _run_ctl(self, action: str):

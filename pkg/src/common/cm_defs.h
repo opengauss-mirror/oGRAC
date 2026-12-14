@@ -458,7 +458,9 @@ typedef enum en_cs_distribute_type {
 #define OG_MAX_SAVEPOINTS (uint8)8
 #define OG_MIN_ROLLBACK_PROC (uint32)1
 #define OG_MAX_ROLLBACK_PROC (uint32)2
-#define OG_MAX_PARAL_RCY (uint32)128
+#define OG_MIN_PARAL_RCY (uint32)1
+#define OG_MAX_PARAL_RCY_NON_DUAL (uint32)128
+#define OG_MAX_PARAL_RCY (uint32)512
 #define OG_DEFAULT_PARAL_RCY (uint32)1
 #define OG_RCY_BUF_SIZE (uint32) SIZE_M(64)
 #define OG_MAX_RAFT_START_MODE (uint32)3
@@ -626,10 +628,17 @@ static inline uint64 align_to_128m(uint64 size)
 #define OG_MAX_INDEX_REBUILD_STORAGE (uint32)172800  /* MAXIMUM 48 hours */
 
 // for ub
-#define OG_MIN_UB_PAGE_HOT_THRESHOLD (int32)1
-#define OG_MAX_UB_PAGE_HOT_THRESHOLD (uint32)10000
-#define OG_MIN_UB_PAGE_HOT_TIMEOUT (uint32)1                // seconds
-#define OG_MAX_UB_PAGE_HOT_TIMEOUT (uint32)1000             // seconds
+#define OG_MIN_GBP_PAGE_HOT_THRESHOLD (int32)1
+#define OG_MAX_GBP_PAGE_HOT_THRESHOLD (uint32)10000
+#define OG_MIN_GBP_PAGE_HOT_TIMEOUT (uint32)1                // seconds
+#define OG_MAX_GBP_PAGE_HOT_TIMEOUT (uint32)1000             // seconds
+/* GBP recycle under list->lock: keep max well below historical ~70k hang; tunable for large GBP pools. */
+#define OG_MIN_GBP_RECYCLE_SCAN_BUDGET (uint32)1
+#define OG_MAX_GBP_RECYCLE_SCAN_BUDGET (uint32)100000
+#define OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY (uint32)1
+#define OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY (uint32)100000
+#define OG_DEFAULT_GBP_RECYCLE_SCAN_BUDGET (uint32)128
+#define OG_DEFAULT_GBP_RECYCLE_NEED_CKPT_EARLY (uint32)16
 
 /* time */
 #define OG_MONTH_PER_YEAR 12
@@ -712,6 +721,8 @@ static inline uint64 align_to_128m(uint64 size)
 #define OG_MIN_ARCH_CLEAN_LL_PERCENT (uint32)0
 #define OG_DTC_RCY_NODE_READ_BUF_TIMEOUT (uint32)(90 * 1000)
 #define OG_DTC_RCY_NODE_READ_BUF_SLEEP_TIME (uint32)1
+/* Hard bound on waiting for the rcy read log thread to exit during close. */
+#define OG_DTC_RCY_CLOSE_READ_THREAD_MAX_WAIT (uint64)(600 * 1000)
 #define OG_DTC_RCY_NODE_READ_TRY_TO_READ_LAST_FAILED_NODE_TIMES (uint32)100
 
 /* JSON */
@@ -793,6 +804,16 @@ static inline uint64 align_to_128m(uint64 size)
 
 #define OG_MIN_REAL_PRECISION OG_MIN_NUM_PRECISION
 #define OG_MAX_REAL_PRECISION OG_MAX_NUM_PRECISION
+
+/* Oracle FLOAT(p) stores the original binary precision in typmod.precision.
+ * DECIMAL precision for display and value rounding is ceil(p * 0.30103). */
+enum { OG_FLOAT_PRECISION_RATIO_NUMERATOR = 30103, OG_FLOAT_PRECISION_RATIO_DENOMINATOR = 100000 };
+
+static inline int32 CmOracleFloatDecimalPrec(int32 precision)
+{
+    return (precision * OG_FLOAT_PRECISION_RATIO_NUMERATOR + OG_FLOAT_PRECISION_RATIO_DENOMINATOR - 1) /
+           OG_FLOAT_PRECISION_RATIO_DENOMINATOR;
+}
 
 /* The maximal precision for outputting a decimal */
 #define OG_MAX_DEC_OUTPUT_PREC OG_MAX_NUM_SAVING_PREC
@@ -1597,7 +1618,7 @@ static inline bool32 cm_is_odd(int32 val)
 #define OG_MAX_RCY_NODE_BUF_SIZE (uint32)10
 #define OG_MIN_RCY_NODE_BUF_SIZE (uint32)2
 
-#define OG_MAX_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)256
+#define OG_MAX_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)8192
 #define OG_MIN_DTC_RCY_PARAL_BUF_LIST_SIZE (uint32)2
 
 #ifndef EXTER_ATTACK

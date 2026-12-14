@@ -44,6 +44,7 @@ extern "C" {
 status_t db_generate_ctrlitems(knl_session_t *session);
 status_t db_create_ctrl_file(knl_session_t *session);
 status_t db_save_core_ctrl(knl_session_t *session);
+status_t db_save_failover_core_ctrl(knl_session_t *session);
 status_t db_save_node_ctrl(knl_session_t *session);
 status_t db_save_log_ctrl(knl_session_t *session, uint32 id, uint32 node_id);
 status_t db_save_datafile_ctrl(knl_session_t *session, uint32 id);

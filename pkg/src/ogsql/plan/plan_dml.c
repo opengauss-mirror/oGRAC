@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogplan_dml.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/plan/ogplan_dml.c
- *
- * -------------------------------------------------------------------------
  */
 #include "plan_dml.h"
 #include "plan_query.h"
@@ -265,7 +252,11 @@ static status_t sql_create_select_limit_plan(sql_stmt_t *stmt, sql_select_t *sel
     (*limit_plan)->limit.item = select_ctx->limit;
     (*limit_plan)->limit.next = plan;
     (*limit_plan)->limit.calc_found_rows = select_ctx->calc_found_rows;
-    return OG_SUCCESS;
+    if (select_ctx->limit.row_limit != NULL && select_ctx->first_query->calc_found_rows) {
+        /* Bison records the set query's SQL_CALC_FOUND_ROWS on its first SELECT. */
+        (*limit_plan)->limit.calc_found_rows = OG_TRUE;
+    }
+    return sql_create_row_limit_desc(stmt, select_ctx, NULL, &(*limit_plan)->limit);
 }
 
 static void sql_get_query_rs_type(sql_select_t *select_context, plan_node_t *plan)

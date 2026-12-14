@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * set_kernel.c
- *
- *
- * IDENTIFICATION
- * src/server/params/set_kernel.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cm_defs.h"
 #include "ogsql_stmt.h"
@@ -450,34 +437,34 @@ status_t sql_verify_als_cr_pool_size(void *se, void *lex, void *def)
     return sql_verify_pool_size(lex, def, OG_MIN_CR_POOL_SIZE, OG_MAX_SGA_BUF_SIZE);
 }
 
-status_t sql_verify_als_ub_page_hot_threshold(void *se, void *lex, void *def)
+status_t sql_verify_als_gbp_page_hot_threshold(void *se, void *lex, void *def)
 {
     uint32 value;
     if (sql_verify_uint32(lex, def, &value) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
-    if (value > OG_MAX_UB_PAGE_HOT_THRESHOLD || value < 1) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_UB_PAGE_HOT_THRESHOLD", (int64)1, (int64)OG_MAX_UB_PAGE_HOT_THRESHOLD);
+    if (value > OG_MAX_GBP_PAGE_HOT_THRESHOLD || value < 1) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_PAGE_HOT_THRESHOLD", (int64)1, (int64)OG_MAX_GBP_PAGE_HOT_THRESHOLD);
         return OG_ERROR;
     }
 
     return OG_SUCCESS;
 }
 
-status_t sql_notify_als_ub_page_hot_threshold(void *se, void *item, char *value)
+status_t sql_notify_als_gbp_page_hot_threshold(void *se, void *item, char *value)
 {
     uint32 num = 0;
 
     OG_RETURN_IFERR(cm_str2uint32(value, &num));
 
-    if (num < OG_MIN_UB_PAGE_HOT_THRESHOLD || num > OG_MAX_UB_PAGE_HOT_THRESHOLD) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_UB_PAGE_HOT_THRESHOLD", (int64)OG_MIN_UB_PAGE_HOT_THRESHOLD,
-            (int64)OG_MAX_UB_PAGE_HOT_THRESHOLD);
+    if (num < OG_MIN_GBP_PAGE_HOT_THRESHOLD || num > OG_MAX_GBP_PAGE_HOT_THRESHOLD) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_PAGE_HOT_THRESHOLD", (int64)OG_MIN_GBP_PAGE_HOT_THRESHOLD,
+            (int64)OG_MAX_GBP_PAGE_HOT_THRESHOLD);
         return OG_ERROR;
     }
 
-    g_instance->kernel.attr.ub_page_hot_threshold = num;
+    g_instance->kernel.attr.gbp_page_hot_threshold = num;
     return OG_SUCCESS;
 }
 
@@ -1126,6 +1113,26 @@ status_t sql_notify_als_lsnd_wait_time(void *se, void *item, char *value)
     return OG_SUCCESS;
 }
 
+status_t sql_verify_als_lsnd_send_slot_num(void *se, void *lex, void *def)
+{
+    uint32 num;
+    if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (num < 1) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_LSND_SEND_SLOT_NUM", (int64)1);
+        return OG_ERROR;
+    }
+
+    if (num > LSND_SEND_SLOT_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_LSND_SEND_SLOT_NUM", (int64)LSND_SEND_SLOT_MAX);
+        return OG_ERROR;
+    }
+
+    return OG_SUCCESS;
+}
+
 status_t sql_verify_als_private_key_locks(void *se, void *lex, void *def)
 {
     uint32 num;
@@ -1269,14 +1276,15 @@ status_t sql_verify_als_dbwr_processes(void *se, void *lex, void *def)
 
 status_t sql_verify_als_rcy_params(void *se, void *lex, void *def)
 {
+    uint32 replay_process_limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
     uint32 num;
     if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
-    if (num > OG_MAX_PARAL_RCY || num < OG_DEFAULT_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_DEFAULT_PARAL_RCY,
-            (int64)OG_MAX_PARAL_RCY);
+    if (num > replay_process_limit || num < OG_MIN_PARAL_RCY) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "LOG_REPLAY_PROCESSES", (int64)OG_MIN_PARAL_RCY,
+            (int64)replay_process_limit);
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -1284,12 +1292,13 @@ status_t sql_verify_als_rcy_params(void *se, void *lex, void *def)
 
 status_t sql_verify_als_rcy_preload_process(void *se, void *lex, void *def)
 {
+    uint32 replay_process_limit = srv_replay_process_limit(g_instance->kernel.attr.enable_dual_cluster);
     uint32 num;
     if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    if (num > OG_MAX_PARAL_RCY) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)OG_MAX_PARAL_RCY);
+    if (num > replay_process_limit) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "REPLAY_PRELOAD_PROCESSES", 0, (int64)replay_process_limit);
         return OG_ERROR;
     }
     return OG_SUCCESS;
@@ -1823,6 +1832,90 @@ status_t sql_notify_als_rcy_check_pcn(void *se, void *item, char *value)
     return sql_notify_als_bool(se, item, value);
 }
 
+status_t sql_notify_als_rcy_check_group_pages(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_check_group_pages = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_parsers(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_PARSERS_MIN || val > RCY_PP_PARSERS_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_PARSERS", (int64)RCY_PP_PARSERS_MIN,
+                       (int64)RCY_PP_PARSERS_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_parsers = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_batch_ring_depth(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BATCH_RING_DEPTH_MIN || val > RCY_PP_BATCH_RING_DEPTH_MAX || (val & (val - 1)) != 0) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_RING_DEPTH",
+                       (int64)RCY_PP_BATCH_RING_DEPTH_MIN, (int64)RCY_PP_BATCH_RING_DEPTH_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_batch_ring_depth = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_buf_ring_mb(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BUF_RING_MB_MIN || val > RCY_PP_BUF_RING_MB_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BUF_RING_MB", (int64)RCY_PP_BUF_RING_MB_MIN,
+                       (int64)RCY_PP_BUF_RING_MB_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_buf_ring_mb = val;
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_rcy_pp_batch_end_n(void *se, void *item, char *value)
+{
+    uint32 val;
+
+    if (cm_str2uint32(value, &val) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+
+    if (val < RCY_PP_BATCH_END_N_MIN || val > RCY_PP_BATCH_END_N_MAX) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_RCY_PP_BATCH_END_N", (int64)RCY_PP_BATCH_END_N_MIN,
+                       (int64)RCY_PP_BATCH_END_N_MAX);
+        return OG_ERROR;
+    }
+
+    g_instance->kernel.attr.rcy_pp_batch_end_n = val;
+    return OG_SUCCESS;
+}
+
 status_t sql_notify_als_local_tmp_tbl_enabled(void *se, void *item, char *value)
 {
     g_instance->kernel.attr.enable_ltt = (bool32)value[0];
@@ -1967,45 +2060,119 @@ status_t sql_verify_als_max_rm_count(void *se, void *lex, void *def)
     return OG_SUCCESS;
 }
 
-status_t sql_verify_als_ub_page_hot_timeout(void *se, void *lex, void *def)
+status_t sql_verify_als_gbp_page_hot_timeout(void *se, void *lex, void *def)
 {
     uint32 num = 0;
     if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
         cm_reset_error();
-        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "_UB_PAGE_HOT_TIMEOUT");
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "_GBP_PAGE_HOT_TIMEOUT");
         return OG_ERROR;
     }
 
-    if (num < OG_MIN_UB_PAGE_HOT_TIMEOUT) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_UB_PAGE_HOT_TIMEOUT", (int64)OG_MIN_UB_PAGE_HOT_TIMEOUT);
+    if (num < OG_MIN_GBP_PAGE_HOT_TIMEOUT) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_PAGE_HOT_TIMEOUT", (int64)OG_MIN_GBP_PAGE_HOT_TIMEOUT);
         return OG_ERROR;
     }
 
-    if (num > OG_MAX_UB_PAGE_HOT_TIMEOUT) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_UB_PAGE_HOT_TIMEOUT", (int64)OG_MAX_UB_PAGE_HOT_TIMEOUT);
+    if (num > OG_MAX_GBP_PAGE_HOT_TIMEOUT) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_PAGE_HOT_TIMEOUT", (int64)OG_MAX_GBP_PAGE_HOT_TIMEOUT);
         return OG_ERROR;
     }
 
     return OG_SUCCESS;
 }
 
-status_t sql_notify_als_ub_page_hot_timeout(void *se, void *item, char *value)
+status_t sql_notify_als_gbp_page_hot_timeout(void *se, void *item, char *value)
 {
     uint32 num = 0;
 
     OG_RETURN_IFERR(cm_str2uint32(value, &num));
 
-    if (num < OG_MIN_UB_PAGE_HOT_TIMEOUT) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_UB_PAGE_HOT_TIMEOUT", (int64)OG_MIN_UB_PAGE_HOT_TIMEOUT);
+    if (num < OG_MIN_GBP_PAGE_HOT_TIMEOUT) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_PAGE_HOT_TIMEOUT", (int64)OG_MIN_GBP_PAGE_HOT_TIMEOUT);
         return OG_ERROR;
     }
 
-    if (num > OG_MAX_UB_PAGE_HOT_TIMEOUT) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_UB_PAGE_HOT_TIMEOUT", (int64)OG_MAX_UB_PAGE_HOT_TIMEOUT);
+    if (num > OG_MAX_GBP_PAGE_HOT_TIMEOUT) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_PAGE_HOT_TIMEOUT", (int64)OG_MAX_GBP_PAGE_HOT_TIMEOUT);
         return OG_ERROR;
     }
 
-    g_instance->kernel.attr.ub_page_hot_timeout = num;
+    g_instance->kernel.attr.gbp_page_hot_timeout = num;
+    return OG_SUCCESS;
+}
+
+status_t sql_verify_als_gbp_recycle_scan_budget(void *se, void *lex, void *def)
+{
+    uint32 num = 0;
+
+    if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (num < OG_MIN_GBP_RECYCLE_SCAN_BUDGET) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_RECYCLE_SCAN_BUDGET", (int64)OG_MIN_GBP_RECYCLE_SCAN_BUDGET);
+        return OG_ERROR;
+    }
+    if (num > OG_MAX_GBP_RECYCLE_SCAN_BUDGET) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_RECYCLE_SCAN_BUDGET", (int64)OG_MAX_GBP_RECYCLE_SCAN_BUDGET);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_gbp_recycle_scan_budget(void *se, void *item, char *value)
+{
+    uint32 num = 0;
+
+    OG_RETURN_IFERR(cm_str2uint32(value, &num));
+    if (num < OG_MIN_GBP_RECYCLE_SCAN_BUDGET) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_RECYCLE_SCAN_BUDGET", (int64)OG_MIN_GBP_RECYCLE_SCAN_BUDGET);
+        return OG_ERROR;
+    }
+    if (num > OG_MAX_GBP_RECYCLE_SCAN_BUDGET) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_RECYCLE_SCAN_BUDGET", (int64)OG_MAX_GBP_RECYCLE_SCAN_BUDGET);
+        return OG_ERROR;
+    }
+    g_instance->kernel.attr.gbp_recycle_scan_budget = num;
+    return OG_SUCCESS;
+}
+
+status_t sql_verify_als_gbp_recycle_need_ckpt_early(void *se, void *lex, void *def)
+{
+    uint32 num = 0;
+
+    if (sql_verify_uint32(lex, def, &num) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (num < OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_RECYCLE_NEED_CKPT_EARLY",
+            (int64)OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY);
+        return OG_ERROR;
+    }
+    if (num > OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_RECYCLE_NEED_CKPT_EARLY",
+            (int64)OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t sql_notify_als_gbp_recycle_need_ckpt_early(void *se, void *item, char *value)
+{
+    uint32 num = 0;
+
+    OG_RETURN_IFERR(cm_str2uint32(value, &num));
+    if (num < OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_RECYCLE_NEED_CKPT_EARLY",
+            (int64)OG_MIN_GBP_RECYCLE_NEED_CKPT_EARLY);
+        return OG_ERROR;
+    }
+    if (num > OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "_GBP_RECYCLE_NEED_CKPT_EARLY",
+            (int64)OG_MAX_GBP_RECYCLE_NEED_CKPT_EARLY);
+        return OG_ERROR;
+    }
+    g_instance->kernel.attr.gbp_recycle_need_ckpt_early = num;
     return OG_SUCCESS;
 }
 
@@ -2104,25 +2271,21 @@ status_t sql_notify_als_temptable_support_batch(void *se, void *item, char *valu
     return sql_notify_als_bool(se, item, value);
 }
 
-status_t sql_notify_als_enable_remote_distribute_lock(void *se, void *item, char *value)
+status_t sql_notify_als_enable_gbp(void *se, void *item, char *value)
 {
     if (cm_ub_sdk_ready() == OG_TRUE) {
-        g_instance->kernel.attr.enable_remote_distribute_lock = (bool32)value[0];
+        g_instance->kernel.attr.enable_gbp = (bool32)value[0];
     } else {
-        g_instance->kernel.attr.enable_remote_distribute_lock = OG_FALSE;
-        OG_LOG_RUN_WAR("[DRC-GBP] _ENABLE_REMOTE_DISTRIBUTE_LOCK ignored: UB shared memory library is not loaded");
+        g_instance->kernel.attr.enable_gbp = OG_FALSE;
+        OG_LOG_RUN_WAR("[DRC-GBP] _ENABLE_GBP ignored: UB shared memory library is not loaded");
     }
+    /* Do not clear enable_scn_ubsmem: SCN-only dedicated UB is independent of GBP. */
     return sql_notify_als_bool(se, item, value);
 }
 
-status_t sql_notify_als_enable_ubsmem(void *se, void *item, char *value)
+status_t sql_notify_als_enable_gbp_stats(void *se, void *item, char *value)
 {
-    if (cm_ub_sdk_ready() == OG_TRUE) {
-        g_instance->kernel.attr.enable_ubsmem = (bool32)value[0];
-    } else {
-        g_instance->kernel.attr.enable_ubsmem = OG_FALSE;
-        OG_LOG_RUN_WAR("[DRC-GBP] _ENABLE_UBSMEM ignored: UB shared memory library is not loaded");
-    }
+    g_instance->kernel.attr.enable_gbp_stats = (bool32)value[0];
     return sql_notify_als_bool(se, item, value);
 }
 

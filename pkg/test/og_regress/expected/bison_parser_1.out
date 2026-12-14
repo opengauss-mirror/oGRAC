@@ -571,6 +571,55 @@ BISON_NOT_IN_MIDDLE_ROW
 
 1 rows fetched.
 
+SQL> -- A parenthesized arithmetic expression accepts an IN value list as well as a subquery.
+SQL> select count(*) as paren_not_in_list from sys_dummy where (4.14 + 1 * ceil(1)) not in (25 / 10010.222 * sign(3), floor(10) / floor(14) + 100);
+
+PAREN_NOT_IN_LIST   
+--------------------
+1                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_match from sys_dummy where (1 + 2) not in (3, 4);
+
+PAREN_NOT_IN_MATCH  
+--------------------
+0                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_match from sys_dummy where (1 + 2) in (3, 9);
+
+PAREN_IN_MATCH      
+--------------------
+1                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_miss from sys_dummy where (1 + 2) in (4, 9);
+
+PAREN_IN_MISS       
+--------------------
+0                   
+
+1 rows fetched.
+
+SQL> select count(*) as paren_not_in_subquery from sys_dummy where (1) not in (select 2 from sys_dummy);
+
+PAREN_NOT_IN_SUBQUERY
+---------------------
+1                    
+
+1 rows fetched.
+
+SQL> select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
+
+PAREN_IN_SUBQUERY   
+--------------------
+1                   
+
+1 rows fetched.
+
 SQL> select count(*) as bison_in_middle_subquery from sys_dummy where (2, 2) in ((1, 1), (2, (select 2, 2)), (3, 3)); --error
 
 OG-00601, [1:90]Sql syntax error: too many columns
@@ -735,6 +784,14 @@ SQL> delete from bison_t1 where a between 'ab' and 'ac';
 SQL> delete from bison_t1 where a not between 'ab' and 'ac';
 
 0 rows affected.
+
+SQL> select count(*) as matched from sys_dummy where (4-1)/2-2 between -1 and 0 and (1) not between 2 and 3;
+
+MATCHED
+--------------------
+1
+
+1 rows fetched.
 
 SQL> 
 SQL> alter system set _OPTIM_SUBQUERY_REWRITE=false;
@@ -1770,7 +1827,11 @@ OG-00601, [7:44]Sql syntax error: unexpected ORDER SIBLINGS
 SQL> 
 SQL> select * from bison_t1 order siblings by a; -- error
 
-OG-00601, [1:43]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
+OG-00601, [1:24]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
+SQL> select * from (select a from bison_t1 order siblings by a
+  2 ) t; -- error
+
+OG-00601, [1:39]Sql syntax error: ORDER SIBLINGS BY clause not allowed here.
 SQL> 
 SQL> SELECT 
   2     employee_id,
@@ -2318,6 +2379,15 @@ A
 
 5 rows fetched.
 
+SQL> select t.id, (select t.id + 10 from sys_dummy) as c from (select 1 id from sys_dummy union all select 2 id from sys_dummy) t order by (select t.id from sys_dummy) desc;
+
+ID           C
+------------ --------------------
+2            12
+1            11
+
+2 rows fetched.
+
 SQL> 
 SQL> select * from bison_t1 order by a desc limit 2 offset 1;
 
@@ -2484,6 +2554,28 @@ A
 2 rows fetched.
 
 SQL> 
+SQL> select a from bison_t1 where a = 1 for update of a wait 4294967295;
+
+A
+------------
+1
+
+1 rows fetched.
+
+SQL> select a from bison_t1 where a = 1 for update wait 0;
+
+A
+------------
+1
+
+1 rows fetched.
+
+SQL> select a from bison_t1 where a = 1 for update wait 4294967296;
+
+OG-00601, [1:52]Sql syntax error: unsigned integer expected
+SQL> select a from bison_t1 where a = 1 for update wait + 1;
+
+OG-00601, [1:52]Sql syntax error: unsigned integer expected
 SQL> select * from bison_t1 for update;
 
 A           
@@ -2520,7 +2612,7 @@ A
 
 5 rows fetched.
 
-SQL> select * from bison_t1 for update of a wait 10;
+SQL> select * from bison_t1 for update of a wait +10;
 
 A           
 ------------
@@ -2544,6 +2636,21 @@ A
 
 5 rows fetched.
 
+SQL> select a from (select a from bison_t1 for update of a) s for update;
+
+OG-01361, [1:39]FOR UPDATE is not allowed in this query expression
+SQL> select a from bison_t1 where a in (select c from bison_t2 for update);
+
+OG-01361, [1:59]FOR UPDATE is not allowed in this query expression
+SQL> insert into bison_t2(c) select a from bison_t1 where a = 1 for update nowait;
+
+OG-01361, [1:60]FOR UPDATE is not allowed in this query expression
+SQL> with locked_rows as (select a from bison_t1 for update) select a from locked_rows;
+
+OG-01361, [1:45]FOR UPDATE is not allowed in this query expression
+SQL> (select a from bison_t1 for update);
+
+OG-01361, [1:25]FOR UPDATE is not allowed in this query expression
 SQL> select a from bison_t1 union select c from bison_t2 order by a for update;
 
 A           
@@ -3721,6 +3828,15 @@ SQL> insert into func_res_test_bison(result) SELECT TRIM( '123sfd111','1');
 1 rows affected.
 
 SQL> 
+SQL> select insert('abc', 2, 1, 'X') as r1, insert /*+ RULE */ ('abc', 2, 1, 'X') as r2 from sys_dummy;
+
+R1   R2
+---- ----
+aXc  aXc
+
+1 rows fetched.
+
+SQL>
 SQL> select * from func_res_test_bison order by id;
 
 ID                   RESULT                                                          
@@ -4492,6 +4608,115 @@ OG-00601, [1:43]Sql syntax error: invalid usage outer join symbol
 SQL> select * from t_first,t_second where t_second.*(+)=a; --error
 
 OG-00601, [1:38]Sql syntax error: unexpected '*'
+SQL> -- Parenthesized comma table groups reuse the existing join inputs.
+SQL> select count(*) as n from (t_first x, t_second y) join t_first z on y.c=z.a;
+
+N                   
+--------------------
+3                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from t_first z join (t_first x, t_second y) on y.c=z.a;
+
+N                   
+--------------------
+3                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from (t_first x, t_second y, t_first z);
+
+N                   
+--------------------
+9                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from ((t_first x, t_second y), t_first z);
+
+N                   
+--------------------
+9                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from (((t_first x, t_second y)));
+
+N                   
+--------------------
+3                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from (t_first x join t_second y on x.a=y.c, t_first z);
+
+N                   
+--------------------
+3                   
+
+1 rows fetched.
+
+SQL> select count(*) as n from (t_first x, t_second y join t_first z on y.c=z.a);
+
+N                   
+--------------------
+3                   
+
+1 rows fetched.
+
+SQL> -- Correlated EXISTS keeps outer references visible through the grouped join.
+SQL> select count(*) as n from t_first t1, t_first t2, t_first t3 where exists(select * from (t_first t11, t_second t12) join t_first t13 on t12.c=t13.a where t11.a between t1.a and t2.a+t3.a);
+
+N                   
+--------------------
+26                  
+
+1 rows fetched.
+
+SQL> select count(*) as n from t_first t1, t_first t2, t_first t3 where exists(select * from (t_first t11 cross join t_second t12) join t_first t13 on t12.c=t13.a where t11.a between t1.a and t2.a+t3.a);
+
+N                   
+--------------------
+26                  
+
+1 rows fetched.
+
+SQL> -- ON can reference both group members; preserve outer-join grouping.
+SQL> select count(*) as n, count(z.c) as matched from (t_first x, t_first y) left join t_second z on x.a+y.a=z.c;
+
+N                    MATCHED             
+-------------------- --------------------
+9                    2                   
+
+1 rows fetched.
+
+SQL> select count(*) as n, count(z.c) as matched from (t_first x cross join t_first y) left join t_second z on x.a+y.a=z.c;
+
+N                    MATCHED             
+-------------------- --------------------
+9                    2                   
+
+1 rows fetched.
+
+SQL> select count(*) as n, count(x.a) as matched from (t_first x, t_first y) right join t_first z on x.a+y.a=z.a;
+
+N                    MATCHED             
+-------------------- --------------------
+4                    3                   
+
+1 rows fetched.
+
+SQL> -- Reject malformed groups and whole-group aliases.
+SQL> select count(*) from (); --error
+
+OG-00601, [1:23]Sql syntax error: unexpected ')'
+SQL> select count(*) from (t_first x,); --error
+
+OG-00601, [1:33]Sql syntax error: unexpected ')'
+SQL> select count(*) from (t_first x, t_second y) group_alias; --error
+
+OG-00601, [1:46]Sql syntax error: unexpected identifier
 SQL> drop table t_first;
 
 Succeed.
@@ -5126,6 +5351,9 @@ SQL> ALTER INDEX local_idx MODIFY PARTITION p2 INITRANS 3;
 
 Succeed.
 
+SQL> ALTER INDEX local_idx MODIFY PARTITION p3 INITRANS 0;
+
+OG-00601, [1:43]Sql syntax error: INITRANS must between 1 and 255
 SQL> SELECT PARTITION_NAME, STATUS, INI_TRANS FROM MY_IND_PARTITIONS WHERE INDEX_NAME='LOCAL_IDX' order by PARTITION_NAME;
 
 PARTITION_NAME                                                   STATUS  INI_TRANS   
@@ -5289,6 +5517,141 @@ JSONB
 
 1 rows fetched.
 
+SQL> -- IP is a non-reserved keyword and can be used as a bare SELECT alias.
+SQL> select 1 ip;
+
+IP
+------------
+1
+
+1 rows fetched.
+
+SQL> select case when 1 = 1 then 7 end iP;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL>
+SQL> -- Keep the scalar subquery inside CASE and resolve the alias in ORDER BY.
+SQL> select case when t.id = 1 then (select 7 from sys.sys_dummy) end ip
+  2 from (select 1 as id from sys.sys_dummy) t order by ip;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL>
+SQL> select case when 1 = 1 then 7 end as ip;
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL> select case when 1 = 1 then 7 end "IP";
+
+IP
+------------
+7
+
+1 rows fetched.
+
+SQL> -- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
+SQL> select 1 result;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> select abs(-7) ReSuLt from sys_dummy order by result desc;
+
+RESULT
+----------------------------------------
+7
+
+1 rows fetched.
+
+SQL> select case when t.id = 1 then (select 4 from sys.sys_dummy) else -1 end RESULT
+  2 from (select 1 as id from sys.sys_dummy union all select 2 from sys.sys_dummy) t order by result desc;
+
+RESULT
+--------------------
+4
+-1
+
+2 rows fetched.
+
+SQL> select 1 as result from sys_dummy;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 "RESULT" from sys_dummy;
+
+RESULT
+------------
+1
+
+1 rows fetched.
+
+SQL> create table bison_result_alias(result int, id int);
+
+Succeed.
+
+SQL> insert into bison_result_alias values (2, 10), (1, 20);
+
+2 rows affected.
+
+SQL> select result from bison_result_alias order by result;
+
+RESULT
+------------
+1
+2
+
+2 rows fetched.
+
+SQL> -- An output alias takes precedence over the source column in ORDER BY.
+SQL> select t.id result, t.result original_result from bison_result_alias t order by result desc;
+
+RESULT       ORIGINAL_RESULT
+------------ ---------------
+20           1
+10           2
+
+2 rows fetched.
+
+SQL> drop table bison_result_alias;
+
+Succeed.
+
+SQL> select 8 year, 9 time;
+
+YEAR         TIME
+------------ ------------
+8            9
+
+1 rows fetched.
+
+SQL> select extract(month from date '2001-02-03') month, 3 day, 4 hour, 5 minute, 6 second, abs(-7) value;
+
+MONTH        DAY          HOUR         MINUTE       SECOND       VALUE
+------------ ------------ ------------ ------------ ------------ ----------------------------------------
+2            3            4            5            6            7
+
+1 rows fetched.
+
 SQL> create table bison_alias_print_media(ad_composite blob);
 
 Succeed.
@@ -5320,6 +5683,51 @@ SQL> drop table bison_alias_emp;
 Succeed.
 
 SQL> 
+SQL> with lead_ids as (
+  2     select 1 as id from sys_dummy union all
+  3     select 2 from sys_dummy union all
+  4     select 3 from sys_dummy
+  5 )
+  6 select id, lead(id, 1, -1) over (order by id asc) as lead_asc,
+  7        lead(id, 1, -1) over (order by id desc) as lead_desc,
+  8        lag(id, 1, -1) over (order by id asc) as lag_asc
+  9 from lead_ids order by id;
+
+ID           LEAD_ASC     LEAD_DESC    LAG_ASC
+------------ ------------ ------------ ------------
+1            2            -1           -1
+2            3            1            1
+3            -1           2            2
+
+3 rows fetched.
+
+SQL>
+SQL> create table bison_lead_order_keys (id int, key_val int);
+
+Succeed.
+
+SQL> insert into bison_lead_order_keys values (1, 10), (2, null), (3, 20), (4, 10);
+
+4 rows affected.
+
+SQL> select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as lead_nf,
+  2        lead(id, 1, -1) over (order by key_val desc nulls last, id asc) as lead_nl
+  3 from bison_lead_order_keys order by id;
+
+ID           LEAD_NF      LEAD_NL
+------------ ------------ ------------
+1            3            4
+2            4            -1
+3            -1           1
+4            1            2
+
+4 rows fetched.
+
+SQL> drop table bison_lead_order_keys purge;
+
+Succeed.
+
+SQL>
 SQL> -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 SQL> drop table if exists bison_delete_alias_t1;
 
@@ -5675,6 +6083,44 @@ MATCHED
 1
 
 1 rows fetched.
+
+SQL> drop table if exists bison_array_ss;
+
+Succeed.
+
+SQL> create table bison_array_ss (id int, f10 int[]);
+
+Succeed.
+
+SQL> insert into bison_array_ss values (1, array[1]);
+
+1 rows affected.
+
+SQL> update bison_array_ss set f10[+0767]=123456;
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL> select f10[+0767] from bison_array_ss;
+
+F10         
+------------
+123456      
+
+1 rows fetched.
+
+SQL> update bison_array_ss set f10[-0767]=123456;
+
+OG-00601, [1:31]Sql syntax error: invalid array subscript
+SQL> select f10[-0767] from bison_array_ss;
+
+OG-00601, [1:12]Sql syntax error: invalid array subscript
+SQL> drop table bison_array_ss;
+
+Succeed.
 
 SQL> alter system set use_bison_parser = false;
 

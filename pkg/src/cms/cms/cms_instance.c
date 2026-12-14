@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * cms_instance.c
- *
- *
- * IDENTIFICATION
- * src/cms/cms/cms_instance.c
- *
- * -------------------------------------------------------------------------
  */
 #include "cms_log_module.h"
 #include "cms_instance.h"
@@ -45,6 +32,7 @@
 #include "cms_log.h"
 #include "cm_dbstor.h"
 #include "cms_disk_usage.h"
+#include "cms_scan_listener.h"
 
 static cms_instance_t g_cms_instance = {.is_server = OG_FALSE, .is_dbstor_cli_init = OG_FALSE};
 
@@ -593,9 +581,13 @@ status_t cms_startup(void)
     CMS_LOG_INF("[cms srv init] cms startup mes succ");
     OG_RETURN_IFERR(cms_create_threads());
     CMS_LOG_INF("[cms srv init] cms create threads succ");
+    OG_RETURN_IFERR(cms_scan_listener_init());
+    OG_RETURN_IFERR(cms_scan_listener_start());
+    CMS_LOG_INF("[cms srv init] cms SCAN listener init/start done");
     OG_RETURN_IFERR(cms_update_version());
     CMS_LOG_INF("[cms srv init] cms update version succ");
     OG_RETURN_IFERR(cms_server_loop());
+    cms_scan_listener_stop();
     OG_RETURN_IFERR(cms_close_threads());
     return OG_SUCCESS;
 }

@@ -1,28 +1,16 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * pcr_btree_scan.c
- *
- *
- * IDENTIFICATION
- * src/kernel/index/pcr_btree_scan.c
- *
- * -------------------------------------------------------------------------
  */
 #include "knl_index_module.h"
+#include "dtc_gbp_recovery.h"
 #include "pcr_btree_scan.h"
 #include "rcr_btree_scan.h"
 #include "knl_table.h"
@@ -358,7 +346,7 @@ static status_t pcrb_enter_locate_page(knl_session_t *session, btree_search_t *s
         if (level == search_info->tree_info.level - 1 && search_info->read_root_copy) {
             search_info->read_root_copy = OG_FALSE;
             session->index_root = search_info->btree->root_copy;
-            if (BTREE_ROOT_COPY_VALID(session->index_root)) {
+            if (!dtc_gbp_recovery_active() && BTREE_ROOT_COPY_VALID(session->index_root)) {
                 page = (btree_page_t *)BTREE_GET_ROOT_COPY(session->index_root);
                 if (btree_check_segment_scn(page, PAGE_TYPE_PCRB_NODE, search_info->seg_scn) == OG_SUCCESS) {
                     session->curr_page = (char *)page;

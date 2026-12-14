@@ -1,4 +1,16 @@
 %{
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * oGRAC is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
 	BEGIN(b_format);
 %}
 
@@ -68,27 +80,14 @@
                     }
 
                     /*
-                     * For SQL compatibility, '+' and '-' cannot be the
-                     * last char of a multi-char operator unless the operator
-                     * contains chars that are not in SQL operators.
-                     * The idea is to lex '=-' as two operators, but not
-                     * to forbid operator names like '?-' that could not be
-                     * sequences of SQL operators.
+                     * Supported operators never end in '+' or '-'. Leave trailing
+                     * signs for the next token, including after '%' and bitwise operators.
                      */
                     while (nchars > 1 &&
                            (yytext[nchars-1] == '+' ||
                             yytext[nchars-1] == '-'))
                     {
-                        int        ic;
-
-                        for (ic = nchars-2; ic >= 0; ic--)
-                        {
-                            if (strchr("~!#^&|?%", yytext[ic]))
-                                break;
-                        }
-                        if (ic >= 0)
-                            break; /* found a char that makes it OK */
-                        nchars--; /* else remove the +/-, and check again */
+                        nchars--;
                     }
 
                     SET_YYLLOC();

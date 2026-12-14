@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql_expr.c
- *
- *
- * IDENTIFICATION
- * src/ogsql/node/ogsql_expr.c
- *
- * -------------------------------------------------------------------------
  */
 #include "ogsql_expr.h"
 #include "cm_date.h"
@@ -33,6 +20,7 @@
 #include "ogsql_aggr.h"
 #include "ogsql_group.h"
 #include "ogsql_proj.h"
+#include "ogsql_row_limit.h"
 #include "ogsql_mtrl.h"
 #include "ogsql_winsort.h"
 #include "ogsql_privilege.h"
@@ -1598,6 +1586,16 @@ void sql_copy_first_exec_var(sql_stmt_t *stmt, variant_t *src, variant_t *dst)
 
 status_t sql_exec_expr_node(sql_stmt_t *stmt, expr_node_t *node, variant_t *result)
 {
+    if (stmt->cursor_stack.depth != 0) {
+        bool32 found = OG_FALSE;
+        OG_RETURN_IFERR(sql_get_row_limit_dependency(stmt, node, result, &found));
+        if (found) {
+            if (node->unary != UNARY_OPER_NONE) {
+                OG_RETURN_IFERR(sql_exec_unary(node, result));
+            }
+            return OG_SUCCESS;
+        }
+    }
     status_t status;
     sql_cursor_t *cur = NULL;
     sql_cursor_t *saved_cursor = NULL;
@@ -3537,6 +3535,9 @@ static status_t visit_winsort_node(visit_assist_t *visit_ass, expr_node_t *winso
 
 status_t visit_expr_node(visit_assist_t *visit_ass, expr_node_t **node, visit_func_t visit_func)
 {
+    if ((visit_ass->excl_flags & VA_EXCL_ROOT) && UNARY_INCLUDE_ROOT(*node)) {
+        return visit_func(visit_ass, node);
+    }
     switch ((*node)->type) {
         case EXPR_NODE_ADD:
         case EXPR_NODE_SUB:

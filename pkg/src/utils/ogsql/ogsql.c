@@ -1,26 +1,13 @@
-/* -------------------------------------------------------------------------
- *  This file is part of the oGRAC project.
- * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
- *
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * oGRAC is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *
  *          http://license.coscl.org.cn/MulanPSL2
- *
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
- * -------------------------------------------------------------------------
- *
- * ogsql.c
- *
- *
- * IDENTIFICATION
- * src/utils/ogsql/ogsql.c
- *
- * -------------------------------------------------------------------------
  */
 #include <errno.h>
 #include <limits.h>
@@ -196,6 +183,7 @@ typedef struct OgsqlRunCtxT {
     bool32 historySelected;
     OgsqlMultilineHistorySnapshotT historySnapshot;
     text_t line;
+    status_t execStatus;
 } OgsqlRunCtxT;
 
 static OgsqlRenderFrameStackT g_multilineRenderFrames = { NULL, 0, 0 };
@@ -3898,7 +3886,7 @@ static inline void OgsqlRunSqlfile(FILE *file)
     g_local_config.silent_on = g_local_config.termout_on;
 
     ogsql_reset_cmd_buf(cmdBuf, sizeof(cmdBuf));
-    ogsql_run(file, OG_TRUE, cmdBuf, sizeof(cmdBuf));
+    (void)ogsql_run(file, OG_TRUE, cmdBuf, sizeof(cmdBuf));
 
     g_local_config.silent_on = tempSilentOn;
     g_is_print = OG_FALSE;
@@ -4325,10 +4313,16 @@ static int ogsql_find_arg(int argc, char *argv[], const char *find_arg)
     return 0;
 }
 
+static void ogsql_print_dcl_output(const char *message)
+{
+    ogsql_printf("%s\n", message);
+}
+
 status_t ogsql_alloc_conn(ogconn_conn_t *pconn)
 {
     int16 ogsql_kind = CLIENT_KIND_OGSQL;
     OG_RETURN_IFERR(ogconn_alloc_conn(pconn));
+    CLT_CONN(*pconn)->dcl_output = ogsql_print_dcl_output;
     OG_RETURN_IFERR(ogconn_set_conn_attr((*pconn), OGCONN_ATTR_APP_KIND, &ogsql_kind, sizeof(int16)));
     return OG_SUCCESS;
 }
@@ -5272,6 +5266,7 @@ static void OgsqlRunInitCtx(OgsqlRunCtxT *ctx, FILE *in, bool32 isFile, char *cm
     ctx->historyBrowsing = OG_FALSE;
     ctx->historySelected = OG_FALSE;
     ctx->historySnapshot = (OgsqlMultilineHistorySnapshotT){ 0 };
+    ctx->execStatus = OG_SUCCESS;
     ogsql_reset_cmd_buf(ctx->cmdBuf, ctx->inputMaxLen);
 }
 
@@ -5493,6 +5488,13 @@ static int32 OgsqlCommentEndPos(const text_t *line)
    remainder of a line that closes a multi-line comment (mutual recursion, hence declared first). */
 static void OgsqlRunProcessLine(OgsqlRunCtxT *ctx);
 
+static void OgsqlRunNoteCmdStatus(OgsqlRunCtxT *ctx, status_t status)
+{
+    if (ctx->execStatus == OG_SUCCESS && status != OG_SUCCESS) {
+        ctx->execStatus = status;
+    }
+}
+
 static void OgsqlRunProcessMulti(OgsqlRunCtxT *ctx)
 {
     bool32 readlineEmptyLine = ogsql_is_readline_empty_multiline_line(ctx->useReadline, ctx->flag, &ctx->line);
@@ -5502,7 +5504,7 @@ static void OgsqlRunProcessMulti(OgsqlRunCtxT *ctx)
         (void)ogsql_process_readline_empty_multiline_line(&ctx->line);
     } else {
         ogsql_if_multi_line_end(&ctx->line, &ctx->flag);
-        (void)ogsql_process_cmd(&ctx->line);
+        OgsqlRunNoteCmdStatus(ctx, ogsql_process_cmd(&ctx->line));
     }
 
     if (ctx->flag == OGSQL_MULTI_END_TAG) {
@@ -5567,7 +5569,7 @@ static void OgsqlRunProcessBlock(OgsqlRunCtxT *ctx)
     if (ctx->flag == OGSQL_BLOCK_END_TAG) {
         print_sql_command(g_sql_text.str, g_sql_text.len);
         ogsql_reset_in_enclosed_char();
-        (void)ogsql_execute(NULL);
+        OgsqlRunNoteCmdStatus(ctx, ogsql_execute(NULL));
         OGSQL_RESET_CMD_TYPE(&g_cmd_type);
         CM_TEXT_CLEAR(&g_sql_text);
         ctx->flag = OGSQL_SINGLE_TAG;
@@ -5579,7 +5581,7 @@ static void OgsqlRunProcessBlock(OgsqlRunCtxT *ctx)
 static void OgsqlRunProcessLine(OgsqlRunCtxT *ctx)
 {
     if (ctx->flag == OGSQL_SINGLE_TAG) {
-        (void)ogsql_process_cmd(&ctx->line);
+        OgsqlRunNoteCmdStatus(ctx, ogsql_process_cmd(&ctx->line));
     } else if (ctx->flag == OGSQL_COMMENT_TAG) {
         OgsqlRunProcessComment(ctx);
     } else if (ctx->flag == OGSQL_COMMENT_END_TAG) {
@@ -5611,7 +5613,7 @@ static void OgsqlRunFinishIteration(OgsqlRunCtxT *ctx, uint32 sqlLenBefore)
     ogsql_reset_cmd_buf(ctx->cmdBuf, ctx->inputMaxLen);
 }
 
-EXTER_ATTACK void ogsql_run(FILE *in, bool32 is_file, char *cmdBuf, uint32 max_len)
+EXTER_ATTACK status_t ogsql_run(FILE *in, bool32 is_file, char *cmdBuf, uint32 max_len)
 {
     OgsqlRunCtxT ctx;
 
@@ -5663,6 +5665,7 @@ EXTER_ATTACK void ogsql_run(FILE *in, bool32 is_file, char *cmdBuf, uint32 max_l
     ogsql_history_pending_reset(&ctx.pendingHistory);
     OgsqlMultilineHistorySnapshotReset(&ctx.historySnapshot);
     OgsqlMultilineRenderFramesFree();
+    return ctx.execStatus;
 }
 
 status_t ogsql_conn_cancel(ogsql_conn_info_t *conn_info)

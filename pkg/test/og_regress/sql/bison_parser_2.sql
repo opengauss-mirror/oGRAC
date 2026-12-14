@@ -33,6 +33,10 @@ create table bison_lob_subpart_t (id int, c_date date, c_bin binary(10), c_clob 
 drop table if exists bison_lob_subpart_t purge;
 drop table if exists bison_idx_option_t purge;
 create table bison_idx_option_t (id int, part_key int, constraint bison_idx_option_uk unique(id, part_key) using index local (partition ip1, partition ip2)) partition by range(part_key)(partition p1 values less than(10), partition p2 values less than(maxvalue));
+create index bison_idx_pct_i on bison_idx_option_t(part_key) local
+(partition pct_inherit, partition pct_zero pctfree 0) pctfree 13;
+select partition_name, pct_free from my_ind_partitions
+where index_name = 'BISON_IDX_PCT_I' order by partition_position;
 drop table if exists bison_idx_option_t purge;
 drop table if exists bison_range_subpart_multikey;
 create table bison_range_subpart_multikey(a int, b int, c int) partition by range(a) subpartition by range(b, c)(partition p1 values less than(10)(subpartition sp1 values less than(10, 10)));
@@ -65,6 +69,8 @@ create index bison_part_t1_idx1 on bison_part_t1(f1) local (
 partition p1 initrans 50 pctfree 50 storage (initial 64K next 5K maxsize 1024K)
     compress for all operations (subpartition p11, subpartition p12),
 partition p2 (subpartition p21, subpartition p22));
+select partition_name, pct_free from my_ind_subpartitions
+where index_name = 'BISON_PART_T1_IDX1' order by parentpart_name, partition_position;
 
 -- ============================================
 -- CREATE SEQUENCE test cases
@@ -185,7 +191,8 @@ drop table if exists t_view1;
 -- OR REPLACE
 drop view if exists view_replace;
 create view view_replace as select 1 as col1;
-create or replace view view_replace as select 2 as col1;
+create or replace view view_replace as select src . * from (select 2 as col1, 3 as col2) src;
+select col1, col2 from view_replace;
 drop view if exists view_replace;
 
 -- FORCE
@@ -199,6 +206,16 @@ drop table if exists t_view2;
 create table t_view2(id int, name varchar(100), age int);
 drop view if exists view_complex;
 create view view_complex as select id, name from t_view2 where age > 18;
+insert into t_view2(id,age) values (12,21);
+create view view_lock_direct as select id from t_view2 for update;
+create or replace force view view_complex(id) as select id+1 from t_view2 for update of id wait 1;
+create view view_lock_nested as select id from (select id from t_view2 for update nowait) s;
+select count(*) as created_views from my_views where view_name in ('VIEW_LOCK_DIRECT','VIEW_LOCK_NESTED');
+select id from view_complex;
+select id from t_view2 for update skip locked;
+rollback;
+drop view if exists view_lock_nested;
+drop view if exists view_lock_direct;
 drop view if exists view_complex;
 drop table if exists t_view2;
 
@@ -317,6 +334,15 @@ create table bison_t2 (a int auto_increment, b int references bison_t1(b) on del
     primary key (a) using index reverse) initrans 50 maxtrans 80 pctfree 10 crmode page format csf
     storage (initial 64K next 5K maxsize 1024K) auto_increment 5
     default charset 'UTF8' collate = 'UTF8_BIN' cache logging nocompress;
+
+create table bison_cons_opt (a int, b int,
+    constraint bison_rev_before unique(a) reverse using index pctfree 17,
+    constraint bison_rev_after unique(b) using index pctfree 17 reverse);
+select count(*) as reversed_indexes from my_indexes
+where table_name = 'BISON_CONS_OPT' and is_reversed = 'Y' and pct_free = 17;
+drop table bison_cons_opt;
+create table bison_dup_rev (a int, constraint bison_dr unique(a) reverse using index reverse);
+create table bison_dup_par (a int, constraint bison_dp unique(a) parallel 2 using index parallel 3);
 
 alter system set LOCAL_TEMPORARY_TABLE_ENABLED = true;
 drop table if exists bison_t2;
