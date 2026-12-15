@@ -6,7 +6,7 @@ create table t_withas2(f_int1 int, f_int2 number(10,2), f_int3 int);
 insert into t_withas1(f_int1, f_int2) values(1, 11);
 insert into t_withas2(f_int1, f_int2) values(2, 22);
 
--- oracle not support, oGRAC support
+-- Test an oGRAC extension.
 insert into t_withas2(f_int1, f_int2) (with t_tmp1 as (select f_int1, f_int2 from t_withas1) select f_int1, f_int2 from t_tmp1);
 insert into t_withas2(f_int1, f_int2) ( with t_tmp1 as (select f_int1, f_int2 from t_withas1) select f_int1, f_int2 from t_tmp1 );
 (with t_tmp1 as (select * from t_withas1)select * from t_tmp1);

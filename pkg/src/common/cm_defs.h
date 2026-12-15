@@ -977,7 +977,7 @@ typedef enum en_og_type {
 
 typedef enum en_sql_style {
     SQL_STYLE_UNKNOWN = -1,
-    SQL_STYLE_CT = 0,  // oGRAC style (oracle like)
+    SQL_STYLE_CT = 0,  // oGRAC style
 } sql_style_t;
 
 /*

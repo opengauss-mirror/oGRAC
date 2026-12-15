@@ -686,7 +686,7 @@ static status_t sql_func_months_between_core(date_t date1, date_t date2, variant
         cm_int32_to_dec(diff_mons, &res->v_dec);
     } else {
         /*
-           Oracle calculates the fractional portion of the result based on a 31-day month
+           A compatibility mode calculates the fractional portion of the result based on a 31-day month
         */
         diff_secs = (int64)day * (int64)OG_SEC_PER_DAY;
         diff_secs += ((int32)date_desc1.hour - (int32)date_desc2.hour) * OG_SEC_PER_HOUR;
