@@ -267,7 +267,7 @@ insert into nclob_table(id, nclob_col) values (1, N'测试用的NCLOB数据'); -
 select nclob_col from nclob_table WHERE id = 1;
 drop table nclob_table;
 
--- Oracle dialect A: numeric special values
+-- A compatibility mode: numeric special values
 select BINARY_FLOAT_INFINITY;
 select BINARY_FLOAT_NAN;
 select BINARY_DOUBLE_INFINITY;
@@ -281,7 +281,7 @@ insert into t_float_special values(1);
 select v from t_float_special where v < BINARY_FLOAT_INFINITY;
 drop table t_float_special;
 
--- Oracle dialect A: FLOAT binary precision
+-- A compatibility mode: FLOAT binary precision
 drop table if exists t_float_precision;
 create table t_float_precision(c1 FLOAT(53));
 insert into t_float_precision values(100);
@@ -289,13 +289,13 @@ select * from t_float_precision;
 show create table t_float_precision;
 drop table t_float_precision;
 
--- Oracle dialect A: LONG RAW column type
+-- A compatibility mode: LONG RAW column type
 drop table if exists t_ora_long_raw;
 create table t_ora_long_raw(c1 LONG RAW);
 show create table t_ora_long_raw;
 drop table t_ora_long_raw;
 
--- Oracle dialect A: DEC(p) column type and numeric literal forms (gap250)
+-- A compatibility mode: DEC(p) column type and numeric literal forms (gap250)
 DROP TABLE IF EXISTS c_ora_DEC_1;
 CREATE TABLE c_ora_DEC_1(c1 DEC(4));
 SHOW CREATE TABLE c_ora_DEC_1;

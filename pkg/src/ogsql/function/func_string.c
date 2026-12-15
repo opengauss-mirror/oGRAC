@@ -855,7 +855,7 @@ status_t sql_func_length_core(sql_stmt_t *stmt, expr_node_t *func, variant_t *re
         case OG_TYPE_VARBINARY:
             res->v_bigint = arg_var.v_bin.size;
             break;
-        case OG_TYPE_RAW: // oracle length(raw)
+        case OG_TYPE_RAW: // LENGTH(RAW) in A compatibility mode
             if (g_instance->sql.string_as_hex_binary) {
                 res->v_bigint = arg_var.v_bin.size;
             } else {
@@ -1764,10 +1764,10 @@ status_t sql_func_rtrim(sql_stmt_t *stmt, expr_node_t *func, variant_t *res)
 }
 
 /*
- * sql_func_rtrim: the actual implementation of Oracle's TRIM function
+ * sql_func_rtrim: the actual implementation of TRIM in A compatibility mode
  *
  * @Note:
- * the syntax of Oracle's TRIM() is
+ * TRIM syntax in A compatibility mode:
  *
  * TRIM( { LEADING|TRAILING|BOTH [trimCharacter] FROM | trimCharacter FROM } trimSource)
  *

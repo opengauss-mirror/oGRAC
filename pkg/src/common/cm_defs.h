@@ -805,11 +805,11 @@ static inline uint64 align_to_128m(uint64 size)
 #define OG_MIN_REAL_PRECISION OG_MIN_NUM_PRECISION
 #define OG_MAX_REAL_PRECISION OG_MAX_NUM_PRECISION
 
-/* Oracle FLOAT(p) stores the original binary precision in typmod.precision.
+/* In A compatibility mode, FLOAT(p) stores the original binary precision in typmod.precision.
  * DECIMAL precision for display and value rounding is ceil(p * 0.30103). */
 enum { OG_FLOAT_PRECISION_RATIO_NUMERATOR = 30103, OG_FLOAT_PRECISION_RATIO_DENOMINATOR = 100000 };
 
-static inline int32 CmOracleFloatDecimalPrec(int32 precision)
+static inline int32 CmDialectAFloatDecimalPrec(int32 precision)
 {
     return (precision * OG_FLOAT_PRECISION_RATIO_NUMERATOR + OG_FLOAT_PRECISION_RATIO_DENOMINATOR - 1) /
            OG_FLOAT_PRECISION_RATIO_DENOMINATOR;
@@ -1016,7 +1016,7 @@ typedef enum en_og_type {
 
 typedef enum en_sql_style {
     SQL_STYLE_UNKNOWN = -1,
-    SQL_STYLE_CT = 0,  // oGRAC style (oracle like)
+    SQL_STYLE_CT = 0,  // oGRAC style
 } sql_style_t;
 
 /*

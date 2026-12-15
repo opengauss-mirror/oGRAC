@@ -215,7 +215,7 @@ PASS
 
 1 rows fetched.
 
-SQL> -- Known scope difference: OG_TYPE_REAL does not implement Oracle BINARY_DOUBLE Inf ordering.
+SQL> -- Known scope difference: OG_TYPE_REAL does not implement BINARY_DOUBLE Inf ordering.
 SQL> select case when to_binary_double('1.7976931348623157E308') < to_binary_double('Inf')
   2        then 'FAIL' else 'PASS' end as r16_real_inf_order_scope from sys.sys_dummy;
 

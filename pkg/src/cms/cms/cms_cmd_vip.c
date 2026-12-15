@@ -10,7 +10,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  *
- * cms_cmd_vip.c — Oracle srvctl-like VIP / SCAN management commands
+ * cms_cmd_vip.c — VIP / SCAN management commands
  *
  *   cms vip  -status|-config|-start|-stop|check|sync|...
  *   cms scan -status|-config|-start|-stop|check|sync|...
@@ -812,8 +812,8 @@ int32 cms_vip_lsnr_cmd(int32 argc, char *argv[])
 {
     (void)argc;
     (void)argv;
-    /* Fixed Oracle RAC-aligned policy; LSNR_MODE conf knob removed. */
-    printf("LSNR policy (fixed, Oracle-like; no LSNR_MODE conf):\n");
+    /* Fixed listener policy; LSNR_MODE conf knob removed. */
+    printf("LSNR policy (fixed; no LSNR_MODE conf):\n");
     printf("  Node VIP : only preferred home updates LSNR_ADDR (fail-fast on drift)\n");
     printf("  SCAN VIP : never touches instance LSNR_ADDR (CMS SCAN Listener binds)\n");
     return OG_SUCCESS;

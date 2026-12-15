@@ -740,7 +740,7 @@ static bool32 cms_vip_alter_lsnr(const char *action, const char *vip)
 }
 
 /*
- * Oracle RAC-aligned (fixed, no conf knob):
+ * Fixed listener policy (no configuration option):
  * - SCAN VIP: never modify instance LSNR_ADDR (SCAN Listener owns the port).
  * - Node VIP: only preferred home adds/removes LSNR_ADDR → drift = fail-fast, not service follow.
  */
@@ -750,7 +750,7 @@ static bool32 cms_vip_lsnr_should_update(const cms_res_t *res, const cms_vip_con
         return OG_FALSE;
     }
     if (conf->is_scanvip) {
-        CMS_LOG_INF("VIP LSNR skipped (SCAN VIP, Oracle-like), res=%s", res->name);
+        CMS_LOG_INF("VIP LSNR skipped (SCAN VIP), res=%s", res->name);
         return OG_FALSE;
     }
     if (!cms_vip_is_home(res, conf)) {

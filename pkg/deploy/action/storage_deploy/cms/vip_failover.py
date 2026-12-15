@@ -19,8 +19,8 @@ Decision criterion: public_path_ok for each vipN's holder.
 
 Actions:
   - unhealthy -> start on survivor (home if healthy else min online), stop elsewhere
-  - FAILBACK (always on, Oracle Node VIP): home recovered from outage and run!=home -> move back to home
-  - TARGET_STAT=OFFLINE (manual cms res -stop): never auto-start; keep OFFLINE like Oracle
+  - FAILBACK (always on, Node VIP): home recovered from outage and run!=home -> move back to home
+  - TARGET_STAT=OFFLINE (manual cms res -stop): never auto-start; keep OFFLINE
 
 Usage:
   python3 vip_failover.py                 # once
@@ -320,7 +320,7 @@ def _remote_vip_reachable(vip: str, nic: str = "") -> bool:
 class FailoverState:
     def __init__(self):
         self.unhealthy_streak: Dict[str, int] = {}
-        # Oracle FAILBACK: only when preferred home recovers from outage.
+        # FAILBACK: only when preferred home recovers from outage.
         self.home_was_down: Dict[str, bool] = {}
         self.home_recovered_at: Dict[str, float] = {}
         self.failback_attempts: Dict[str, int] = {}
@@ -433,7 +433,7 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
     local_id = _parse_int(conf.get("NODE_ID", "0"), 0)
     nic = conf.get("NIC", "")
     netmask = conf.get("NETMASK", "24")
-    # Oracle Node VIP: always fail back to home after home recovers (timing fixed in code).
+    # Node VIP: always fail back to home after home recovers (timing fixed in code).
     threshold = _UNHEALTHY_THRESHOLD
     failback_delay = _FAILBACK_DELAY_SEC
     failback_max = _FAILBACK_MAX_RETRY
@@ -542,14 +542,14 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
         holder = run_node if run_node is not None else home
         print(f"{res}: home={home} run/holder={holder} vip={vip_addr} target={place.get('target') or '-'}")
 
-        # Manual stop (TARGET=OFFLINE): stay OFFLINE until admin cms res -start (Oracle-like).
+        # Manual stop (TARGET=OFFLINE): stay OFFLINE until admin cms res -start.
         if _target_offline(place):
             state.unhealthy_streak[res] = 0
             print(f"{res}: TARGET=OFFLINE -> skip auto start/failover/failback")
             continue
 
         # Home not in cluster AND VIP never targeted ONLINE: install / not-yet-started.
-        # Do not drift onto survivors (Oracle: no relocate before home has joined & started).
+        # Do not drift onto survivors (no relocation before home has joined & started).
         # If TARGET=ONLINE and home later crashes, normal FAILOVER still applies below.
         tgt = place.get("target")
         tgt_u = tgt.upper() if isinstance(tgt, str) else ""
@@ -601,7 +601,7 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
                 _cms_start(res, holder)
                 continue
             print(f"{res}: FAILOVER holder={holder} -> {victim} ({reason})")
-            # Oracle relocate: stop peers first (clear residual IP), then start target.
+            # Stop peers first (clear residual IP), then start target.
             for other in sorted(online):
                 if other != victim:
                     _cms_stop(res, other)

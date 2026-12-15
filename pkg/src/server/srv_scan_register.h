@@ -10,7 +10,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  *
- * Register ogracd endpoint with CMS SCAN listeners (Oracle REMOTE_LISTENER).
+ * Register ogracd endpoint with CMS SCAN listeners (REMOTE_LISTENER).
  *
  * IDENTIFICATION
  * src/server/srv_scan_register.h

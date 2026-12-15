@@ -902,13 +902,13 @@ static void ogconn_try_fetch_url_tenant(const char *str, text_t *url, text_t *te
 }
 
 /*
- * Oracle-like SCAN redirect probe (gated by enableScanRedirect, default off):
+ * SCAN redirect probe (gated by enableScanRedirect, default off):
  *   connect host:port -> send "GET <service>\n" -> if "REDIRECT ip port", rewrite URL.
  * No REDIRECT result cache; each enabled connect probes live.
  */
 #define OGCONN_SCAN_PROBE_TIMEOUT_MS 2000
 
-/* Align Oracle LOAD_BALANCE: DNS/hosts often return sticky order; shuffle before probe. */
+/* LOAD_BALANCE: DNS/hosts often return sticky order; shuffle before probe. */
 static void ogconn_shuffle_scan_ips(char ips[][CM_MAX_IP_LEN], uint32 cnt)
 {
     uint32 i;
@@ -935,7 +935,7 @@ static void ogconn_shuffle_scan_ips(char ips[][CM_MAX_IP_LEN], uint32 cnt)
     }
 }
 
-/* Oracle-like toggles: ON/TRUE/1 enable; OFF/FALSE/0 disable. */
+/* Toggles: ON/TRUE/1 enable; OFF/FALSE/0 disable. */
 static bool32 ogconn_parse_onoff(const char *v, bool32 default_on)
 {
     if (v == NULL || v[0] == '\0') {
@@ -1175,7 +1175,7 @@ static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 
         return;
     }
     /*
-     * Oracle-like SCAN name: DNS/hosts may return 1~N SCAN VIPs; try each until REDIRECT.
+     * SCAN name: DNS/hosts may return 1~N SCAN VIPs; try each until REDIRECT.
      * Literal VIP / comma list still works; non-SCAN endpoints keep original URL.
      */
     tok = strtok_s(tmp, ",", &save);
@@ -1256,7 +1256,7 @@ status_t ogconn_connect_inner(ogconn_conn_t pconn, const char *url, const char *
     OG_RETURN_IFERR(cm_text2str(&cls_url, url_buf, CM_UNIX_DOMAIN_PATH_LEN + OG_STR_RESERVED_LEN));
     cm_text2str_with_upper(&tenant, tenant_buf, OG_TENANT_BUFFER_SIZE);
 
-    /* Oracle-like: SCAN URL -> REDIRECT to Node VIP before DB handshake */
+    /* SCAN URL -> REDIRECT to Node VIP before DB handshake */
     ogconn_try_resolve_scan_url(conn, url_buf, (uint32)sizeof(url_buf), tenant_buf);
     cm_str2text(url_buf, &cls_url);
 

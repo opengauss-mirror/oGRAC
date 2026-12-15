@@ -10,7 +10,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  *
- * cms_cmd_vip.h - Oracle-like VIP / SCAN management CLI
+ * cms_cmd_vip.h - VIP / SCAN management CLI
  *
  * IDENTIFICATION
  * src/cms/cms/cms_cmd_vip.h

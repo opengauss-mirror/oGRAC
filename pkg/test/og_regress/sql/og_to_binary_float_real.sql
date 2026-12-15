@@ -1,7 +1,7 @@
 -- TO_BINARY_FLOAT minimal A-compatibility design verification.
 -- The function performs one binary32 quantization and returns OG_TYPE_REAL.
 -- Direct value output is diagnostic only; PASS equality checks are used for
--- Oracle comparison because ogsql and SQL*Plus use different default widths.
+-- comparison with reference results because ogsql and SQL*Plus use different default widths.
 alter system set use_bison_parser = true scope = memory;
 
 set pagesize 200

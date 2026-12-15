@@ -3,7 +3,7 @@
 SQL> -- COSH/SINH A-compatible function verification.
 SQL> -- Functions support both parsers; this regression uses Bison for stable diagnostics.
 SQL> -- Direct output is diagnostic; canonical TO_CHAR and error assertions are the
-SQL> -- Oracle comparison result.
+SQL> -- reference result for A compatibility.
 SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
@@ -268,9 +268,9 @@ PASS
 1 rows fetched.
 
 SQL> 
-SQL> prompt === Oracle NUMBER range boundary ===
+SQL> prompt === NUMBER range boundary in A compatibility mode ===
 
-=== Oracle NUMBER range boundary ===
+=== NUMBER range boundary in A compatibility mode ===
 SQL> select cosh(282.57858863455690819872393985054486897) as r01_cosh_number_max from sys.sys_dummy;
 
 R01_COSH_NUMBER_MAX                     

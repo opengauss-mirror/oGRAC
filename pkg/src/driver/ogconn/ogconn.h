@@ -234,7 +234,7 @@ typedef enum en_ctconn_shd_rw_split {
 #define OGCONN_ATTR_SOCKET_L_LINGER (int)130 /* SO_LINGER l_linger value */
 #define OGCONN_ATTR_AUTOTRACE (int)131       /* enable autotrace */
 
-/* Client SCAN redirect policy (Oracle LOAD_BALANCE / FAILOVER / RETRY_COUNT).
+/* Client SCAN redirect policy (LOAD_BALANCE / FAILOVER / RETRY_COUNT).
  * Connection attr / URL only (no env). enableScanRedirect default off (align JDBC).
  * Attribute datatype: unsigned int (0/1) or for retry the numeric value. */
 #define OGCONN_ATTR_SCAN_LOAD_BALANCE (int)132     /* 0=off, 1=on (default on when enable) */

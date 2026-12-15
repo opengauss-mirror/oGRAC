@@ -2077,7 +2077,7 @@ static status_t sql_func_to_binary_fp(sql_stmt_t *stmt, expr_node_t *func, varia
         return OG_ERROR;
     }
 
-    /* Oracle SQL conversion normalizes textual negative zero to positive zero. */
+    /* Conversion in A compatibility mode normalizes textual negative zero to positive zero. */
     if (real_value == 0.0) {
         real_value = 0.0;
     }

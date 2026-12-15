@@ -2050,7 +2050,7 @@ bool32 cm_fetch_subsql(text_t *sql, text_t *sub_sql)
 }
 
 /* The general regular expression use "\\" to match "\",
- * but in the character class in oracle, that is the part enclosed in [], use "\" to match "\"
+ * but in a character class in A compatibility mode, that is the part enclosed in [], use "\" to match "\"
  * the processing here is to replace the "\" in [] with "\\"
 */
 status_t cm_replace_regexp_spec_chars(text_t *regexp, char *ret, uint32 ret_size)

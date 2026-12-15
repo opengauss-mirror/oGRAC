@@ -36,7 +36,7 @@ select case when to_binary_double('9007199254740993') = to_binary_double('900719
 select case when to_binary_double('123.456') =
                       to_binary_double('123.4560000000000030695446184836328125')
        then 'PASS' else 'FAIL' end as r15_exact_binary64 from sys.sys_dummy;
--- Known scope difference: OG_TYPE_REAL does not implement Oracle BINARY_DOUBLE Inf ordering.
+-- Known scope difference: OG_TYPE_REAL does not implement BINARY_DOUBLE Inf ordering.
 select case when to_binary_double('1.7976931348623157E308') < to_binary_double('Inf')
        then 'FAIL' else 'PASS' end as r16_real_inf_order_scope from sys.sys_dummy;
 select case when to_binary_double('4.9406564584124654E-324') > 0

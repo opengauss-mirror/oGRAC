@@ -10,7 +10,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  *
- * oGRAC CMS SCAN Listener (Oracle-like redirect, in-process).
+ * oGRAC CMS SCAN Listener (redirect, in-process).
  * Accept thread + worker pool; short-connection GET/REG/LIST only.
  *
  * IDENTIFICATION
@@ -33,7 +33,7 @@ extern "C" {
 #define CMS_SCAN_DEFAULT_WORKERS    8
 #define CMS_SCAN_MAX_WORKERS        CMS_SCAN_DEFAULT_WORKERS
 #define CMS_SCAN_QUEUE_DEPTH        256
-/* Align with Oracle: SCAN Listener uses same port as local DB listener (LSNR_PORT). */
+/* SCAN Listener uses same port as local DB listener (LSNR_PORT). */
 #define CMS_SCAN_DEFAULT_PORT       1611
 
 status_t cms_scan_listener_init(void);

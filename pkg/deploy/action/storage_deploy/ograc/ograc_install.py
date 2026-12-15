@@ -1205,7 +1205,7 @@ class Installer:
             self.ogracd_configs['INTERCONNECT_ADDR'] = _value
             node_addr = _value.split(";")[g_opts.node_id]
             self.ogracd_configs['LSNR_ADDR'] += "," + node_addr
-            # optional Node VIP for Oracle-like floating listen address
+            # optional Node VIP for a floating listen address
             try:
                 node_vips = [x.strip() for x in str(
                     json_data.get('node_vip', '')).split(';') if x.strip()]

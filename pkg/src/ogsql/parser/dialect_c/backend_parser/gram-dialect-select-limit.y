@@ -10,4 +10,4 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/* Oracle row limiting is available only in the A dialect. */
+/* This row limiting syntax is available only in the A dialect. */

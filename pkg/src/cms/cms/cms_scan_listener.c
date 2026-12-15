@@ -19,7 +19,7 @@
  *   UNREG <svc> <inst>\n     -> OK\n
  *   LIST\n                   -> multi-line registry dump (metrics)
  *
- * CLB_GOAL (Oracle-aligned, via SCAN_CLB_MODE):
+ * CLB_GOAL (via SCAN_CLB_MODE):
  *   LONG (default) -> min(sessions)
  *   SHORT          -> min(resp_ms), fallback sessions if resp_ms==0
  *   THROUGHPUT     -> min(1e6/(tps+1))  i.e. prefer higher tps
@@ -50,7 +50,7 @@
 #include <unistd.h>
 
 typedef enum en_cms_scan_clb {
-    CMS_SCAN_CLB_LONG = 0,       /* Oracle default: session count */
+    CMS_SCAN_CLB_LONG = 0,       /* Default: session count */
     CMS_SCAN_CLB_SHORT = 1,      /* response-time */
     CMS_SCAN_CLB_THROUGHPUT = 2, /* prefer higher tps */
     CMS_SCAN_CLB_RR = 3
@@ -61,8 +61,8 @@ typedef struct st_cms_scan_endpoint {
     char instance[CMS_SCAN_NAME_LEN];
     char ip[CMS_SCAN_IP_LEN];
     uint16 port;
-    uint32 sessions;   /* Oracle LONG metric */
-    uint32 resp_ms;    /* Oracle SHORT metric (avg exec ms) */
+    uint32 sessions;   /* LONG metric */
+    uint32 resp_ms;    /* SHORT metric (avg exec ms) */
     uint32 tps;        /* throughput hint */
     uint32 load;       /* legacy / selected metric snapshot for share% */
     bool32 used;
@@ -224,7 +224,7 @@ static cms_scan_clb_t cms_scan_parse_clb(const char *v)
     if (cm_strcmpi(v, "THROUGHPUT") == 0 || cm_strcmpi(v, "CLB_THROUGHPUT") == 0) {
         return CMS_SCAN_CLB_THROUGHPUT;
     }
-    /* LONG / CLB_LONG / unknown -> Oracle default */
+    /* LONG / CLB_LONG / unknown -> Default */
     return CMS_SCAN_CLB_LONG;
 }
 
@@ -877,7 +877,7 @@ static status_t cms_scan_load_conf(void)
     g_scan.enable = OG_FALSE;
     g_scan.port = CMS_SCAN_DEFAULT_PORT;
     g_scan.scan_vip_count = 0;
-    g_scan.clb_mode = CMS_SCAN_CLB_LONG; /* Oracle default */
+    g_scan.clb_mode = CMS_SCAN_CLB_LONG; /* Default */
     g_scan.ep_ttl_sec = 5; /* default matches ~5 missed 1s REG heartbeats */
     g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS; /* fixed; not configurable */
 

@@ -136,7 +136,7 @@ typedef struct st_clt_options {
     char *server_path; /* unix domain socket server path, due to simplified url */
     char *client_path; /* unix domain socket client path, due to simplified url */
     int16 app_kind;
-    /* SCAN redirect (Oracle Net–like); -1 = unset → built-in default (no env) */
+    /* SCAN redirect; -1 = unset → built-in default (no env) */
     int8 scan_enable_redirect; /* -1 unset, 0 off, 1 on; default off */
     int8 scan_load_balance;    /* -1 unset, 0 off, 1 on; default on (when enable on) */
     int8 scan_failover;        /* -1 unset, 0 off, 1 on; default on */

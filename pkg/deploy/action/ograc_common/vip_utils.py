@@ -186,7 +186,7 @@ def validate_scan_params(params: dict, vip_info: Optional[Dict] = None) -> Optio
     cms_ips = vip_info["cms_ips"]
     node_vips = vip_info["node_vips"]
     scan_name = validate_scan_name(params.get("scan_name", ""))
-    # Oracle-like: SCAN port defaults to ograc_port (local listener port)
+    # SCAN port defaults to ograc_port (local listener port)
     scan_port = str(
         params.get("scan_port") or params.get("ograc_port") or "1611"
     ).strip()
@@ -249,7 +249,7 @@ def write_scan_conf(
         f"SCAN_PORT={scan_port}\n"
         f"SCAN_NAME={scan_name}\n"
         f"SCAN_VIP_MAP={build_vip_map(scan_vips)}\n"
-        # CLB (Oracle-like connection-time load balance)
+        # CLB (connection-time load balance)
         f"SCAN_CLB_MODE=LONG\n"
         f"SCAN_EP_TTL_SEC=5\n"
     )

@@ -384,7 +384,7 @@ class CmsStartup:
     def _prepare_vip_assets(self):
         """Install-time: write conf/scripts only. Do NOT cms res -add yet.
 
-        Oracle-like: add/start vipN only when that node starts, so vip_failoverd
+        Add/start vipN only when that node starts, so vip_failoverd
         cannot relocate vip1 onto node0 while node1 is still installing.
         """
         vip_info = self._vip_params()

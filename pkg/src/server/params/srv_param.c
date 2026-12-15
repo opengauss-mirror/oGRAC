@@ -264,7 +264,7 @@ config_item_t g_parameters[] = {
     { "NORMAL_USER_RESERVED_SESSIONS_FACTOR", OG_TRUE, ATTR_NONE, "1", NULL, NULL, "-", "[0,1]", "OG_TYPE_REAL", NULL,
       PARAM_NORMAL_USER_RESERVED_SESSION_FACTOR, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_normal_emerge_sess_factor,
       sql_notify_als_normal_emerge_sess_factor, NULL, NULL },
-    // same with oracle, max statements per session
+    // max statements per session
     { "OPEN_CURSORS", OG_TRUE, ATTR_NONE, "2000", NULL, NULL, "-", "[1,16384]", "OG_TYPE_INTEGER", NULL,
       PARAM_OPEN_CURSORS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_open_curs, sql_notify_als_open_curs, NULL, NULL },
     { "_PREFETCH_ROWS", OG_TRUE, ATTR_NONE, "100", NULL, NULL, "-", "[1,4294967295]", "OG_TYPE_UINT32", NULL,
@@ -277,10 +277,10 @@ config_item_t g_parameters[] = {
                                                                                              // d
     { "COMMIT_MODE", OG_TRUE, ATTR_NONE, "IMMEDIATE", NULL, NULL, "-", "BATCH,IMMEDIATE", "OG_TYPE_VARCHAR", NULL,
       PARAM_COMMIT_LOGGING, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_commit_logging, sql_notify_als_commit_mode,
-      NULL, "COMMIT_LOGGING" },  // same with oracle, IMMEDIATE | BATCH
+      NULL, "COMMIT_LOGGING" },  // IMMEDIATE | BATCH
     { "COMMIT_WAIT_LOGGING", OG_TRUE, ATTR_NONE, "WAIT", NULL, NULL, "-", "WAIT,NOWAIT", "OG_TYPE_VARCHAR", NULL,
       PARAM_COMMIT_WAIT, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_commit_wait, sql_notify_als_commit_wait_logging,
-      NULL, "COMMIT_WAIT" },  // same with oracle, WAIT | NOWAIT
+      NULL, "COMMIT_WAIT" },  // WAIT | NOWAIT
     { "CONTROL_FILES", OG_TRUE, ATTR_READONLY, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL, PARAM_CONTROL_FILES,
       EFFECT_REBOOT, CFG_DB, sql_verify_als_comm, NULL, NULL, NULL },
     { "KMC_KEY_FILES", OG_TRUE, ATTR_READONLY, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL, PARAM_KMC_KEY_FILES,
@@ -412,10 +412,10 @@ config_item_t g_parameters[] = {
       sql_notify_als_rcy_sleep_interval, NULL, NULL },
     { "TIMED_STATS", OG_TRUE, ATTR_NONE, "TRUE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
       PARAM_TIMED_STATISTICS, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_timed_stat,
-      sql_notify_als_bool, "TIMED_STATISTICS" },  // same with oracle
+      sql_notify_als_bool, "TIMED_STATISTICS" },
     { "STATS_LEVEL", OG_TRUE, ATTR_NONE, "TYPICAL", NULL, NULL, "-", "ALL,TYPICAL,BASIC", "OG_TYPE_VARCHAR", NULL,
       PARAM_STATISTICS_LEVEL, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_statistics_level, sql_notify_als_stats_level,
-      NULL, "STATISTICS_LEVEL" },  // same with oracle
+      NULL, "STATISTICS_LEVEL" },
     { "DBWR_PROCESSES", OG_TRUE, ATTR_NONE, "8", NULL, NULL, "-", "[1,36]", "OG_TYPE_INTEGER", NULL,
       PARAM_DBWR_PROCESSES, EFFECT_REBOOT, CFG_INS, sql_verify_als_dbwr_processes, NULL, NULL, NULL },
     { "SQL_STAT", OG_TRUE, ATTR_NONE, "TRUE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL, PARAM_SQL_STAT,
@@ -1308,13 +1308,13 @@ config_item_t g_parameters[] = {
     { "ENABLE_DUAL_CLUSTER", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
       PARAM_ENABLE_DUAL_CLUSTER, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
       sql_notify_als_bool, NULL },
-    /* Oracle-like REMOTE_LISTENER: SCAN VIP:port list for CMS SCAN redirect registration */
+    /* REMOTE_LISTENER: SCAN VIP:port list for CMS SCAN redirect registration */
     { "REMOTE_LISTENER", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
       PARAM_REMOTE_LISTENER, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
     /* SCAN redirect landing IP: derived from CMS vip.conf VIP_MAP[INSTANCE_ID] (no LOCAL_LISTENER). */
     /* SCAN registry service name is fixed to ogdb (not configurable). */
     /* SHORT|LONG|THROUGHPUT|SERVICE_TIME — load metric for REG */
-    /* Oracle default CLB_GOAL=LONG (session count); SHORT=resp_ms; THROUGHPUT=tps */
+    /* Default CLB_GOAL=LONG (session count); SHORT=resp_ms; THROUGHPUT=tps */
     { "SCAN_LOAD_MODE", OG_TRUE, ATTR_NONE, "LONG", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
       PARAM_SCAN_LOAD_MODE, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
     /* SCAN_REG_INTERVAL_MS removed: REG heartbeat fixed at 1000ms in srv_scan_register.c */

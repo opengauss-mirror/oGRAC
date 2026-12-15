@@ -40,7 +40,7 @@
 #define PASSWORD   "Password"    /* password */
 #define PORT   "Port"    /* port */
 #define AUTO_BALANCE       "Autobalance"   /* load balancing mode */
-/* Client SCAN redirect (Oracle Net–like; maps to ogconn attrs) */
+/* Client SCAN redirect (maps to ogconn attrs) */
 #define SCAN_ENABLE_REDIRECT "enableScanRedirect"
 #define SCAN_LOAD_BALANCE    "scanLoadBalance"
 #define SCAN_FAILOVER        "scanFailover"

@@ -218,7 +218,7 @@ void pcrh_compact_page(knl_session_t *session, heap_page_t *page)
 /*
  * PCR clean itl
  * @note only clean delete rows and return itl->fsc to page->free_size
- * @attention if we use fast commit during commit is ok, sames oracle cleaned all
+ * @attention This cleanup also applies to fast commits.
  * @param kernel session, kernel cursor, heap page, clean itl redo
  */
 void pcrh_clean_itl(knl_session_t *session, heap_page_t *page, rd_pcrh_clean_itl_t *redo)
@@ -1418,7 +1418,7 @@ status_t pcrh_insert(knl_session_t *session, knl_cursor_t *cursor)
     }
 
     /*
-     * I tested oracle with only 1 init trans, only 1 column with integer type.
+     * The reference test used INITRANS 1 and a single integer column.
      * It seems that it's only insert 733 rows and has considered about the min row size
      */
     if (row->size < PCRH_MIN_ROW_SIZE) {

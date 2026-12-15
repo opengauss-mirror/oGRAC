@@ -113,7 +113,7 @@ static bool32 cms_vip_node_is_online(uint32 node_id)
     return online;
 }
 
-/* Prefer home when online; otherwise smallest online survivor (Oracle-like placement). */
+/* Prefer home when online; otherwise smallest online survivor. */
 static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
 {
     uint32 node_count;
@@ -296,7 +296,7 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
     CMS_LOG_INF("begin start all db res");
     req->scope = CMS_MSG_SCOPE_NODE;
 
-    /* Node VIP: place like Oracle — home preferred, else online survivor. */
+    /* Node VIP: prefer home, then an online survivor. */
     {
         cms_res_t vip_res;
         if (cms_get_res_by_name(req->name, &vip_res) == OG_SUCCESS && cms_res_is_float_ip_res(&vip_res)) {

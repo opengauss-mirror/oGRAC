@@ -129,9 +129,9 @@ typedef enum en_sql_hyperbolic_type {
 #define SQL_HYPERBOLIC_EXP_DIVISOR 2
 #define SQL_REMAINDER_HALF_SCALE 2
 #define SQL_NANVL_REMAINDER_ARG_COUNT 2
-/* Oracle 26ai SQL NUMBER path overflows at the immediately tested values above these limits. */
-#define SQL_ORACLE_NUMBER_COSH_MAX_INPUT "282.57858863455690819872393985054486897"
-#define SQL_ORACLE_NUMBER_SINH_MAX_INPUT "282.58006617333443970665056803202391465"
+/* The next tested NUMBER inputs above these A compatibility limits overflow. */
+#define SQL_A_NUMBER_COSH_MAX_INPUT "282.57858863455690819872393985054486897"
+#define SQL_A_NUMBER_SINH_MAX_INPUT "282.58006617333443970665056803202391465"
 
 /* Validate the COSH/SINH operation type. */
 static status_t sql_check_hyperbolic_type(sql_hyperbolic_type_t type)
@@ -183,13 +183,13 @@ static status_t sql_calc_hyperbolic_series(const dec8_t *value, sql_hyperbolic_t
     return OG_SUCCESS;
 }
 
-/* Check the NUMBER input against the Oracle-compatible COSH/SINH limits. */
+/* Check the NUMBER input against the COSH/SINH limits for A compatibility. */
 static status_t sql_check_hyperbolic_number_range(const dec8_t *value, sql_hyperbolic_type_t type)
 {
     dec8_t abs_value;
     dec8_t max_input;
-    const char *max_input_text = (type == SQL_HYPERBOLIC_COSH) ? SQL_ORACLE_NUMBER_COSH_MAX_INPUT :
-        SQL_ORACLE_NUMBER_SINH_MAX_INPUT;
+    const char *max_input_text = (type == SQL_HYPERBOLIC_COSH) ? SQL_A_NUMBER_COSH_MAX_INPUT :
+        SQL_A_NUMBER_SINH_MAX_INPUT;
 
     cm_dec_copy(&abs_value, value);
     cm_dec_abs(&abs_value);
@@ -411,7 +411,7 @@ static status_t sql_calc_number_remainder(const dec8_t *dividend, const dec8_t *
     }
 
     OG_RETURN_IFERR(cm_dec_divide(dividend, divisor, &quotient));
-    /* Oracle NUMBER uses base-100 cells, so an even scientific exponent has one fewer guard digit. */
+    /* NUMBER uses base-100 cells, so an even scientific exponent has one fewer guard digit. */
     quotient_prec = MAX_NUMERIC_BUFF - (cm_is_even(DEC8_GET_SEXP(&quotient)) ? 1 : 0);
     OG_RETURN_IFERR(cm_dec8_finalise(&quotient, quotient_prec, OG_FALSE));
     cm_dec_copy(&nearest_integer, &quotient);

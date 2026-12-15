@@ -1,7 +1,7 @@
 
 
 SQL> -- A-compatible downstream contract after TO_BINARY_FLOAT/DOUBLE return OG_TYPE_REAL.
-SQL> -- Differences from Oracle independent BINARY_FLOAT/BINARY_DOUBLE types are intentional.
+SQL> -- Differences from separate BINARY_FLOAT/BINARY_DOUBLE types are intentional.
 SQL> -- The F-suffixed literal requires Bison; preceding schedule cases may disable it.
 SQL> alter system set use_bison_parser = true scope = memory;
 
@@ -43,7 +43,7 @@ SQL>
 SQL> prompt === downstream arithmetic uses existing REAL ===
 
 === downstream arithmetic uses existing REAL ===
-SQL> -- Oracle BINARY_FLOAT re-quantizes this addition to 16777216; oGRAC REAL returns 16777217.
+SQL> -- Single-precision BINARY_FLOAT re-quantizes this addition to 16777216; oGRAC REAL returns 16777217.
 SQL> select to_binary_float('16777216') + 1 as bf_add_one from sys.sys_dummy;
 
 BF_ADD_ONE
@@ -80,7 +80,7 @@ PASS
 
 1 rows fetched.
 
-SQL> -- oGRAC REAL division raises OG-00637; Oracle binary floating-point division returns Inf.
+SQL> -- oGRAC REAL division raises OG-00637; IEEE 754 division returns Inf.
 SQL> select to_binary_float('1') / 0 as bf_div_zero from sys.sys_dummy;
 
 OG-00637, [1:8]The divisor was zero

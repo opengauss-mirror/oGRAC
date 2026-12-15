@@ -151,7 +151,7 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
     {{"res",  "-stop", "*[RESOURCE NAME]"}, cms_res_stop_cmd, "stop a resource"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]"}, cms_res_stop_with_node, "stop a resource in a specified node"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]", "-f"}, cms_res_stop_with_node_force, "stop a resource in a specified node by force"},
-    /* Oracle-like VIP / SCAN management (srvctl status/config/start/stop/relocate) */
+    /* VIP / SCAN management (srvctl status/config/start/stop/relocate) */
     {{"vip", "-status"}, cms_vip_status_cmd, "display all node VIP status"},
     {{"vip", "-status", "*[VIP NAME]"}, cms_vip_status_one_cmd, "display one node VIP status"},
     {{"vip", "-config"}, cms_vip_config_cmd, "display all node VIP configuration"},
@@ -164,7 +164,7 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
     {{"vip", "-listener"}, cms_vip_listener_cmd, "write/verify LOCAL/REMOTE/SCAN listener.conf"},
     {{"vip", "-deps"}, cms_vip_deps_cmd, "check VIP -> SCAN -> DB start/stop dependency"},
     {{"vip", "-metrics"}, cms_vip_metrics_cmd, "show VIP/SCAN failover metrics"},
-    {{"vip", "-lsnr"}, cms_vip_lsnr_cmd, "show fixed Oracle-like LSNR policy (Node VIP home-only; SCAN never)"},
+    {{"vip", "-lsnr"}, cms_vip_lsnr_cmd, "show fixed LSNR policy (Node VIP home-only; SCAN never)"},
     {{"scan", "-status"}, cms_scan_status_cmd, "display all SCAN VIP status"},
     {{"scan", "-status", "*[SCANVIP NAME]"}, cms_scan_status_one_cmd, "display one SCAN VIP status"},
     {{"scan", "-config"}, cms_scan_config_cmd, "display all SCAN VIP configuration"},
