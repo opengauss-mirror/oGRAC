@@ -140,7 +140,7 @@ static void fix_type_for_select_node(expr_tree_t *expr, select_type_t type);
 static void fix_type_for_compare_expr_list(expr_tree_t *expr);
 static status_t convert_expr_tree_to_galist(sql_stmt_t *stmt, expr_tree_t *expr, galist_t **list);
 static status_t attach_pending_subselects_to_query(sql_query_t *query, sql_array_t *pending);
-static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, char *name, source_location_t loc);
+static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, const name_with_owner *type_name);
 static status_t bison_set_pl_param_range(core_yyscan_t yyscanner, expr_tree_t *expr, int offset,
     int next_token);
 static void bison_keep_set_target(sql_stmt_t *stmt, expr_tree_t *expr);
@@ -489,7 +489,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
              trigger_timing opt_trigger_for_each_row
 %type <sortby>  sortby
 %type <limit_item> opt_limit opt_select_limit limit_clause offset_clause select_limit
-%type <expr> limit_expr
+%type <expr> limit_expr table_cast_type
 %type <alter_idx_act> alter_index_action
 %type <text> subprogram_body pl_as_is_body pl_type_body pl_trigger_block opt_dump_to_file
 %type <text> pl_program_source
@@ -4586,7 +4586,7 @@ table_func:  TABLE_P '(' func_name '(' expr_list_with_select ')' ')'
                 table->type = FUNC_AS_TABLE;
                 $$ = table;
             }
-            | TABLE_P '(' CAST '(' expr_with_select AS Typename ')' ')'
+            | TABLE_P '(' CAST '(' expr_with_select AS table_cast_type ')' ')'
             {
                 sql_table_t *table = NULL;
                 sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -4598,15 +4598,31 @@ table_func:  TABLE_P '(' func_name '(' expr_list_with_select ')' ')'
                 table->func.user = schema;
 
                 table->func.args = $5;
-                if (sql_parse_table_cast_type(stmt, &table->func.args->next, $7->str, @7.loc) != OG_SUCCESS) {
-                    parser_abort_or_yyerror("parse type name failed.");
-                }
+                table->func.args->next = $7;
                 table->user.value.str = stmt->session->curr_schema;
                 table->user.value.len = (uint32)strlen(stmt->session->curr_schema);
                 table->user.loc = @1.loc;
                 table->type = FUNC_AS_TABLE;
                 $$ = table;
             }
+        ;
+
+table_cast_type:
+            Typename
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    name_with_owner type_name = { .loc = @1.loc };
+                    cm_str2text($1->str, &type_name.name);
+                    BISON_ABORT_IFERR(sql_parse_table_cast_type(stmt, &$$, &type_name));
+                }
+            | type_function_name '.' ColId
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    name_with_owner *type_name = NULL;
+                    BISON_ABORT_IFERR(pl_bison_make_raw_object_name(yyscanner, $1, $3, @1.offset, @3.offset,
+                        &type_name));
+                    BISON_ABORT_IFERR(sql_parse_table_cast_type(stmt, &$$, type_name));
+                }
         ;
 
 format_json: FORMAT JSON                            { $$ = true; }
@@ -19658,7 +19674,7 @@ static status_t bison_set_pl_param_range(core_yyscan_t yyscanner, expr_tree_t *e
     return OG_SUCCESS;
 }
 
-static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, char *name, source_location_t loc)
+static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, const name_with_owner *type_name)
 {
     expr_tree_t *arg = NULL;
     if (sql_alloc_mem(stmt->context, sizeof(expr_tree_t), (void **)expr) != OG_SUCCESS) {
@@ -19670,10 +19686,15 @@ static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, 
     }
     arg->root->value.type = OG_TYPE_TYPMODE;
     arg->root->type = EXPR_NODE_CONST;
-    arg->loc = loc;
+    arg->loc = type_name->loc;
     arg->root->exec_default = OG_TRUE;
-    arg->root->word.func.name.value.str = name;
-    arg->root->word.func.name.value.len = strlen(name);
+    if (type_name->owner.len == 0) {
+        arg->root->word.func.name.value = type_name->name;
+    } else {
+        /* pl_get_type_name reads qualified collection names as name.args. */
+        arg->root->word.func.name.value = type_name->owner;
+        arg->root->word.func.args.value = type_name->name;
+    }
     return OG_SUCCESS;
 }
 

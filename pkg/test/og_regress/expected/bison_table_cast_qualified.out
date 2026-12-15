@@ -1,0 +1,80 @@
+
+
+SQL> -- Stored views may contain a schema-qualified collection type in TABLE(CAST(...)).
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> CREATE TYPE bison_cast_int_list AS TABLE OF INT;
+  2 /
+
+Succeed.
+
+SQL> CREATE FUNCTION bison_cast_values RETURN bison_cast_int_list AS
+  2 BEGIN
+  3     RETURN bison_cast_int_list(7, 9);
+  4 END;
+  5 /
+
+Succeed.
+
+SQL> CREATE VIEW bison_cast_v AS
+  2     SELECT * FROM TABLE(CAST(SYS.bison_cast_values AS SYS.bison_cast_int_list));
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> SELECT * FROM TABLE(CAST(SYS.bison_cast_values AS SYS.bison_cast_int_list)) ORDER BY 1;
+
+COLUMN_VALUE
+------------
+7
+9
+
+2 rows fetched.
+
+SQL> SELECT * FROM bison_cast_v ORDER BY 1;
+
+COLUMN_VALUE
+------------
+7
+9
+
+2 rows fetched.
+
+SQL> SELECT * FROM TABLE(CAST(SYS.bison_cast_values AS bison_cast_int_list)) ORDER BY 1;
+
+COLUMN_VALUE
+------------
+7
+9
+
+2 rows fetched.
+
+SQL> SELECT * FROM TABLE(CAST(SYS.bison_cast_values AS SYS.bison_cast_missing_type));
+
+OG-00241, The argument 2 should be type global collection
+SQL>
+SQL> DROP VIEW bison_cast_v;
+
+Succeed.
+
+SQL> DROP FUNCTION bison_cast_values;
+
+Succeed.
+
+SQL> DROP TYPE bison_cast_int_list;
+
+Succeed.
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
