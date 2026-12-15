@@ -29,12 +29,12 @@
 #include "ogsql_cond.h"
 
 /*
-The Oracle optimizer is divided into three parts:
+The optimizer model has three components:
 1, transformer
 2, estimator
 3, plan generator
 
-This module implement the oracle-like transformer.
+This module implements the query transformer.
 
 For some statements, the query transformer determines
 whether it is advantageous to rewrite the original SQL statement
@@ -52,7 +52,7 @@ The query transformation includes:
 9, Join Factorization
 
 Similar concept is implemented in PostgreSql. For example, in PG,
-pulling up sub-link is equivalent to sub-query unnesting in Oracle.
+pulling up a sublink is equivalent to subquery unnesting.
 */
 #ifdef __cplusplus
 extern "C" {

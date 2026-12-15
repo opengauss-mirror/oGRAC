@@ -1014,7 +1014,7 @@ static status_t sql_parse_for_update_params(sql_stmt_t *stmt, sql_select_t *sele
     return status;
 }
 
-/* According to oracle, for update must apply to select, not subquery */
+/* FOR UPDATE applies to the SELECT, not to a subquery. */
 static status_t sql_parse_for_update(sql_stmt_t *stmt, sql_select_t *select_ctx, word_t *word)
 {
     lex_t *lex = NULL;

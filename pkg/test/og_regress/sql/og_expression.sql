@@ -95,12 +95,12 @@ select 33+44||55 from dual;
 select 33+(44||55) from dual;
 
 --- The cases for operator priority
--- 60 <--- Oracle output
+-- 60 <--- reference output
 select 2||1+39 from dual;
 
--- 411 <--- Oracle and Nebula output
+-- 411 <--- reference and Nebula output
 select 39+2||1 from dual;
--- The priority `*` and `/` is higher than `||`. This is consistent with Oracle
+-- The operators `*` and `/` have higher precedence than `||`.
 select 11||22||33*2 from dual;
 
 -- The cases for concat and arithmetic operators
