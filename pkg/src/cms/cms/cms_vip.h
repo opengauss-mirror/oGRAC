@@ -45,7 +45,7 @@ status_t cms_vip_addr_add(const cms_vip_conf_t *conf);
 status_t cms_vip_addr_del(const cms_vip_conf_t *conf);
 void cms_vip_arping_announce(const cms_vip_conf_t *conf);
 
-/* Oracle-like LSNR: Node VIP only on home; SCAN VIP never touches LSNR_ADDR. */
+/* LSNR: Node VIP only on home; SCAN VIP never touches LSNR_ADDR. */
 void cms_vip_lsnr_on_start(const cms_res_t *res, const cms_vip_conf_t *conf);
 void cms_vip_lsnr_on_stop(const cms_res_t *res, const cms_vip_conf_t *conf);
 

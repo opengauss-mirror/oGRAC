@@ -10,14 +10,14 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  *
- * Periodic REG to SCAN listeners listed in REMOTE_LISTENER (Oracle-like CLB).
+ * Periodic REG to SCAN listeners listed in REMOTE_LISTENER.
  * Format REMOTE_LISTENER: "scan_vip1:port,scan_vip2:port" (not 127.0.0.1)
  *
- * Protocol (Oracle-aligned metrics, P0):
+ * Protocol (load balancing metrics, P0):
  *   REG <svc> <inst> <ip> <port> <sessions> <resp_ms> <tps>\n
  *
  * Metric meaning (Listener selects by CLB_GOAL):
- *   LONG  -> sessions          (Oracle CLB_GOAL=LONG default)
+ *   LONG  -> sessions          (CLB_GOAL=LONG default)
  *   SHORT -> resp_ms           (avg SQL exec time over interval; fallback sessions)
  *   THROUGHPUT -> inverse tps  (Listener side; we still report tps)
  * ------------------------------------------------------------------------- */

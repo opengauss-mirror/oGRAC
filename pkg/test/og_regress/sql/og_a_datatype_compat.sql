@@ -1,4 +1,4 @@
--- Oracle datatype compatibility rework: FLOAT, special values, LONG RAW and DEC.
+-- Data types in A compatibility mode: FLOAT, special values, LONG RAW and DEC.
 -- Exercise both parser paths; every section is independent and cleans up after itself.
 
 -- 1. FLOAT(p) maps to NUMERIC(floor(p*0.30103)) with floating scale.
@@ -91,7 +91,7 @@ select binary_float_infinity as bf_inf_native, binary_double_nan as bd_nan_nativ
 select binary_double_infinity + cast(1 as number) as inf_add_num_native;
 alter system set use_bison_parser = true scope = memory;
 
--- 3. Only Oracle LONG RAW consumes RAW and maps to BLOB; other types still fail.
+-- 3. In A compatibility mode, only LONG RAW consumes RAW and maps to BLOB.
 drop table if exists od_long;
 create table od_long(c_long long, c_raw long raw);
 desc od_long;

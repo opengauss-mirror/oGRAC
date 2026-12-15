@@ -2,7 +2,7 @@
 
 SQL> -- INITCAP/NCHR A-compatible function verification.
 SQL> -- Text assertions and RAWTOHEX are used so client locale/display does not
-SQL> -- affect the Oracle/oGRAC comparison.
+SQL> -- affect the comparison with reference results.
 SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.
@@ -33,11 +33,11 @@ Hello-World_Sql
 
 1 rows fetched.
 
-SQL> select initcap('oracle''s') as i03_apostrophe from sys.sys_dummy;
+SQL> select initcap('planet''s') as i03_apostrophe from sys.sys_dummy;
 
 I03_APOSTROPHE
 --------------
-Oracle'S      
+Planet'S      
 
 1 rows fetched.
 

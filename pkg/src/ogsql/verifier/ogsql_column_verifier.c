@@ -803,7 +803,7 @@ static status_t sql_try_verify_column(sql_verifier_t *verif, expr_node_t *node, 
     return OG_SUCCESS;
 }
 
-/* Oracle predefined BINARY_FLOAT/BINARY_DOUBLE special values (dialect A).
+/* Predefined BINARY_FLOAT/BINARY_DOUBLE special values in A compatibility mode.
  * Reached only after normal column resolution failed, so a real column with
  * the same name always wins; a bare unresolvable reference becomes the constant. */
 static status_t sql_try_verify_binary_float_special(sql_verifier_t *verif, expr_node_t *node, bool32 *result)

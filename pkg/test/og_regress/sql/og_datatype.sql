@@ -1,4 +1,4 @@
---2019042509188,this sql syntax is not supported by oracle,so the case is here..
+-- 2019042509188: Test the extended SQL syntax supported by oGRAC.
 select 1 from (select convert(extract(year from systimestamp),int)); 
 select 1 from (select convert(extract(year from systimestamp),uint));
 

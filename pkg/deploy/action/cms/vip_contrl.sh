@@ -18,7 +18,7 @@
 # RES_KEY (vip0/vip1/...) should be set by wrapper or environment.
 # CMS judges success only when stdout contains RES_SUCCESS.
 #
-# Oracle-like singleton: on -start, stop this RES_KEY on all peer nodes first
+# Singleton: on -start, stop this RES_KEY on all peer nodes first
 # so a VIP address never stays bound on two hosts after relocate/manual start.
 #
 # Active switch (cms res -stop/-start on HOME): sync this node's LSNR_ADDR.
@@ -153,7 +153,7 @@ stop_peers() {
     done
 }
 
-# Oracle relocate: clear peers before bind so only this node holds the VIP.
+# Clear peers before bind so only this node holds the VIP.
 ensure_exclusive() {
     stop_peers 1
 }

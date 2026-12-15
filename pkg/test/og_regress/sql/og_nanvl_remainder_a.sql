@@ -1,6 +1,6 @@
 -- NANVL/REMAINDER A-compatible function verification.
 -- Direct output is diagnostic; width-independent PASS assertions are used for
--- Oracle comparison.
+-- comparison with reference results.
 alter system set use_bison_parser = true scope = memory;
 set feedback on;
 set heading on;

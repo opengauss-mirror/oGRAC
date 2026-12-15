@@ -23,7 +23,7 @@ static inline status_t mod_binary_anytype(opr_operand_set_t *op_set)
 
 static inline status_t opr_int32_mod(int32 a, int32 b, variant_t *result)
 {
-    // Oracle returns a when b = 0.
+    // Return a when b = 0.
     if (b == 0) {
         result->is_null = OG_TRUE;
         return OG_SUCCESS;
@@ -46,7 +46,7 @@ static inline status_t opr_int32_mod(int32 a, int32 b, variant_t *result)
 
 static inline status_t opr_uint32_mod(uint32 a, uint32 b, variant_t *result)
 {
-    // Oracle returns a when b = 0.
+    // Return a when b = 0.
     if (b == 0) {
         result->is_null = OG_TRUE;
         return OG_SUCCESS;
@@ -59,7 +59,7 @@ static inline status_t opr_uint32_mod(uint32 a, uint32 b, variant_t *result)
 
 static inline status_t opr_bigint_mod(int64 a, int64 b, variant_t *result)
 {
-    // Oracle returns a when b = 0.
+    // Return a when b = 0.
     if (b == 0) {
         result->is_null = OG_TRUE;
         return OG_SUCCESS;

@@ -762,7 +762,7 @@ static inline status_t lex_match_datatype(struct st_lex *lex, word_t *word, char
             return lex_try_fetch(lex, "precision", &result);
 
         case DTYP_CLOB:
-            /* Only Oracle LONG RAW (dialect A) takes a trailing RAW and maps to BLOB.
+            /* In A compatibility mode, only LONG RAW takes a trailing RAW and maps to BLOB.
              * For CLOB/TEXT/NCHAR/LONGTEXT (and for LONG in other dialects) RAW is not
              * consumed, so the parser reports "constraint expected but raw found". */
             if (cm_text_str_equal_ins(&word->text.value, "long") && dbcompatibility == 'A') {
@@ -805,7 +805,7 @@ status_t lex_try_match_datatype(struct st_lex *lex, word_t *word, bool32 *matche
     const datatype_word_t *dt_word = lex_match_datatype_words(g_datatype_words, DATATYPE_WORDS_COUNT, word);
 
     if (dt_word == NULL) {
-        /* Oracle DEC alias for NUMBER (dialect A only) */
+        /* DEC is an alias for NUMBER in A compatibility mode only. */
         if (dbcompatibility == 'A' && cm_text_str_equal_ins(&word->text.value, "dec")) {
             word->id = (uint32)DTYP_DECIMAL;
             word->type = WORD_TYPE_DATATYPE;
@@ -972,7 +972,7 @@ status_t lex_try_match_datatype_bison(word_t *word, char dbcompatibility)
 {
     const datatype_word_t *dt_word = lex_match_datatype_words(g_datatype_words_bison, DATATYPE_WORDS_BISON_COUNT, word);
     if (dt_word == NULL) {
-        /* Oracle DEC alias for NUMBER (dialect A only) */
+        /* DEC is an alias for NUMBER in A compatibility mode only. */
         if (dbcompatibility == 'A' && cm_text_str_equal_ins(&word->text.value, "dec")) {
             word->id = (uint32)DTYP_DECIMAL;
             word->type = WORD_TYPE_DATATYPE;

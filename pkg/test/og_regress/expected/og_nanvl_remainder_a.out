@@ -2,7 +2,7 @@
 
 SQL> -- NANVL/REMAINDER A-compatible function verification.
 SQL> -- Direct output is diagnostic; width-independent PASS assertions are used for
-SQL> -- Oracle comparison.
+SQL> -- comparison with reference results.
 SQL> alter system set use_bison_parser = true scope = memory;
 
 Succeed.

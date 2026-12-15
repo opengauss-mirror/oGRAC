@@ -17,25 +17,26 @@ RUN rm -rf /etc/yum.repos.d/* && curl https://mirrors.huaweicloud.com/repository
     yum clean all &> /dev/null && \
     echo 'sslverify=False' >> /etc/yum.conf && yum makecache > /dev/null
 
-RUN yum install -y rpm linux-firmware perl-interpreter --nogpgcheck &> /dev/null
+RUN yum install -y rpm linux-firmware perl-interpreter wget --nogpgcheck &> /dev/null
 
-RUN wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-core-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-cross-headers-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-debug-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-debug-core-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-debug-devel-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-debug-modules-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-debug-modules-extra-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-devel-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-headers-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-modules-4.18.0-193.el8.x86_64.rpm && \
-    wget https://yum.oracle.com/repo/OracleLinux/OL8/baseos/latest/x86_64/getPackage/kernel-modules-extra-4.18.0-193.el8.x86_64.rpm
+ARG CENTOS_KERNEL_REPO=https://mirrors.aliyun.com/centos-vault/centos/8.2.2004/BaseOS/x86_64/os/Packages
+RUN wget "${CENTOS_KERNEL_REPO}/kernel-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-core-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-cross-headers-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-debug-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-debug-core-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-debug-devel-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-debug-modules-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-debug-modules-extra-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-devel-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-headers-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-modules-4.18.0-193.el8.x86_64.rpm" && \
+    wget "${CENTOS_KERNEL_REPO}/kernel-modules-extra-4.18.0-193.el8.x86_64.rpm"
 
 RUN rpm -ivh kernel*.rpm &> /dev/null && rm -rf kernel*.rpm
 RUN yum install -y epel-release \
     vim make gcc gcc-c++ gcc-toolset-10 gcc-gfortran gdb gdb-gdbserver python2 python2-devel \
-    python3 python3-devel git net-tools cmake wget \
+    python3 python3-devel git net-tools cmake \
     tree mlocate psmisc sudo perf gawk perl-open perl \
     ndctl ndctl-libs ndctl-devel ncurses ncurses-devel libtirpc-devel \
     jq libpmem libpmem-devel daxio nc libaio-devel openssl openssl-devel \

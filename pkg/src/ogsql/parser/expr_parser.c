@@ -27,7 +27,7 @@
 
 #define MIN_TYPEMODE_COUNT 1
 #define MAX_TYPEMODE_COUNT 2
-#define OG_MAX_FLOAT_PRECISION_ORACLE 126
+#define OG_MAX_FLOAT_PRECISION_A 126
 
 /* Dialect of the session whose thread is parsing, or '\0' outside a session. */
 static inline char SqlBisonDialect(void)
@@ -36,22 +36,22 @@ static inline char SqlBisonDialect(void)
     return (sess == NULL) ? '\0' : sess->dbcompatibility;
 }
 
-static inline bool32 SqlIsOracleFloatName(const char *name)
+static inline bool32 SqlIsDialectAFloatName(const char *name)
 {
     return name != NULL && (cm_strcmpni(name, "float", (int32)(sizeof("float") - 1)) == 0 ||
                             cm_strcmpni(name, "double", (int32)(sizeof("double") - 1)) == 0);
 }
 
-static inline bool32 SqlIsOracleFloatSession(const char *name)
+static inline bool32 SqlIsDialectAFloatSession(const char *name)
 {
-    return SqlBisonDialect() == 'A' && SqlIsOracleFloatName(name);
+    return SqlBisonDialect() == 'A' && SqlIsDialectAFloatName(name);
 }
 
-static inline void SqlSetOracleFloatType(typmode_t *type, int32 precision)
+static inline void SqlSetDialectAFloatType(typmode_t *type, int32 precision)
 {
     /* Keep the declared binary precision for DDL replay; decimal precision is
      * derived with ceil only for storage sizing, display and value rounding. */
-    int32 numeric_precision = CmOracleFloatDecimalPrec(precision);
+    int32 numeric_precision = CmDialectAFloatDecimalPrec(precision);
     if (numeric_precision < OG_MIN_NUM_PRECISION) {
         numeric_precision = OG_MIN_NUM_PRECISION;
     }
@@ -61,16 +61,16 @@ static inline void SqlSetOracleFloatType(typmode_t *type, int32 precision)
     type->scale = OG_UNSPECIFIED_REAL_SCALE;
 }
 
-/* In Oracle-compatible mode (dialect A), FLOAT/DOUBLE precision is binary digits (1..126). */
+/* In A compatibility mode, FLOAT/DOUBLE precision is measured in binary digits (1..126). */
 static inline int32 SqlBisonNumPrecisionCap(const type_word_t *type_word)
 {
-    return SqlIsOracleFloatSession(type_word->str) ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_NUM_PRECISION;
+    return SqlIsDialectAFloatSession(type_word->str) ? OG_MAX_FLOAT_PRECISION_A : OG_MAX_NUM_PRECISION;
 }
 
 /* FLOAT/DOUBLE accept binary precision up to 126 in dialect A. */
 static inline int32 SqlBisonRealPrecisionCap(const type_word_t *type_word)
 {
-    return SqlIsOracleFloatSession(type_word->str) ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_REAL_PRECISION;
+    return SqlIsDialectAFloatSession(type_word->str) ? OG_MAX_FLOAT_PRECISION_A : OG_MAX_REAL_PRECISION;
 }
 
 #ifdef __cplusplus
@@ -375,8 +375,8 @@ static status_t sql_parse_precision_bison(type_word_t *type_word, typmode_t *typ
             OG_MIN_NUM_PRECISION, max_num_precision);
         return OG_ERROR;
     }
-    if (type_word->typemode->count == 1 && SqlIsOracleFloatSession(type_word->str)) {
-        SqlSetOracleFloatType(type, precision);
+    if (type_word->typemode->count == 1 && SqlIsDialectAFloatSession(type_word->str)) {
+        SqlSetDialectAFloatType(type, precision);
         return OG_SUCCESS;
     }
     /* binary-digit precision beyond the decimal storage cap is stored as the cap */
@@ -436,7 +436,7 @@ static status_t sql_parse_precision(lex_t *lex, typmode_t *type, const char *typ
     // type->precision
     OG_RETURN_IFERR(cm_text2int(&text_prec, &precision));
 
-    int32 max_num_precision = SqlIsOracleFloatSession(type_name) ? OG_MAX_FLOAT_PRECISION_ORACLE : OG_MAX_NUM_PRECISION;
+    int32 max_num_precision = SqlIsDialectAFloatSession(type_name) ? OG_MAX_FLOAT_PRECISION_A : OG_MAX_NUM_PRECISION;
     if (precision < OG_MIN_NUM_PRECISION || precision > max_num_precision) {
         OG_SRC_THROW_ERROR_EX(word.text.loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
                               OG_MIN_NUM_PRECISION, max_num_precision);
@@ -451,8 +451,8 @@ static status_t sql_parse_precision(lex_t *lex, typmode_t *type, const char *typ
                                                       (uint16)MAX_DEC_BYTE_BY_PREC(type->precision);
 
     cm_trim_text(&text_scale);
-    if (text_scale.len == 0 && SqlIsOracleFloatSession(type_name)) {
-        SqlSetOracleFloatType(type, binary_precision);
+    if (text_scale.len == 0 && SqlIsDialectAFloatSession(type_name)) {
+        SqlSetDialectAFloatType(type, binary_precision);
         return OG_SUCCESS;
     }
     if (text_scale.len == 0) { // Only the precision is specified and the scale is not specified
@@ -510,8 +510,8 @@ static status_t sql_parse_real_mode_bison(type_word_t *type_word, pmode_t pmod, 
         return OG_ERROR;
     }
     if (type_word->typemode->count == 1) { // Only the precision is specified and the scale is not specified
-        if (SqlIsOracleFloatSession(type_word->str)) {
-            SqlSetOracleFloatType(type, precision);
+        if (SqlIsDialectAFloatSession(type_word->str)) {
+            SqlSetDialectAFloatType(type, precision);
         } else {
             type->precision = (uint8)precision;
             type->scale = 0;
@@ -565,7 +565,7 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
         return OG_ERROR;
     }
 
-    int32 max_real_precision = SqlIsOracleFloatSession(type_name) ? OG_MAX_FLOAT_PRECISION_ORACLE
+    int32 max_real_precision = SqlIsDialectAFloatSession(type_name) ? OG_MAX_FLOAT_PRECISION_A
                                                                   : OG_MAX_REAL_PRECISION;
     if (precision < OG_MIN_REAL_PRECISION || precision > max_real_precision) {
         OG_SRC_THROW_ERROR_EX(word.text.loc, ERR_SQL_SYNTAX_ERROR, "precision must between %d and %d",
@@ -574,8 +574,8 @@ static status_t sql_parse_real_mode(lex_t *lex, pmode_t pmod, typmode_t *type, c
     }
     cm_trim_text(&text_scale);
     if (text_scale.len == 0) {  // Only the precision is specified and the scale is not specified
-        if (SqlIsOracleFloatSession(type_name)) {
-            SqlSetOracleFloatType(type, precision);
+        if (SqlIsDialectAFloatSession(type_name)) {
+            SqlSetDialectAFloatType(type, precision);
         } else {
             type->precision = (uint8)precision;
             type->scale = 0;
@@ -2084,7 +2084,7 @@ status_t sql_word2text(sql_stmt_t *stmt, word_t *word, expr_node_t *node)
 
     if (const_text.len == 0) {
         if (g_instance->sql.enable_empty_string_null) {
-            // empty text is used as NULL like oracle
+            // Treat empty text as NULL.
             val_text->str = NULL;
             val_text->len = 0;
             node->value.is_null = OG_TRUE;
@@ -3624,7 +3624,7 @@ static status_t sql_create_string_const_expr_core(sql_stmt_t *stmt, expr_tree_t 
 
     if (len == 0) {
         if (g_instance->sql.enable_empty_string_null) {
-            // empty text is used as NULL like oracle
+            // Treat empty text as NULL.
             node->value.v_text.str = NULL;
             node->value.v_text.len = 0;
             node->value.is_null = OG_TRUE;

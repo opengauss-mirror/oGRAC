@@ -1,5 +1,5 @@
 -- A-compatible downstream contract after TO_BINARY_FLOAT/DOUBLE return OG_TYPE_REAL.
--- Differences from Oracle independent BINARY_FLOAT/BINARY_DOUBLE types are intentional.
+-- Differences from separate BINARY_FLOAT/BINARY_DOUBLE types are intentional.
 -- The F-suffixed literal requires Bison; preceding schedule cases may disable it.
 alter system set use_bison_parser = true scope = memory;
 set pagesize 200
@@ -13,7 +13,7 @@ select vsize(to_binary_float('1.25')) as bf_expr_size,
 from sys.sys_dummy;
 
 prompt === downstream arithmetic uses existing REAL ===
--- Oracle BINARY_FLOAT re-quantizes this addition to 16777216; oGRAC REAL returns 16777217.
+-- Single-precision BINARY_FLOAT re-quantizes this addition to 16777216; oGRAC REAL returns 16777217.
 select to_binary_float('16777216') + 1 as bf_add_one from sys.sys_dummy;
 select case when to_binary_float('16777216') + 1 = 16777217
        then 'PASS' else 'FAIL' end as bf_add_real_check from sys.sys_dummy;
@@ -22,7 +22,7 @@ select to_binary_double('9007199254740992') + 1 as bd_add_one from sys.sys_dummy
 select case when to_binary_double('9007199254740992') + 1 =
                       to_binary_double('9007199254740992')
        then 'PASS' else 'FAIL' end as bd_add_binary64_check from sys.sys_dummy;
--- oGRAC REAL division raises OG-00637; Oracle binary floating-point division returns Inf.
+-- oGRAC REAL division raises OG-00637; IEEE 754 division returns Inf.
 select to_binary_float('1') / 0 as bf_div_zero from sys.sys_dummy;
 select to_binary_double('1') / 0 as bd_div_zero from sys.sys_dummy;
 

@@ -1046,7 +1046,7 @@ SQL> drop table nclob_table;
 Succeed.
 
 SQL>
-SQL> -- Oracle dialect A: numeric special values
+SQL> -- A compatibility mode: numeric special values
 SQL> select BINARY_FLOAT_INFINITY;
 
 BINARY_FLOAT_INFINITY
@@ -1120,7 +1120,7 @@ SQL> drop table t_float_special;
 Succeed.
 
 SQL>
-SQL> -- Oracle dialect A: FLOAT binary precision
+SQL> -- A compatibility mode: FLOAT binary precision
 SQL> drop table if exists t_float_precision;
 
 Succeed.
@@ -1160,7 +1160,7 @@ SQL> drop table t_float_precision;
 Succeed.
 
 SQL>
-SQL> -- Oracle dialect A: LONG RAW column type
+SQL> -- A compatibility mode: LONG RAW column type
 SQL> drop table if exists t_ora_long_raw;
 
 Succeed.
@@ -1188,7 +1188,7 @@ SQL> drop table t_ora_long_raw;
 Succeed.
 
 SQL>
-SQL> -- Oracle dialect A: DEC(p) column type and numeric literal forms (gap250)
+SQL> -- A compatibility mode: DEC(p) column type and numeric literal forms (gap250)
 SQL> DROP TABLE IF EXISTS c_ora_DEC_1;
 
 Succeed.

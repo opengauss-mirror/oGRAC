@@ -1,6 +1,6 @@
 -- INITCAP/NCHR A-compatible function verification.
 -- Text assertions and RAWTOHEX are used so client locale/display does not
--- affect the Oracle/oGRAC comparison.
+-- affect the comparison with reference results.
 alter system set use_bison_parser = true scope = memory;
 set feedback on;
 set heading on;
@@ -8,7 +8,7 @@ set heading on;
 prompt === INITCAP basic and word boundaries ===
 select initcap('the soap') as i01_basic from sys.sys_dummy;
 select initcap('hello-world_sql') as i02_punctuation from sys.sys_dummy;
-select initcap('oracle''s') as i03_apostrophe from sys.sys_dummy;
+select initcap('planet''s') as i03_apostrophe from sys.sys_dummy;
 select initcap('abc123DEF 99BOTTLES x9-y2') as i04_alnum from sys.sys_dummy;
 select initcap('  MIXED  case') as i05_spaces from sys.sys_dummy;
 select initcap(123.45) as i06_numeric from sys.sys_dummy;

@@ -470,7 +470,7 @@ def check_listener_conf(cms_home: str) -> Tuple[int, List[str]]:
 # ---------- P1: dependency order ----------
 
 def check_deps(cms_home: str) -> Tuple[int, List[str]]:
-    """Oracle-like order: Node VIP -> SCAN VIP/listener -> DB."""
+    """Startup order: Node VIP -> SCAN VIP/listener -> DB."""
     msgs: List[str] = [
         "dependency order: Node VIP -> SCAN VIP (+ CMS SCAN listener) -> DB",
         "start: vipN, then scanvip*, then ograc/db",

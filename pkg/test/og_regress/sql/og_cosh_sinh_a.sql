@@ -1,7 +1,7 @@
 -- COSH/SINH A-compatible function verification.
 -- Functions support both parsers; this regression uses Bison for stable diagnostics.
 -- Direct output is diagnostic; canonical TO_CHAR and error assertions are the
--- Oracle comparison result.
+-- reference result for A compatibility.
 alter system set use_bison_parser = true scope = memory;
 set feedback on;
 set heading on;
@@ -56,7 +56,7 @@ select case when cosh(-10) >= 1 and cosh(0) = 1 and cosh(10) >= 1
 select case when sinh(-10) < 0 and sinh(0) = 0 and sinh(10) > 0
        then 'PASS' else 'FAIL' end as p11_sinh_value_range from sys.sys_dummy;
 
-prompt === Oracle NUMBER range boundary ===
+prompt === NUMBER range boundary in A compatibility mode ===
 select cosh(282.57858863455690819872393985054486897) as r01_cosh_number_max from sys.sys_dummy;
 select cosh(-282.57858863455690819872393985054486897) as r02_cosh_number_min from sys.sys_dummy;
 select sinh(282.58006617333443970665056803202391465) as r03_sinh_number_max from sys.sys_dummy;

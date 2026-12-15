@@ -18,7 +18,7 @@
 # Usage: scanvip_contrl.sh -start|-stop|-stop_force|-check node_id
 # RES_KEY (scanvip0/...) set by wrapper. Success iff stdout contains RES_SUCCESS.
 #
-# Oracle-like singleton: on -start, stop this RES_KEY on peer CMS nodes first.
+# Singleton: on -start, stop this RES_KEY on peer CMS nodes first.
 
 source ~/.bashrc 2>/dev/null || true
 

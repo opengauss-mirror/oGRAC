@@ -403,7 +403,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <del_obj> delete_target
 %type <cond_node> cond_node positioned_cond
 %type <cond_tree> where_clause where_or_current_clause cond_tree_expr having_clause opt_merge_where_condition
-%type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength OracleType
+%type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength DialectAType
                   ConstDatetime ConstInterval JsonType SignedInteger func_type
 %type <type_word> opt_column_type
 %type <timezone_type> opt_timezone
@@ -7012,7 +7012,7 @@ SimpleTypename:
             GenericType                 { $$ = $1; }
             | Numeric                   { $$ = $1; }
             | Character                 { $$ = $1; }
-            | OracleType                { $$ = $1; }
+            | DialectAType              { $$ = $1; }
             | ConstDatetime             { $$ = $1; }
             | ConstInterval             { $$ = $1; }
             | JsonType                  { $$ = $1; }
@@ -7333,9 +7333,9 @@ CharacterWithoutLength:     character
         ;
 
 /*
- * Oracle-specific type names used in dialect A compatibility mode.
+ * Type names specific to A compatibility mode.
  */
-OracleType:
+DialectAType:
             LONG_P opt_long_raw
                 {
                     type_word_t *type = NULL;
@@ -19110,7 +19110,7 @@ static status_t bison_apply_table_snapshot(core_yyscan_t yyscanner, int next_tok
     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
     base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
 
-    /* Oracle treats DAY/YEAR immediately after a grouped expression as an interval
+    /* A compatibility mode treats DAY/YEAR immediately after a grouped expression as an interval
      * suffix, not a bare alias. Function, CAST and partition parentheses differ. */
     if ((next_token == DAY_P || next_token == YEAR_P) && state->last_grouped_expr_close_offset >= 0 &&
         state->last_grouped_expr_close_offset == state->prev_returned_token_offset) {
