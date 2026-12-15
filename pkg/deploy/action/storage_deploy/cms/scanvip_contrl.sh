@@ -37,8 +37,13 @@ fi
 # Always use cluster-wide scan.conf; resolve VIP from SCAN_VIP_MAP by RES_KEY.
 SCAN_CONF="${CMS_HOME_DIR}/cfg/scan.conf"
 
+# CmsStatus.log inherits CMS stderr; prefix wall-clock time for ops readability.
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2
+}
+
 fail() {
-    echo "$1" >&2
+    log_msg "$1"
     echo "RES_FAILED"
     exit 1
 }
@@ -79,7 +84,7 @@ ip_cmd() {
             sudo -n ip "$@"
         fi
     else
-        echo "ip command not found" >&2
+        log_msg "ip command not found"
         return 1
     fi
 }
@@ -95,7 +100,31 @@ arping_cmd() {
 }
 
 vip_present() {
-    ip_cmd -o addr show dev "${NIC}" 2>/dev/null | grep -q " ${VIP}/"
+    # Prefer scoped query (same as cms_vip.c) to avoid noisy iface listings.
+    ip_cmd -4 -o addr show dev "${NIC}" to "${VIP}/32" 2>/dev/null | grep -q " ${VIP}/"
+}
+
+wait_vip_present() {
+    local i
+    for i in 1 2 3 4 5; do
+        if vip_present; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+# Serialize local -start/-stop for the same RES_KEY (see vip_contrl.sh).
+acquire_res_lock() {
+    local lock_dir lock_file
+    lock_dir="${CMS_HOME_DIR}/tmp"
+    mkdir -p "${lock_dir}" 2>/dev/null || lock_dir="/tmp"
+    lock_file="${lock_dir}/ograc_${RES_KEY:-scanvip}.lock"
+    exec 9>"${lock_file}" || fail "cannot open lock ${lock_file}"
+    if ! flock -w 60 9; then
+        fail "failed to acquire lock ${lock_file}"
+    fi
 }
 
 # Peer CMS node ids: prefer vip.conf VIP_MAP, else cms node -list, else NODE_ID in scan.conf.
@@ -139,7 +168,7 @@ stop_peers() {
         return 0
     fi
     self_node="$(local_node_id)"
-    echo "SCAN VIP peer-stop ${RES_KEY} (local=${self_node}, keep_self=${keep_self})" >&2
+    log_msg "SCAN VIP peer-stop ${RES_KEY} (local=${self_node}, keep_self=${keep_self})"
     for peer in $(list_cluster_nodes); do
         if [ "${keep_self}" = "1" ] && [ -n "${self_node}" ] && [ "${peer}" = "${self_node}" ]; then
             continue
@@ -171,43 +200,53 @@ cms_run_node_of_res() {
 
 do_check() {
     load_conf
-    local self run
-    # Fast path first — avoid cms-stat under short CHECK_TIMEOUT.
+    # Local address only — same contract as cms_vip_do_check(). Soft-SUCCESS on
+    # non-home / held-elsewhere without a local IP left peer STAT=ONLINE and made
+    # `cms res -start -node <peer>` short-circuit while the VIP stayed unbound.
     if vip_present; then
         echo "RES_SUCCESS"
         exit 0
     fi
-    self="$(local_node_id)"
-    # Non-home without IP: not responsible; never false-offline the real holder.
-    if [ -n "${HOME_NODE}" ] && [ -n "${self}" ] && [ "${self}" != "${HOME_NODE}" ]; then
-        echo "RES_SUCCESS"
-        exit 0
-    fi
-    run="$(cms_run_node_of_res "${RES_KEY}")"
-    # Held elsewhere (drift): SUCCESS so CMS does not bounce the peer bind.
-    if [ -n "${run}" ] && [ "${run}" != "-" ] && [ "${run}" != "${self}" ]; then
-        echo "RES_SUCCESS"
-        exit 0
-    fi
-    # RUN_NODE empty/- or local: IP must be present (do not soft-SUCCESS — that
-    # left scanvip ONLINE in cms while .14/.15/.19 were never bound).
     fail "SCAN VIP ${VIP} not present on ${NIC}"
 }
 
 do_start() {
+    local add_rc=0
     load_conf
+    acquire_res_lock
     ensure_exclusive
     if vip_present; then
         arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
         echo "RES_SUCCESS"
         exit 0
     fi
-    if ! ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}"; then
-        fail "failed to add ${VIP}/${NETMASK} on ${NIC}"
+    ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+    if [ "${add_rc}" -ne 0 ] && [ "${add_rc}" -ne 2 ]; then
+        if wait_vip_present; then
+            log_msg "SCAN VIP ${VIP} already on ${NIC} after addr add rc=${add_rc}"
+        else
+            fail "failed to add ${VIP}/${NETMASK} on ${NIC} (rc=${add_rc})"
+        fi
+    elif [ "${add_rc}" -eq 2 ]; then
+        log_msg "SCAN VIP ${VIP} already on ${NIC} (addr add rc=2)"
+    fi
+    if ! wait_vip_present; then
+        log_msg "SCAN VIP ${VIP} not visible after addr add rc=${add_rc}, retry once"
+        add_rc=0
+        ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+        if ! wait_vip_present; then
+            fail "SCAN VIP ${VIP} not visible on ${NIC} after addr add"
+        fi
     fi
     arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
     if ! vip_present; then
-        fail "SCAN VIP ${VIP} not visible on ${NIC} after addr add"
+        log_msg "SCAN VIP ${VIP} missing before success, re-add"
+        add_rc=0
+        ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+        if ! wait_vip_present; then
+            fail "SCAN VIP ${VIP} not present on ${NIC} at end of start (rc=${add_rc})"
+        fi
+        arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
     fi
     echo "RES_SUCCESS"
     exit 0
@@ -215,6 +254,7 @@ do_start() {
 
 do_stop() {
     load_conf
+    acquire_res_lock
     # Only unbind locally. Do not cms-stop peers here: a stop on a non-holder
     # (e.g. node1 cleanup) used to tear down the real holder on node0 via stop_peers.
     # Exclusive placement is enforced on -start (ensure_exclusive).
@@ -235,7 +275,7 @@ case "${PARM}" in
     -stop|-stop_force) do_stop ;;
     -check) do_check ;;
     *)
-        echo "Usage: $0 -start|-stop|-stop_force|-check node_id" >&2
+        log_msg "Usage: $0 -start|-stop|-stop_force|-check node_id"
         fail "unknown action: ${PARM}"
         ;;
 esac

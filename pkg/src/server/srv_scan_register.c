@@ -32,11 +32,13 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -69,6 +71,8 @@ typedef struct st_srv_scan_reg {
     char instance[SRV_SCAN_NAME_LEN];
     char local_ip[SRV_SCAN_IP_LEN];
     uint16 local_port;
+    bool32 landing_is_node_vip; /* local_ip came from VIP_MAP; must be on-host to REG */
+    bool32 suppressed;          /* Node VIP missing locally; UNREG until it returns */
     uint32 fail_streak;
     uint32 ok_total;
     uint32 fail_total;
@@ -79,6 +83,8 @@ typedef struct st_srv_scan_reg {
 } srv_scan_reg_t;
 
 static srv_scan_reg_t g_scan_reg;
+
+static void srv_scan_unreg_all(void);
 
 static status_t srv_scan_send_line(const char *ip, uint16 port, const char *msg)
 {
@@ -252,6 +258,30 @@ static bool32 srv_scan_pick_from_vip_conf(char *ip, uint32 ip_len)
     return OG_FALSE;
 }
 
+static bool32 srv_scan_ip_on_host(const char *ip)
+{
+#ifndef WIN32
+    char cmd[256];
+    int rc;
+
+    if (ip == NULL || ip[0] == '\0') {
+        return OG_FALSE;
+    }
+    if (sprintf_s(cmd, sizeof(cmd),
+            "ip -4 -o addr show to %s/32 2>/dev/null | grep -q \" %s/\"", ip, ip) < 0) {
+        return OG_FALSE;
+    }
+    rc = system(cmd);
+    if (rc == -1) {
+        return OG_FALSE;
+    }
+    return (WIFEXITED(rc) && WEXITSTATUS(rc) == 0) ? OG_TRUE : OG_FALSE;
+#else
+    (void)ip;
+    return OG_TRUE;
+#endif
+}
+
 static void srv_scan_pick_local_endpoint(void)
 {
     uint32 i;
@@ -259,10 +289,12 @@ static void srv_scan_pick_local_endpoint(void)
 
     g_scan_reg.local_port = g_instance->lsnr.tcp_service.port;
     (void)strcpy_s(g_scan_reg.local_ip, sizeof(g_scan_reg.local_ip), "127.0.0.1");
+    g_scan_reg.landing_is_node_vip = OG_FALSE;
 
     /* 1) Node VIP from CMS vip.conf VIP_MAP (no LOCAL_LISTENER knl param). */
     if (srv_scan_pick_from_vip_conf(vip_ip, sizeof(vip_ip))) {
         (void)strcpy_s(g_scan_reg.local_ip, sizeof(g_scan_reg.local_ip), vip_ip);
+        g_scan_reg.landing_is_node_vip = OG_TRUE;
         return;
     }
 
@@ -341,14 +373,35 @@ static void srv_scan_reg_once(void)
     uint32 ok = 0;
     uint32 fail = 0;
 
+    /* Refresh landing each cycle so VIP drift/failback is noticed promptly. */
+    srv_scan_pick_local_endpoint();
     if (srv_scan_host_is_loopback(g_scan_reg.local_ip)) {
-        srv_scan_pick_local_endpoint();
+        return;
+    }
+
+    /*
+     * Node VIP missing locally (drifted off home): stop advertising so SCAN
+     * cannot REDIRECT clients to a non-listening VIP address.
+     */
+    if (g_scan_reg.landing_is_node_vip && !srv_scan_ip_on_host(g_scan_reg.local_ip)) {
+        if (!g_scan_reg.suppressed) {
+            srv_scan_unreg_all();
+            g_scan_reg.suppressed = OG_TRUE;
+            OG_LOG_RUN_WAR(
+                "SCAN REG suppressed: Node VIP %s not on local host (likely drifted)",
+                g_scan_reg.local_ip);
+        }
+        return;
+    }
+    if (g_scan_reg.suppressed) {
+        OG_LOG_RUN_INF("SCAN REG resumed: Node VIP %s present again", g_scan_reg.local_ip);
+        g_scan_reg.suppressed = OG_FALSE;
     }
 
     srv_scan_compute_metrics(&m);
 
     for (s = 0; s < g_scan_reg.service_count; s++) {
-        /* P0: always publish sessions/resp_ms/tps; Listener picks by CLB_GOAL */
+        /* Publish sessions/resp_ms/tps; Listener picks by SCAN_CLB_MODE */
         if (sprintf_s(msg, sizeof(msg), "REG %s %s %s %u %u %u %u\n",
                 g_scan_reg.services[s], g_scan_reg.instance, g_scan_reg.local_ip,
                 (uint32)g_scan_reg.local_port, m.sessions, m.resp_ms, m.tps) <= 0) {

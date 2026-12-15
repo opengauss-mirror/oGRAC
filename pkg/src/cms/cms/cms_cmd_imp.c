@@ -196,17 +196,17 @@ int32 cms_server_start(int32 argc, char* argv[])
     int32 err_code = 0;
     char dev_type[CMS_DEV_TYPE_BUTT][CMS_MAX_INFO_LEN] = {{"SD"}, {"FILE"}, {"NFS"}, {"DBS"}};
     const char *err_msg = NULL;
-    printf("NODE_ID     = %hu\n", g_cms_param->node_id);
-    printf("CMS_HOME    = %s\n", g_cms_param->cms_home);
-    printf("GCC_HOME    = %s\n", g_cms_param->gcc_home);
-    printf("CMS GCC_TYPE:%s", dev_type[g_cms_param->gcc_type - 1]);
+    cms_printf("NODE_ID     = %hu\n", g_cms_param->node_id);
+    cms_printf("CMS_HOME    = %s\n", g_cms_param->cms_home);
+    cms_printf("GCC_HOME    = %s\n", g_cms_param->gcc_home);
+    cms_printf("CMS GCC_TYPE:%s\n", dev_type[g_cms_param->gcc_type - 1]);
 #ifndef _WIN32
-    printf("VERSION     = %s\n", oGRACd_get_dbversion());
+    cms_printf("VERSION     = %s\n", oGRACd_get_dbversion());
 #endif
-    printf("cms startup...\n");
+    cms_printf("cms startup...\n");
     if (cms_startup() != OG_SUCCESS) {
         cm_get_error(&err_code, &err_msg, NULL);
-        printf("cms startup failed:%s.\n", err_msg);
+        cms_printf("cms startup failed:%s.\n", err_msg);
         return 0;
     }
 
@@ -1070,6 +1070,39 @@ static bool32 cms_cmd_msg_res_is_vip(const cms_msg_res_t *res)
     return (cm_strcmpni(res->name, "vip", 3) == 0);
 }
 
+/* cms_stat -res vip|scanvip: filter by type/prefix; otherwise exact resource name. */
+static bool32 cms_stat_res_name_match(const char *filter, const char *res_name, const char *res_type)
+{
+    if (filter == NULL) {
+        return OG_TRUE;
+    }
+    if (cm_strcmpi(filter, res_name) == 0) {
+        return OG_TRUE;
+    }
+    if (cm_strcmpi(filter, "vip") == 0) {
+        if (res_type != NULL && cm_strcmpi(res_type, CMS_RES_TYPE_VIP) == 0) {
+            return OG_TRUE;
+        }
+        return (cm_strcmpni(res_name, "vip", 3) == 0 && cm_strcmpni(res_name, "scanvip", 7) != 0);
+    }
+    if (cm_strcmpi(filter, "scanvip") == 0) {
+        if (res_type != NULL && cm_strcmpi(res_type, CMS_RES_TYPE_SCANVIP) == 0) {
+            return OG_TRUE;
+        }
+        return (cm_strcmpni(res_name, "scanvip", 7) == 0);
+    }
+    return OG_FALSE;
+}
+
+static uint32 cms_stat_float_ip_show_node(uint32 run_node, uint32 home_node, uint32 node_count)
+{
+    uint32 show_node = (run_node != CMS_RES_INVALID_NODE_ID) ? run_node : home_node;
+    if (show_node >= node_count) {
+        show_node = 0;
+    }
+    return show_node;
+}
+
 static void cms_print_stat_header(void)
 {
     printf("%-9s%-10s%-8s%-12s%-14s%-12s%-13s%-14s%-9s%-11s%-11s%-24s%-24s%s\n",
@@ -1117,10 +1150,10 @@ static status_t cms_stat_from_server()
             cms_date2str(res_stat->hb_time, hb_time, sizeof(hb_time));
             cms_print_node_str(res->home_node, home_str, sizeof(home_str));
             cms_print_node_str(res->run_node, run_str, sizeof(run_str));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    show_node, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
-                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, res_stat->session_id,
-                   res_stat->inst_id, "", home_str, run_str, last_check, hb_time, stat_change);
+                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, (int64)res_stat->session_id,
+                   (int64)res_stat->inst_id, "", home_str, run_str, last_check, hb_time, stat_change);
             continue;
         }
 
@@ -1137,10 +1170,10 @@ static status_t cms_stat_from_server()
             cms_date2str(res_stat->last_check, last_check, sizeof(last_check));
             cms_date2str(res_stat->last_stat_change, stat_change, sizeof(stat_change));
             cms_date2str(res_stat->hb_time, hb_time, sizeof(hb_time));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    node_id, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
-                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, res_stat->session_id,
-                   res_stat->inst_id, master_node_id == node_id ? "REFORMER" : "",
+                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, (int64)res_stat->session_id,
+                   (int64)res_stat->inst_id, master_node_id == node_id ? "REFORMER" : "",
                    "-", "-", last_check, hb_time, stat_change);
         }
     }
@@ -1198,10 +1231,10 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
             cms_date2str(res_stat.hb_time, hb_time, sizeof(hb_time));
             cms_print_node_str(res->home_node, home_str, sizeof(home_str));
             cms_print_node_str(res->run_node, run_str, sizeof(run_str));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    show_node, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
-                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, res_stat.session_id, res_stat.inst_id,
-                   "", home_str, run_str, last_check, hb_time, stat_change);
+                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, (int64)res_stat.session_id,
+                   (int64)res_stat.inst_id, "", home_str, run_str, last_check, hb_time, stat_change);
             continue;
         }
 
@@ -1227,10 +1260,11 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
             cms_date2str(res_stat.last_check, last_check, sizeof(last_check));
             cms_date2str(res_stat.last_stat_change, stat_change, sizeof(stat_change));
             cms_date2str(res_stat.hb_time, hb_time, sizeof(hb_time));
-            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10llu   %11llu   %-9s%-11s%-11s%-24s%-24s%s\n",
+            printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    node_id, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
-                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, res_stat.session_id, res_stat.inst_id,
-                   master_node_id == node_id ? "REFORMER" : "", "-", "-", last_check, hb_time, stat_change);
+                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, (int64)res_stat.session_id,
+                   (int64)res_stat.inst_id, master_node_id == node_id ? "REFORMER" : "", "-", "-",
+                   last_check, hb_time, stat_change);
         }
     }
 
@@ -1255,36 +1289,50 @@ static status_t cms_stat_res_from_server(char* name)
 {
     cms_tool_msg_res_get_gcc_t res_gcc = {0};
     OG_RETURN_IFERR(cms_tool_get_gcc_info(&res_gcc));
-    uint32 res_id = CMS_MAX_RESOURCE_COUNT;
-    if (name != NULL) {
-        const cms_msg_res_t* res = cms_find_from_gcc_info(&res_gcc, name);
-        if (res == NULL) {
-            printf("resource [%s] not found.\n", name);
-            return OG_ERROR;
-        }
-        res_id = res->res_id;
+    if (name != NULL && cms_find_from_gcc_info(&res_gcc, name) == NULL &&
+        cm_strcmpi(name, "vip") != 0 && cm_strcmpi(name, "scanvip") != 0) {
+        printf("resource [%s] not found.\n", name);
+        return OG_ERROR;
     }
 
     char last_check[32];
     char stat_change[32];
+    uint32 matched = 0;
     printf("%-10s%-32s%-12s%-12s%-14s%-12s%-27s%s\n",
            "NODE_ID", "RESOURCE_NAME", "STAT", "PRE_STAT", "TARGET_STAT", "WORK_STAT", "LAST_CHECK", "STAT_CHANGE");
 
     for (uint32 id = 0; id < res_gcc.res_count; id++) {
         const cms_msg_res_t* res = &res_gcc.res_list[id];
         if (res->magic != CMS_GCC_RES_MAGIC ||
-            (res_id != CMS_MAX_RESOURCE_COUNT && res_id != res->res_id)) {
+            !cms_stat_res_name_match(name, res->name, res->type)) {
             continue;
         }
+        matched++;
         cms_tool_res_stat_list_t res_list;
         OG_RETURN_IFERR(cms_tool_get_res_stat_list(res->res_id, &res_list));
+
+        /* Float-IP: one cluster row (holder), not per-node like db/dss. */
+        if (cms_cmd_msg_res_is_vip(res)) {
+            uint32 show_node = cms_stat_float_ip_show_node(res->run_node, res->home_node, res_gcc.node_count);
+            cms_msg_res_stat_t* res_stat = &res_list.stat_list[show_node];
+            if (res_stat->cur_stat != CMS_RES_OFFLINE &&
+                cm_now() > res_stat->last_check + res->hb_timeout * MICROSECS_PER_MILLISEC) {
+                res_stat->cur_stat = CMS_RES_UNKNOWN;
+            }
+            cms_date2str(res_stat->last_check, last_check, sizeof(last_check));
+            cms_date2str(res_stat->last_stat_change, stat_change, sizeof(stat_change));
+            printf("%-10u%-32s%-12s%-12s%-14s%-12d%-27s%s\n",
+                   show_node, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
+                   cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, last_check, stat_change);
+            continue;
+        }
 
         for (uint32 node_id = 0; node_id < res_gcc.node_count; node_id++) {
             const cms_msg_node_def_t *node_def = &res_gcc.node_def_list[node_id];
             if (node_def->magic != CMS_GCC_NODE_MAGIC) {
                 continue;
             }
-            
+
             cms_msg_res_stat_t* res_stat = &res_list.stat_list[node_id];
             if (res_stat->cur_stat != CMS_RES_OFFLINE &&
                 cm_now() > res_stat->last_check + res->hb_timeout * MICROSECS_PER_MILLISEC) {
@@ -1298,24 +1346,10 @@ static status_t cms_stat_res_from_server(char* name)
                    cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, last_check, stat_change);
         }
     }
-    return OG_SUCCESS;
-}
-
-static status_t cms_get_res_id_with_name(const cms_gcc_t* gcc, char* name, uint32* res_id)
-{
-    if (name == NULL) {
-        return OG_SUCCESS;
-    }
-    if (cms_rbps_res_is_disabled(name, NULL)) {
-        CMS_LOG_ERR("resource [%s] is disabled by USE_RBP=FALSE.\n", name);
+    if (name != NULL && matched == 0) {
+        printf("resource [%s] not found.\n", name);
         return OG_ERROR;
     }
-    const cms_res_t* res = cms_find_res(gcc, name);
-    if (res == NULL) {
-        CMS_LOG_ERR("resource [%s] not found.\n", name);
-        return OG_ERROR;
-    }
-    *res_id = res->res_id;
     return OG_SUCCESS;
 }
 
@@ -1332,23 +1366,47 @@ int32 cms_stat_res(int32 argc, char* argv[])
     cms_res_stat_t res_stat;
 
     OG_RETURN_IFERR(cms_tool_init());
-    
+
     const cms_gcc_t* gcc = cms_get_read_gcc();
-    uint32 res_id = CMS_MAX_RESOURCE_COUNT;
-    if (cms_get_res_id_with_name(gcc, name, &res_id) != OG_SUCCESS) {
+    if (name != NULL && cms_find_res(gcc, name) == NULL &&
+        cm_strcmpi(name, "vip") != 0 && cm_strcmpi(name, "scanvip") != 0) {
         printf("resource [%s] not found.\n", name);
         cms_release_gcc(&gcc);
         return OG_ERROR;
     }
 
+    uint32 matched = 0;
     printf("%-10s%-32s%-12s%-12s%-14s%-12s%-27s%s\n",
            "NODE_ID", "RESOURCE_NAME", "STAT", "PRE_STAT", "TARGET_STAT", "WORK_STAT", "LAST_CHECK", "STAT_CHANGE");
 
     for (uint32 id = 0; id < CMS_MAX_RESOURCE_COUNT; id++) {
-        if (gcc->res[id].magic != CMS_GCC_RES_MAGIC || (res_id != CMS_MAX_RESOURCE_COUNT && res_id != id)) {
+        const cms_res_t* res = &gcc->res[id];
+        if (res->magic != CMS_GCC_RES_MAGIC ||
+            !cms_stat_res_name_match(name, res->name, res->type)) {
             continue;
         }
-        if (cms_rbps_res_is_disabled(gcc->res[id].name, gcc->res[id].type)) {
+        if (cms_rbps_res_is_disabled(res->name, res->type)) {
+            continue;
+        }
+        matched++;
+
+        /* Float-IP: one cluster row (holder), not per-node like db/dss. */
+        if (cms_res_is_float_ip_res(res)) {
+            uint32 show_node = cms_stat_float_ip_show_node(res->run_node, res->home_node, gcc->head.node_count);
+            if (get_res_stat(show_node, id, &res_stat) != OG_SUCCESS) {
+                cms_release_gcc(&gcc);
+                printf("get resource stat failed.");
+                return OG_ERROR;
+            }
+            if (res_stat.cur_stat != CMS_RES_OFFLINE &&
+                cm_now() > res_stat.last_check + res->hb_timeout * MICROSECS_PER_MILLISEC) {
+                res_stat.cur_stat = CMS_RES_UNKNOWN;
+            }
+            cms_date2str(res_stat.last_check, last_check, sizeof(last_check));
+            cms_date2str(res_stat.last_stat_change, stat_change, sizeof(stat_change));
+            printf("%-10u%-32s%-12s%-12s%-14s%-12d%-27s%s\n",
+                   show_node, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
+                   cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, last_check, stat_change);
             continue;
         }
 
@@ -1357,8 +1415,7 @@ int32 cms_stat_res(int32 argc, char* argv[])
             if (node_def->magic != CMS_GCC_NODE_MAGIC) {
                 continue;
             }
-            const cms_res_t* res = &gcc->res[id];
-            
+
             if (get_res_stat(node_id, id, &res_stat) != OG_SUCCESS) {
                 cms_release_gcc(&gcc);
                 printf("get resource stat failed.");
@@ -1376,6 +1433,12 @@ int32 cms_stat_res(int32 argc, char* argv[])
                    node_id, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
                    cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, last_check, stat_change);
         }
+    }
+
+    if (name != NULL && matched == 0) {
+        printf("resource [%s] not found.\n", name);
+        cms_release_gcc(&gcc);
+        return OG_ERROR;
     }
 
     cms_release_gcc(&gcc);

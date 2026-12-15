@@ -43,8 +43,13 @@ fi
 # Always use cluster-wide vip.conf; resolve VIP from VIP_MAP by RES_KEY.
 VIP_CONF="${CMS_HOME_DIR}/cfg/vip.conf"
 
+# CmsStatus.log inherits CMS stderr; prefix wall-clock time for ops readability.
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2
+}
+
 fail() {
-    echo "$1" >&2
+    log_msg "$1"
     echo "RES_FAILED"
     exit 1
 }
@@ -86,7 +91,7 @@ ip_cmd() {
             sudo -n ip "$@"
         fi
     else
-        echo "ip command not found" >&2
+        log_msg "ip command not found"
         return 1
     fi
 }
@@ -102,7 +107,33 @@ arping_cmd() {
 }
 
 vip_present() {
-    ip_cmd -o addr show dev "${NIC}" 2>/dev/null | grep -q " ${VIP}/"
+    # Prefer scoped query (same as cms_vip.c) to avoid noisy iface listings.
+    ip_cmd -4 -o addr show dev "${NIC}" to "${VIP}/32" 2>/dev/null | grep -q " ${VIP}/"
+}
+
+# Kernel/netlink can lag a tick after addr add; also covers brief races with peer-stop.
+wait_vip_present() {
+    local i
+    for i in 1 2 3 4 5; do
+        if vip_present; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+# Serialize local -start/-stop for the same RES_KEY so a cluster-wide stop cannot
+# delete the address while -start is still binding / doing LSNR ADD.
+acquire_res_lock() {
+    local lock_dir lock_file
+    lock_dir="${CMS_HOME_DIR}/tmp"
+    mkdir -p "${lock_dir}" 2>/dev/null || lock_dir="/tmp"
+    lock_file="${lock_dir}/ograc_${RES_KEY:-vip}.lock"
+    exec 9>"${lock_file}" || fail "cannot open lock ${lock_file}"
+    if ! flock -w 60 9; then
+        fail "failed to acquire lock ${lock_file}"
+    fi
 }
 
 # Cluster node ids for peer stop (VIP_MAP keys, else cms node -list).
@@ -142,7 +173,7 @@ stop_peers() {
         return 0
     fi
     self_node="$(local_node_id)"
-    echo "VIP peer-stop ${RES_KEY} (local=${self_node}, keep_self=${keep_self})" >&2
+    log_msg "VIP peer-stop ${RES_KEY} (local=${self_node}, keep_self=${keep_self})"
     for peer in $(list_cluster_nodes); do
         if [ "${keep_self}" = "1" ] && [ -n "${self_node}" ] && [ "${peer}" = "${self_node}" ]; then
             continue
@@ -244,35 +275,35 @@ run_alter_lsnr() {
     local action="$1"
     local data ogsql sql out rc=0
     data="$(resolve_ogdb_data)" || {
-        echo "VIP LSNR ${action}: OGDB_DATA not found, skip" >&2
+        log_msg "VIP LSNR ${action}: OGDB_DATA not found, skip"
         return 1
     }
     ogsql="$(resolve_ogsql)" || {
-        echo "VIP LSNR ${action}: ogsql not found, skip" >&2
+        log_msg "VIP LSNR ${action}: ogsql not found, skip"
         return 1
     }
     sql="ALTER SYSTEM ${action} LSNR_ADDR '${VIP}';"
     out=$("${ogsql}" / as sysdba -q -D "${data}" -c "${sql}" 2>&1) || rc=$?
     if [ "${rc}" -eq 0 ]; then
-        echo "VIP LSNR ${action} ${VIP} ok" >&2
+        log_msg "VIP LSNR ${action} ${VIP} ok"
         return 0
     fi
     # Idempotent: ADD when already listed / DELETE when already gone.
     case "${action}" in
         ADD)
             if echo "${out}" | grep -qiE 'already exists|object exists'; then
-                echo "VIP LSNR ADD ${VIP}: already present" >&2
+                log_msg "VIP LSNR ADD ${VIP}: already present"
                 return 0
             fi
             ;;
         DELETE)
             if echo "${out}" | grep -qiE 'object not exists|does not exist'; then
-                echo "VIP LSNR DELETE ${VIP}: already absent" >&2
+                log_msg "VIP LSNR DELETE ${VIP}: already absent"
                 return 0
             fi
             ;;
     esac
-    echo "VIP LSNR ${action} ${VIP} failed: ${out}" >&2
+    log_msg "VIP LSNR ${action} ${VIP} failed: ${out}"
     return 1
 }
 
@@ -286,7 +317,7 @@ home_lsnr_on_start() {
     data="$(resolve_ogdb_data)" || return 0
     ini="${data}/cfg/ogracd.ini"
     if ini_add_lsnr_ip "${ini}" "${VIP}"; then
-        echo "VIP LSNR ADD fallback: persisted ${VIP} into ${ini}" >&2
+        log_msg "VIP LSNR ADD fallback: persisted ${VIP} into ${ini}"
     fi
 }
 
@@ -300,7 +331,7 @@ home_lsnr_on_stop() {
     data="$(resolve_ogdb_data)" || return 0
     ini="${data}/cfg/ogracd.ini"
     if ini_del_lsnr_ip "${ini}" "${VIP}"; then
-        echo "VIP LSNR DELETE fallback: removed ${VIP} from ${ini}" >&2
+        log_msg "VIP LSNR DELETE fallback: removed ${VIP} from ${ini}"
     fi
 }
 
@@ -323,21 +354,10 @@ cms_run_node_of_res() {
 
 do_check() {
     load_conf
-    local self run
-    # Fast path: local IP present — avoid cms stat (1s CHECK_TIMEOUT storms).
+    # Local address only — same contract as cms_vip_do_check(). Soft-SUCCESS on
+    # non-home / held-elsewhere without a local IP left peer STAT=ONLINE and made
+    # `cms res -start -node <peer>` short-circuit while the VIP stayed unbound.
     if vip_present; then
-        echo "RES_SUCCESS"
-        exit 0
-    fi
-    self="$(local_node_id)"
-    # Non-home without IP: not responsible; never false-offline the real holder.
-    if [ -n "${HOME_NODE}" ] && [ -n "${self}" ] && [ "${self}" != "${HOME_NODE}" ]; then
-        echo "RES_SUCCESS"
-        exit 0
-    fi
-    run="$(cms_run_node_of_res "${RES_KEY}")"
-    # Held elsewhere (drift): SUCCESS so CMS does not bounce the peer bind.
-    if [ -n "${run}" ] && [ "${run}" != "-" ] && [ "${run}" != "${self}" ]; then
         echo "RES_SUCCESS"
         exit 0
     fi
@@ -345,7 +365,9 @@ do_check() {
 }
 
 do_start() {
+    local add_rc=0
     load_conf
+    acquire_res_lock
     ensure_exclusive
     if vip_present; then
         arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
@@ -354,21 +376,46 @@ do_start() {
         echo "RES_SUCCESS"
         exit 0
     fi
-    if ! ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}"; then
-        fail "failed to add ${VIP}/${NETMASK} on ${NIC}"
+    # exit 0 = added; exit 2 = already exists. Still verify present (with one re-add)
+    # so we never report SUCCESS while a raced stop has already deleted the address.
+    ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+    if [ "${add_rc}" -ne 0 ] && [ "${add_rc}" -ne 2 ]; then
+        if wait_vip_present; then
+            log_msg "VIP ${VIP} already on ${NIC} after addr add rc=${add_rc}"
+        else
+            fail "failed to add ${VIP}/${NETMASK} on ${NIC} (rc=${add_rc})"
+        fi
+    elif [ "${add_rc}" -eq 2 ]; then
+        log_msg "VIP ${VIP} already on ${NIC} (addr add rc=2)"
+    fi
+    if ! wait_vip_present; then
+        log_msg "VIP ${VIP} not visible after addr add rc=${add_rc}, retry once"
+        add_rc=0
+        ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+        if ! wait_vip_present; then
+            fail "VIP ${VIP} not visible on ${NIC} after addr add"
+        fi
     fi
     arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
-    if ! vip_present; then
-        fail "VIP ${VIP} not visible on ${NIC} after addr add"
-    fi
-    # Bind first (ADD LSNR requires local IP), then sync LSNR on HOME only.
     home_lsnr_on_start
+    # Final guard: LSNR/SQL can take seconds; a raced local stop must not leave us
+    # reporting SUCCESS with the address already gone.
+    if ! vip_present; then
+        log_msg "VIP ${VIP} missing after LSNR, re-add before success"
+        add_rc=0
+        ip_cmd addr add "${VIP}/${NETMASK}" dev "${NIC}" || add_rc=$?
+        if ! wait_vip_present; then
+            fail "VIP ${VIP} not present on ${NIC} at end of start (rc=${add_rc})"
+        fi
+        arping_cmd -w 1 -A -I "${NIC}" "${VIP}" >/dev/null 2>&1 || true
+    fi
     echo "RES_SUCCESS"
     exit 0
 }
 
 do_stop() {
     load_conf
+    acquire_res_lock
     # Active stop on HOME: remove VIP from LSNR before addr del (non-HOME: no-op).
     home_lsnr_on_stop
     # Only unbind locally. Peer sweep belongs in -start (ensure_exclusive);

@@ -30,7 +30,8 @@ Usage:
 Only the CMS master (REFORMER; fallback smallest online id) issues migrate.
 
 Node VIP timing is fixed in code (not conf-tunable):
-  FAILOVER_INTERVAL_SEC / UNHEALTHY_THRESHOLD / FAILBACK_DELAY_SEC / FAILBACK_MAX_RETRY
+  FAILOVER_INTERVAL_SEC / UNHEALTHY_THRESHOLD / REPAIR_INPLACE_THRESHOLD /
+  FAILBACK_DELAY_SEC / FAILBACK_MAX_RETRY
 """
 
 from __future__ import annotations
@@ -45,7 +46,10 @@ from typing import Dict, List, Optional, Set, Tuple
 
 # Fixed Node VIP failover timing (no longer read from vip.conf / scan.conf).
 _FAILOVER_INTERVAL_SEC = 1
+# Full relocate (node/NIC down, remote unreachable): need consecutive fails to avoid flap.
 _UNHEALTHY_THRESHOLD = 3
+# In-place repair (VIP addr deleted but NIC/holder still healthy): low false-positive risk.
+_REPAIR_INPLACE_THRESHOLD = 1
 _FAILBACK_DELAY_SEC = 30
 _FAILBACK_MAX_RETRY = 5
 
@@ -332,6 +336,7 @@ class FailoverState:
             "scan_rebalance": 0,
             "probe_fail": 0,
             "vip_missing": 0,
+            "vip_missing_rebind": 0,
             "nic_down": 0,
             "force_clear": 0,
             "dual_hold_clear": 0,
@@ -385,9 +390,15 @@ def _pick_survivor(
     return None
 
 
-def _cms_start(res: str, node: int) -> None:
+def _cms_start(res: str, node: int) -> bool:
+    """Start res on node. Skip if TARGET=OFFLINE (manual stop must stay down)."""
+    place = _parse_vip_placement().get(res, {})
+    if _target_offline(place):
+        print(f"ACTION: skip start {res} on {node} (TARGET=OFFLINE)")
+        return False
     print(f"ACTION: cms res -start {res} -node {node}")
     _run(f"cms res -start {res} -node {node}", timeout=120)
+    return True
 
 
 def _cms_stop(res: str, node: int) -> None:
@@ -396,12 +407,18 @@ def _cms_stop(res: str, node: int) -> None:
 
 
 def _force_del_local_vip(nic: str, vip: str, netmask: str) -> None:
-    """Delete VIP from local nic. Needs sudo (ograc sudoers for /usr/sbin/ip)."""
+    """P1: do not touch NIC directly — CMS C (ensure_exclusive / stop) owns bind/unbind.
+
+    Direct ip addr del raced with cms res -start (TARGET still OFFLINE mid-start).
+    Opt-in legacy path: CMS_VIP_FORCE_IP=1.
+    """
     if not nic or not vip:
+        return
+    if os.environ.get("CMS_VIP_FORCE_IP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        print(f"skip force del {vip} on {nic} (CMS owns IP; set CMS_VIP_FORCE_IP=1 to force)")
         return
     prefix = netmask if netmask else "24"
     ipb = _ip_bin()
-    # Non-root ograc cannot addr del without sudo — silent bare `ip` left dual-bind.
     ret = _run(f"sudo -n {ipb} addr del {vip}/{prefix} dev {nic}", timeout=10)
     if ret.returncode != 0:
         print(
@@ -413,6 +430,30 @@ def _force_del_local_vip(nic: str, vip: str, netmask: str) -> None:
         print(f"force del {vip} still present after sudo ip addr del")
     else:
         print(f"force del {vip}/{prefix} dev {nic} ok")
+
+
+def _force_add_local_vip(nic: str, vip: str, netmask: str) -> bool:
+    """P1: no direct rebind; CMS restart/arbitrate owns repair unless CMS_VIP_FORCE_IP=1."""
+    if not nic or not vip:
+        return False
+    if _vip_on_nic(vip, nic):
+        return True
+    if os.environ.get("CMS_VIP_FORCE_IP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        print(f"skip force add {vip} on {nic} (CMS owns IP; set CMS_VIP_FORCE_IP=1 to force)")
+        return False
+    prefix = netmask if netmask else "24"
+    ipb = _ip_bin()
+    ret = _run(f"sudo -n {ipb} addr add {vip}/{prefix} dev {nic}", timeout=10)
+    # rc 0 = added; rc 2 = already exists (RTNETLINK File exists)
+    if ret.returncode not in (0, 2) and not _vip_on_nic(vip, nic):
+        print(
+            f"force add {vip}/{prefix} dev {nic} failed rc={ret.returncode} "
+            f"stderr={(ret.stderr or '').strip()}"
+        )
+        return False
+    ok = _vip_on_nic(vip, nic)
+    print(f"force add {vip}/{prefix} dev {nic} {'ok' if ok else 'missing'}")
+    return ok
 
 
 def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = False) -> None:
@@ -516,6 +557,26 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
                 _force_del_local_vip(scan_nic, vip_addr, scan_mask)
                 state.bump("dual_hold_clear", res, f"residual vs RUN={run}")
 
+    # Fast local self-heal (every node): TARGET=ONLINE holder lost VIP on NIC but NIC is up.
+    # Re-bind immediately so traffic recovers in ~1 loop without waiting for cms start / relocate.
+    for home, vip_addr in sorted(vip_map.items()):
+        res = f"vip{home}"
+        place = placement.get(res, {})
+        if _target_offline(place) or _fully_offline(place):
+            continue
+        run = place.get("run")
+        if run is None:
+            run = home if home in online else None
+        if run != local_id:
+            continue
+        if not nic or not _nic_ok(nic):
+            continue
+        if _vip_on_nic(vip_addr, nic):
+            continue
+        print(f"{res}: local holder missing VIP on nic -> fast rebind")
+        if _force_add_local_vip(nic, vip_addr, netmask):
+            state.bump("vip_missing_rebind", res, "fast local rebind")
+
     if not force_decision and not _local_is_decision_node(local_id, online):
         print("skip: not decision node (CMS master/reformer)")
         return
@@ -580,10 +641,16 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
                 unhealthy = True
                 reason = "remote vip unreachable"
 
-        trigger = state.note(res, unhealthy, threshold)
+        # In-place addr repair is cheap/safe; full relocate keeps higher streak.
+        need = (
+            _REPAIR_INPLACE_THRESHOLD
+            if reason == "vip missing on nic" and holder == local_id
+            else threshold
+        )
+        trigger = state.note(res, unhealthy, need)
         print(
             f"{res}: unhealthy={unhealthy} streak={state.unhealthy_streak.get(res, 0)}/"
-            f"{threshold} reason={reason or 'ok'}"
+            f"{need} reason={reason or 'ok'}"
         )
 
         if unhealthy and trigger:
@@ -595,10 +662,14 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
             if victim is None:
                 print(f"{res}: no survivor -> skip")
                 continue
-            if holder in online and victim == holder and reason == "vip missing on nic":
-                # repair in place
+            # IP stripped on live holder: always repair in place (do not least-load steal).
+            if holder in online and reason == "vip missing on nic":
+                if holder == local_id and not _vip_on_nic(vip_addr, nic):
+                    _force_add_local_vip(nic, vip_addr, netmask)
                 print(f"{res}: repair VIP on holder {holder}")
                 _cms_start(res, holder)
+                state.unhealthy_streak[res] = 0
+                state.bump("vip_missing", res, reason)
                 continue
             print(f"{res}: FAILOVER holder={holder} -> {victim} ({reason})")
             # Stop peers first (clear residual IP), then start target.
@@ -672,10 +743,26 @@ def relocate_once(cms_home: str, state: FailoverState, force_decision: bool = Fa
     state.export(cms_home)
 
 
-def _scan_counts(placement: Dict[str, Dict[str, Optional[int]]], online: Set[int]) -> Dict[int, int]:
+def _scan_counts(
+    placement: Dict[str, Dict[str, Optional[int]]],
+    online: Set[int],
+    exclude: Optional[str] = None,
+) -> Dict[int, int]:
+    """Count live SCAN VIPs per node. Exclude failing res and OFFLINE targets.
+
+    Stale CMS run accounting for a manually deleted NIC address must not inflate
+    the old holder's load — otherwise 2x1 layouts always start on the peer.
+    """
     counts: Dict[int, int] = {n: 0 for n in online}
     for name, place in placement.items():
         if not name.startswith("scanvip"):
+            continue
+        if exclude and name == exclude:
+            continue
+        if _target_offline(place):
+            continue
+        stat = (place.get("stat") or "").upper()
+        if stat and stat != "ONLINE":
             continue
         run = place.get("run")
         if run is not None and run in counts:
@@ -814,19 +901,23 @@ def _relocate_scanvips(
         if not any(node_public_ok.get(n, False) for n in online):
             print(f"{res}: all nodes public unhealthy -> skip")
             continue
-        # refresh counts after prior moves
-        counts = _scan_counts(_parse_vip_placement(), online)
+        # IP stripped on live holder: repair in place; do not migrate by stale load.
+        if holder in online and reason == "vip missing on nic":
+            print(f"{res}: repair on holder {holder} (exclude self from load)")
+            if holder == local_id and not _vip_on_nic(vip_addr, scan_nic):
+                _force_add_local_vip(scan_nic, vip_addr, scan_mask)
+            _cms_start(res, holder)
+            state.unhealthy_streak[res] = 0
+            continue
+        counts = _scan_counts(_parse_vip_placement(), online, exclude=res)
         victim = _pick_scan_survivor(online, node_public_ok, counts)
         if victim is None:
             continue
-        if holder in online and victim == holder and reason == "vip missing on nic":
-            print(f"{res}: repair on holder {holder}")
-            _cms_start(res, holder)
-            continue
-        print(f"{res}: FAILOVER holder={holder} -> {victim} ({reason})")
+        print(f"{res}: FAILOVER holder={holder} -> {victim} ({reason}) counts={counts}")
         # Start on victim first (ensure_exclusive stops peers). Avoid pre-stop
         # TARGET=OFFLINE trap when victim start fails.
-        _cms_start(res, victim)
+        if not _cms_start(res, victim):
+            continue
         place_after = _parse_vip_placement().get(res, {})
         run_after = place_after.get("run")
         stat_after = (place_after.get("stat") or "").upper()

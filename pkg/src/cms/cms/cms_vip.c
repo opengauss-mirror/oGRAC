@@ -323,16 +323,31 @@ status_t cms_vip_addr_add(const cms_vip_conf_t *conf)
             return OG_ERROR;
         }
         if (WIFEXITED(rc) && WEXITSTATUS(rc) == 0) {
-            if (!cms_vip_addr_present(conf)) {
-                CMS_LOG_ERR("VIP %s not visible on %s after addr add", conf->vip, conf->nic);
-                return OG_ERROR;
+            /* Brief settle/retry: netlink lag or concurrent peer-stop race. */
+            {
+                uint32 attempt;
+                for (attempt = 0; attempt < 5; attempt++) {
+                    if (cms_vip_addr_present(conf)) {
+                        return OG_SUCCESS;
+                    }
+                    cm_sleep(100);
+                }
             }
-            return OG_SUCCESS;
+            CMS_LOG_ERR("VIP %s not visible on %s after addr add", conf->vip, conf->nic);
+            return OG_ERROR;
         }
         if (WIFEXITED(rc) && WEXITSTATUS(rc) == 2) {
-            /* RTNETLINK File exists — address already bound */
-            CMS_LOG_INF("VIP %s already bound on %s (addr add exit=2)", conf->vip, conf->nic);
-            return OG_SUCCESS;
+            /* RTNETLINK File exists — confirm visible, do not trust exit=2 alone. */
+            uint32 attempt;
+            CMS_LOG_INF("VIP %s addr add exit=2 on %s, verify present", conf->vip, conf->nic);
+            for (attempt = 0; attempt < 5; attempt++) {
+                if (cms_vip_addr_present(conf)) {
+                    return OG_SUCCESS;
+                }
+                cm_sleep(100);
+            }
+            CMS_LOG_ERR("VIP %s exit=2 but not visible on %s", conf->vip, conf->nic);
+            return OG_ERROR;
         }
         if (cms_vip_addr_present(conf)) {
             CMS_LOG_INF("VIP %s already on %s after addr add race", conf->vip, conf->nic);
@@ -853,4 +868,53 @@ status_t cms_vip_do_check(const cms_res_t *res, status_t *res_status)
      */
     *res_status = cms_vip_addr_present(&conf) ? OG_SUCCESS : OG_ERROR;
     return OG_SUCCESS;
+}
+
+/* Default ONLINE so upgraded clusters keep running until first explicit stop. */
+static bool32 g_cms_vip_desired_online[CMS_MAX_RESOURCE_COUNT];
+static uint64 g_cms_vip_desired_gen[CMS_MAX_RESOURCE_COUNT];
+static bool32 g_cms_vip_desired_inited = OG_FALSE;
+
+static void cms_vip_desired_init_once(void)
+{
+    uint32 i;
+
+    if (g_cms_vip_desired_inited) {
+        return;
+    }
+    for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
+        g_cms_vip_desired_online[i] = OG_TRUE;
+        g_cms_vip_desired_gen[i] = 1;
+    }
+    g_cms_vip_desired_inited = OG_TRUE;
+}
+
+void cms_vip_desired_set(uint32 res_id, bool32 online)
+{
+    cms_vip_desired_init_once();
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return;
+    }
+    g_cms_vip_desired_online[res_id] = online;
+    g_cms_vip_desired_gen[res_id]++;
+    CMS_LOG_INF("float-IP desired %s, res_id=%u gen=%llu",
+        online ? "ONLINE" : "OFFLINE", res_id, (unsigned long long)g_cms_vip_desired_gen[res_id]);
+}
+
+bool32 cms_vip_desired_is_online(uint32 res_id)
+{
+    cms_vip_desired_init_once();
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return OG_FALSE;
+    }
+    return g_cms_vip_desired_online[res_id];
+}
+
+uint64 cms_vip_desired_gen(uint32 res_id)
+{
+    cms_vip_desired_init_once();
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return 0;
+    }
+    return g_cms_vip_desired_gen[res_id];
 }

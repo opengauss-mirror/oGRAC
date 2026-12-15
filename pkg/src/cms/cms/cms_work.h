@@ -95,7 +95,8 @@ void cms_get_error_info(char *info);
 void cms_reply_msg_res_start_res_to_server(cms_packet_head_t* req_msg, status_t ret, const char* info);
 void cms_reply_msg_res_stop_res_to_server(cms_packet_head_t* req_msg, status_t ret, const char* info);
 status_t cms_msg_start_res_send_to_other(uint16 node_id, cms_packet_head_t* head, uint32 timeout_ms);
-status_t cms_msg_stop_res_send_to_other(uint16 node_id, cms_packet_head_t* head, uint32 timeout_ms);
+status_t cms_msg_stop_res_send_to_other(uint16 node_id, cms_packet_head_t* head, uint32 timeout_ms, char* err_info,
+    uint32 err_info_len);
 status_t cms_start_res_cluster(cms_packet_head_t* msg, char* err_info, uint32 err_info_len);
 status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_info_len);
 status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 err_info_len);

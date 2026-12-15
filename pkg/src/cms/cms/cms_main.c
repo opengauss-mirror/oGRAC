@@ -65,7 +65,7 @@ status_t cms_init_loggers(proc_type_t proc_type)
     PRTS_RETURN_IFERR(iret_snprintf);
 
     if (!cm_dir_exist(log_param->log_home) || 0 != access(log_param->log_home, W_OK | R_OK)) {
-        printf("invalid log home dir:%s", log_param->log_home);
+        cms_printf("invalid log home dir:%s", log_param->log_home);
         return OG_ERROR;
     }
 
@@ -96,7 +96,7 @@ status_t cms_init_loggers(proc_type_t proc_type)
     }
 
     if (cm_start_timer(g_timer()) != OG_SUCCESS) {
-        printf("Aborted due to starting timer thread");
+        cms_printf("Aborted due to starting timer thread");
         return OG_ERROR;
     }
 
@@ -151,7 +151,7 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
     {{"res",  "-stop", "*[RESOURCE NAME]"}, cms_res_stop_cmd, "stop a resource"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]"}, cms_res_stop_with_node, "stop a resource in a specified node"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]", "-f"}, cms_res_stop_with_node_force, "stop a resource in a specified node by force"},
-    /* VIP / SCAN management (srvctl status/config/start/stop/relocate) */
+    /* VIP / SCAN management (status/config/start/stop/relocate) */
     {{"vip", "-status"}, cms_vip_status_cmd, "display all node VIP status"},
     {{"vip", "-status", "*[VIP NAME]"}, cms_vip_status_one_cmd, "display one node VIP status"},
     {{"vip", "-config"}, cms_vip_config_cmd, "display all node VIP configuration"},
@@ -235,7 +235,7 @@ status_t cms_alloc_g_invalid_lock(void)
         errno_t err = memset_s(g_invalid_lock, sizeof(cms_flock_t), 0, sizeof(cms_flock_t));
         if (err != EOK) {
             CM_FREE_PTR(g_invalid_lock);
-            printf("memset_s failed, err %d, errno %d[%s].\n", err, errno, strerror(errno));
+            cms_printf("memset_s failed, err %d, errno %d[%s].\n", err, errno, strerror(errno));
             return OG_ERROR;
         }
         g_invalid_lock->magic = CMS_STAT_LOCK_MAGIC;
@@ -253,7 +253,7 @@ status_t cms_alloc_g_master_info(void)
         errno_t err = memset_s(g_master_info, sizeof(cms_master_info_t), 0, sizeof(cms_master_info_t));
         if (err != EOK) {
             CM_FREE_PTR(g_master_info);
-            printf("memset_s failed, err %d, errno %d[%s].\n", err, errno, strerror(errno));
+            cms_printf("memset_s failed, err %d, errno %d[%s].\n", err, errno, strerror(errno));
             return OG_ERROR;
         }
         g_master_info->magic = CMS_MASTER_INFO_MAGIC;
@@ -317,19 +317,19 @@ EXTER_ATTACK int32 main(int32 argc, char *argv[])
         }
     }
     if (i == cmd_count) {
-        printf("invalid argument\n");
+        cms_printf("invalid argument\n");
         return OG_ERROR;
     }
     int64 parse_end = cm_now();
     int64 time_stamp[CMS_MAIN_TIME_STAMP_NUM] = {0};
     if (cms_load_param(time_stamp) != OG_SUCCESS) {
-        printf("cms load param failed.\n");
+        cms_printf("cms load param failed.\n");
         return OG_ERROR;
     }
     int64 load_end = cm_now();
     proc_type_t type = (cmd_def->cmd_pro_func == cms_server_start ? CMS_SERVER : CMS_TOOLS);
     if (cms_init_loggers(type) != OG_SUCCESS) {
-        printf("cms init type(%d) loggers failed.\n", type);
+        cms_printf("cms init type(%d) loggers failed.\n", type);
         return OG_ERROR;
     }
     int64 init_end = cm_now();
@@ -346,13 +346,13 @@ EXTER_ATTACK int32 main(int32 argc, char *argv[])
     if (g_cms_param->gcc_type == CMS_DEV_TYPE_DBS &&
         cmd_def->cmd_pro_func == cms_server_start) {
         if (cms_lock_server() != OG_SUCCESS) {
-            printf("cms server is already running.\n");
+            cms_printf("cms server is already running.\n");
             CMS_LOG_ERR("cms server is already running.");
             return OG_ERROR;
         }
         if (cms_instance_init_with_dbs(DBS_RUN_CMS_SERVER) != OG_SUCCESS) {
             cms_force_unlock_server();
-            printf("cms server init dbstor failed.\n");
+            cms_printf("cms server init dbstor failed.\n");
             CMS_LOG_ERR("cms server init dbstor failed.");
             return OG_ERROR;
         }
@@ -365,46 +365,46 @@ EXTER_ATTACK int32 main(int32 argc, char *argv[])
         if (g_cms_param->gcc_type == CMS_DEV_TYPE_DBS && g_cms_inst->is_dbstor_cli_init == OG_TRUE) {
             (void)dbs_global_handle()->dbs_client_flush_log();
         }
-        printf("cms cmd gcc create or delete ret(%d).\n", ret);
+        cms_printf("cms cmd gcc create or delete ret(%d).\n", ret);
         CMS_LOG_INF("%s, ret is %d", cmd_def->desc, ret);
         return ret;
     }
 
     if (cmd_def->cmd_pro_func == cms_server_start &&
         cms_init_detect_file((char *)g_cms_param->detect_file) != OG_SUCCESS) {
-        printf("cms server start init detect file failed.\n");
+        cms_printf("cms server start init detect file failed.\n");
         CMS_LOG_ERR("cms server start init detect file(%s) failed.", g_cms_param->detect_file);
         return OG_ERROR;
     }
 
     do {
         if (cm_get_gcc_file_handle() != OG_SUCCESS) {
-            printf("gcc file is not exist.\n");
+            cms_printf("gcc file is not exist.\n");
             CMS_LOG_ERR("gcc file is not exist.");
             break;
         }
 
         if (cms_alloc_g_invalid_lock() != OG_SUCCESS) {
-            printf("alloc global invalid lock failed.\n");
+            cms_printf("alloc global invalid lock failed.\n");
             CMS_LOG_ERR("alloc global invalid lock failed.");
             break;
         }
 
         if (cms_alloc_g_master_info() != OG_SUCCESS) {
-            printf("alloc global master info failed.\n");
+            cms_printf("alloc global master info failed.\n");
             CMS_LOG_ERR("alloc global master info failed.");
             break;
         }
 
         if (g_cms_param->gcc_type != CMS_DEV_TYPE_DBS &&
             cms_init_gcc_disk_lock() != OG_SUCCESS) {
-            printf("initialize gcc disk lock failed.\n");
+            cms_printf("initialize gcc disk lock failed.\n");
             CMS_LOG_ERR("initialize gcc disk lock failed.");
             break;
         }
 
         if (cms_uds_cli_init(g_cms_param->node_id, g_cms_param->cms_home) != OG_SUCCESS) {
-            printf("initialize uds client failed.\n");
+            cms_printf("initialize uds client failed.\n");
             CMS_LOG_ERR("initialize uds client failed.");
             break;
         }

@@ -31,6 +31,7 @@
 #include "cms_param.h"
 #include "cms_gcc.h"
 #include "cms_stat.h"
+#include "cms_vip.h"
 #include "cms_interface.h"
 #include "cms_log.h"
 #include "cm_thread.h"
@@ -81,6 +82,12 @@ typedef struct st_cms_scan_job {
     char peer_ip[CMS_SCAN_IP_LEN];
 } cms_scan_job_t;
 
+/* Node VIP landing map: REDIRECT only when run_node == home (fail-fast on drift). */
+typedef struct st_cms_scan_node_vip {
+    char ip[CMS_SCAN_IP_LEN];
+    char res_name[CMS_NAME_BUFFER_SIZE];
+} cms_scan_node_vip_t;
+
 typedef struct st_cms_scan_ctx {
     bool32 enable;
     uint16 port;
@@ -99,6 +106,8 @@ typedef struct st_cms_scan_ctx {
     cms_scan_bind_t binds[CMS_SCAN_MAX_VIPS];
     char scan_vips[CMS_SCAN_MAX_VIPS][CMS_SCAN_IP_LEN];
     uint32 scan_vip_count;
+    cms_scan_node_vip_t node_vips[CMS_MAX_NODE_COUNT];
+    uint32 node_vip_count;
     volatile bool32 refresh_req;
     volatile bool32 admin_paused;
     volatile bool32 workers_started;
@@ -110,6 +119,7 @@ typedef struct st_cms_scan_ctx {
     uint64 accept_total;
     uint64 serve_total;
     uint64 queue_drop_total;
+    uint64 drift_skip_total;
 } cms_scan_ctx_t;
 
 static cms_scan_ctx_t g_scan;
@@ -195,6 +205,120 @@ static bool32 cms_scan_local_holds_ip(const char *ip)
         return (res.run_node == g_cms_param->node_id);
     }
     return OG_FALSE;
+}
+
+/*
+ * Node VIP drift policy: non-home holder does not listen on that VIP.
+ * SCAN must not REDIRECT clients to a drifted Node VIP.
+ * Non-Node-VIP landings (plain host IP) remain eligible.
+ */
+static bool32 cms_scan_landing_redirectable(const char *ip)
+{
+    uint32 i;
+    cms_res_t res;
+
+    if (ip == NULL || ip[0] == '\0') {
+        return OG_FALSE;
+    }
+    for (i = 0; i < g_scan.node_vip_count; i++) {
+        if (cm_strcmpi(g_scan.node_vips[i].ip, ip) != 0) {
+            continue;
+        }
+        if (cms_get_res_by_name(g_scan.node_vips[i].res_name, &res) != OG_SUCCESS ||
+            !cms_res_is_vip_res(&res)) {
+            return OG_FALSE;
+        }
+        if (res.home_node >= CMS_MAX_NODE_COUNT ||
+            res.run_node == CMS_RES_INVALID_NODE_ID ||
+            res.run_node != res.home_node) {
+            g_scan.drift_skip_total++;
+            CMS_LOG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "SCAN skip drifted Node VIP landing=%s res=%s run=%u home=%u",
+                ip, res.name, res.run_node, res.home_node);
+            return OG_FALSE;
+        }
+        return OG_TRUE;
+    }
+    return OG_TRUE;
+}
+
+static void cms_scan_load_node_vip_map(void)
+{
+    char path[CMS_FILE_NAME_BUFFER_SIZE];
+    char line[512];
+    char vip_map[512] = {0};
+    FILE *fp;
+    char *tok;
+    char *save = NULL;
+
+    g_scan.node_vip_count = 0;
+    if (g_cms_param == NULL) {
+        return;
+    }
+    if (sprintf_s(path, sizeof(path), "%s/cfg/vip.conf", g_cms_param->cms_home) < 0) {
+        return;
+    }
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *nl = strchr(line, '\n');
+        char *eq;
+        if (nl != NULL) {
+            *nl = '\0';
+        }
+        if (line[0] == '#' || line[0] == '\0') {
+            continue;
+        }
+        eq = strchr(line, '=');
+        if (eq == NULL) {
+            continue;
+        }
+        *eq = '\0';
+        if (cm_strcmpi(line, "VIP_MAP") == 0) {
+            (void)strcpy_s(vip_map, sizeof(vip_map), eq + 1);
+            break;
+        }
+    }
+    (void)fclose(fp);
+    if (vip_map[0] == '\0') {
+        return;
+    }
+    tok = strtok_s(vip_map, ",", &save);
+    while (tok != NULL && g_scan.node_vip_count < CMS_MAX_NODE_COUNT) {
+        char *colon = strchr(tok, ':');
+        uint32 idx;
+        const char *addr;
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (colon == NULL) {
+            tok = strtok_s(NULL, ",", &save);
+            continue;
+        }
+        *colon = '\0';
+        idx = (uint32)atoi(tok);
+        addr = colon + 1;
+        while (*addr == ' ') {
+            addr++;
+        }
+        if (addr[0] == '\0') {
+            tok = strtok_s(NULL, ",", &save);
+            continue;
+        }
+        if (sprintf_s(g_scan.node_vips[g_scan.node_vip_count].res_name,
+                sizeof(g_scan.node_vips[0].res_name), "vip%u", idx) < 0) {
+            tok = strtok_s(NULL, ",", &save);
+            continue;
+        }
+        if (strcpy_s(g_scan.node_vips[g_scan.node_vip_count].ip, CMS_SCAN_IP_LEN, addr) != EOK) {
+            tok = strtok_s(NULL, ",", &save);
+            continue;
+        }
+        g_scan.node_vip_count++;
+        tok = strtok_s(NULL, ",", &save);
+    }
 }
 
 static bool32 cms_scan_disable_file_exists(void)
@@ -384,6 +508,25 @@ static void cms_scan_handle_reg(char *args)
         CMS_LOG_WAR("SCAN REG reject loopback landing svc=%s inst=%s", svc, inst);
         return;
     }
+    /*
+     * Drop drifted Node VIP registrations immediately so GET cannot pick them
+     * while waiting for TTL eviction.
+     */
+    if (!cms_scan_landing_redirectable(ip)) {
+        cm_thread_lock(&g_scan.lock);
+        for (i = 0; i < CMS_SCAN_MAX_SERVICES; i++) {
+            if (g_scan.eps[i].used &&
+                cm_strcmpi(g_scan.eps[i].service, svc) == 0 &&
+                cm_strcmpi(g_scan.eps[i].instance, inst) == 0) {
+                g_scan.eps[i].used = OG_FALSE;
+                break;
+            }
+        }
+        cm_thread_unlock(&g_scan.lock);
+        CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "SCAN REG reject drifted Node VIP landing svc=%s inst=%s ip=%s", svc, inst, ip);
+        return;
+    }
 
     cm_thread_lock(&g_scan.lock);
     for (i = 0; i < CMS_SCAN_MAX_SERVICES; i++) {
@@ -459,6 +602,9 @@ static status_t cms_scan_handle_get(char *args, char *out, uint32 out_len)
             continue;
         }
         if (cm_strcmpi(g_scan.eps[i].service, svc) != 0) {
+            continue;
+        }
+        if (!cms_scan_landing_redirectable(g_scan.eps[i].ip)) {
             continue;
         }
         metric = cms_scan_metric_of(&g_scan.eps[i], mode);
@@ -877,9 +1023,11 @@ static status_t cms_scan_load_conf(void)
     g_scan.enable = OG_FALSE;
     g_scan.port = CMS_SCAN_DEFAULT_PORT;
     g_scan.scan_vip_count = 0;
+    g_scan.node_vip_count = 0;
     g_scan.clb_mode = CMS_SCAN_CLB_LONG; /* Default */
     g_scan.ep_ttl_sec = 5; /* default matches ~5 missed 1s REG heartbeats */
     g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS; /* fixed; not configurable */
+    cms_scan_load_node_vip_map();
 
     err = sprintf_s(path, sizeof(path), "%s/cfg/scan.conf", g_cms_param->cms_home);
     if (err == -1) {
@@ -949,8 +1097,8 @@ static status_t cms_scan_load_conf(void)
     (void)fclose(fp);
     /* Always pin worker count; ignore any stale conf value. */
     g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS;
-    CMS_LOG_INF("SCAN conf loaded enable=%u port=%u vip_count=%u clb=%s ttl=%u workers=%u(fixed)",
-        (uint32)g_scan.enable, (uint32)g_scan.port, g_scan.scan_vip_count,
+    CMS_LOG_INF("SCAN conf loaded enable=%u port=%u vip_count=%u node_vip=%u clb=%s ttl=%u workers=%u(fixed)",
+        (uint32)g_scan.enable, (uint32)g_scan.port, g_scan.scan_vip_count, g_scan.node_vip_count,
         cms_scan_clb_name(g_scan.clb_mode), g_scan.ep_ttl_sec, g_scan.worker_n);
     return OG_SUCCESS;
 }

@@ -1054,6 +1054,12 @@ static status_t cms_save_res_attrs(text_t* key, text_t* value, cms_res_t* res)
     uint32 num_value = 0;
 
     if (cm_text_str_equal_ins(key, "SCRIPT")) {
+        /* Empty script= clears path so float-IP uses built-in cms_vip_do_* (CM-like). */
+        if (value == NULL || value->len == 0) {
+            ret = memset_sp(res->script, CMS_FILE_NAME_BUFFER_SIZE, 0, CMS_FILE_NAME_BUFFER_SIZE);
+            MEMS_RETURN_IFERR(ret);
+            return OG_SUCCESS;
+        }
         OG_RETURN_IFERR(cms_parse_attrs_env_value(value, &path));
         if (!cms_check_path_valid(path.str, path.len)) {
             OG_THROW_ERROR(ERR_CMS_INVALID_PATH, "script");

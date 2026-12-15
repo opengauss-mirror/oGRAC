@@ -356,12 +356,16 @@ class CmsStartup:
         return bin_dir
 
     def _start_vip_failoverd(self):
-        """Start VIP failover daemon if Node VIP conf/scripts installed."""
+        """Builtin CMS arbitration; start Python daemon only if CMS_VIP_FAILOVERD=1."""
+        if os.environ.get("CMS_VIP_FAILOVERD", "").strip() not in ("1", "true", "yes", "on"):
+            LOGGER.info("skip vip_failoverd on node %s", self.node_id)
+            self._stop_vip_failoverd()
+            return
         script = os.path.join(self.cms_install_path, "bin", "vip_failoverd.sh")
         conf = os.path.join(self.cms_home, "cfg", "vip.conf")
         if not os.path.isfile(script) or not os.path.isfile(conf):
             return
-        LOGGER.info("starting vip_failoverd on node %s", self.node_id)
+        LOGGER.info("starting vip_failoverd on node %s (CMS_VIP_FAILOVERD=1)", self.node_id)
         ret, out, err = exec_popen(
             f"source ~/.bashrc 2>/dev/null; "
             f"CMS_HOME={self.cms_home} {script} start"
@@ -420,20 +424,19 @@ class CmsStartup:
             LOGGER.warning("node_id %s out of VIP_MAP range, skip res -add", self.node_id)
             return bin_dir
         name = f"vip{self.node_id}"
-        vip_script = os.path.join(self.cms_install_path, "bin", f"{name}_contrl.sh")
+        # empty script= -> CMS built-in cms_vip_do_*
         vip_attrs = (
-            f'script={vip_script},home_node={self.node_id},'
+            f'script=,home_node={self.node_id},'
             f'start_timeout=30000,stop_timeout=30000,'
-            f'check_timeout=10000,check_interval=5000,RESTART_TIMES=3'
+            f'check_timeout=10000,check_interval=1000,RESTART_TIMES=3'
         )
         if self._cms_res_exists(name):
-            LOGGER.info("cms resource %s already exists, ensure script/RESTART_TIMES", name)
+            LOGGER.info("cms resource %s already exists, ensure builtin VIP attrs", name)
             self._cms_cmd(f'res -edit {name} -attr "{vip_attrs}"')
         else:
-            # DSS/DB-style: script + RESTART_TIMES (CMS auto-restart when check fails).
             self._cms_cmd(f'res -add {name} -type vip -attr "{vip_attrs}"')
             LOGGER.info(
-                "added cms resource %s (home_node=%s, script mode) after node start",
+                "added cms resource %s (home_node=%s, builtin C VIP) after node start",
                 name,
                 self.node_id,
             )
@@ -442,17 +445,16 @@ class CmsStartup:
         if self.node_id == 0 and scan_info is not None:
             for i in range(len(scan_info["scan_vips"])):
                 sname = f"scanvip{i}"
-                sv_script = os.path.join(self.cms_install_path, "bin", f"{sname}_contrl.sh")
                 sv_attrs = (
-                    f'script={sv_script},start_timeout=30000,stop_timeout=30000,'
-                    f'check_timeout=10000,check_interval=5000,RESTART_TIMES=3'
+                    f'script=,start_timeout=30000,stop_timeout=30000,'
+                    f'check_timeout=10000,check_interval=1000,RESTART_TIMES=3'
                 )
                 if self._cms_res_exists(sname):
-                    LOGGER.info("cms resource %s already exists, ensure script/RESTART_TIMES", sname)
+                    LOGGER.info("cms resource %s already exists, ensure builtin SCANVIP attrs", sname)
                     self._cms_cmd(f'res -edit {sname} -attr "{sv_attrs}"')
                     continue
                 self._cms_cmd(f'res -add {sname} -type scanvip -attr "{sv_attrs}"')
-                LOGGER.info("added cms resource %s (type=scanvip, script mode) on node0 start", sname)
+                LOGGER.info("added cms resource %s (type=scanvip, builtin C) on node0 start", sname)
         return bin_dir
 
     def _scanvip_is_online(self, name):
