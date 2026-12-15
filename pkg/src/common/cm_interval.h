@@ -62,7 +62,7 @@ typedef int64 interval_ds_t;
    @note (1) This datatype merely used in PG-style SQL;
          (2) The PG-style SQL allows to specify `YEAR TO MONTH` and `DAY TO SECOND` to
          Interval datatype, which are exactly same as the TWO types of
-         Interval in Oracle-style SQL, but they have different storages
+         Interval in A compatibility mode, but they have different storages
          and operating ways.
 */
 typedef int64 interval_t;

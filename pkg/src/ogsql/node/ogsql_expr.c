@@ -2177,7 +2177,7 @@ status_t sql_clone_text(void *ogx, text_t *src, text_t *dest, ga_alloc_func_t al
     }
 
     if (src->len == 0 && g_instance->sql.enable_empty_string_null) {
-        // empty text is used as NULL like oracle
+        // Treat empty text as NULL.
         dest->str = NULL;
         dest->len = 0;
         return OG_SUCCESS;

@@ -721,7 +721,7 @@ status_t var_as_raw(variant_t *var, char *buf, uint32 buf_size)
         case OG_TYPE_CHAR:
         case OG_TYPE_VARCHAR:
         case OG_TYPE_STRING: {
-            // same as oracle, we interprets each consecutive input character as a hexadecimal representation
+            // Interpret each consecutive input character as a hexadecimal representation
             //  of four consecutive bits of binary data
             has_prefix = VAR_HAS_PREFIX(var->v_text);
             bin.bytes = (uint8 *)buf;

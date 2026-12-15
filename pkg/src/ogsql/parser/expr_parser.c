@@ -1974,7 +1974,7 @@ status_t sql_word2text(sql_stmt_t *stmt, word_t *word, expr_node_t *node)
 
     if (const_text.len == 0) {
         if (g_instance->sql.enable_empty_string_null) {
-            // empty text is used as NULL like oracle
+            // Treat empty text as NULL.
             val_text->str = NULL;
             val_text->len = 0;
             node->value.is_null = OG_TRUE;
@@ -3205,7 +3205,7 @@ status_t sql_create_string_const_expr(sql_stmt_t *stmt, expr_tree_t **expr, cons
 
     if (len == 0) {
         if (g_instance->sql.enable_empty_string_null) {
-            // empty text is used as NULL like oracle
+            // Treat empty text as NULL.
             node->value.v_text.str = NULL;
             node->value.v_text.len = 0;
             node->value.is_null = OG_TRUE;

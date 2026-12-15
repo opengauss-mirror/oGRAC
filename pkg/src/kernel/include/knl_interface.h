@@ -458,7 +458,7 @@ typedef struct st_view_t {
     uint32 flags;
     void *lob;
     text_t sub_sql;        // subquery sql
-    sql_style_t sql_type;  // subquery sql is oracle or postgresql
+    sql_style_t sql_type;  // subquery SQL dialect (A or PostgreSQL)
 } knl_view_t;
 
 typedef enum en_io_type {
