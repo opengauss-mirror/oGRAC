@@ -58,3 +58,23 @@ SELECT COUNT(*)
 
 DROP TABLE hj_nl_subset PURGE;
 DROP TABLE hj_nl_domain PURGE;
+
+-- Apply cross-input filters before a parent hash join multiplies duplicate keys.
+-- Expected COUNT(*) is 5 in under one second on a debug build.
+DROP TABLE IF EXISTS hj_residual PURGE;
+CREATE TABLE hj_residual (k INT, v INT);
+BEGIN
+    FOR i IN 1..256 LOOP
+        INSERT INTO hj_residual VALUES (1, i);
+    END LOOP;
+END;
+/
+COMMIT;
+
+SELECT COUNT(*)
+  FROM hj_residual a
+  JOIN hj_residual b ON a.k = b.k
+  JOIN hj_residual c ON b.k = c.k
+ WHERE a.v + b.v < 4 AND b.v + c.v < 4;
+
+DROP TABLE hj_residual PURGE;

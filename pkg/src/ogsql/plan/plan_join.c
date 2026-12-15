@@ -18,6 +18,7 @@
 #include "ogsql_join_path.h"
 #include "plan_hint.h"
 #include "plan_join_merge.h"
+#include "ogsql_func.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1799,6 +1800,55 @@ static status_t sql_create_full_join_plan(sql_stmt_t *stmt, plan_assist_t *pa, s
     return sql_create_nl_full_join_plan(stmt, pa, join_node, plan);
 }
 
+static status_t sql_check_hash_filter_expr(visit_assist_t *va, expr_node_t **node)
+{
+    expr_node_t *expr = *node;
+    if (expr->type == EXPR_NODE_COLUMN || expr->type == EXPR_NODE_TRANS_COLUMN) {
+        if (NODE_ANCESTOR(expr) != 0) {
+            va->result0 = OG_FALSE;
+        }
+        return OG_SUCCESS;
+    }
+    if (expr->type == EXPR_NODE_FUNC && expr->value.v_func.pack_id == OG_INVALID_ID32) {
+        const sql_func_t *func = sql_get_func(&expr->value.v_func);
+        if (func->options == FO_NORMAL && func->builtin_func_id != ID_FUNC_ITEM_RAND) {
+            return visit_func_node(va, expr, sql_check_hash_filter_expr);
+        }
+    }
+    if (expr->type != EXPR_NODE_CONST && expr->type != EXPR_NODE_PARAM) {
+        va->result0 = OG_FALSE;
+    }
+    return OG_SUCCESS;
+}
+
+/* Move cross-input comparisons before hash key extraction folds AND nodes shared with the query filter. */
+static status_t sql_extract_hash_residual(sql_stmt_t *stmt, join_plan_t *plan, sql_join_node_t *join, cond_node_t *cond)
+{
+    OG_RETURN_IFERR(sql_stack_safe(stmt));
+    if (cond->type == COND_NODE_AND) {
+        OG_RETURN_IFERR(sql_extract_hash_residual(stmt, plan, join, cond->left));
+        return sql_extract_hash_residual(stmt, plan, join, cond->right);
+    }
+
+    bool32 exist_col = OG_FALSE;
+    if (cond->type != COND_NODE_COMPARE || cond->cmp->type == CMP_TYPE_EQUAL ||
+        sql_cond_node_in_tab_list(&plan->left_hash.rs_tables, cond, OG_FALSE, &exist_col) ||
+        sql_cond_node_in_tab_list(&plan->right_hash.rs_tables, cond, OG_FALSE, &exist_col)) {
+        return OG_SUCCESS;
+    }
+
+    /* A parent join may multiply each pair. Keep per-row expressions at their original level. */
+    visit_assist_t va;
+    sql_init_visit_assist(&va, stmt, NULL);
+    va.excl_flags = VA_EXCL_FUNC | VA_EXCL_PROC | VA_EXCL_PRIOR | VA_EXCL_ARRAY | VA_EXCL_WIN_SORT | VA_EXCL_ROOT;
+    va.result0 = OG_TRUE;
+    OG_RETURN_IFERR(visit_cond_node(&va, cond, sql_check_hash_filter_expr));
+    if (!va.result0) {
+        return OG_SUCCESS;
+    }
+    return sql_extract_filter_cond(stmt, &join->tables, &plan->filter, cond);
+}
+
 static status_t sql_create_hash_join_plan(sql_stmt_t *stmt, plan_assist_t *plan_ass, sql_join_node_t *join_node,
     plan_node_t *plan)
 {
@@ -1830,6 +1880,11 @@ static status_t sql_create_hash_join_plan(sql_stmt_t *stmt, plan_assist_t *plan_
 
         OG_RETURN_IFERR(sql_extract_filter_cond(stmt, &jplan->right_hash.rs_tables, &jplan->right_hash.filter_cond,
             join_node->join_cond->root));
+    }
+    if (join_node->oper == JOIN_OPER_HASH && plan_ass->join_assist->outer_node_count == 0 &&
+        join_node != plan_ass->query->join_root && join_node->filter != NULL &&
+        plan_ass->query->connect_by_cond == NULL && !plan_ass->query->is_s_query) {
+        OG_RETURN_IFERR(sql_extract_hash_residual(stmt, jplan, join_node, join_node->filter->root));
     }
     OG_RETURN_IFERR(sql_plan_extract_cond(stmt, jplan, join_node));
 
