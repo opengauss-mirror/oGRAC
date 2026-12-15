@@ -255,6 +255,9 @@ SQL> alter profile bison_cs_profMiX limit failed_login_attempts 11;
 
 Succeed.
 
+SQL> alter profile bison_cs_profMiX limit sessions_per_user "unlimited";
+
+OG-00601, [1:56]Sql syntax error: invalid column name 'unlimited'
 SQL> create or replace profile "BisonCsProfQuoted" limit sessions_per_user UnLiMiTeD;
 
 Succeed.
@@ -276,6 +279,121 @@ SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from MY_OBJECT
 V           
 ------------
 1           
+
+1 rows fetched.
+
+SQL> create role bison_cs_roleMiX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_ROLES where ROLE = 'BISON_CS_ROLEMIX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> grant read on directory bison_cs_dirMiX to bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX' and PRIVILEGE = 'READ ON DIRECTORY';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> revoke read on directory bison_cs_dIRmIx from bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX' and PRIVILEGE = 'READ ON DIRECTORY';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> create directory "bison_cs_dirMiX" as './';
+
+Succeed.
+
+SQL> grant read on directory sys."bison_cs_dirMiX" to bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'bison_cs_dirMiX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> revoke read on directory sys."bison_cs_dirMiX" from bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'bison_cs_dirMiX';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> drop directory "bison_cs_dirMiX";
+
+Succeed.
+
+SQL> drop role bison_cs_roleMiX;
+
+Succeed.
+
+SQL> create tenant bison_cs_teMiX tablespaces (USERS);
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TENANTS where NAME = 'BISON_CS_TEMIX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> create tenant bison_cs_tEmIx tablespaces (USERS);
+
+OG-00753, The object tenant BISON_CS_TEMIX already exists.
+SQL> drop tenant bison_cs_temix;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from sys.dual where 1 = 0;
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> select cast("PMIX" as char(1)) as V from (select 1 as K, 9 as V from SYS.SYS_DUMMY) pivot (max(V) for K in (1 as pMiX));
+
+V
+-
+9
 
 1 rows fetched.
 

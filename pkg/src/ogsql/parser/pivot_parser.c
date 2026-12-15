@@ -653,6 +653,7 @@ status_t sql_parse_pivot_aggr_list(galist_t *query_columns, expr_tree_t **expr, 
         last_expr = curr_expr;
 
         if (query_column->exist_alias || need_filling) {
+            cm_text_upper(&query_column->alias);
             OG_RETURN_IFERR(cm_galist_insert(expr_alias, &query_column->alias));
         } else {
             OG_RETURN_IFERR(cm_galist_new(expr_alias, sizeof(text_t), (void **)&alias));

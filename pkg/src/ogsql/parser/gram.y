@@ -175,6 +175,7 @@ static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset);
 static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form);
 static char *bison_sql_upper_name(core_yyscan_t yyscanner, char *parsed_name, int offset);
+static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const char *word);
 static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name);
 static bool32 sql_bison_lookup_role(sql_stmt_t *stmt, text_t *priv_name, char *role_buf, uint32 role_buf_len,
     uint32 *rid);
@@ -440,7 +441,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <for_update> for_locking_clause for_locking_head
 %type <rowmark_type> opt_nowait_or_skip
 %type <merge_when> merge_when_list
-%type <name_owner> any_name on_list pl_object_name pl_trigger_table_name
+%type <name_owner> any_name directory_priv_name on_list pl_object_name pl_trigger_table_name
 %type <db_user_token> createdb_user_name
 %type <db_opt> createdb_user_opt createdb_controlfile_opt createdb_charset_opt instance_node_opt createdb_instance_opt
                createdb_nologging_opt createdb_system_opt createdb_sysaux_opt createdb_default_opt createdb_maxinstance_opt
@@ -462,7 +463,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <dev_def> logfile datafile ctrlfile_file
 %type <inode> instance_node
 %type <interval_info> interval_type
-%type <str> profile_name tablespace_name user_name role_name tenant_name opt_default_tablespace opt_alter_user_replace common_json_func_name
+%type <str> profile_name tablespace_name user_name role_or_tenant_name opt_default_tablespace opt_alter_user_replace common_json_func_name
             json_set_func_name opt_subpart_tablespace_option opt_seg_name tablespace field_terminate opt_delimited
 %type <user_opt> user_option alter_user_option
 %type <ts_opt> createts_opt
@@ -1697,6 +1698,10 @@ qualified_name:
                             cm_str2text($1, &owner.value);
                             BISON_ABORT_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &owner, &table->user));
                             table->name.value = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
+                            if (cm_text_str_equal_ins(&table->user.value, "SYS") &&
+                                IS_DUAL_TABLE_NAME(&table->name.value)) {
+                                cm_text_upper(&table->name.value);
+                            }
                             break;
                         default:
                             parser_yyerror("improper qualified name (too many dotted names)");
@@ -8257,6 +8262,7 @@ any_name:
                     }
                     ret->owner.str = NULL;
                     ret->owner.len = 0;
+                    ret->name_offset = @1.offset;
                     ret->name.str = $1;
                     ret->name.len = strlen($1);
                     ret->loc = @1.loc;
@@ -8272,6 +8278,7 @@ any_name:
                     cm_str2text($1, &owner);
                     BISON_ABORT_IFERR(sql_copy_name(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context,
                         &owner, &ret->owner));
+                    ret->name_offset = @3.offset;
                     ret->name.str = $3;
                     ret->name.len = strlen($3);
                     ret->loc = @1.loc;
@@ -8507,7 +8514,7 @@ DropStmt:   DROP opt_temporary TABLE_P opt_if_exists any_name opt_drop_behavior 
                     def->purge = $5;
                     $$ = def;
                 }
-            | DROP TENANT opt_if_exists tenant_name opt_cascade
+            | DROP TENANT opt_if_exists role_or_tenant_name opt_cascade
                 {
                     knl_drop_tenant_t *def = NULL;
                     text_t tenant;
@@ -10879,7 +10886,7 @@ AlterUserStmt:
         ;
 
 CreateRoleStmt:
-            CREATE ROLE role_name IDENTIFIED BY user_password opt_encrypted
+            CREATE ROLE role_or_tenant_name IDENTIFIED BY user_password opt_encrypted
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10889,7 +10896,7 @@ CreateRoleStmt:
                     }
                     $$ = def;
                 }
-            | CREATE ROLE role_name opt_role_not_identified
+            | CREATE ROLE role_or_tenant_name opt_role_not_identified
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10902,7 +10909,7 @@ CreateRoleStmt:
         ;
 
 CreateTenantStmt:
-            CREATE TENANT tenant_name TABLESPACES '(' tablespace_name_list ')' opt_default_tablespace
+            CREATE TENANT role_or_tenant_name TABLESPACES '(' tablespace_name_list ')' opt_default_tablespace
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10915,7 +10922,7 @@ CreateTenantStmt:
         ;
 
 AlterTenantStmt:
-            ALTER TENANT tenant_name ADD_P TABLESPACES '(' tablespace_name_list ')'
+            ALTER TENANT role_or_tenant_name ADD_P TABLESPACES '(' tablespace_name_list ')'
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10925,7 +10932,7 @@ AlterTenantStmt:
                     }
                     $$ = def;
                 }
-            | ALTER TENANT tenant_name DEFAULT TABLESPACE tablespace_name
+            | ALTER TENANT role_or_tenant_name DEFAULT TABLESPACE tablespace_name
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11947,10 +11954,11 @@ profile_limit_value:
                         parser_abort_or_yyerror("alloc mem failed");
                     }
                     expr_tree_t *expr = $1;
+                    const base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
                     if (expr->root->type == EXPR_NODE_COLUMN &&
                         expr->root->word.column.table.value.len == 0 &&
                         expr->root->word.column.user.value.len == 0 &&
-                        cm_text_str_equal_ins(&expr->root->word.column.name.value, "UNLIMITED")) {
+                        bison_word_at(state->sourcebuf, state->sourcebuflen, @1.offset, "UNLIMITED")) {
                         val->type = VALUE_UNLIMITED;
                     } else {
                         val->type = VALUE_NORMAL;
@@ -12046,7 +12054,7 @@ GrantStmt:
                     }
                     $$ = def;
                 }
-            | GRANT directory_priv_spec any_name TO grantee_list opt_with_grant
+            | GRANT directory_priv_spec directory_priv_name TO grantee_list opt_with_grant
                 {
                     knl_grant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -12364,6 +12372,17 @@ obj_priv_spec:
             | UPDATE                            { $$ = OG_PRIV_UPDATE; }
         ;
 
+directory_priv_name:
+            any_name
+                {
+                    $$ = $1;
+                    $$->name.str = bison_sql_upper_name(yyscanner, $1->name.str, $1->name_offset);
+                    if ($$->name.str == NULL) {
+                        parser_abort_or_yyerror("copy directory name failed");
+                    }
+                }
+        ;
+
 directory_priv_spec:
             READ_ON_DIRECTORY                   { $$ = OG_PRIV_DIRE_READ; }
             | WRITE ON DIRECTORY                { $$ = OG_PRIV_DIRE_WRITE; }
@@ -12450,7 +12469,7 @@ RevokeStmt:
                     }
                     $$ = def;
                 }
-            | REVOKE directory_priv_spec any_name FROM revokee_list opt_revoke_cascade
+            | REVOKE directory_priv_spec directory_priv_name FROM revokee_list opt_revoke_cascade
                 {
                     knl_revoke_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -15045,12 +15064,13 @@ opt_createts_opts:
             | /* EMPTY */                   { $$ = NULL; }
         ;
 
-role_name:
-            ColId                           { $$ = $1; }
-        ;
-
-tenant_name:
-            ColId                           { $$ = $1; }
+/* The native parser folds role and tenant identities, including quoted names. */
+role_or_tenant_name:
+            ColId
+                {
+                    $$ = $1;
+                    cm_str_upper($$);
+                }
         ;
 
 opt_role_not_identified:
@@ -15933,6 +15953,11 @@ pl_trigger_block:
             DECLARE subprogram_body                     { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
             | BEGIN_P subprogram_body                   { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
             | BEGIN_NON_ANOYBLOCK subprogram_body       { $$ = pl_prepend_body_start(yyscanner, $2, @1.offset, @1.loc); }
+            | as_is subprogram_body
+                {
+                    pl_trim_statement_terminator($2);
+                    $$ = $2;
+                }
         ;
 
 compileFunctionSource:
@@ -19623,29 +19648,22 @@ static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset)
     return text;
 }
 
-static bool32 sql_bison_is_priv_word_char(char ch)
+static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const char *word)
 {
-    return ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-        ch == '_' || ch == '$' || ch == '#');
-}
-
-static bool32 sql_bison_priv_stop_word(const char *scanbuf, size_t scanbuflen, uint32 pos, const char *word)
-{
-    text_t text;
     uint32 word_len = (uint32)strlen(word);
 
-    if (pos + word_len > scanbuflen) {
+    if (pos > len || word_len > len - pos) {
         return OG_FALSE;
     }
-    if (pos > 0 && sql_bison_is_priv_word_char(scanbuf[pos - 1])) {
+    if (pos > 0 && bison_sql_ident_char((unsigned char)source[pos - 1])) {
         return OG_FALSE;
     }
-    if (pos + word_len < scanbuflen && sql_bison_is_priv_word_char(scanbuf[pos + word_len])) {
+    size_t end = (size_t)pos + word_len;
+    if (end < len && bison_sql_ident_char((unsigned char)source[end])) {
         return OG_FALSE;
     }
 
-    text.str = (char *)scanbuf + pos;
-    text.len = word_len;
+    text_t text = { (char *)source + pos, word_len };
     return cm_text_str_equal_ins(&text, word);
 }
 
@@ -19657,10 +19675,10 @@ static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, 
 
     while (end < extra->scanbuflen) {
         if (extra->scanbuf[end] == ',' ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "to") ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "from") ||
-            (stop_on && sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "on")) ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "with")) {
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "to") ||
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "from") ||
+            (stop_on && bison_word_at(extra->scanbuf, extra->scanbuflen, end, "on")) ||
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "with")) {
             break;
         }
         end++;

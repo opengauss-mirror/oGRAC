@@ -219,6 +219,7 @@ typedef struct name_with_owner {
     text_t owner;
     text_t name;
     source_location_t loc;
+    int name_offset;  /* final ColId in any_name, including its opening quote */
 } name_with_owner;
 
 typedef enum createdb_opt_type {

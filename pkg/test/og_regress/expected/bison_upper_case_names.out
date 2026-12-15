@@ -203,6 +203,9 @@ SQL> alter profile bison_case_profMiX limit failed_login_attempts 11;
 
 Succeed.
 
+SQL> alter profile bison_case_profMiX limit sessions_per_user "unlimited";
+
+OG-00601, [1:58]Sql syntax error: invalid column name 'unlimited'
 SQL> drop profile bison_case_profMiX;
 
 Succeed.
@@ -232,6 +235,14 @@ SQL> select cast(count(*) as int) as V from MY_OBJECTS where OBJECT_TYPE = 'DIRE
 V           
 ------------
 1           
+
+1 rows fetched.
+
+SQL> select cast("PMIX" as char(1)) as V from (select 1 as K, 9 as V from SYS.SYS_DUMMY) pivot (max(V) for K in (1 as "pMiX"));
+
+V
+-
+9
 
 1 rows fetched.
 

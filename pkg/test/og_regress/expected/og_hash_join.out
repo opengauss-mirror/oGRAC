@@ -316,3 +316,45 @@ SQL> DROP TABLE hj_nl_domain PURGE;
 Succeed.
 
 SQL>
+SQL> -- Apply cross-input filters before a parent hash join multiplies duplicate keys.
+SQL> -- Expected COUNT(*) is 5 in under one second on a debug build.
+SQL> DROP TABLE IF EXISTS hj_residual PURGE;
+
+Succeed.
+
+SQL> CREATE TABLE hj_residual (k INT, v INT);
+
+Succeed.
+
+SQL> BEGIN
+  2     FOR i IN 1..256 LOOP
+  3         INSERT INTO hj_residual VALUES (1, i);
+  4     END LOOP;
+  5 END;
+  6 /
+
+PL/SQL procedure successfully completed.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL>
+SQL> SELECT COUNT(*)
+  2   FROM hj_residual a
+  3   JOIN hj_residual b ON a.k = b.k
+  4   JOIN hj_residual c ON b.k = c.k
+  5  WHERE a.v + b.v < 4 AND b.v + c.v < 4;
+
+COUNT(*)
+--------------------
+5
+
+1 rows fetched.
+
+SQL>
+SQL> DROP TABLE hj_residual PURGE;
+
+Succeed.
+
+SQL>

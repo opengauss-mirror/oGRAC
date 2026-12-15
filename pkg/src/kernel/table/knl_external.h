@@ -43,6 +43,7 @@ typedef struct st_knl_directory_desc {
 status_t external_heap_fetch(knl_handle_t handle, knl_cursor_t *cursor);
 status_t db_create_directory(knl_session_t *session, knl_directory_def_t *def);
 status_t db_drop_directory(knl_session_t *session, knl_drop_def_t *def);
+status_t db_directory_exists(knl_session_t *session, const text_t *name, bool32 *is_found);
 status_t db_fetch_directory_path(knl_session_t *session, const char *dir_name,
     char *dire_path, uint32 dire_len, bool32 *is_found);
 
