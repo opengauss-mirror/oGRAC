@@ -476,7 +476,7 @@ SQL> select 33+(44||55) from dual;
 
 SQL> 
 SQL> --- The cases for operator priority
-SQL> -- 60 <--- Oracle output
+SQL> -- 60 <--- reference output
 SQL> select 2||1+39 from dual;
 
 2||1+39                                 
@@ -486,7 +486,7 @@ SQL> select 2||1+39 from dual;
 1 rows fetched.
 
 SQL> 
-SQL> -- 411 <--- Oracle and Nebula output
+SQL> -- 411 <--- reference and Nebula output
 SQL> select 39+2||1 from dual;
 
 39+2||1
@@ -495,7 +495,7 @@ SQL> select 39+2||1 from dual;
 
 1 rows fetched.
 
-SQL> -- The priority `*` and `/` is higher than `||`. This is consistent with Oracle
+SQL> -- The operators `*` and `/` have higher precedence than `||`.
 SQL> select 11||22||33*2 from dual;
 
 11||22||33*2
