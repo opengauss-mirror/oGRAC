@@ -4199,6 +4199,8 @@ target_alias_keyword:
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
             | IP          { $$ = "IP"; }
+            | JOIN        { $$ = "JOIN"; }
+            | JOIN_KEY    { $$ = "JOIN"; }
             | MONTH_P     { $$ = "MONTH"; }
             | DAY_P       { $$ = "DAY"; }
             | HOUR_P      { $$ = "HOUR"; }
@@ -18489,6 +18491,8 @@ col_name_keyword:
             | FLOAT_P
             | IF_P
             | INT_P
+            /* JOIN before FROM is JOIN_KEY. Keep it out of bare table aliases. */
+            | JOIN_KEY    { $$ = "join"; }
             | JSON
             | JSON_ARRAY
             | JSON_EXISTS

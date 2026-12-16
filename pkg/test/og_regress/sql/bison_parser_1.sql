@@ -1655,6 +1655,13 @@ from (select 1 as id from sys.sys_dummy) t order by ip;
 
 select case when 1 = 1 then 7 end as ip;
 select case when 1 = 1 then 7 end "IP";
+-- JOIN can name a result column, including before a closing parenthesis.
+select 1 as join from sys_dummy;
+select 1 join from sys_dummy;
+select t.join from (select 7 join) t;
+select 1 as "join" from sys_dummy;
+select x.n join from (select 2 n from sys_dummy union all select 1 n from sys_dummy) x order by join;
+select count(*) as join from sys_dummy join sys_dummy b on 1 = 0;
 -- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
 select 1 result;
 select abs(-7) ReSuLt from sys_dummy order by result desc;
