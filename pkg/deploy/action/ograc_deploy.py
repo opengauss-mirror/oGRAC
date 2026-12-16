@@ -782,10 +782,9 @@ class OgracDeploy:
 
         nid = int(self.node_id)
         name = f"vip{nid}"
-        bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
-        vip_script = os.path.join(bin_dir, f"{name}_contrl.sh")
+        # P0: empty script= -> CMS built-in cms_vip_do_* (openGauss CM-like).
         vip_attrs = (
-            f"script={vip_script},home_node={nid},"
+            f"script=,home_node={nid},"
             f"start_timeout=30000,stop_timeout=30000,"
             f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
         )
@@ -802,7 +801,7 @@ class OgracDeploy:
                 )
                 LOG.warning("cms res -edit %s failed: %s", name, details)
             else:
-                LOG.info("ensured cms resource %s script/RESTART_TIMES", name)
+                LOG.info("ensured cms resource %s builtin VIP attrs", name)
         else:
             ret, out, err = run_as_user(
                 "source ~/.bashrc 2>/dev/null; "
@@ -816,14 +815,13 @@ class OgracDeploy:
                 )
                 LOG.error("cms res -add %s failed: %s", name, details)
                 return 1
-            LOG.info("added cms resource %s (home_node=%s, script mode) on node start", name, nid)
+            LOG.info("added cms resource %s (home_node=%s, builtin C VIP) on node start", name, nid)
 
         if nid == 0 and scan_info is not None:
             for i in range(len(scan_info["scan_vips"])):
                 sname = f"scanvip{i}"
-                sv_script = os.path.join(bin_dir, f"{sname}_contrl.sh")
                 sv_attrs = (
-                    f"script={sv_script},start_timeout=30000,stop_timeout=30000,"
+                    f"script=,start_timeout=30000,stop_timeout=30000,"
                     f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
                 )
                 if self._cms_has_res(sname):
@@ -851,7 +849,7 @@ class OgracDeploy:
                     )
                     LOG.error("cms res -add %s failed: %s", sname, details)
                     return 1
-                LOG.info("added cms resource %s (script mode) on node0 start", sname)
+                LOG.info("added cms resource %s (builtin C) on node0 start", sname)
 
         # res -add/-edit may have changed GCC; drop cached list before verify.
         self._cms_res_list_cache = None
@@ -963,15 +961,20 @@ class OgracDeploy:
                         timeout=60,
                     )
 
-        # Start failoverd only after local vipN exists (not during bare cms start).
-        script = os.path.join(self.paths.cms_home, "service", "bin", "vip_failoverd.sh")
-        if os.path.isfile(script):
-            run_as_user(
-                f"source ~/.bashrc 2>/dev/null; "
-                f"CMS_HOME={shlex.quote(self.paths.cms_home)} sh {shlex.quote(script)} start",
-                self.ograc_user,
-                timeout=30,
-            )
+        # P1: VIP arbitration is in CMS C; do not start Python failoverd by default.
+        # Opt-in: CMS_VIP_FAILOVERD=1
+        if os.environ.get("CMS_VIP_FAILOVERD", "").strip().lower() in ("1", "true", "yes", "on"):
+            script = os.path.join(self.paths.cms_home, "service", "bin", "vip_failoverd.sh")
+            if os.path.isfile(script):
+                run_as_user(
+                    f"source ~/.bashrc 2>/dev/null; "
+                    f"CMS_HOME={shlex.quote(self.paths.cms_home)} sh {shlex.quote(script)} start",
+                    self.ograc_user,
+                    timeout=30,
+                )
+        else:
+            LOG.info("skip vip_failoverd (CMS C arbitration; set CMS_VIP_FAILOVERD=1 to force)")
+            self._stop_vip_failoverd()
         return 0
 
     def _stop_vip_failoverd(self):

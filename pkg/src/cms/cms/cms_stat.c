@@ -1092,10 +1092,10 @@ bool32 cms_res_is_float_ip_res(const cms_res_t *res)
     return (cms_res_is_vip_res(res) || cms_res_is_scanvip_res(res));
 }
 
-/* Built-in C bind path only when no script= (DSS-like script mode preferred). */
+/* Float-IP uses built-in cms_vip_do_*; shell contrl.sh -check is unreliable. */
 static bool32 cms_res_use_builtin_vip(const cms_res_t *res)
 {
-    return (cms_res_is_float_ip_res(res) && res != NULL && res->script[0] == '\0');
+    return (res != NULL && cms_res_is_float_ip_res(res));
 }
 
 static char *cms_trim_rbp_conf_token(char *str)
@@ -1286,29 +1286,98 @@ static status_t wait_for_node_joined(uint32 res_id, uint32 timeout_ms)
 status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
 {
     cms_res_t res;
+    cms_res_stat_t cur;
+    uint64 begin_time;
+    uint64 gen;
+    status_t chk = OG_ERROR;
+    uint32 wait_ms;
+
+    /* Float-IP: ONLINE only after Desired ONLINE and local IP is present. */
+    if (cms_get_res_by_id(res_id, &res) == OG_SUCCESS && cms_res_is_float_ip_res(&res)) {
+        gen = cms_vip_desired_gen(res_id);
+        if (!cms_vip_desired_is_online(res_id)) {
+            CMS_LOG_WAR("float-IP start aborted: desired OFFLINE, res_id=%u name=%s", res_id, res.name);
+            (void)cms_vip_do_stop(&res);
+            (void)cms_res_detect_offline(res_id, NULL);
+            return OG_ERROR;
+        }
+        begin_time = cm_now();
+        wait_ms = (timeout_ms == 0) ? 5000 : timeout_ms;
+        if (wait_ms > 15000) {
+            wait_ms = 15000;
+        }
+        {
+            uint32 poll = 0;
+            for (;;) {
+                cms_res_t cur_res;
+
+                if (!cms_vip_desired_is_online(res_id) || cms_vip_desired_gen(res_id) != gen) {
+                    CMS_LOG_WAR("float-IP start preempted by stop, res_id=%u name=%s", res_id, res.name);
+                    (void)cms_vip_do_stop(&res);
+                    (void)cms_res_detect_offline(res_id, NULL);
+                    if (cms_get_res_by_id(res_id, &cur_res) == OG_SUCCESS &&
+                        cur_res.run_node == g_cms_param->node_id) {
+                        (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
+                    }
+                    return OG_ERROR;
+                }
+                if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS) {
+                    break;
+                }
+                if ((poll % 20) == 0) {
+                    CMS_LOG_INF("float-IP wait re-bind, res_id=%u name=%s poll=%u", res_id, res.name, poll);
+                    (void)cms_vip_do_start(&res);
+                }
+                if ((cm_now() - begin_time) > (uint64)wait_ms * MICROSECS_PER_MILLISEC) {
+                    CMS_LOG_ERR("float-IP start timeout: IP not present, res_id=%u name=%s", res_id, res.name);
+                    (void)cms_vip_do_stop(&res);
+                    (void)cms_res_detect_offline(res_id, NULL);
+                    if (cms_get_res_by_id(res_id, &cur_res) == OG_SUCCESS &&
+                        cur_res.run_node == g_cms_param->node_id) {
+                        (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
+                    }
+                    return OG_ERROR;
+                }
+                poll++;
+                cm_sleep(50);
+            }
+        }
+        if (cms_res_started(res_id) != OG_SUCCESS) {
+            CMS_LOG_ERR("cms update res target stat online failed");
+            (void)cms_vip_do_stop(&res);
+            return OG_ERROR;
+        }
+        if (!cms_vip_desired_is_online(res_id) || cms_vip_desired_gen(res_id) != gen) {
+            CMS_LOG_WAR("float-IP start rolled back after IP up: stop won, res_id=%u name=%s",
+                res_id, res.name);
+            (void)cms_vip_do_stop(&res);
+            (void)cms_res_stopped(res_id);
+            (void)cms_res_detect_offline(res_id, NULL);
+            return OG_ERROR;
+        }
+        if (cms_res_detect_online(res_id, NULL) != OG_SUCCESS) {
+            CMS_LOG_WAR("float-IP detect_online after start failed, res_id=%u name=%s", res_id, res.name);
+        }
+        get_cur_res_stat(res_id, &cur);
+        if (cur.target_stat == CMS_RES_OFFLINE || !cms_vip_desired_is_online(res_id)) {
+            CMS_LOG_WAR("float-IP start rolled back: TARGET/desired OFFLINE, res_id=%u name=%s",
+                res_id, res.name);
+            (void)cms_vip_do_stop(&res);
+            (void)cms_res_detect_offline(res_id, NULL);
+            return OG_ERROR;
+        }
+        if (cms_clear_restart_count(res_id) != OG_SUCCESS) {
+            CMS_LOG_WAR("float-IP clear restart count failed, res_id=%u", res_id);
+        }
+        CMS_LOG_INF("float-IP start OK (IP present), res_id=%u name=%s", res_id, res.name);
+        return OG_SUCCESS;
+    }
 
     if (cms_res_started(res_id) != OG_SUCCESS) {
         CMS_LOG_ERR("cms update res target stat online failed");
         return OG_ERROR;
     }
     CMS_LOG_INF("cms update res target stat online succeed");
-
-    /*
-     * Float-IP (vip/scanvip) has no DB join handshake. After bind succeeds, mark
-     * ONLINE+JOINED immediately — waiting for wait_for_node_joined often times out
-     * (detect race) and leaves IP bound while CMS still reports start failed.
-     */
-    if (cms_get_res_by_id(res_id, &res) == OG_SUCCESS && cms_res_is_float_ip_res(&res)) {
-        if (cms_res_detect_online(res_id, NULL) != OG_SUCCESS) {
-            CMS_LOG_WAR("float-IP detect_online after start failed, res_id=%u name=%s", res_id, res.name);
-        }
-        if (cms_clear_restart_count(res_id) != OG_SUCCESS) {
-            CMS_LOG_WAR("float-IP clear restart count failed, res_id=%u", res_id);
-        }
-        CMS_LOG_INF("float-IP start marked online without join wait, res_id=%u name=%s", res_id, res.name);
-        return OG_SUCCESS;
-    }
-
     return wait_for_node_joined(res_id, timeout_ms);
 }
 
@@ -1333,6 +1402,7 @@ status_t cms_check_script_res_stat(cms_res_t res)
 {
     status_t res_status = OG_SUCCESS;
     status_t ret;
+    static uint8 g_vip_miss_streak[CMS_MAX_RESOURCE_COUNT] = {0};
 
     ret = cms_res_check(res.res_id, &res_status);
     if (ret != OG_SUCCESS) {
@@ -1343,11 +1413,49 @@ status_t cms_check_script_res_stat(cms_res_t res)
     }
 
     if (res_status == OG_ERROR) {
+        if (cms_res_is_float_ip_res(&res)) {
+            cms_res_stat_t cur_st;
+
+            if (!cms_vip_desired_is_online(res.res_id)) {
+                cms_res_detect_offline(res.res_id, NULL);
+                return OG_ERROR;
+            }
+            /* Non-holder local miss is normal; do not detect_offline. */
+            if (res.run_node != CMS_RES_INVALID_NODE_ID &&
+                res.run_node != g_cms_param->node_id) {
+                if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
+                    g_vip_miss_streak[res.res_id] = 0;
+                }
+                return OG_SUCCESS;
+            }
+            /* Start in flight (TARGET not ONLINE): skip detect_online/offline. */
+            get_cur_res_stat(res.res_id, &cur_st);
+            if (cur_st.target_stat != CMS_RES_ONLINE) {
+                if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
+                    g_vip_miss_streak[res.res_id] = 0;
+                }
+                return OG_ERROR;
+            }
+            /* 3 misses required to avoid bind/check race flap. */
+            if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
+                g_vip_miss_streak[res.res_id]++;
+                if (g_vip_miss_streak[res.res_id] < 3) {
+                    CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                        "float-IP check miss (streak=%u), defer offline, res=%s",
+                        g_vip_miss_streak[res.res_id], res.name);
+                    return OG_ERROR;
+                }
+                g_vip_miss_streak[res.res_id] = 0;
+            }
+        }
         CMS_LOG_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
                           "resource process is not running, res_id=%u, res_name=%s, script=%s, ret=%d, res_status=%d",
                           res.res_id, res.name, res.script, ret, res_status);
         cms_res_detect_offline(res.res_id, NULL);
         return OG_ERROR;
+    }
+    if (cms_res_is_float_ip_res(&res) && res.res_id < CMS_MAX_RESOURCE_COUNT) {
+        g_vip_miss_streak[res.res_id] = 0;
     }
 
     if (res_status == OG_TIMEDOUT) {
@@ -1439,15 +1547,17 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
         CMS_LOG_WAR("rbps resource is disabled by USE_RBP=FALSE, start skipped.");
         return OG_ERROR;
     }
+    /* LOCAL_REPAIR must not revive float-IP after Desired OFFLINE. */
+    if (cms_res_is_float_ip_res(&res) && !cms_vip_desired_is_online(res_id)) {
+        CMS_LOG_WAR("float-IP start skipped: desired OFFLINE, res_id=%u name=%s", res_id, res.name);
+        return OG_ERROR;
+    }
     get_cur_res_stat(res_id, &res_stat);
     if (res_stat.cur_stat == CMS_RES_ONLINE) {
-        /*
-         * Float-IP: STAT can stay ONLINE on a peer after cluster stop (no local IP,
-         * stop skipped). Verify address presence; if absent, fall through and bind.
-         */
+        /* Float-IP: skip only when local IP is present (not script -check). */
         if (cms_res_is_float_ip_res(&res)) {
             status_t chk = OG_ERROR;
-            if (cms_res_check(res_id, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
+            if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
                 res_stat.target_stat == CMS_RES_ONLINE) {
                 CMS_LOG_INF("float-IP already ONLINE and present, skip start, res_name=%s", res.name);
                 return OG_SUCCESS;
@@ -1480,7 +1590,7 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
     if (res_stat.cur_stat == CMS_RES_ONLINE) {
         if (cms_res_is_float_ip_res(&res)) {
             status_t chk = OG_ERROR;
-            if (cms_res_check(res_id, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
+            if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS &&
                 res_stat.target_stat == CMS_RES_ONLINE) {
                 CMS_LOG_INF("float-IP already ONLINE and present (locked), skip start, res_name=%s", res.name);
                 cms_release_res_start_lock(res_id);
@@ -1564,6 +1674,14 @@ status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
 
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
 
+    /*
+     * Float-IP: mark TARGET=OFFLINE before unbinding so self-heal / vip_failover
+     * cannot observe "IP missing + TARGET=ONLINE" and auto-repair during stop.
+     */
+    if (cms_res_is_float_ip_res(&res) && need_write_disk == OG_TRUE) {
+        (void)cms_res_stopped(res_id);
+    }
+
     if (cms_res_use_builtin_vip(&res)) {
         CMS_LOG_INF("begin built-in VIP stop_force, res_id=%u name=%s", res_id, res.name);
         result = cms_vip_do_stop(&res);
@@ -1581,7 +1699,11 @@ status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
                 }
             }
             if (need_write_disk == OG_TRUE) {
-                ret = cms_res_stopped(res_id);
+                if (cms_res_is_float_ip_res(&res)) {
+                    (void)cms_res_detect_offline(res_id, NULL);
+                } else {
+                    ret = cms_res_stopped(res_id);
+                }
             }
         } else {
             CMS_LOG_ERR("exec stop by force succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
@@ -1603,6 +1725,10 @@ status_t cms_res_stop(uint32 res_id, uint8 need_write_disk)
 
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
 
+    if (cms_res_is_float_ip_res(&res) && need_write_disk == OG_TRUE) {
+        (void)cms_res_stopped(res_id);
+    }
+
     if (cms_res_use_builtin_vip(&res)) {
         CMS_LOG_INF("begin built-in VIP stop, res_id=%u name=%s", res_id, res.name);
         result = cms_vip_do_stop(&res);
@@ -1620,7 +1746,11 @@ status_t cms_res_stop(uint32 res_id, uint8 need_write_disk)
                 }
             }
             if (need_write_disk == OG_TRUE) {
-                ret = cms_res_stopped(res_id);
+                if (cms_res_is_float_ip_res(&res)) {
+                    (void)cms_res_detect_offline(res_id, NULL);
+                } else {
+                    ret = cms_res_stopped(res_id);
+                }
             }
         } else {
             CMS_LOG_ERR("exec stop succeed, but result is failed, script=%s, res_id=%u", res.script, res_id);
@@ -1775,6 +1905,17 @@ status_t cms_res_detect_online(uint32 res_id, cms_res_stat_t *old_stat)
         cm_thread_unlock(&g_res_session[res_id].lock);
         return OG_ERROR;
     }
+    /*
+     * Float-IP start owns ONLINE transition (wait_res_started → cms_res_started).
+     * Promoting CUR while TARGET is still OFFLINE creates a ghost ONLINE/no-IP
+     * that races addr_add and makes peer sticky start time out.
+     */
+    if (cms_res_is_float_ip_res(&res) && res_stat->target_stat == CMS_RES_OFFLINE) {
+        CMS_LOG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "float-IP skip detect_online while TARGET OFFLINE (start in flight), res=%s", res.name);
+        cm_thread_unlock(&g_res_session[res_id].lock);
+        return OG_SUCCESS;
+    }
     if (old_stat != NULL && res_stat->cur_stat != old_stat->cur_stat) {
         CMS_LOG_INF("res stat has been changed, res_stat = %d, old_stat = %d", res_stat->cur_stat, old_stat->cur_stat);
         cm_thread_unlock(&g_res_session[res_id].lock);
@@ -1885,7 +2026,9 @@ status_t cms_res_detect_offline(uint32 res_id, cms_res_stat_t *old_stat)
         return OG_SUCCESS;
     }
 
-    if (!cms_res_is_no_fence_res(&res) && res_stat->target_stat != CMS_RES_OFFLINE) {
+    /* Float-IP absence must not IOFENCE/kick the CMS node. */
+    if (!cms_res_is_float_ip_res(&res) && !cms_res_is_no_fence_res(&res) &&
+        res_stat->target_stat != CMS_RES_OFFLINE) {
         try_cms_kick_node(g_cms_param->node_id, res_id, IOFENCE_BY_DETECT_OFFLINE);
     }
     cms_stat_set(res_stat, CMS_RES_OFFLINE, &is_changed);

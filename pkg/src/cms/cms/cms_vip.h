@@ -53,6 +53,15 @@ status_t cms_vip_do_start(const cms_res_t *res);
 status_t cms_vip_do_stop(const cms_res_t *res);
 status_t cms_vip_do_check(const cms_res_t *res, status_t *res_status);
 
+/*
+ * Cluster desired state for float-IP (admin start/stop). Arbitration and
+ * local repair must not resurrect a resource after intentional stop.
+ * Generation bumps on every set so an in-flight start can detect preemption.
+ */
+void cms_vip_desired_set(uint32 res_id, bool32 online);
+bool32 cms_vip_desired_is_online(uint32 res_id);
+uint64 cms_vip_desired_gen(uint32 res_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -313,15 +313,17 @@ static uint32 cms_vip_pick_holder_stat(const cms_res_t *res, const cms_tool_res_
 {
     uint32 i;
 
+    /*
+     * Ignore TARGET=OFFLINE slots even if cur_stat is still ONLINE briefly —
+     * otherwise cms vip -status shows ghost ONLINE after manual stop.
+     */
     if (res->run_node != CMS_RES_INVALID_NODE_ID && res->run_node < stat_list->inst_count) {
-        if (stat_list->stat_list[res->run_node].target_stat == CMS_RES_ONLINE ||
-            stat_list->stat_list[res->run_node].cur_stat == CMS_RES_ONLINE) {
+        if (stat_list->stat_list[res->run_node].target_stat == CMS_RES_ONLINE) {
             return res->run_node;
         }
     }
     for (i = 0; i < stat_list->inst_count; i++) {
-        if (stat_list->stat_list[i].target_stat == CMS_RES_ONLINE ||
-            stat_list->stat_list[i].cur_stat == CMS_RES_ONLINE) {
+        if (stat_list->stat_list[i].target_stat == CMS_RES_ONLINE) {
             return i;
         }
     }

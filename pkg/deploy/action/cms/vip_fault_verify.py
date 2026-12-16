@@ -260,6 +260,7 @@ def case_conf_keys(cms_home: str, r: Result) -> None:
     need_const = (
         "_FAILOVER_INTERVAL_SEC",
         "_UNHEALTHY_THRESHOLD",
+        "_REPAIR_INPLACE_THRESHOLD",
         "_FAILBACK_DELAY_SEC",
         "_FAILBACK_MAX_RETRY",
     )

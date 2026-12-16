@@ -192,4 +192,10 @@
 
 void cms_log_io_time_check(date_t log_inner_start_time);
 
+/*
+ * stdout helper for CmsStatus.log (cms server stdout/stderr redirect).
+ * Prefixes wall-clock time; do not use for interactive CLI tables (cms stat/help).
+ */
+void cms_printf(const char *format, ...) OG_CHECK_FMT(1, 2);
+
 #endif

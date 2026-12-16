@@ -677,7 +677,7 @@ status_t cms_load_param(int64 *time_stamp)
 status_t cms_init_detect_file(char *detect_file_all)
 {
     if (strlen(detect_file_all) > CMS_MAX_DETECT_FILE_NAME) {
-        printf("detect file is invalid, the file name is too long, len %lu", strlen(detect_file_all));
+        cms_printf("detect file is invalid, the file name is too long, len %lu", strlen(detect_file_all));
         return OG_ERROR;
     }
     char *gcc_file = "gcc_file";

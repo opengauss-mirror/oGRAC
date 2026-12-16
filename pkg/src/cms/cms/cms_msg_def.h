@@ -105,6 +105,10 @@ typedef enum en_cms_msg_scope {
     CMS_MSG_SCOPE_CLUSTER = 1,
     CMS_MSG_SCOPE_NODE = 2,
     CMS_MSG_SCOPE_NODE_FORCE = 3,
+    /* Peer clear during float-IP move; must not clear cluster DesiredState. */
+    CMS_MSG_SCOPE_NODE_EXCLUSIVE = 4,
+    /* Push Desired OFFLINE + local unbind to a peer (no further fan-out). */
+    CMS_MSG_SCOPE_FLOATIP_FENCE = 5,
 } cms_msg_scope_t;
 
 typedef struct st_cms_msg_req_start_res {
