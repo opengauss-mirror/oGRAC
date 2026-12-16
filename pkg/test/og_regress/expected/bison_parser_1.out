@@ -5562,6 +5562,56 @@ IP
 
 1 rows fetched.
 
+SQL> -- JOIN can name a result column, including before a closing parenthesis.
+SQL> select 1 as join from sys_dummy;
+
+JOIN
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 join from sys_dummy;
+
+JOIN
+------------
+1
+
+1 rows fetched.
+
+SQL> select t.join from (select 7 join) t;
+
+JOIN
+------------
+7
+
+1 rows fetched.
+
+SQL> select 1 as "join" from sys_dummy;
+
+join
+------------
+1
+
+1 rows fetched.
+
+SQL> select x.n join from (select 2 n from sys_dummy union all select 1 n from sys_dummy) x order by join;
+
+JOIN
+------------
+1
+2
+
+2 rows fetched.
+
+SQL> select count(*) as join from sys_dummy join sys_dummy b on 1 = 0;
+
+JOIN
+--------------------
+0
+
+1 rows fetched.
+
 SQL> -- RESULT is also a non-reserved keyword that can name a bare SELECT alias.
 SQL> select 1 result;
 
