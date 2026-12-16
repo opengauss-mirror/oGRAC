@@ -1928,13 +1928,20 @@ decl_datatype:
                             BISON_ABORT_IFERR(sql_create_list(stmt, &typemode));
                             for (;;) {
                                 tok = pl_read_type_token(yyscanner, &tok_lval, &tok_lloc, &tok_len);
+                                /* The scanner returns the sign of a numeric scale separately from ICONST. */
+                                int32 sign = 1;
+                                if (typemode->count == 1 && (tok == '-' || tok == '+')) {
+                                    sign = (tok == '-') ? -1 : 1;
+                                    tok = pl_read_type_token(yyscanner, &tok_lval, &tok_lloc, &tok_len);
+                                }
                                 if (tok == LEX_ERROR_TOKEN) {
                                     YYABORT;
                                 }
                                 if (tok != ICONST) {
                                     parser_yyerror("expected type modifier");
                                 }
-                                BISON_ABORT_IFERR(sql_create_int_const_expr(stmt, &expr, tok_lval.ival, tok_lloc.loc));
+                                BISON_ABORT_IFERR(sql_create_int_const_expr(stmt, &expr, sign * tok_lval.ival,
+                                    tok_lloc.loc));
                                 BISON_ABORT_IFERR(cm_galist_insert(typemode, expr));
                                 tok = pl_read_type_token(yyscanner, &tok_lval, &tok_lloc, &tok_len);
                                 if (tok == LEX_ERROR_TOKEN) {
