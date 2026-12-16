@@ -297,7 +297,7 @@ typedef struct st_pl_bison_end_name {
 %type <str> decl_varname simple_name label_name opt_loop_end_name opt_exit_label for_index_name
 %type <str> decl_type_name
 %type <end_name> opt_block_end_name
-%type <word> pragma_exception_name
+%type <word> pragma_exception_name decl_identifier
 %type <ival> pragma_error_code
 %type <boolean> decl_notnull
 %type <list> record_attr_list case_when_list exception_choice_list cursor_arg_decls cursor_arg_list
@@ -1852,7 +1852,7 @@ record_attr_list:   record_attr
                         }
         ;
 
-record_attr:    decl_varname decl_datatype decl_notnull decl_rec_defval
+record_attr:    decl_identifier decl_datatype decl_notnull decl_rec_defval
                     {
                         record_attr_t *attr_def = NULL;
                         sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1861,7 +1861,8 @@ record_attr:    decl_varname decl_datatype decl_notnull decl_rec_defval
                         BISON_ABORT_IFERR(sql_alloc_mem(compiler->stmt->context, sizeof(record_attr_t),
                             (void **)&attr_def));
 
-                        attr_def->name = $1;
+                        attr_def->name = $1.ident;
+                        attr_def->quoted = $1.quoted;
                         attr_def->type = $2;
                         attr_def->nullable = $3;
                         attr_def->def_expr = $4;
@@ -2069,6 +2070,10 @@ simple_name:
         ;
 
 decl_varname:
+            decl_identifier                             { $$ = $1.ident; }
+        ;
+
+decl_identifier:
             T_WORD
                 {
                     pl_compiler_t *compiler = (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
@@ -2085,7 +2090,8 @@ decl_varname:
                     if (result) {
                         parser_yyerror("duplicate varname");
                     }
-                    $$ = ident;
+                    $$.ident = ident;
+                    $$.quoted = $1.quoted;
                 }
             | unreserved_keyword
                 {
@@ -2102,7 +2108,8 @@ decl_varname:
                     if (result) {
                         parser_yyerror("duplicate varname");
                     }
-                    $$ = tmp;
+                    $$.ident = tmp;
+                    $$.quoted = OG_FALSE;
                 }
         ;
 

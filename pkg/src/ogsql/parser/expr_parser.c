@@ -3829,7 +3829,7 @@ static bool32 sql_try_append_columnref_word(galist_t *list, uint32 name_count, w
             item->root->value.type != OG_TYPE_CHAR) {
             return OG_FALSE;
         }
-        word->ex_words[i].type = WORD_TYPE_VARIANT;
+        word->ex_words[i].type = item->root->ident_quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT;
         word->ex_words[i].text.value = item->root->value.v_text;
         word->ex_words[i].text.loc = item->root->loc;
         word->ex_count++;
@@ -3950,17 +3950,39 @@ static status_t sql_restore_pl_input_node(visit_assist_t *assist, expr_node_t **
     return OG_SUCCESS;
 }
 
-status_t sql_bind_static_pl_collection_expr(sql_stmt_t *stmt, expr_tree_t *expr, int32 begin, int32 end)
+static status_t sql_append_pl_collection_fields(sql_stmt_t *stmt, expr_node_t *node, var_address_pair_t *pair,
+    galist_t *fields)
+{
+    word_t word = { 0 };
+    uint32 index = 0;
+
+    if (pair == NULL || pair->type != UDT_COLL_ELEMT_ADDR || pair->coll_elemt->parent->attr_type != UDT_RECORD ||
+        pair->coll_elemt->id->next != NULL || !sql_try_append_columnref_word(fields, fields->count, &word)) {
+        OG_SRC_THROW_ERROR(node->loc, ERR_SQL_SYNTAX_ERROR, "record collection element expected");
+        return OG_ERROR;
+    }
+    plv_typdef_t *type = &pair->coll_elemt->parent->elmt_type->typdef;
+    OG_RETURN_IFERR(plc_recurse_parse_udt_address(stmt, type, node->value.v_address.pairs, &index, &word, node));
+    if (index != word.ex_count) {
+        OG_SRC_THROW_ERROR(word.ex_words[index].text.loc, ERR_SQL_SYNTAX_ERROR, "invalid record field reference");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+status_t sql_bind_pl_collection_expr(sql_stmt_t *stmt, expr_tree_t *expr, galist_t *fields, int32 begin, int32 end)
 {
     pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
     expr_node_t *node = expr->root;
-    if (compiler == NULL || compiler->current_input == NULL || node->type != EXPR_NODE_V_ADDR ||
+    var_address_pair_t *pair = (node->type == EXPR_NODE_V_ADDR) ? sql_get_last_addr_pair(node) : NULL;
+
+    /* Resolve the field before replacing the complete PL reference with one SQL parameter. */
+    if (fields != NULL) {
+        OG_RETURN_IFERR(sql_append_pl_collection_fields(stmt, node, pair, fields));
+    }
+    if (compiler == NULL || compiler->current_input == NULL || pair == NULL || pair->type != UDT_COLL_ELEMT_ADDR ||
         compiler->last_line == NULL || compiler->last_line->type != LINE_SQL ||
         !((pl_line_sql_t *)compiler->last_line)->is_dynamic_sql) {
-        return OG_SUCCESS;
-    }
-    var_address_pair_t *pair = sql_get_last_addr_pair(node);
-    if (pair == NULL || pair->type != UDT_COLL_ELEMT_ADDR) {
         return OG_SUCCESS;
     }
     galist_t *params = stmt->context->params;

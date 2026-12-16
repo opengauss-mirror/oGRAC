@@ -122,6 +122,7 @@ typedef struct {
     char *name;
     type_word_t *type;
     bool32 nullable;
+    bool32 quoted;
     expr_tree_t *def_expr;
     source_location_t loc;
 } record_attr_t;

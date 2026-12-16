@@ -5947,15 +5947,21 @@ func_application: func_name '(' ')'
                         expr->root->ignore_nulls = $4;
                         $$ = expr;
                     }
-                | func_name '(' func_arg_list ')'
+                | func_name '(' func_arg_list ')' opt_indirection
                     {
                         expr_tree_t *expr = NULL;
                         if (sql_create_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
                             &expr, $1, $3, @1.loc) != OG_SUCCESS) {
                             parser_abort_or_yyerror("init function call expr failed");
                         }
-                        BISON_ABORT_IFERR(sql_bind_static_pl_collection_expr(
-                            og_yyget_extra(yyscanner)->core_yy_extra.stmt, expr, @1.offset, @4.offset + 1));
+                        BISON_ABORT_IFERR(sql_bind_pl_collection_expr(
+                            og_yyget_extra(yyscanner)->core_yy_extra.stmt, expr, $5, @1.offset, @4.offset + 1));
+                        if ($5 != NULL && expr->root->type == EXPR_NODE_PARAM) {
+                            if (yychar == YYEMPTY) {
+                                yychar = YYLEX;
+                            }
+                            BISON_ABORT_IFERR(bison_set_pl_param_range(yyscanner, expr, @1.offset, yychar));
+                        }
                         $$ = expr;
                     }
 /*$$include "gram-dialect-func-application.y"*/
