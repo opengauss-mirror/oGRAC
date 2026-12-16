@@ -10466,6 +10466,26 @@ status_t db_altable_sort_column_def(knl_session_t *session, knl_dictionary_t *dc
     return OG_SUCCESS;
 }
 
+static status_t db_inherit_column_default(knl_session_t *session, knl_column_def_t *def,
+                                          knl_column_t *old_column, knl_column_t *column)
+{
+    /* In A mode, only an explicit DEFAULT clause (including DEFAULT NULL) replaces the old default. */
+    if (session->kernel->db.ctrl.core.dbcompatibility != 'A' || def->is_default || KNL_COLUMN_IS_VIRTUAL(old_column)) {
+        return OG_SUCCESS;
+    }
+
+    const uint32 default_flags = KNL_COLUMN_FLAG_DEFAULT_NULL | KNL_COLUMN_FLAG_UPDATE_DEFAULT;
+    column->flags = (column->flags & ~default_flags) | (old_column->flags & default_flags);
+    column->default_text = old_column->default_text;
+
+    /* Check the inherited expression against a changed type before writing it to the catalog. */
+    if (column->default_text.len != 0 && (!db_modify_column_null_only(old_column, column) ||
+        KNL_COLUMN_IS_CHARACTER(old_column) != KNL_COLUMN_IS_CHARACTER(column))) {
+        return g_knl_callback.verify_default_from_text(session, column, column->default_text);
+    }
+    return OG_SUCCESS;
+}
+
 status_t db_altable_modify_column(knl_session_t *session, knl_dictionary_t *dc, void *stmt, knl_altable_def_t *def)
 {
     table_t *table = NULL;
@@ -10535,7 +10555,8 @@ status_t db_altable_modify_column(knl_session_t *session, knl_dictionary_t *dc, 
                               old_column, table->desc.column_count);
         column.id = old_column->id;
 
-        if (db_prepare_modify_column(session, &new_dc, &column, rebuild_indexes, index_count) != OG_SUCCESS) {
+        if (db_prepare_modify_column(session, &new_dc, &column, rebuild_indexes, index_count) != OG_SUCCESS ||
+            db_inherit_column_default(session, def_column, old_column, &column) != OG_SUCCESS) {
             dc_close_table_private(&new_dc);
             CM_RESTORE_STACK(session->stack);
             return OG_ERROR;

@@ -1,0 +1,102 @@
+SQL> DROP TABLE IF EXISTS t_modify_default;
+
+Succeed.
+
+SQL> CREATE TABLE t_modify_default (id INT, b INT);
+
+Succeed.
+
+SQL> ALTER TABLE t_modify_default MODIFY (b DEFAULT 5);
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (1);
+
+1 rows affected.
+
+SQL> ALTER TABLE t_modify_default MODIFY (b NOT NULL);
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (2);
+
+1 rows affected.
+
+SQL> SELECT id, b FROM t_modify_default ORDER BY id;
+
+ID           B
+------------ ------------
+1            5
+2            5
+
+2 rows fetched.
+
+SQL> INSERT INTO t_modify_default (id, b) VALUES (3, NULL);
+
+OG-00620, Can't set NULL value for column 'B'
+SQL> ALTER TABLE t_modify_default MODIFY (b NULL);
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (4);
+
+1 rows affected.
+
+SQL> ALTER TABLE t_modify_default MODIFY (b DEFAULT 7);
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (5);
+
+1 rows affected.
+
+SQL> ALTER TABLE t_modify_default MODIFY (b DEFAULT NULL);
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (6);
+
+1 rows affected.
+
+SQL> SELECT id, NVL(b, -1) AS b FROM t_modify_default WHERE id >= 3 ORDER BY id;
+
+ID           B
+------------ ------------
+4            5
+5            7
+6            -1
+
+3 rows fetched.
+
+SQL> DROP TABLE t_modify_default PURGE;
+
+Succeed.
+
+SQL> CREATE TABLE t_modify_default (id INT, c VARCHAR(8) DEFAULT 'abc');
+
+Succeed.
+
+SQL> ALTER TABLE t_modify_default MODIFY (c INT);
+
+OG-00608, Invalid expression
+SQL> ALTER TABLE t_modify_default MODIFY (c VARCHAR(16));
+
+Succeed.
+
+SQL> INSERT INTO t_modify_default (id) VALUES (1);
+
+1 rows affected.
+
+SQL> SELECT c FROM t_modify_default;
+
+C
+----------------
+abc
+
+1 rows fetched.
+
+SQL> DROP TABLE t_modify_default PURGE;
+
+Succeed.
+
+SQL>
