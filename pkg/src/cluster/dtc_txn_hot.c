@@ -12,6 +12,7 @@
 
 #include "knl_tran.h"
 #include "cm_date.h"
+#include "cm_utils.h"
 #include "dtc_txn_hot.h"
 #include "dtc_drc.h"
 #include "dtc_context.h"
@@ -40,7 +41,7 @@ typedef struct st_dtc_txn_hot_stat_internal {
     atomic_t snapshot_remote;
     atomic_t info_resolve_fail;
     atomic_t wait_end;
-    atomic_t wait_ub_wake;
+    atomic_t wait_gbp_poll;
     atomic_t wait_mes_fallback;
 } dtc_txn_hot_stat_internal_t;
 
@@ -67,8 +68,8 @@ void dtc_txn_hot_stat_inc(dtc_txn_hot_stat_type_t type)
         case DTC_TXN_HOT_STAT_WAIT_END:
             (void)cm_atomic_inc(&g_dtc_txn_hot_stat.wait_end);
             break;
-        case DTC_TXN_HOT_STAT_WAIT_UB_WAKE:
-            (void)cm_atomic_inc(&g_dtc_txn_hot_stat.wait_ub_wake);
+        case DTC_TXN_HOT_STAT_WAIT_GBP_POLL:
+            (void)cm_atomic_inc(&g_dtc_txn_hot_stat.wait_gbp_poll);
             break;
         case DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK:
             (void)cm_atomic_inc(&g_dtc_txn_hot_stat.wait_mes_fallback);
@@ -89,7 +90,7 @@ void dtc_txn_hot_stat_get(dtc_txn_hot_stat_t *stat)
     stat->snapshot_remote = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.snapshot_remote);
     stat->info_resolve_fail = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.info_resolve_fail);
     stat->wait_end = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.wait_end);
-    stat->wait_ub_wake = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.wait_ub_wake);
+    stat->wait_gbp_poll = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.wait_gbp_poll);
     stat->wait_mes_fallback = (uint64)cm_atomic_get(&g_dtc_txn_hot_stat.wait_mes_fallback);
 }
 
@@ -346,33 +347,6 @@ static inline uint64 hot_pack(uint32 xnum, uint16 rmid, uint8 status, uint8 prog
     return (uint64)xnum | ((uint64)rmid << 32) | ((uint64)status << 48) | ((uint64)progress << 56);
 }
 
-static inline void hot_wait_mask_or(atomic_t *mask, uint64 bit)
-{
-    int64 old_v;
-    int64 new_v;
-
-    do {
-        old_v = cm_atomic_get(mask);
-        new_v = old_v | (int64)bit;
-        if (old_v == new_v) {
-            return;
-        }
-    } while (!cm_atomic_cas(mask, old_v, new_v));
-}
-
-static inline int64 hot_wait_mask_xchg0(atomic_t *mask)
-{
-    int64 old_v;
-
-    do {
-        old_v = cm_atomic_get(mask);
-        if (old_v == 0) {
-            return 0;
-        }
-    } while (!cm_atomic_cas(mask, old_v, 0));
-    return old_v;
-}
-
 static void hot_publish_locked(dtc_txn_hot_t *slot, txn_t *txn, tx_item_t *item, uint64 end_lsn)
 {
     uint64 slot_end_lsn;
@@ -390,13 +364,6 @@ static void hot_publish_locked(dtc_txn_hot_t *slot, txn_t *txn, tx_item_t *item,
     (void)cm_atomic_set(&slot->scn, (int64)txn->scn);
     (void)cm_atomic_set(&slot->pack, (int64)hot_pack(txn->xnum, item->rmid, txn->status, item->in_progress));
     (void)cm_atomic_set(&slot->end_lsn, (int64)slot_end_lsn);
-    if (txn->status == (uint8)XACT_BEGIN) {
-        /* slot reuse: drop stale waiters */
-        (void)cm_atomic_set(&slot->wait_mask, 0);
-    } else if (txn->status == (uint8)XACT_END) {
-        /* kick generation for Phase-C waiters (MES AWAKE follows in kick_ub_waiters) */
-        (void)cm_atomic32_inc(&slot->wake_seq);
-    }
     CM_MFENCE;
     (void)cm_atomic_inc(&slot->seq);
 }
@@ -672,7 +639,8 @@ static status_t hot_read(dtc_txn_hot_t *slot, txn_hot_read_t *out)
     return hot_read_rc(slot, out);
 }
 
-static bool32 hot_need_wait_flush_log(xid_t xid, const txn_snapshot_t *snap, const txn_info_t *info)
+/* FALSE: caller skips gbp_hot_wait_same_gen_redo. See wait fn comment for cases. */
+static bool32 gbp_hot_need_wait_flush_log(xid_t xid, const txn_snapshot_t *snap, const txn_info_t *info)
 {
     if (info->status == (uint8)XACT_BEGIN || info->is_owscn) {
         return OG_FALSE;
@@ -690,19 +658,28 @@ typedef enum en_hot_flush_wait {
     HOT_FLUSH_FAIL
 } hot_flush_wait_t;
 
-static bool32 hot_owner_reachable(uint8 owner)
-{
-    cluster_view_t view;
-
-    if (RC_REFORM_IN_PROGRESS) {
-        return OG_FALSE;
-    }
-    rc_get_cluster_view(&view, OG_FALSE);
-    return rc_bitmap64_exist(&view.bitmap, owner);
-}
-
-/* Wait T2→T3 for a real end_lsn, then wait owner node_flush_lsn. */
-static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 owner, dtc_txn_hot_t *slot,
+/*
+ * Wait until this xid generation's commit redo is durable on the owner.
+ *
+ * Name: GBP hot-slot path; same_gen = only this expect_xnum; redo = slot end_lsn
+ * covered by owner node_flush_lsn. If the slot moves to another xnum, return
+ * HOT_FLUSH_RETRY instead of taking the next txn's redo as ours.
+ *
+ * Two-step wait when we actually block:
+ *   T2→T3: END is published but end_lsn is still 0; poll the slot.
+ *   Then:  sleep until node_flush_lsn >= end_lsn.
+ *
+ * Do not wait (never call this, gbp_hot_need_wait_flush_log == FALSE):
+ *   - XACT_BEGIN: no commit redo yet.
+ *   - is_owscn: slot reused >=2 gens; this xid's end_lsn is gone, use undo ow_scn.
+ *   - xid.xnum+1 == snap.xnum && snap is BEGIN: next txn occupies the slot;
+ *     old END is inferred, slot no longer holds this xid's end_lsn.
+ *
+ * Call but return immediately (no wait event / sleep):
+ *   - end_lsn != 0 && node_flush_lsn already >= end_lsn (commit long durable).
+ *     Typical CR after DELAY_CLEANOUT: ITL still active, mix commit already flushed.
+ */
+static hot_flush_wait_t gbp_hot_wait_same_gen_redo(knl_session_t *session, uint8 owner, dtc_txn_hot_t *slot,
     uint32 expect_xnum, uint64 end_lsn)
 {
     remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
@@ -720,27 +697,42 @@ static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 own
         return HOT_FLUSH_FAIL;
     }
     bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
-    if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner))) {
+    if (rc_on && dtc_ub_pool_is_down(owner)) {
         return HOT_FLUSH_FAIL;
+    }
+    /* Commit redo already durable: no wait event, no sleep. */
+    if (end_lsn != 0) {
+        if (SECUREC_UNLIKELY(rc_on)) {
+            bool32 fl_fault = OG_FALSE;
+            flush_lsn = dtc_gbp_sf_peer_flush_lsn(owner, &fl_fault);
+            if (fl_fault) {
+                return HOT_FLUSH_FAIL;
+            }
+        } else {
+            flush_lsn = drc_get_node_flush_lsn(sga, owner);
+        }
+        if (flush_lsn >= end_lsn) {
+            return HOT_FLUSH_OK;
+        }
     }
 
     begin = cm_monotonic_now();
-    knl_begin_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN, OG_TRUE);
+    knl_begin_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN, OG_TRUE);
     while (end_lsn == 0) {
         if ((uint64)(cm_monotonic_now() - begin) >= (uint64)TXN_REQ_TIMEOUT * MICROSECS_PER_MILLISEC) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
-        if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner))) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+        if (rc_on && dtc_ub_pool_is_down(owner)) {
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
         if (hot_read(slot, &cur) != OG_SUCCESS) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
         if (cur.snap.xnum != expect_xnum) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_RETRY;
         }
         end_lsn = cur.end_lsn;
@@ -754,19 +746,19 @@ static hot_flush_wait_t hot_wait_same_gen_redo(knl_session_t *session, uint8 own
             bool32 fl_fault = OG_FALSE;
             flush_lsn = dtc_gbp_sf_peer_flush_lsn(owner, &fl_fault);
             if (fl_fault) {
-                knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+                knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
                 return HOT_FLUSH_FAIL;
             }
         } else {
             flush_lsn = drc_get_node_flush_lsn(sga, owner);
         }
         if (flush_lsn >= end_lsn) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_OK;
         }
-        if (!hot_owner_reachable(owner) || (rc_on && dtc_ub_pool_is_down(owner)) ||
+        if ((rc_on && dtc_ub_pool_is_down(owner)) ||
             (uint64)(cm_monotonic_now() - begin) >= (uint64)TXN_REQ_TIMEOUT * MICROSECS_PER_MILLISEC) {
-            knl_end_session_wait(session, DTC_WAIT_PEER_FLUSH_LSN);
+            knl_end_session_wait(session, GBP_TXN_WAIT_PEER_FLUSH_LSN);
             return HOT_FLUSH_FAIL;
         }
         cm_sleep(DTC_TXN_HOT_WAIT_FLUSH_INTERVAL);
@@ -904,12 +896,24 @@ status_t dtc_get_txn_snapshot_from_hot(knl_session_t *session, xmap_t xmap, uint
 {
     txn_hot_read_t hot_read_out;
 
+    knl_begin_session_wait(session, GBP_TXN_REQ_SNAPSHOT, OG_TRUE);
     if (hot_fetch_by_xmap(session, xmap, owner, &hot_read_out) != OG_SUCCESS) {
+        knl_end_session_wait(session, GBP_TXN_REQ_SNAPSHOT);
         return OG_ERROR;
     }
     *snapshot = hot_read_out.snap;
     dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_SNAPSHOT_HOT);
+    knl_end_session_wait(session, GBP_TXN_REQ_SNAPSHOT);
     return OG_SUCCESS;
+}
+
+/* Nested ends are no-ops if that segment is not waiting. */
+static inline void gbp_txn_info_end_all(knl_session_t *session)
+{
+    knl_end_session_wait(session, GBP_TXN_REQ_INFO_READ_SLOT);
+    knl_end_session_wait(session, GBP_TXN_REQ_INFO_FLUSH_CHK);
+    knl_end_session_wait(session, GBP_TXN_REQ_INFO_SET_SCN);
+    knl_end_session_wait(session, GBP_TXN_REQ_INFO);
 }
 
 status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t xid, uint8 owner, txn_info_t *info)
@@ -922,19 +926,27 @@ status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t
     uint32 lag = 0;
     hot_flush_wait_t wret;
 
+    /* Outer wait kept so 100% SL can still compare with the previous 1.6ms total. */
+    knl_begin_session_wait(session, GBP_TXN_REQ_INFO, OG_TRUE);
     for (;;) {
+        /* Segment 1: mmap-read the peer hot slot (should be µs if 1.6ms is elsewhere). */
+        knl_begin_session_wait(session, GBP_TXN_REQ_INFO_READ_SLOT, OG_TRUE);
         if (hot_fetch_by_xmap(session, xid.xmap, owner, &hot_read_out) != OG_SUCCESS) {
+            gbp_txn_info_end_all(session);
             return OG_ERROR;
         }
         snap = &hot_read_out.snap;
         /* Slot lag: xid not published yet. Retry; do not use ow_scn (would fake END). */
         if (xid.xnum > snap->xnum) {
+            knl_end_session_wait(session, GBP_TXN_REQ_INFO_READ_SLOT);
             if (lag++ < DTC_TXN_HOT_LAG_RETRY) {
                 continue;
             }
+            knl_end_session_wait(session, GBP_TXN_REQ_INFO);
             return OG_ERROR;
         }
         if (!hot_layout_get(session, sga, owner, &lay)) {
+            gbp_txn_info_end_all(session);
             return OG_ERROR;
         }
         if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc) &&
@@ -949,26 +961,39 @@ status_t dtc_get_txn_info_from_hot(knl_session_t *session, bool32 is_scan, xid_t
             ow_scn = hot_load_ow_scn(&lay, XID_SEG_ID(xid));
         }
         if (hot_get_info_from_snapshot(session, is_scan, xid, snap, ow_scn, info) != OG_SUCCESS) {
+            gbp_txn_info_end_all(session);
             return OG_ERROR;
         }
-        if (!hot_need_wait_flush_log(xid, snap, info)) {
+        knl_end_session_wait(session, GBP_TXN_REQ_INFO_READ_SLOT);
+
+        /* Segment 2: decide whether END must wait peer flush, then poll node_flush_lsn.
+         * Nested GBP_TXN_WAIT_PEER_FLUSH_LSN is the sleep; this wait is the check itself. */
+        knl_begin_session_wait(session, GBP_TXN_REQ_INFO_FLUSH_CHK, OG_TRUE);
+        if (!gbp_hot_need_wait_flush_log(xid, snap, info)) {
+            knl_end_session_wait(session, GBP_TXN_REQ_INFO_FLUSH_CHK);
             break;
         }
-        wret = hot_wait_same_gen_redo(session, owner, hot_read_out.slot, xid.xnum, hot_read_out.end_lsn);
+        wret = gbp_hot_wait_same_gen_redo(session, owner, hot_read_out.slot, xid.xnum, hot_read_out.end_lsn);
+        knl_end_session_wait(session, GBP_TXN_REQ_INFO_FLUSH_CHK);
         if (wret == HOT_FLUSH_OK) {
             break;
         }
         if (wret == HOT_FLUSH_RETRY && lag++ < DTC_TXN_HOT_LAG_RETRY) {
             continue;
         }
+        knl_end_session_wait(session, GBP_TXN_REQ_INFO);
         return OG_ERROR;
     }
     if (info->status == XACT_BEGIN) {
         info->scn = DB_CURR_SCN(session);
     } else if (DB_IS_PRIMARY(&session->kernel->db) && info->status == XACT_END && !info->is_owscn) {
+        /* Segment 3: local SCN raise + UB fan-out to peer slots (hypothesized 1.6ms). */
+        knl_begin_session_wait(session, GBP_TXN_REQ_INFO_SET_SCN, OG_TRUE);
         DB_SET_CURR_SCN(session, info->scn);
+        knl_end_session_wait(session, GBP_TXN_REQ_INFO_SET_SCN);
     }
     dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_INFO_HOT);
+    knl_end_session_wait(session, GBP_TXN_REQ_INFO);
     return OG_SUCCESS;
 }
 
@@ -1015,164 +1040,48 @@ static bool32 hot_try_observe_end(knl_session_t *session, xid_t xid, uint8 owner
 }
 
 /*
- * Phase-C waiter: enroll on owner wait_mask, sleep on local cond (kicked by MES AWAKE
- * from kick_ub_waiters, or TX_WAIT_INTERVEL timeout), then re-read hot.
- * Does not send MES WAIT_TXN / wait for TXN_ACK.
+ * Gbp waiter: fixed-us sleep then re-read owner hot. No wait_mask, no local cond,
+ * no MES AWAKE / WAIT_TXN on this path.
  */
-dtc_txn_hot_ub_wait_result_t dtc_txn_hot_ub_wait(knl_session_t *session, xid_t xid, uint8 owner)
+dtc_txn_hot_gbp_wait_result_t dtc_gbp_hot_txn_wait(knl_session_t *session, xid_t xid, uint8 owner)
 {
-    dtc_txn_hot_t *slot;
-    uint64 my_bit;
-    int32 seq0;
-    uint8 self;
+    date_t begin;
 
     if (!dtc_txn_hot_enabled(session) || owner >= OG_MAX_INSTANCES || RC_REFORM_IN_PROGRESS) {
         dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
+        return DTC_GBP_HOT_TXN_FALLBACK;
     }
 
     if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
         dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_END);
-        return DTC_TXN_HOT_UB_ENDED;
+        return DTC_GBP_HOT_TXN_ENDED;
     }
 
-    slot = hot_slot_by_xid(session, xid, owner);
-    if (slot == NULL) {
+    if (hot_slot_by_xid(session, xid, owner) == NULL) {
         dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
+        return DTC_GBP_HOT_TXN_FALLBACK;
     }
 
-    self = (uint8)session->kernel->id;
-    if (self >= OG_MAX_INSTANCES) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
-    }
-    my_bit = 1ULL << self;
+    begin = cm_monotonic_now();
+    knl_begin_session_wait(session, GBP_DLS_WAIT_TXN, OG_TRUE);
 
-    /* Ensure local wait object exists before enroll (avoid lost AWAKE). */
-    if (!drc_local_txn_ensure(&xid)) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
-    }
-
-    bool32 rc_on = SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc);
-    if (rc_on && dtc_ub_pool_is_down(owner)) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
-    }
-
-    {
-        uint32 slot_home = rc_on ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
-        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && slot_home < DTC_UB_POOL_NODES &&
-            slot_home != (uint32)session->kernel->id);
-        bool32 fault = OG_FALSE;
-        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
-        if (guarded) {
-            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
-            if (guard == NULL) {
-                fault = OG_TRUE;
-            } else if (sigsetjmp(guard->jb, 1) != 0) {
-                cm_ub_guard_leave();
-                guard = NULL;
-                fault = OG_TRUE;
-            }
-        }
-        if (fault) {
-            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
-            dtc_gbp_sf_mark_down(slot_home, "txn-hot wait enroll SIGBUS");
+    while ((uint64)(cm_monotonic_now() - begin) < (uint64)DTC_TXN_HOT_POLL_SLICE_US) {
+        if (RC_REFORM_IN_PROGRESS) {
+            knl_end_session_wait(session, GBP_DLS_WAIT_TXN);
             dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-            return DTC_TXN_HOT_UB_FALLBACK;
+            return DTC_GBP_HOT_TXN_FALLBACK;
         }
-        seq0 = cm_atomic32_get(&slot->wake_seq);
-        hot_wait_mask_or(&slot->wait_mask, my_bit);
-        CM_MFENCE;
-    }
 
-    /* Lost-wakeup / already-ended checks after enroll. */
-    if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_UB_WAKE);
-        return DTC_TXN_HOT_UB_ENDED;
-    }
-    int32 wake_seq_now;
-    {
-        uint32 slot_home = rc_on ? dtc_ub_address_node(slot) : DTC_UB_POOL_NODES;
-        bool32 guarded = (bool32)(rc_on && dtc_gbp_sf_enabled() && slot_home < DTC_UB_POOL_NODES &&
-            slot_home != (uint32)session->kernel->id);
-        bool32 fault = OG_FALSE;
-        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
-        if (guarded) {
-            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(slot), CM_UB_OBJ_HI(slot, sizeof(dtc_txn_hot_t)));
-            if (guard == NULL) {
-                fault = OG_TRUE;
-            } else if (sigsetjmp(guard->jb, 1) != 0) {
-                cm_ub_guard_leave();
-                guard = NULL;
-                fault = OG_TRUE;
-            }
-        }
-        if (fault) {
-            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
-            dtc_gbp_sf_mark_down(slot_home, "txn-hot wait recheck SIGBUS");
-            dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-            return DTC_TXN_HOT_UB_FALLBACK;
-        }
-        wake_seq_now = cm_atomic32_get(&slot->wake_seq);
-    }
-    if (wake_seq_now != seq0) {
+        cm_usleep(DTC_TXN_HOT_POLL_US);
+
         if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
-            dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_UB_WAKE);
-            return DTC_TXN_HOT_UB_ENDED;
+            knl_end_session_wait(session, GBP_DLS_WAIT_TXN);
+            dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_GBP_POLL);
+            return DTC_GBP_HOT_TXN_ENDED;
         }
     }
 
-    if (RC_REFORM_IN_PROGRESS) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_MES_FALLBACK);
-        return DTC_TXN_HOT_UB_FALLBACK;
-    }
-
-    (void)drc_local_txn_wait(&xid);
-
-    if (hot_try_observe_end(session, xid, owner, OG_TRUE)) {
-        dtc_txn_hot_stat_inc(DTC_TXN_HOT_STAT_WAIT_UB_WAKE);
-        return DTC_TXN_HOT_UB_ENDED;
-    }
-
-    /* Still ACTIVE: stay on UB path (caller retries). No MES tax. */
-    return DTC_TXN_HOT_UB_PENDING;
-}
-
-void dtc_txn_hot_kick_ub_waiters(knl_session_t *session, xid_t *xid, knl_scn_t scn,
-    dtc_txn_hot_send_awake_t send_func)
-{
-    dtc_txn_hot_t *slot;
-    int64 mask;
-    uint8 i;
-
-    if (session == NULL || xid == NULL || send_func == NULL || !dtc_txn_hot_enabled(session)) {
-        return;
-    }
-    if (xid_get_inst_id(session, *xid) != session->kernel->id) {
-        return;
-    }
-
-    slot = hot_slot_by_xid(session, *xid, (uint8)session->kernel->id);
-    if (slot == NULL) {
-        return;
-    }
-
-    /* wake_seq already bumped in hot_publish_locked on END; take enrolled mask. */
-    mask = hot_wait_mask_xchg0(&slot->wait_mask);
-    if (mask == 0) {
-        return;
-    }
-
-    for (i = 0; i < OG_MAX_INSTANCES; i++) {
-        if (((uint64)mask & (1ULL << i)) == 0) {
-            continue;
-        }
-        if (i == session->kernel->id) {
-            continue;
-        }
-        send_func(session, xid, scn, i, MES_CMD_AWAKE_TXN);
-    }
+    /* Still ACTIVE within this slice; caller retries gbp path. */
+    knl_end_session_wait(session, GBP_DLS_WAIT_TXN);
+    return DTC_GBP_HOT_TXN_PENDING;
 }

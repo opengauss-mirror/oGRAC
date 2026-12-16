@@ -387,8 +387,8 @@ static void ckpt_drop_retired_gbp_ctrl(knl_session_t *session, ckpt_context_t *o
 
 /*
  * Drop stale dirty that must not write datafile: leftover without a live mapping, or behind
- * the eviction barrier_lsn. Leftover origins: (1) promote/migrate without local meta;
- * (2) post-eviction residual — see dtc_buf_gbp_leftover.
+ * the eviction barrier_lsn. Leftover without meta is post-eviction residual
+ * (promote now attaches local mapping) — see dtc_buf_gbp_leftover.
  */
 static void ckpt_gbp_drop_forbidden_dirty(knl_session_t *session, ckpt_context_t *ogx, buf_ctrl_t *ctrl,
     const char *reason, uint64 barrier_lsn, bool32 page_in_gbp)
@@ -410,8 +410,8 @@ static void ckpt_gbp_drop_forbidden_dirty(knl_session_t *session, ckpt_context_t
 /*
  * meta==NULL + GBP leftover only (same gate as try_local / dtc_buf_gbp_leftover):
  *
- * 1) Promote/migrate leftover: DRC still is_in_gbp → SKIP (page_still_in_gbp). Local dirty
- *    must not baseline-flush while the page is hot in GBP without a slot mapping.
+ * 1) Still hot in GBP without a slot mapping → SKIP (page_still_in_gbp). Must not
+ *    baseline-flush the local body. Promote attaches mapping; this is stale leftover.
  * 2) Post-eviction leftover: DRC already cold; require page->lsn >= barrier_lsn (buf_res->lsn
  *    set at eviction) or SKIP (behind_barrier).
  *
@@ -450,7 +450,7 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_enforce_drc_barrier(knl_session_t *ses
         return CKPT_GBP_PREPARE_RETRY;
     }
     if (page_in_gbp) {
-        /* Case 1: still hot in GBP (often right after migrate; meta never installed). */
+        /* Case 1: still hot in GBP but this ctrl has no mapping (stale leftover). */
         ckpt_gbp_drop_forbidden_dirty(session, ogx, ctrl, "page_still_in_gbp", barrier_lsn, page_in_gbp);
         return CKPT_GBP_PREPARE_SKIP;
     }
@@ -510,7 +510,7 @@ static ckpt_gbp_prepare_result_t ckpt_gbp_prepare_flush_inner(knl_session_t *ses
             }
             return ctrl->is_in_gbp ? CKPT_GBP_PREPARE_RETRY : CKPT_GBP_PREPARE_FLUSHABLE;
         }
-        /* meta==NULL: only leftover asks DRC (promote or post-evict). Ordinary dirty → 18a6dbac. */
+        /* meta==NULL: only leftover asks DRC (stale / post-evict). Ordinary dirty → 18a6dbac. */
         return ckpt_gbp_enforce_drc_barrier(session, ogx, ctrl, OG_FALSE);
     }
 

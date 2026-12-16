@@ -374,19 +374,24 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
     }
     if (ret == UBSM_ERR_ALREADY_EXIST) {
         remote_sga->data_buf_fresh = OG_FALSE;
-        OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
-            "destroy GBP shm then restart. node_id=%u host=%s size=%llu",
-            data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
-        return OG_ERROR;
+        if (!g_instance->kernel.attr.enable_gbp_rc) {
+            OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
+                "destroy GBP shm then restart. node_id=%u host=%s size=%llu",
+                data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
+            return OG_ERROR;
+        }
+        OG_LOG_RUN_INF("[DRC][UBSM-PROVIDER] data buffer %s already exist, gbp_rc reuses it. "
+            "node_id=%u host=%s size=%llu",
+            data_buf_name, node_id, provider.host_name, remote_sga->remote_total_pool_size);
     } else if (ret != UBSM_OK) {
         OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s allocate fail, ret: %d, node_id=%u, host=%s, size=%llu",
             data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
         return ret;
+    } else {
+        remote_sga->data_buf_fresh = OG_TRUE;
+        OG_LOG_RUN_INF("[DRC][UBSM-PROVIDER] data buffer %s allocated with provider, node_id=%u, host=%s, size=%llu",
+            data_buf_name, node_id, provider.host_name, remote_sga->remote_total_pool_size);
     }
-
-    remote_sga->data_buf_fresh = OG_TRUE;
-    OG_LOG_RUN_INF("[DRC][UBSM-PROVIDER] data buffer %s allocated with provider, node_id=%u, host=%s, size=%llu",
-        data_buf_name, node_id, provider.host_name, remote_sga->remote_total_pool_size);
 
     /*
      * The rest of the mapping path resolves the pool again via
@@ -415,8 +420,8 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
         return ret;
     }
 
-    /* Region+data both new: zero entire mapped SGA before drc_set_data_buf barriers. */
-    {
+    /* A newly created pool is zeroed. An existing pool kept for gbp_rc must not be wiped. */
+    if (remote_sga->data_buf_fresh) {
         char *pool = remote_sga->remote_buf_addr[node_id];
         knl_panic_log(pool != NULL, "[DRC] fresh data buffer mapped addr is NULL, node_id=%u", node_id);
         knl_reset_large_memory(pool, remote_sga->remote_total_pool_size);
@@ -619,7 +624,9 @@ static status_t gbp_resolve_from_meta_off_impl(char *pool_base, uint64 meta_off,
         return OG_SUCCESS;
     }
 
-    OG_LOG_RUN_ERR("[DRC-GBP] meta_off %llu not in any meta region, pool_base %p", meta_off, pool_base);
+    OG_LOG_RUN_ERR("[DRC-GBP] meta_off %llu not in any meta region, pool_base %p; "
+                   "possible cause: remote_pool_num mismatch or stale GBP residue",
+                   meta_off, pool_base);
     return OG_ERROR;
 }
 
@@ -917,7 +924,7 @@ void drc_process_remote_buf_mmap(void *sess, mes_message_t *msg)
 
 #define GBP_READONLY_WAIT_MAX_TIMES 1000
 /*
- * The reload leader may be blocked in dtc_buf_wait_peer_flush_lsn() for up to
+ * The reload leader may be blocked in dtc_gbp_wait_peer_flush_lsn() for up to
  * peer_flush_lsn_timeout_ms when the page's xlog owner dies.  A follower must
  * stay retryable for at least that long plus the CMS failure-detection margin;
  * otherwise it can time out before the leader clears the reload flag and turn a
@@ -1292,7 +1299,7 @@ status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl)
 
     /*
      * The leader can legitimately spend up to peer_flush_lsn_timeout_ms in
-     * dtc_buf_wait_peer_flush_lsn() when the page's log owner dies.  If this
+     * dtc_gbp_wait_peer_flush_lsn() when the page's log owner dies.  If this
      * follower gave up earlier, buf_enter_page() would ABORT the whole process
      * during the window before CMS publishes the failure.  Wait long enough for
      * the leader to finish/timed out, and always return DTC_GBP_RETRY on expiry
@@ -1494,7 +1501,7 @@ static inline status_t dcs_copy_page_to_temp(knl_session_t *session, buf_ctrl_t 
     return OG_SUCCESS;
 }
 
-static status_t dtc_buf_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctrl, char *temp_page)
+static status_t dtc_gbp_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctrl, char *temp_page)
 {
     if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
         /* Switch-off path: a plain body replacement under the bucket lock. */
@@ -1533,7 +1540,7 @@ static status_t dtc_buf_commit_temp_page(knl_session_t *session, buf_ctrl_t *ctr
          * shared version would reintroduce the suffix beyond the aborted node's WAL. */
         return OG_SUCCESS;
     }
-    ret = dtc_buf_wait_peer_flush_lsn(session, ctrl, ((page_head_t *)temp_page)->lsn);
+    ret = dtc_gbp_wait_peer_flush_lsn(session, ctrl, ((page_head_t *)temp_page)->lsn);
     if (ret != OG_SUCCESS) {
         return ret;
     }
@@ -1733,7 +1740,7 @@ static status_t dtc_buf_copy_from_gbp_shmem(knl_session_t *session, buf_ctrl_t *
                 return ret;
             }
         }
-        return dtc_buf_commit_temp_page(session, ctrl, (char *)temp_page);
+        return dtc_gbp_commit_temp_page(session, ctrl, (char *)temp_page);
     }
 
     /*
@@ -1808,7 +1815,7 @@ static status_t dtc_buf_copy_from_gbp_shmem(knl_session_t *session, buf_ctrl_t *
         }
     }
 
-    return dtc_buf_commit_temp_page(session, ctrl, (char *)temp_page);
+    return dtc_gbp_commit_temp_page(session, ctrl, (char *)temp_page);
 }
 
 void dtc_buf_gbp_hold(buf_ctrl_t *ctrl, latch_mode_t mode)
@@ -3002,11 +3009,6 @@ status_t dtc_buf_try_load_from_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl
         return OG_ERROR;
     }
 
-    // OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-BEGIN][%u-%u]: remote lsn(%llu), local lsn(%llu), gen %u, tid:%d",
-    //     ctrl->page_id.file, ctrl->page_id.page,
-    //     *(uint64 *)((uint8 *)shmem_page_meta + OFFSET_HEAD_LSN), ctrl->page->lsn,
-    //     ctrl->gbp_reload_generation, (int32)cm_get_current_thread_id());
-
     ret = dtc_buf_copy_from_gbp_shmem(session, ctrl, lock_offset, 2);
     if (ret != OG_SUCCESS) {
         dtc_buf_gbp_reload_end(session, ctrl, OG_FALSE);
@@ -3024,9 +3026,6 @@ status_t dtc_buf_try_load_from_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl
     }
 
     heap_page_t *heap_page = (heap_page_t *)ctrl->page;
-    // OG_LOG_DEBUG_INF("[DTC_HEAP_COPY_GBP] page[%u-%u], oid: %d, page addr: %p, page_lsn %llu, page addr by meta: %p, "
-    //                "meta addr: %p.", AS_PAGID(heap_page->head.id).file, AS_PAGID(heap_page->head.id).page,
-    //                heap_page->oid, ctrl->shmem_page_addr, heap_page->head.lsn,
 
     // check page identifier of remote buf meta with remote page
     if (shmem_page_meta->file_id != AS_PAGID(heap_page->head.id).file ||
@@ -3090,8 +3089,6 @@ status_t dtc_buf_try_load_from_gbp_base(knl_session_t *session, buf_ctrl_t *ctrl
     OG_LOG_DEBUG_INF("[DTC-GBP-RELOAD-END][%u-%u]: reload success, gen %u, pcn_ok 1, tid:%d",
         ctrl->page_id.file, ctrl->page_id.page, ctrl->gbp_reload_generation,
         (int32)cm_get_current_thread_id());
-    // if (((heap_page_t *)ctrl->page)->head.type == PAGE_TYPE_PCRH_DATA) {
-    // }
 
     return OG_SUCCESS;
 }

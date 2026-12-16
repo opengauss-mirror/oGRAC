@@ -1086,9 +1086,12 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
 
     uint64 lock_ptr = shmem_ctrl->shmem_page_meta->lock_ptr;
 
+    knl_begin_session_wait(session, GBP_EVICT, OG_TRUE);
+
     // Acquire global lock
     status_t ret = drc_gbp_distribute_lock(session, lock_ptr, shmem_ctrl->page_id, LATCH_MODE_X);
     if (ret != OG_SUCCESS) {
+        knl_end_session_wait(session, GBP_EVICT);
         return ret;
     }
 
@@ -1119,6 +1122,7 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
     // Release and free global lock
     ret = drc_gbp_distribute_unlock(session, lock_ptr, shmem_ctrl->page_id, LATCH_MODE_X);
     if (ret != OG_SUCCESS) {
+        knl_end_session_wait(session, GBP_EVICT);
         return ret;
     }
 
@@ -1126,11 +1130,13 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
 
     // Remove from shmem hash bucket so future lookups won't find this page in shmem
     if (shmem_ctrl->bucket_id == OG_INVALID_ID32) {
+        knl_end_session_wait(session, GBP_EVICT);
         return OG_ERROR;
     }
 
     buf_bucket_t *bucket = BUF_GET_BUCKET(shmem_set, shmem_ctrl->bucket_id);
     if (bucket == NULL) {
+        knl_end_session_wait(session, GBP_EVICT);
         return OG_ERROR;
     }
 
@@ -1156,6 +1162,7 @@ status_t buf_gbp_shmem_evict(knl_session_t *session, buf_ctrl_t *shmem_ctrl, rem
     cm_spin_unlock(&curr_list->lock);
     }
 
+    knl_end_session_wait(session, GBP_EVICT);
     return OG_SUCCESS;
 }
 
@@ -1668,7 +1675,7 @@ static void buf_get_ctrl_shmem(knl_session_t *session, buf_set_t *shmem_set, uin
         }
         if (item == NULL) {
             ckpt_trigger(session, OG_FALSE, CKPT_TRIGGER_CLEAN);
-            session->stat->buffer_recycle_wait++;
+            session->stat->gbp_buffer_recycle_wait++;
             if (gbp_try) {
                 break;
             }
@@ -1678,7 +1685,7 @@ static void buf_get_ctrl_shmem(knl_session_t *session, buf_set_t *shmem_set, uin
                 (void)cm_wait_cond(&shmem_set->set_cond, timeout_ms);
             }
         } else {
-            session->stat->buffer_recycle_cnt++;
+            session->stat->gbp_buffer_recycle_cnt++;
         }
     }
 
@@ -1883,13 +1890,15 @@ buf_ctrl_t *buf_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_mode
     }
     cm_spin_unlock(&bucket->lock);
 
-    knl_begin_session_wait(session, BUFFER_POOL_ALLOC, OG_FALSE);
     if (in_shmem) {
+        knl_begin_session_wait(session, GBP_BUFFER_POOL_ALLOC, OG_FALSE);
         buf_get_ctrl_shmem(session, set, options, page_id, &item);
+        knl_end_session_wait(session, GBP_BUFFER_POOL_ALLOC);
     } else {
+        knl_begin_session_wait(session, BUFFER_POOL_ALLOC, OG_FALSE);
         buf_get_ctrl(session, set, options, &item);
+        knl_end_session_wait(session, BUFFER_POOL_ALLOC);
     }
-    knl_end_session_wait(session, BUFFER_POOL_ALLOC);
 
     if (in_shmem && item == NULL) {
         return NULL;
@@ -2109,13 +2118,18 @@ buf_ctrl_t *buf_try_alloc_ctrl(knl_session_t *session, page_id_t page_id, latch_
     }
     cm_spin_unlock(&bucket->lock);
 
-    knl_begin_session_wait(session, BUFFER_POOL_ALLOC, OG_FALSE);
     if (in_shmem) {
+        knl_begin_session_wait(session, GBP_BUFFER_POOL_ALLOC, OG_FALSE);
         buf_get_ctrl_shmem(session, set, options, page_id, &item);
+        knl_end_session_wait(session, GBP_BUFFER_POOL_ALLOC);
+        if (item == NULL) {
+            return NULL;
+        }
     } else {
+        knl_begin_session_wait(session, BUFFER_POOL_ALLOC, OG_FALSE);
         buf_get_ctrl(session, set, options, &item);
+        knl_end_session_wait(session, BUFFER_POOL_ALLOC);
     }
-    knl_end_session_wait(session, BUFFER_POOL_ALLOC);
 
     /*
      * if anyone has just added the same page ctrl to bucket,
