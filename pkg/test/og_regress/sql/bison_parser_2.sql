@@ -484,6 +484,7 @@ CREATE USER "XBIN" IDENTIFIED BY Huawei123;
 create role role1;
 create directory tmp_directory as './';
 grant alter, insert on table bison_t1 to xbin with grant option;
+grant read, select on table bison_t1 to xbin;
 grant ON COMMIT REFRESH, GRANT ANY ROLE to xbin;
 grant alter node to xbin;
 grant inherit privileges on user xbin to xbin;
@@ -495,6 +496,7 @@ grant role1, alter any index to xbin with admin option;
 grant role1, alter any index to xbin with grant option; --error
 
 revoke alter, insert on table bison_t1 from xbin cascade constraints;
+revoke select, read on table bison_t1 from xbin;
 revoke on commit refresh, grant any role from xbin;
 revoke alter node from xbin;
 revoke inherit privileges on user xbin from xbin;

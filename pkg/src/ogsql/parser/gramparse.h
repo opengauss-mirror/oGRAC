@@ -118,6 +118,7 @@ typedef struct st_base_yy_raw_parse_state {
     int last_grouped_expr_close_offset;
     int last_returned_token_offset;
     int prev_returned_token_offset;
+    int statement_lead_token;
 } base_yy_raw_parse_state_t;
 
 /**

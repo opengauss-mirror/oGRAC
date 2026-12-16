@@ -1275,6 +1275,17 @@ static int base_yylex_filtered(YYSTYPE* lvalp, YYLTYPE* llocp, core_yyscan_t yys
                             break;
                     }
                     break;
+                case ',':
+                    if (og_yyget_extra(yyscanner)->raw_parse.statement_lead_token == GRANT ||
+                        og_yyget_extra(yyscanner)->raw_parse.statement_lead_token == REVOKE) {
+                        cur_token = READ_KEY;
+                    }
+                    set_lookahead_token(lookahead_len, lookaheads, &next_token, lvalp, llocp, &next_yyleng,
+                        &cur_yylloc, scanbuf, cur_yyleng);
+                    lvalp->core_yystype = cur_yylval;
+                    *llocp = cur_yylloc;
+                    scanbuf[cur_yylloc.offset + cur_yyleng] = '\0';
+                    break;
                 default:
                     /* save the lookahead token for next time */
                     set_lookahead_token(lookahead_len, lookaheads, &next_token, lvalp, llocp, &next_yyleng,
@@ -1310,6 +1321,11 @@ int base_yylex_common(YYSTYPE* lvalp, YYLTYPE* llocp, core_yyscan_t yyscanner, c
     }
     if (token > 0 && token != BISON_PL_NAME_END) {
         base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
+        if (state->statement_lead_token == 0 || state->statement_lead_token == ';') {
+            state->statement_lead_token = token;
+        } else if (token == ';') {
+            state->statement_lead_token = ';';
+        }
         state->prev_returned_token_offset = state->last_returned_token_offset;
         state->last_returned_token_offset = llocp->offset;
     }
@@ -1353,6 +1369,7 @@ static inline void raw_parser_init_extra(base_yy_extra_type *yyextra, const sql_
     state->last_grouped_expr_close_offset = -1;
     state->last_returned_token_offset = -1;
     state->prev_returned_token_offset = -1;
+    state->statement_lead_token = 0;
 }
 
 static status_t a_format_raw_parser(sql_stmt_t *stmt, sql_text_t *sql, void **context, bool32 pl_source,

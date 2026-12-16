@@ -1282,6 +1282,10 @@ SQL> grant alter, insert on table bison_t1 to xbin with grant option;
 
 Succeed.
 
+SQL> grant read, select on table bison_t1 to xbin;
+
+Succeed.
+
 SQL> grant ON COMMIT REFRESH, GRANT ANY ROLE to xbin;
 
 Succeed.
@@ -1315,6 +1319,10 @@ SQL> grant role1, alter any index to xbin with grant option; --error
 OG-00601, [1:43]Sql syntax error: ADMIN expected but GRANT found
 SQL> 
 SQL> revoke alter, insert on table bison_t1 from xbin cascade constraints;
+
+Succeed.
+
+SQL> revoke select, read on table bison_t1 from xbin;
 
 Succeed.
 

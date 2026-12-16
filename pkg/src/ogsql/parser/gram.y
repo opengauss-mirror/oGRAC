@@ -12245,7 +12245,7 @@ obj_priv_list:
                     text_t priv_name;
                     sql_bison_privilege_text(yyscanner, @3.offset, OG_TRUE, &priv_name);
 
-                    if (sql_check_privs_duplicated(list, &priv_name, $3) != OG_SUCCESS) {
+                    if (sql_check_privs_duplicated(list, &priv_name, PRIV_TYPE_OBJ_PRIV) != OG_SUCCESS) {
                         parser_abort_or_yyerror("duplicate privilege listed");
                     }
 
