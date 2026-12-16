@@ -79,6 +79,7 @@ if [[ "${USE_OSS_YUM}" == "true" ]]; then
     # pcre2: copy system libs and headers
     mkdir -p ${LIBRARY}/pcre/lib/
     cd ${LIBRARY}/pcre/lib/
+    rm -f libpcre2-8.so*
     cp -d /usr/lib64/libpcre2-8.so* ./
     tar -cvf libpcre.tar libpcre2-8.so*
     mkdir -p ${OPEN_SOURCE}/pcre/include/
@@ -87,6 +88,7 @@ if [[ "${USE_OSS_YUM}" == "true" ]]; then
     # zstd: copy system libs, header and binary
     mkdir -p ${LIBRARY}/Zstandard/lib/
     cd ${LIBRARY}/Zstandard/lib/
+    rm -f libzstd.so*
     cp -d /usr/lib64/libzstd.so* ./
     tar -cvf libzstd.tar libzstd.so*
     mkdir -p ${OPEN_SOURCE}/Zstandard/include/
