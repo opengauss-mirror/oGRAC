@@ -299,6 +299,10 @@ static status_t sql_try_cache_quantified_subquery(sql_verifier_t *verif, cmp_nod
         return OG_SUCCESS;
     }
     switch (node->type) {
+        case CMP_TYPE_GREAT_ANY:
+        case CMP_TYPE_GREAT_EQUAL_ANY:
+        case CMP_TYPE_LESS_ANY:
+        case CMP_TYPE_LESS_EQUAL_ANY:
         case CMP_TYPE_GREAT_ALL:
         case CMP_TYPE_GREAT_EQUAL_ALL:
         case CMP_TYPE_LESS_ALL:

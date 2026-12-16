@@ -148,6 +148,54 @@ ID
 4 rows fetched.
 
 SQL>
+SQL> -- Keep the range predicates inside CASE so the WHERE-only MIN/MAX rewrite cannot replace them.
+SQL> SELECT id,
+  2     CASE WHEN n < ANY (SELECT n FROM qsc_r) THEN 1 WHEN n >= ALL (SELECT n FROM qsc_r) THEN 0 END AS lt,
+  3     CASE WHEN n <= ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS le,
+  4     CASE WHEN n > ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS gt,
+  5     CASE WHEN n >= ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS ge
+  6 FROM qsc_l ORDER BY id;
+
+ID           LT           LE           GT           GE
+------------ ------------ ------------ ------------ ------------
+1                         0            1            1
+2            1            1            0            0
+3                         1            1            1
+4            1            1            0            1
+5                         0            0            0
+6                         0            1            1
+
+6 rows fetched.
+
+SQL> SELECT id, CASE WHEN n < ANY (SELECT n FROM qsc_r WHERE id < 0) THEN 1 ELSE 0 END AS empty_rhs
+  2 FROM qsc_l ORDER BY id;
+
+ID           EMPTY_RHS
+------------ ------------
+1            0
+2            0
+3            0
+4            0
+5            0
+6            0
+
+6 rows fetched.
+
+SQL> SELECT l.id, CASE WHEN l.n < ANY (SELECT r.n FROM qsc_r r WHERE r.id = l.id) THEN 1 ELSE 0 END AS correlated_rhs
+  2 FROM qsc_l l ORDER BY l.id;
+
+ID           CORRELATED_RHS
+------------ --------------
+1            0
+2            1
+3            0
+4            0
+5            0
+6            0
+
+6 rows fetched.
+
+SQL>
 SQL> -- Re-executing the same SQL after changing its data must start a fresh cache.
 SQL> SELECT id FROM qsc_l WHERE n >= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
 
@@ -208,6 +256,19 @@ ID
 6
 
 5 rows fetched.
+
+SQL> SELECT id, CASE WHEN n < ANY (SELECT 10/n FROM qsc_r) THEN 1 ELSE 0 END AS short_circuit FROM qsc_l ORDER BY id;
+
+ID           SHORT_CIRCUIT
+------------ -------------
+1            1
+2            1
+3            1
+4            1
+5            0
+6            1
+
+6 rows fetched.
 
 SQL> DROP TABLE qsc_l PURGE;
 
