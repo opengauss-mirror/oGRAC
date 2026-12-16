@@ -1551,7 +1551,12 @@ status_t sql_parse_select_context(sql_stmt_t *stmt, select_type_t type, word_t *
     }
 
     while (1) {
+        select_node_t *set_op = (*select_ctx)->chain.last;
         OG_RETURN_IFERR(sql_parse_single_select_context(stmt, type, word, select_ctx, &query));
+        /* INTERSECT binds more tightly than the other set operators. */
+        if (set_op != NULL && (set_op->type == SELECT_NODE_INTERSECT || set_op->type == SELECT_NODE_INTERSECT_ALL)) {
+            sql_down_select_node(*select_ctx, set_op);
+        }
         OG_BREAK_IF_TRUE(word->type == WORD_TYPE_EOF);
 
         if (word->id == KEY_WORD_UNION || word->id == KEY_WORD_MINUS || word->id == KEY_WORD_EXCEPT ||
