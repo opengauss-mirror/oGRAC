@@ -42,6 +42,8 @@ drop table bison_t2;
 create table bison_t1 (a int);
 create table bison_t2 (a int);
 insert into bison_t2 values (1), (2);
+insert all into bison_t1(a) values ((select max(a) from bison_t2)) select 1 from sys_dummy;
+select a from bison_t1;
 insert all into bison_t1 values (1) into bison_t1 values (2) select a from bison_t2;
 insert all into bison_t1 values (1) into bison_t1 values (2) select 1;
 insert all into bison_t1 (a) values (1) into bison_t1 (a) values (2) select 1;

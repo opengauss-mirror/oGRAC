@@ -151,6 +151,18 @@ SQL> insert into bison_t2 values (1), (2);
 
 2 rows affected.
 
+SQL> insert all into bison_t1(a) values ((select max(a) from bison_t2)) select 1 from sys_dummy;
+
+1 rows affected.
+
+SQL> select a from bison_t1;
+
+A
+------------
+2
+
+1 rows fetched.
+
 SQL> insert all into bison_t1 values (1) into bison_t1 values (2) select a from bison_t2;
 
 4 rows affected.
