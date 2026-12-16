@@ -10,6 +10,7 @@ test: og_union_all og_union og_datatype
 test: og_index_cluster
 test: og_function
 test: og_alter_add_date_default
+test: og_modify_column_default
 test: og_index_unique
 test: og_sequence_restart
 test: og_colsep_long
