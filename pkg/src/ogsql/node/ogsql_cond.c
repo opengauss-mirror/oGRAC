@@ -1396,30 +1396,30 @@ static status_t sql_quantified_cache_record(sql_stmt_t *stmt, quantified_subquer
 }
 
 static status_t sql_quantified_cache_probe(sql_stmt_t *stmt, cmp_type_t type, quantified_subquery_cache_t *cache,
-    variant_t *left, bool32 *matched, cond_result_t *result)
+    variant_t *left, cond_result_t stop_on, bool32 *matched, cond_result_t *result)
 {
-    bool32 any = (type == CMP_TYPE_NOT_EQUAL_ANY);
     *matched = OG_TRUE;
     if (left->is_null && (cache->has_value || cache->has_null)) {
         *result = COND_UNKNOWN;
         return OG_SUCCESS;
     }
     if (cache->has_value) {
-        bool32 use_min = (type == CMP_TYPE_LESS_ALL || type == CMP_TYPE_LESS_EQUAL_ALL || any);
+        bool32 use_min = (type == CMP_TYPE_LESS_ALL || type == CMP_TYPE_LESS_EQUAL_ALL ||
+            type == CMP_TYPE_GREAT_ANY || type == CMP_TYPE_GREAT_EQUAL_ANY || type == CMP_TYPE_NOT_EQUAL_ANY);
         int32 cmp;
         OG_RETURN_IFERR(sql_compare_variant(stmt, left, use_min ? &cache->min_value : &cache->max_value, &cmp));
         sql_convert_match_result(type, cmp, (bool32 *)result);
-        if (any && *result == COND_FALSE) {
+        if (type == CMP_TYPE_NOT_EQUAL_ANY && *result == COND_FALSE) {
             OG_RETURN_IFERR(sql_compare_variant(stmt, left, &cache->max_value, &cmp));
             sql_convert_match_result(type, cmp, (bool32 *)result);
         }
-        if (*result == (any ? COND_TRUE : COND_FALSE)) {
+        if (*result == stop_on) {
             return OG_SUCCESS;
         }
     }
     *matched = cache->complete;
     if (*matched) {
-        *result = cache->has_null ? COND_UNKNOWN : (any ? COND_FALSE : COND_TRUE);
+        *result = cache->has_null ? COND_UNKNOWN : g_not_true_table[stop_on];
     }
     return OG_SUCCESS;
 }
@@ -1538,7 +1538,7 @@ static status_t sql_match_scalar_quantified_subselect(sql_stmt_t *stmt, cmp_node
     OG_RETURN_IFERR(sql_get_quantified_cache(stmt, node, select_ctx, left, &cache));
     if (cache != NULL) {
         bool32 matched;
-        OG_RETURN_IFERR(sql_quantified_cache_probe(stmt, node->type, cache, left, &matched, result));
+        OG_RETURN_IFERR(sql_quantified_cache_probe(stmt, node->type, cache, left, stop_on, &matched, result));
         if (matched) {
             return OG_SUCCESS;
         }
@@ -1606,7 +1606,8 @@ static status_t sql_match_in_subselect(sql_stmt_t *stmt, cmp_node_t *node, cmp_t
         return sql_match_first_exec_subselect(stmt, node, type, &left_vars[0], COND_FALSE, result);
     }
 
-    if (type == CMP_TYPE_NOT_EQUAL_ANY && count == 1 && !can_cache) {
+    if (count == 1 && !can_cache && (type == CMP_TYPE_NOT_EQUAL_ANY ||
+        NODE_OPTIMIZE_MODE(node->right->root) == OPTMZ_QUANTIFIED_SUBQUERY)) {
         return sql_match_scalar_quantified_subselect(stmt, node, &left_vars[0], pending, COND_TRUE, result);
     }
 

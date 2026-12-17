@@ -23,6 +23,18 @@ SELECT id FROM qsc_l WHERE NOT (n != ANY (SELECT n FROM qsc_r WHERE id >= 2)) OR
 -- A correlated input cannot share results across the outer rows.
 SELECT l.id FROM qsc_l l WHERE l.n > ALL (SELECT r.n FROM qsc_r r WHERE r.id = l.id) ORDER BY l.id;
 
+-- Keep the range predicates inside CASE so the WHERE-only MIN/MAX rewrite cannot replace them.
+SELECT id,
+    CASE WHEN n < ANY (SELECT n FROM qsc_r) THEN 1 WHEN n >= ALL (SELECT n FROM qsc_r) THEN 0 END AS lt,
+    CASE WHEN n <= ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS le,
+    CASE WHEN n > ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS gt,
+    CASE WHEN n >= ANY (SELECT n FROM qsc_r) THEN 1 ELSE 0 END AS ge
+FROM qsc_l ORDER BY id;
+SELECT id, CASE WHEN n < ANY (SELECT n FROM qsc_r WHERE id < 0) THEN 1 ELSE 0 END AS empty_rhs
+FROM qsc_l ORDER BY id;
+SELECT l.id, CASE WHEN l.n < ANY (SELECT r.n FROM qsc_r r WHERE r.id = l.id) THEN 1 ELSE 0 END AS correlated_rhs
+FROM qsc_l l ORDER BY l.id;
+
 -- Re-executing the same SQL after changing its data must start a fresh cache.
 SELECT id FROM qsc_l WHERE n >= ALL (SELECT n FROM qsc_r WHERE id < 3) ORDER BY id;
 UPDATE qsc_r SET n = 4 WHERE id = 1;
@@ -35,6 +47,7 @@ INSERT INTO qsc_r VALUES (1, 1), (2, 0);
 COMMIT;
 SELECT id FROM qsc_l WHERE n > ALL (SELECT 10/n FROM qsc_r) ORDER BY id;
 SELECT id FROM qsc_l WHERE n != ANY (SELECT 10/n FROM qsc_r) ORDER BY id;
+SELECT id, CASE WHEN n < ANY (SELECT 10/n FROM qsc_r) THEN 1 ELSE 0 END AS short_circuit FROM qsc_l ORDER BY id;
 DROP TABLE qsc_l PURGE;
 DROP TABLE qsc_r PURGE;
 
