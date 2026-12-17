@@ -394,7 +394,7 @@ SQL> select to_binary_double('bad' default 'still_bad' on conversion error) as e
 OG-00636, [1:8]Invalid number 
 SQL> select to_binary_double(1 / 0 default 0 on conversion error) as e07_expr_error from sys.sys_dummy;
 
-OG-00637, [1:25]The divisor was zero
+OG-00637, [1:27]The divisor was zero
 SQL> select to_binary_double('bad' default (1 + 1) on conversion error) as e08_complex_default from sys.sys_dummy;
 
 OG-00601, [1:66]Sql syntax error: the DEFAULT ON CONVERSION ERROR value must be a literal or bind variable

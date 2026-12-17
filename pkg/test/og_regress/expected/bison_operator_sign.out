@@ -214,6 +214,13 @@ SQL> commit;
 Succeed.
 
 SQL>
+SQL> select 2 * 9223372036854775807 from sys_dummy;
+
+OG-00659, [1:10]BIGINT out of range
+SQL> select 'xx' % 1 from sys_dummy;
+
+OG-00636, [1:13]Invalid number -- unexpected character
+SQL>
 SQL> -- Unsupported operators and unsigned assignment still fail.
 SQL> select a%%-b from bison_operator_sign_tab;
 

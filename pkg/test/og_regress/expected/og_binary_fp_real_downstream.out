@@ -83,10 +83,10 @@ PASS
 SQL> -- oGRAC REAL division raises OG-00637; IEEE 754 division returns Inf.
 SQL> select to_binary_float('1') / 0 as bf_div_zero from sys.sys_dummy;
 
-OG-00637, [1:8]The divisor was zero
+OG-00637, [1:29]The divisor was zero
 SQL> select to_binary_double('1') / 0 as bd_div_zero from sys.sys_dummy;
 
-OG-00637, [1:8]The divisor was zero
+OG-00637, [1:30]The divisor was zero
 SQL>
 SQL> prompt === downstream comparisons use existing REAL comparator ===
 

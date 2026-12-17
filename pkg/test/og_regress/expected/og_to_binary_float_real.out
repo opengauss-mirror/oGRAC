@@ -171,7 +171,7 @@ U05_MIXED_ADD
 
 SQL> select to_binary_float('1') / 0 as u07_real_div_zero;
 
-OG-00637, [1:8]The divisor was zero
+OG-00637, [1:29]The divisor was zero
 SQL> 
 SQL> -- binary32 rounding and range.
 SQL> select to_binary_float('3.14159265') as r01_pi;
@@ -699,7 +699,7 @@ SQL> select to_binary_float('bad' default 'still_bad' on conversion error) as e1
 OG-00636, [1:8]Invalid number 
 SQL> select to_binary_float(1 / 0 default 0 on conversion error) as e11_expr_error;
 
-OG-00637, [1:24]The divisor was zero
+OG-00637, [1:26]The divisor was zero
 SQL> select to_binary_float('bad' default (1 + 1) on conversion error) as e12_complex_default;
 
 OG-00601, [1:65]Sql syntax error: the DEFAULT ON CONVERSION ERROR value must be a literal or bind variable
