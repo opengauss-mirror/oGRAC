@@ -4602,6 +4602,32 @@ A            B            C            D
 
 3 rows fetched.
 
+SQL> -- Whitespace inside outer join markers and an ordinary unary plus.
+SQL> select count(*) as n, count(z.c) as matched from t_first x, t_second y, t_second z where x.a=y.c( +) and y.c=z.c(+ );
+
+N                    MATCHED
+-------------------- --------------------
+3                    1
+
+1 rows fetched.
+
+SQL> select count(*) as n, count(c) as matched from t_first, t_second where ( + a )=c( + );
+
+N                    MATCHED
+-------------------- --------------------
+3                    1
+
+1 rows fetched.
+
+SQL> select count(*) as n, count(c) as matched from t_first, t_second where a=c( +
+  2 );
+
+N                    MATCHED
+-------------------- --------------------
+3                    1
+
+1 rows fetched.
+
 SQL> select * from t_first,t_second where a(+)=c(+); --error
 
 OG-00601, [1:43]Sql syntax error: invalid usage outer join symbol

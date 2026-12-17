@@ -1418,6 +1418,11 @@ select * from t_first,t_second where c(+)=a order by a;
 select * from t_first,t_second where t_second.c(+)=a order by a;
 select * from t_first,t_second where a=c(+) order by a;
 select * from t_first,t_second where a=t_second.c(+) order by a;
+-- Whitespace inside outer join markers and an ordinary unary plus.
+select count(*) as n, count(z.c) as matched from t_first x, t_second y, t_second z where x.a=y.c( +) and y.c=z.c(+ );
+select count(*) as n, count(c) as matched from t_first, t_second where ( + a )=c( + );
+select count(*) as n, count(c) as matched from t_first, t_second where a=c( +
+);
 select * from t_first,t_second where a(+)=c(+); --error
 select * from t_first,t_second where t_second.*(+)=a; --error
 -- Parenthesized comma table groups reuse the existing join inputs.
