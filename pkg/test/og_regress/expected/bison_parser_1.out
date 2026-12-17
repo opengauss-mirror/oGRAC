@@ -4,6 +4,13 @@ SQL> alter system set use_bison_parser = true;
 
 Succeed.
 
+SQL> -- Reject overlong bind names in the scanner.
+SQL> select :pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp from sys_dummy; --error
+
+OG-00601, [1:8]Sql syntax error: identifier is too long
+SQL> select $0000000000000000000000000000000000000000000000000000000000000001 from sys_dummy; --error
+
+OG-00601, [1:8]Sql syntax error: identifier is too long
 SQL> drop table if exists bison_comment_escape_t;
 
 Succeed.

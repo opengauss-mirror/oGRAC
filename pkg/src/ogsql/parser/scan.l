@@ -1089,15 +1089,14 @@ other            .
                     yyextra->is_hint_str = false;
                     return yytext[0];
                 }
-{param}            {
+{param}             |
+{newParam}         {
                     SET_YYLLOC();
-                    yylval->ival = strlen(yytext);
-                    yyextra->is_hint_str = false;
-                    return PARAM;
-                }
-{newParam}        {
-                    SET_YYLLOC();
-                    yylval->ival = strlen(yytext);
+                    /* The native lexer includes the marker in the name length. */
+                    if ((uint32)yyleng > OG_MAX_NAME_LEN) {
+                        yyerror("identifier is too long");
+                    }
+                    yylval->ival = yyleng;
                     yyextra->is_hint_str = false;
                     return PARAM;
                 }

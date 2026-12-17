@@ -1,4 +1,7 @@
 alter system set use_bison_parser = true;
+-- Reject overlong bind names in the scanner.
+select :pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp from sys_dummy; --error
+select $0000000000000000000000000000000000000000000000000000000000000001 from sys_dummy; --error
 drop table if exists bison_comment_escape_t;
 create table bison_comment_escape_t(id int);
 insert into bison_comment_escape_t select /* This is \/* a nested \*\/ comment */ 1;
