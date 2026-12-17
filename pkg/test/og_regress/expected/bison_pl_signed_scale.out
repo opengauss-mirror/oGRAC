@@ -1,0 +1,91 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> DECLARE
+  2     a NUMBER2(10,-1);
+  3     b NUMBER2(10,-2);
+  4     c NUMBER(10,+1);
+  5     d DECIMAL(10,0);
+  6 BEGIN
+  7     a := 126.78;
+  8     b := 126.78;
+  9     c := 126.78;
+ 10     d := 126.78;
+ 11     DBE_OUTPUT.PRINT_LINE('rounded: ' || a || ', ' || b || ', ' || c || ', ' || d);
+ 12 END;
+ 13 /
+
+rounded: 130, 100, 126.8, 127
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> CREATE OR REPLACE PROCEDURE bison_pl_scale_proc AS
+  2     n NUMBER2(10,-1);
+  3 BEGIN
+  4     SELECT 1 INTO n FROM sys_dummy;
+  5     DBE_OUTPUT.PRINT_LINE('rowcount: ' || SQL%ROWCOUNT || ', rounded: ' || n);
+  6 END;
+  7 /
+
+Succeed.
+
+SQL> CALL bison_pl_scale_proc();
+
+rowcount: 1, rounded: 0
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP PROCEDURE bison_pl_scale_proc;
+
+Succeed.
+
+SQL>
+SQL> DECLARE
+  2     n NUMBER2(10,-85);
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:7] PLC-00601 Sql syntax error: numeric scale specifier is out of range (-84 to 127)
+
+SQL>
+SQL> DECLARE
+  2     n NUMBER2(10,-);
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:19] PLC-00601 Sql syntax error: expected type modifier
+
+SQL>
+SQL> DECLARE
+  2     s VARCHAR2(-1);
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:16] PLC-00601 Sql syntax error: expected type modifier
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
