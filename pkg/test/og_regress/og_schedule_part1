@@ -44,6 +44,7 @@ test: bison_parser_2
 test: og_sequence_restart
 test: og_ddl_parse
 test: og_foreign_key
+test: og_numeric_fk_scale
 test: og_3rd_pkg
 test: og_extract_timezone
 test: og_cond_reorganise
