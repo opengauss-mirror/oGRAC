@@ -1,0 +1,275 @@
+
+
+SQL> -- Run in the standard regression instance with UPPER_CASE_TABLE_NAMES=TRUE.
+SQL> -- FALSE needs a separately configured instance or the explicit Debug matrix; do not ALTER the readonly parameter here.
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists bison_case_tMiX;
+
+Succeed.
+
+SQL> drop function if exists "BisonCaseFuncMiX";
+
+Succeed.
+
+SQL> create table bison_case_tMiX(falsE_1 int, Abort int, "qMiX" int);
+
+Succeed.
+
+SQL> insert into bison_case_tMiX(falsE_1, Abort, "qMiX") values(1, 2, 3);
+
+1 rows affected.
+
+SQL> select falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_case_tMiX;
+
+PLAINMIX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> create function "BisonCaseFuncMiX" return int as begin return 17; end;
+  2 /
+
+Succeed.
+
+SQL> select "BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> select cast(case when VALUE = 'TRUE' then 1 else 0 end as int) as V from DV_PARAMETERS where NAME = 'UPPER_CASE_TABLE_NAMES';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_case_tMiX;
+
+PLAINMIX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> select Abort.falsE_1 as V from bison_case_tMiX Abort;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select "Ta"."qMiX" as V from bison_case_tMiX "Ta";
+
+V           
+------------
+3           
+
+1 rows fetched.
+
+SQL> select 1 as Abort, 2 CoUnT from SYS.SYS_DUMMY;
+
+ABORT        COUNT       
+------------ ------------
+1            2           
+
+1 rows fetched.
+
+SQL> select first_value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select Last_Value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select "BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select sys."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select "sys"."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> create table sys.bison_case_schemaMiX(ID int, V int);
+
+Succeed.
+
+SQL> insert into "sys".bison_case_schemaMiX(ID,V) values(1,10);
+
+1 rows affected.
+
+SQL> update sys.bison_case_schemaMiX set V=11 where ID=1;
+
+1 rows affected.
+
+SQL> select V from "sys".bison_case_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> select sys.bison_case_schemaMiX.V as V from sys.bison_case_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> delete from "sys".bison_case_schemaMiX where ID=1;
+
+1 rows affected.
+
+SQL> select cast(count(*) as int) as V from sys.bison_case_schemaMiX;
+
+V           
+------------
+0           
+
+1 rows fetched.
+
+SQL> alter table sys.bison_case_schemaMiX add EXTRA int;
+
+Succeed.
+
+SQL> insert into "sys".bison_case_schemaMiX(ID,V,EXTRA) values(2,20,30);
+
+1 rows affected.
+
+SQL> select EXTRA as V from sys.bison_case_schemaMiX;
+
+V           
+------------
+30          
+
+1 rows fetched.
+
+SQL> drop table "sys".bison_case_schemaMiX purge;
+
+Succeed.
+
+SQL> create or replace profile bison_case_profMiX limit sessions_per_user unlimited;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BISON_CASE_PROFMIX' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> alter profile bison_case_profMiX limit failed_login_attempts 11;
+
+Succeed.
+
+SQL> alter profile bison_case_profMiX limit sessions_per_user "unlimited";
+
+OG-00601, [1:58]Sql syntax error: invalid column name 'unlimited'
+SQL> drop profile bison_case_profMiX;
+
+Succeed.
+
+SQL> create or replace profile "BisonCaseProfQuoted" limit sessions_per_user unlimited;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BisonCaseProfQuoted' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> drop profile "BisonCaseProfQuoted";
+
+Succeed.
+
+SQL> create or replace directory bison_case_dirMiX as './';
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from MY_OBJECTS where OBJECT_TYPE = 'DIRECTORY' and OBJECT_NAME = 'BISON_CASE_DIRMIX';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select cast("PMIX" as char(1)) as V from (select 1 as K, 9 as V from SYS.SYS_DUMMY) pivot (max(V) for K in (1 as "pMiX"));
+
+V
+-
+9
+
+1 rows fetched.
+
+SQL> drop directory bison_case_dirMiX;
+
+Succeed.
+
+SQL> select cast(count(*) as int) as V from MY_TAB_COLUMNS where TABLE_NAME = 'BISON_CASE_TMIX' and COLUMN_NAME in ('FALSE_1', 'ABORT', 'qMiX');
+
+V           
+------------
+3           
+
+1 rows fetched.
+
+SQL> drop function "BisonCaseFuncMiX";
+
+Succeed.
+
+SQL> drop table bison_case_tMiX purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> 
+
+

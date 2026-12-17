@@ -563,7 +563,7 @@ status_t db_create_directory(knl_session_t *session, knl_directory_def_t *def)
         return OG_ERROR;
     }
 
-    if (db_fetch_directory_path(session, desc.name, NULL, 0, &is_found) != OG_SUCCESS) {
+    if (db_directory_exists(session, &def->name, &is_found) != OG_SUCCESS) {
         dls_spin_unlock(session, &ogx->paral_lock);
         return OG_ERROR;
     }
@@ -634,29 +634,21 @@ status_t db_drop_directory(knl_session_t *session, knl_drop_def_t *def)
     return OG_SUCCESS;
 }
 
-status_t db_fetch_directory_path(knl_session_t *session, const char *dir_name, char *dire_path,
+static status_t db_find_directory(knl_session_t *session, const text_t *name, char *dire_path,
     uint32 dire_len, bool32 *is_found)
 {
     errno_t ret;
     char *path_buffer = NULL;
     uint32 path_len;
     knl_cursor_t *cursor = NULL;
-    char name_buffer[OG_FILE_NAME_BUFFER_SIZE] = { 0 };
 
     *is_found = OG_FALSE;
-    size_t dir_name_size = strlen(dir_name);
-    ret = memcpy_sp(name_buffer, OG_FILE_NAME_BUFFER_SIZE, dir_name, dir_name_size);
-    knl_securec_check(ret);
-    if (session->kernel->attr.enable_upper_case_names) {
-        cm_str_upper(name_buffer);
-    }
-    
     CM_SAVE_STACK(session->stack);
     cursor = knl_push_cursor(session);
     knl_open_sys_cursor(session, cursor, CURSOR_ACTION_SELECT, SYS_DIRECTORY_ID, IX_DIRECTORY_001_ID);
     knl_init_index_scan(cursor, OG_TRUE);
-    knl_set_scan_key(INDEX_DESC(cursor->index), &cursor->scan_range.l_key, OG_TYPE_STRING, name_buffer,
-                     (uint16)strlen(name_buffer), IX_COL_SYS_DIRECTORY_NAME);
+    knl_set_scan_key(INDEX_DESC(cursor->index), &cursor->scan_range.l_key, OG_TYPE_STRING, name->str,
+                     (uint16)name->len, IX_COL_SYS_DIRECTORY_NAME);
 
     if (knl_fetch(session, cursor) != OG_SUCCESS) {
         CM_RESTORE_STACK(session->stack);
@@ -679,4 +671,25 @@ status_t db_fetch_directory_path(knl_session_t *session, const char *dir_name, c
     *is_found = OG_TRUE;
     CM_RESTORE_STACK(session->stack);
     return OG_SUCCESS;
+}
+
+/* DDL and DCL supply the exact dictionary name, including the case of quoted identifiers. */
+status_t db_directory_exists(knl_session_t *session, const text_t *name, bool32 *is_found)
+{
+    return db_find_directory(session, name, NULL, 0, is_found);
+}
+
+status_t db_fetch_directory_path(knl_session_t *session, const char *dir_name, char *dire_path,
+    uint32 dire_len, bool32 *is_found)
+{
+    text_t name;
+    char name_buffer[OG_FILE_NAME_BUFFER_SIZE];
+
+    if (session->kernel->attr.enable_upper_case_names) {
+        MEMS_RETURN_IFERR(strcpy_sp(name_buffer, sizeof(name_buffer), dir_name));
+        cm_str_upper(name_buffer);
+        dir_name = name_buffer;
+    }
+    cm_str2text((char *)dir_name, &name);
+    return db_find_directory(session, &name, dire_path, dire_len, is_found);
 }

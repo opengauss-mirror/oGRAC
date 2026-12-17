@@ -75,6 +75,15 @@ do {                                                                            
     dest[len - 1] = '\0';                                                       \
 } while (0)
 
+/* Preserve the source spelling when UPPER_CASE_TABLE_NAMES is FALSE. */
+#define BISON_SQL_NAME(dest, parsed, offset, keyword_form)                      \
+do {                                                                            \
+    (dest) = bison_sql_name(yyscanner, (parsed), (offset), (keyword_form));     \
+    if ((dest) == NULL) {                                                       \
+        parser_abort_or_yyerror("copy identifier failed");                      \
+    }                                                                           \
+} while (0)
+
 #define parser_errposition(pos)  scanner_errposition(pos, yyscanner)
 
 #define BISON_JSON_COLUMN_PATH_CHECK(attr, path, column_start)                               \
@@ -164,6 +173,9 @@ static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree
 static cond_node_t *bison_make_in_list_cond(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *expr_list,
     cmp_type_t cmp_type);
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset);
+static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form);
+static char *bison_sql_upper_name(core_yyscan_t yyscanner, char *parsed_name, int offset);
+static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const char *word);
 static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name);
 static bool32 sql_bison_lookup_role(sql_stmt_t *stmt, text_t *priv_name, char *role_buf, uint32 role_buf_len,
     uint32 *rid);
@@ -429,7 +441,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <for_update> for_locking_clause for_locking_head
 %type <rowmark_type> opt_nowait_or_skip
 %type <merge_when> merge_when_list
-%type <name_owner> any_name on_list pl_object_name pl_trigger_table_name
+%type <name_owner> any_name directory_priv_name on_list pl_object_name pl_trigger_table_name
 %type <db_user_token> createdb_user_name
 %type <db_opt> createdb_user_opt createdb_controlfile_opt createdb_charset_opt instance_node_opt createdb_instance_opt
                createdb_nologging_opt createdb_system_opt createdb_sysaux_opt createdb_default_opt createdb_maxinstance_opt
@@ -451,7 +463,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <dev_def> logfile datafile ctrlfile_file
 %type <inode> instance_node
 %type <interval_info> interval_type
-%type <str> profile_name tablespace_name user_name role_name tenant_name opt_default_tablespace opt_alter_user_replace common_json_func_name
+%type <str> profile_name tablespace_name user_name role_or_tenant_name opt_default_tablespace opt_alter_user_replace common_json_func_name
             json_set_func_name opt_subpart_tablespace_option opt_seg_name tablespace field_terminate opt_delimited
 %type <user_opt> user_option alter_user_option
 %type <ts_opt> createts_opt
@@ -1478,22 +1490,21 @@ insert_column_item:
 
                                 column->col_name = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
                                 break;
-                            case 2:
-                                if (sql_bison_copy_cstr_if_present(stmt, $1, &column->owner) != OG_SUCCESS) {
-                                    parser_abort_or_yyerror("copy column owner name failed");
-                                }
+                            case 2: {
+                                text_t owner;
+                                cm_str2text($1, &owner);
+                                BISON_ABORT_IFERR(sql_copy_prefix_tenant(stmt, &owner, &column->owner, sql_copy_name));
 
                                 column->table = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
                                 column->col_name = ((expr_tree_t*)cm_galist_get(list, 1))->root->value.v_text;
                                 break;
+                            }
                             default:
                                 parser_yyerror("improper column name (too many dotted names)");
                                 break;
                         }
                     }
-                    if (!(og_yyget_extra(yyscanner))->core_yy_extra.ident_quoted) {
-                        cm_text_upper(&column->col_name);
-                    }
+                    /* ColId already applies the identifier policy, including quoted names. */
                     $$ = column;
                 }
 
@@ -1682,9 +1693,15 @@ qualified_name:
                         case 1:
                             table->user.loc = @1.loc;
                             table->name.loc = ((expr_tree_t*)cm_galist_get(list, 0))->root->loc;
-                            table->user.value.str = $1;
-                            table->user.value.len = strlen($1);
+                            sql_text_t owner = {0};
+                            owner.loc = @1.loc;
+                            cm_str2text($1, &owner.value);
+                            BISON_ABORT_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &owner, &table->user));
                             table->name.value = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
+                            if (cm_text_str_equal_ins(&table->user.value, "SYS") &&
+                                IS_DUAL_TABLE_NAME(&table->name.value)) {
+                                cm_text_upper(&table->name.value);
+                            }
                             break;
                         default:
                             parser_yyerror("improper qualified name (too many dotted names)");
@@ -1713,14 +1730,8 @@ alias_clause:
         ;
 
 alias_without_as:
-        IDENT                       { $$ = $1; }
-        | unreserved_keyword
-            {
-                char *tmp = NULL;
-                BISON_MEM_STRDUP(tmp, $1);
-                cm_str_upper(tmp);
-                $$ = tmp;
-            }
+        IDENT                       { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+        | unreserved_keyword        { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 insert_target:
@@ -4149,18 +4160,22 @@ target_el:  a_expr AS ColLabel
             }
             | a_expr IDENT
             {
+                char *alias_name = NULL;
                 query_column_t *query_column = NULL;
+                BISON_SQL_NAME(alias_name, $2, @2.offset, OG_FALSE);
                 if (sql_create_target_entry(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                    &query_column, $1, $2, strlen($2), false) != OG_SUCCESS) {
+                    &query_column, $1, alias_name, strlen(alias_name), false) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create target entry failed.");
                 }
                 $$ = query_column;
             }
             | a_expr target_alias_keyword
             {
+                char *alias_name = NULL;
                 query_column_t *query_column = NULL;
+                BISON_SQL_NAME(alias_name, $2, @2.offset, OG_TRUE);
                 if (sql_create_target_entry(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                    &query_column, $1, $2, strlen($2), false) != OG_SUCCESS) {
+                    &query_column, $1, alias_name, strlen(alias_name), false) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create target entry failed.");
                 }
                 $$ = query_column;
@@ -5386,12 +5401,8 @@ snapshot_partition_for:
         ;
 
 opt_snapshot_alias:
-            IDENT                          { $$ = $1; }
-            | snapshot_alias_keyword
-                {
-                    BISON_MEM_STRDUP($$, $1);
-                    cm_str_upper($$);
-                }
+            IDENT                          { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | snapshot_alias_keyword       { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
             | AS ColId                     { $$ = $2; }
             | /*EMPTY*/ %prec UMINUS        { $$ = NULL; }
         ;
@@ -5935,9 +5946,8 @@ func_application: func_name '(' ')'
                         }
                         expr_tree_t *expr = NULL;
                         const text_t *name = &(((expr_tree_t*)cm_galist_get($1, 0))->root->value.v_text);
-                        text_t target_text_1 = {(char*)"FIRST_VALUE", strlen("FIRST_VALUE")};
-                        text_t target_text_2 = {(char*)"LAST_VALUE", strlen("LAST_VALUE")};
-                        if (!cm_text_equal(name, &target_text_1) && !cm_text_equal(name, &target_text_2)) {
+                        if (!cm_text_str_equal_ins(name, "FIRST_VALUE") &&
+                            !cm_text_str_equal_ins(name, "LAST_VALUE")) {
                             parser_yyerror("only first_value/last_value func support IGNORE NULLS option");
                         }
                         if (sql_create_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
@@ -7489,33 +7499,15 @@ JsonType:
 
 /* Column identifier --- names that can be column, table, etc names.
  */
-ColId:      IDENT                   { $$ = $1; }
-            | unreserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | col_name_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
+ColId:      IDENT                   { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | unreserved_keyword        { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | col_name_keyword          { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 /* Type/function identifier --- names that can be type or function names.
  */
-type_function_name:    IDENT                        { $$ = $1; }
-                       | unreserved_keyword
-                        {
-                            char *tmp = NULL;
-                            BISON_MEM_STRDUP(tmp, $1);
-                            cm_str_upper(tmp);
-                            $$ = tmp;
-                        }
+type_function_name:    IDENT                        { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+                       | unreserved_keyword         { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
     ;
 
 func_name:      type_function_name
@@ -7540,8 +7532,7 @@ func_name:      type_function_name
                     {
                         galist_t *name_list = NULL;
                         char *long_name = NULL;
-                        BISON_MEM_STRDUP(long_name, $1);
-                        cm_str_upper(long_name);
+                        BISON_SQL_NAME(long_name, $1, @1.offset, OG_TRUE);
                         if (sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &name_list) != OG_SUCCESS) {
                             parser_abort_or_yyerror("create function name list failed.");
                         }
@@ -7858,28 +7849,10 @@ UpdateStmt: UPDATE hint_string from_list SET set_clause_list where_or_current_cl
 /* Column label --- allowed labels in "AS" clauses.
  * This presently includes *all* Postgres keywords.
  */
-ColLabel:   IDENT                                   { $$ = $1; }
-            | unreserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | col_name_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
-            | reserved_keyword
-                {
-                    char *tmp = NULL;
-                    BISON_MEM_STRDUP(tmp, $1);
-                    cm_str_upper(tmp);
-                    $$ = tmp;
-                }
+ColLabel:   IDENT                                   { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+            | unreserved_keyword                    { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | col_name_keyword                      { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+            | reserved_keyword                      { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
 opt_merge_where_condition:
@@ -8291,6 +8264,7 @@ any_name:
                     }
                     ret->owner.str = NULL;
                     ret->owner.len = 0;
+                    ret->name_offset = @1.offset;
                     ret->name.str = $1;
                     ret->name.len = strlen($1);
                     ret->loc = @1.loc;
@@ -8302,8 +8276,11 @@ any_name:
                     if (sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, sizeof(name_with_owner), (void **)&ret) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed.");
                     }
-                    ret->owner.str = $1;
-                    ret->owner.len = strlen($1);
+                    text_t owner;
+                    cm_str2text($1, &owner);
+                    BISON_ABORT_IFERR(sql_copy_name(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context,
+                        &owner, &ret->owner));
+                    ret->name_offset = @3.offset;
                     ret->name.str = $3;
                     ret->name.len = strlen($3);
                     ret->loc = @1.loc;
@@ -8539,7 +8516,7 @@ DropStmt:   DROP opt_temporary TABLE_P opt_if_exists any_name opt_drop_behavior 
                     def->purge = $5;
                     $$ = def;
                 }
-            | DROP TENANT opt_if_exists tenant_name opt_cascade
+            | DROP TENANT opt_if_exists role_or_tenant_name opt_cascade
                 {
                     knl_drop_tenant_t *def = NULL;
                     text_t tenant;
@@ -8629,8 +8606,11 @@ DropStmt:   DROP opt_temporary TABLE_P opt_if_exists any_name opt_drop_behavior 
                     if (sql_alloc_mem(stmt->context, sizeof(knl_drop_def_t), (void **)&def) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
-                    def->name.str = $3;
-                    def->name.len = strlen($3);
+                    def->name.str = bison_sql_upper_name(yyscanner, $3, @3.offset);
+                    if (def->name.str == NULL) {
+                        parser_abort_or_yyerror("copy profile name failed");
+                    }
+                    def->name.len = strlen(def->name.str);
                     if ($4) {
                         def->options |= DROP_CASCADE_CONS;
                     }
@@ -8644,8 +8624,11 @@ DropStmt:   DROP opt_temporary TABLE_P opt_if_exists any_name opt_drop_behavior 
                     if (sql_alloc_mem(stmt->context, sizeof(knl_drop_def_t), (void **)&def) != OG_SUCCESS) {
                         parser_abort_or_yyerror("alloc mem failed");
                     }
-                    def->name.str = $3;
-                    def->name.len = strlen($3);
+                    def->name.str = bison_sql_upper_name(yyscanner, $3, @3.offset);
+                    if (def->name.str == NULL) {
+                        parser_abort_or_yyerror("copy directory name failed");
+                    }
+                    def->name.len = strlen(def->name.str);
                     $$ = def;
                 }
             | DROP FUNCTION opt_if_exists any_name
@@ -10905,7 +10888,7 @@ AlterUserStmt:
         ;
 
 CreateRoleStmt:
-            CREATE ROLE role_name IDENTIFIED BY user_password opt_encrypted
+            CREATE ROLE role_or_tenant_name IDENTIFIED BY user_password opt_encrypted
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10915,7 +10898,7 @@ CreateRoleStmt:
                     }
                     $$ = def;
                 }
-            | CREATE ROLE role_name opt_role_not_identified
+            | CREATE ROLE role_or_tenant_name opt_role_not_identified
                 {
                     knl_role_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10928,7 +10911,7 @@ CreateRoleStmt:
         ;
 
 CreateTenantStmt:
-            CREATE TENANT tenant_name TABLESPACES '(' tablespace_name_list ')' opt_default_tablespace
+            CREATE TENANT role_or_tenant_name TABLESPACES '(' tablespace_name_list ')' opt_default_tablespace
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10941,7 +10924,7 @@ CreateTenantStmt:
         ;
 
 AlterTenantStmt:
-            ALTER TENANT tenant_name ADD_P TABLESPACES '(' tablespace_name_list ')'
+            ALTER TENANT role_or_tenant_name ADD_P TABLESPACES '(' tablespace_name_list ')'
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -10951,7 +10934,7 @@ AlterTenantStmt:
                     }
                     $$ = def;
                 }
-            | ALTER TENANT tenant_name DEFAULT TABLESPACE tablespace_name
+            | ALTER TENANT role_or_tenant_name DEFAULT TABLESPACE tablespace_name
                 {
                     knl_tenant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11973,8 +11956,11 @@ profile_limit_value:
                         parser_abort_or_yyerror("alloc mem failed");
                     }
                     expr_tree_t *expr = $1;
+                    const base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
                     if (expr->root->type == EXPR_NODE_COLUMN &&
-                        strcmp(expr->root->word.column.name.value.str, "UNLIMITED") == 0) {
+                        expr->root->word.column.table.value.len == 0 &&
+                        expr->root->word.column.user.value.len == 0 &&
+                        bison_word_at(state->sourcebuf, state->sourcebuflen, @1.offset, "UNLIMITED")) {
                         val->type = VALUE_UNLIMITED;
                     } else {
                         val->type = VALUE_NORMAL;
@@ -12070,7 +12056,7 @@ GrantStmt:
                     }
                     $$ = def;
                 }
-            | GRANT directory_priv_spec any_name TO grantee_list opt_with_grant
+            | GRANT directory_priv_spec directory_priv_name TO grantee_list opt_with_grant
                 {
                     knl_grant_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -12388,6 +12374,17 @@ obj_priv_spec:
             | UPDATE                            { $$ = OG_PRIV_UPDATE; }
         ;
 
+directory_priv_name:
+            any_name
+                {
+                    $$ = $1;
+                    $$->name.str = bison_sql_upper_name(yyscanner, $1->name.str, $1->name_offset);
+                    if ($$->name.str == NULL) {
+                        parser_abort_or_yyerror("copy directory name failed");
+                    }
+                }
+        ;
+
 directory_priv_spec:
             READ_ON_DIRECTORY                   { $$ = OG_PRIV_DIRE_READ; }
             | WRITE ON DIRECTORY                { $$ = OG_PRIV_DIRE_WRITE; }
@@ -12474,7 +12471,7 @@ RevokeStmt:
                     }
                     $$ = def;
                 }
-            | REVOKE directory_priv_spec any_name FROM revokee_list opt_revoke_cascade
+            | REVOKE directory_priv_spec directory_priv_name FROM revokee_list opt_revoke_cascade
                 {
                     knl_revoke_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -12686,7 +12683,11 @@ CreateDirectoryStmt:
                     knl_directory_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
 
-                    if (og_parse_create_directory(stmt, &def, $4, $6, $2) != OG_SUCCESS) {
+                    char *name = bison_sql_upper_name(yyscanner, $4, @4.offset);
+                    if (name == NULL) {
+                        parser_abort_or_yyerror("copy directory name failed");
+                    }
+                    if (og_parse_create_directory(stmt, &def, name, $6, $2) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse create directory failed");
                     }
                     $$ = def;
@@ -15065,12 +15066,13 @@ opt_createts_opts:
             | /* EMPTY */                   { $$ = NULL; }
         ;
 
-role_name:
-            ColId                           { $$ = $1; }
-        ;
-
-tenant_name:
-            ColId                           { $$ = $1; }
+/* The native parser folds role and tenant identities, including quoted names. */
+role_or_tenant_name:
+            ColId
+                {
+                    $$ = $1;
+                    cm_str_upper($$);
+                }
         ;
 
 opt_role_not_identified:
@@ -15343,7 +15345,13 @@ alter_user_option:
         ;
 
 profile_name:
-            ColId                           { $$ = $1; }
+            ColId
+                {
+                    $$ = bison_sql_upper_name(yyscanner, $1, @1.offset);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("copy profile name failed");
+                    }
+                }
             | DEFAULT                       { $$ = "DEFAULT"; }
         ;
 
@@ -18879,8 +18887,9 @@ static status_t bison_create_delete_target_table(sql_stmt_t *stmt, char *name, g
             OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "improper qualified name (too many dotted names)");
             return OG_ERROR;
         }
-        delete_target->user.value.str = name;
-        delete_target->user.value.len = strlen(name);
+        text_t user;
+        cm_str2text(name, &user);
+        OG_RETURN_IFERR(sql_copy_prefix_tenant(stmt, &user, &delete_target->user.value, sql_copy_name));
         delete_target->name.value = ((expr_tree_t *)cm_galist_get(indirection, 0))->root->value.v_text;
     }
 
@@ -19497,6 +19506,121 @@ static cond_node_t *bison_make_in_select_cond(core_yyscan_t yyscanner, expr_tree
     return node;
 }
 
+static bool32 bison_sql_name_is_quoted(const char *scanbuf, size_t scanbuflen, int offset)
+{
+    if (scanbuf == NULL || offset < 0 || (size_t)offset >= scanbuflen) {
+        return OG_FALSE;
+    }
+    if (scanbuf[offset] == '"' || scanbuf[offset] == '`') {
+        return OG_TRUE;
+    }
+    return ((scanbuf[offset] == 'U' || scanbuf[offset] == 'u') &&
+        (size_t)offset + 2 < scanbuflen && scanbuf[offset + 1] == '&' &&
+        scanbuf[offset + 2] == '"') ? OG_TRUE : OG_FALSE;
+}
+
+static bool32 bison_sql_ident_char(unsigned char ch)
+{
+    return ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '_' || ch == '$' || ch == '#' || ch >= 0x80) ? OG_TRUE : OG_FALSE;
+}
+
+static char *bison_alloc_sql_name(sql_stmt_t *stmt, uint32 len)
+{
+    char *text = NULL;
+
+    if (stmt->pl_context == NULL) {
+        if (sql_alloc_mem(stmt->context, len, (void **)&text) != OG_SUCCESS) {
+            return NULL;
+        }
+    } else if (pl_alloc_mem(stmt->pl_context, len, (void **)&text) != OG_SUCCESS) {
+        return NULL;
+    }
+    return text;
+}
+
+/*
+ * Unquoted names follow UPPER_CASE_TABLE_NAMES. The lexer has already folded
+ * IDENT, and keyword tokens carry the canonical lowercase spelling. When the
+ * parameter is FALSE, recover the source bytes by token offset. Quoted names
+ * keep the lexer text, which already preserves their interior spelling.
+ */
+static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form)
+{
+    const base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
+    core_yy_extra_type *extra = &og_yyget_extra(yyscanner)->core_yy_extra;
+    sql_stmt_t *stmt = extra->stmt;
+    uint32 end;
+    uint32 len;
+    char *text = NULL;
+    errno_t ret;
+
+    if (parsed_name == NULL || stmt == NULL) {
+        return NULL;
+    }
+    if (!IS_CASE_INSENSITIVE && !bison_sql_name_is_quoted(state->sourcebuf, state->sourcebuflen, offset)) {
+        if (state->sourcebuf == NULL || offset < 0 || (size_t)offset >= state->sourcebuflen) {
+            return NULL;
+        }
+        end = (uint32)offset;
+        while (end < state->sourcebuflen && bison_sql_ident_char((unsigned char)state->sourcebuf[end])) {
+            end++;
+        }
+        len = end - (uint32)offset;
+        if (len == 0) {
+            return NULL;
+        }
+        text = bison_alloc_sql_name(stmt, len + 1);
+        if (text == NULL) {
+            return NULL;
+        }
+        ret = memcpy_s(text, len + 1, state->sourcebuf + offset, len);
+        knl_securec_check(ret);
+        text[len] = '\0';
+        return text;
+    }
+    if (!keyword_form) {
+        return (char *)parsed_name;
+    }
+
+    len = (uint32)strlen(parsed_name);
+    text = bison_alloc_sql_name(stmt, len + 1);
+    if (text == NULL) {
+        return NULL;
+    }
+    ret = memcpy_s(text, len + 1, parsed_name, len);
+    knl_securec_check(ret);
+    text[len] = '\0';
+    cm_str_upper(text);
+    return text;
+}
+
+/* PROFILE and DIRECTORY retain their own unquoted uppercase policy. */
+static char *bison_sql_upper_name(core_yyscan_t yyscanner, char *parsed_name, int offset)
+{
+    const base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    char *name = NULL;
+    uint32 len;
+    errno_t ret;
+
+    if (parsed_name == NULL || stmt == NULL) {
+        return NULL;
+    }
+    if (IS_CASE_INSENSITIVE || bison_sql_name_is_quoted(state->sourcebuf, state->sourcebuflen, offset)) {
+        return parsed_name;
+    }
+    len = (uint32)strlen(parsed_name);
+    name = bison_alloc_sql_name(stmt, len + 1);
+    if (name == NULL) {
+        return NULL;
+    }
+    ret = memcpy_s(name, len + 1, parsed_name, len + 1);
+    knl_securec_check(ret);
+    cm_str_upper(name);
+    return name;
+}
+
 static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset)
 {
     core_yy_extra_type *extra = &og_yyget_extra(yyscanner)->core_yy_extra;
@@ -19528,29 +19652,22 @@ static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset)
     return text;
 }
 
-static bool32 sql_bison_is_priv_word_char(char ch)
+static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const char *word)
 {
-    return ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-        ch == '_' || ch == '$' || ch == '#');
-}
-
-static bool32 sql_bison_priv_stop_word(const char *scanbuf, size_t scanbuflen, uint32 pos, const char *word)
-{
-    text_t text;
     uint32 word_len = (uint32)strlen(word);
 
-    if (pos + word_len > scanbuflen) {
+    if (pos > len || word_len > len - pos) {
         return OG_FALSE;
     }
-    if (pos > 0 && sql_bison_is_priv_word_char(scanbuf[pos - 1])) {
+    if (pos > 0 && bison_sql_ident_char((unsigned char)source[pos - 1])) {
         return OG_FALSE;
     }
-    if (pos + word_len < scanbuflen && sql_bison_is_priv_word_char(scanbuf[pos + word_len])) {
+    size_t end = (size_t)pos + word_len;
+    if (end < len && bison_sql_ident_char((unsigned char)source[end])) {
         return OG_FALSE;
     }
 
-    text.str = (char *)scanbuf + pos;
-    text.len = word_len;
+    text_t text = { (char *)source + pos, word_len };
     return cm_text_str_equal_ins(&text, word);
 }
 
@@ -19562,10 +19679,10 @@ static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, 
 
     while (end < extra->scanbuflen) {
         if (extra->scanbuf[end] == ',' ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "to") ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "from") ||
-            (stop_on && sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "on")) ||
-            sql_bison_priv_stop_word(extra->scanbuf, extra->scanbuflen, end, "with")) {
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "to") ||
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "from") ||
+            (stop_on && bison_word_at(extra->scanbuf, extra->scanbuflen, end, "on")) ||
+            bison_word_at(extra->scanbuf, extra->scanbuflen, end, "with")) {
             break;
         }
         end++;

@@ -43,7 +43,7 @@ static status_t tenant_check_name_valid(knl_session_t *session, knl_tenant_def_t
             continue;
         }
 
-        if (cm_str_equal(tenant->desc.name, def->name)) {
+        if (cm_str_equal_ins(tenant->desc.name, def->name)) {
             OG_THROW_ERROR(ERR_OBJECT_EXISTS, "tenant", tenant->desc.name);
             return OG_ERROR;
         }

@@ -3802,12 +3802,14 @@ static status_t sql_set_columnref_indirection(sql_stmt_t *stmt, expr_tree_t *exp
                 OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &var->column.table, &var->column.user_ex));
             }
             break;
-        case 2:
-            var->column.user.value.str = (char*)val;
-            var->column.user.value.len = strlen(val);
+        case 2: {
+            text_t owner;
+            cm_str2text((char *)val, &owner);
+            OG_RETURN_IFERR(sql_copy_prefix_tenant(stmt, &owner, &var->column.user.value, sql_copy_name));
             var->column.table.value = ((expr_tree_t*)cm_galist_get(list, 0))->root->value.v_text;
             var->column.name.value = ((expr_tree_t*)cm_galist_get(list, 1))->root->value.v_text;
             break;
+        }
         default:
             return OG_ERROR;
     }

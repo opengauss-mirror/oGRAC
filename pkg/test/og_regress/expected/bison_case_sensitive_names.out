@@ -1,0 +1,478 @@
+
+
+SQL> -- Run only in an isolated regression instance started with UPPER_CASE_TABLE_NAMES=FALSE.
+SQL> -- This test is excluded from the default schedules; do not ALTER the readonly parameter here.
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ cast(case when VALUE = 'FALSE' then 1 else 0 end as int) as V from DV_PARAMETERS where NAME = 'UPPER_CASE_TABLE_NAMES';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> drop table if exists bison_cs_tMiX;
+
+Succeed.
+
+SQL> drop table if exists bison_cs_false_1;
+
+Succeed.
+
+SQL> drop table if exists bison_cs_falsE_1;
+
+Succeed.
+
+SQL> drop table if exists bison_cs_schemaMiX;
+
+Succeed.
+
+SQL> drop function if exists "BisonCsFuncMiX";
+
+Succeed.
+
+SQL> create table bison_cs_tMiX(falsE_1 int, Abort int, "qMiX" int);
+
+Succeed.
+
+SQL> insert into bison_cs_tMiX(falsE_1, Abort, "qMiX") values(1, 2, 3);
+
+1 rows affected.
+
+SQL> select /* case_sensitive_names */ falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_cs_tMiX;
+
+PlainMiX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> create function "BisonCsFuncMiX" return int as begin return 17; end;
+  2 /
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ "BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_cs_tMiX;
+
+PlainMiX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ Abort.falsE_1 as V from bison_cs_tMiX Abort;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ "Ta"."qMiX" as V from bison_cs_tMiX "Ta";
+
+V           
+------------
+3           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ 1 as Abort, 2 CoUnT from SYS.SYS_DUMMY;
+
+Abort        CoUnT       
+------------ ------------
+1            2           
+
+1 rows fetched.
+
+SQL> create table bison_cs_false_1(a int);
+
+Succeed.
+
+SQL> create table bison_cs_falsE_1(a int);
+
+Succeed.
+
+SQL> insert into bison_cs_false_1(a) values(11);
+
+1 rows affected.
+
+SQL> insert into bison_cs_falsE_1(a) values(22);
+
+1 rows affected.
+
+SQL> select /* case_sensitive_names */ cast(TABLE_NAME as varchar(32)) as TABLE_NAME from MY_TABLES where TABLE_NAME = 'bison_cs_false_1';
+
+TABLE_NAME                      
+--------------------------------
+bison_cs_false_1                
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ cast(TABLE_NAME as varchar(32)) as TABLE_NAME from MY_TABLES where TABLE_NAME = 'bison_cs_falsE_1';
+
+TABLE_NAME                      
+--------------------------------
+bison_cs_falsE_1                
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from MY_TAB_COLUMNS where TABLE_NAME = 'bison_cs_tMiX' and COLUMN_NAME in ('falsE_1', 'Abort', 'qMiX');
+
+V           
+------------
+3           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ first_value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ Last_Value(N ignore nulls) over (order by N) as V from (select 1 as N from SYS.SYS_DUMMY) T;
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ "BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ sys."BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ "sys"."BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> create table sys.bison_cs_schemaMiX(ID int, V int);
+
+Succeed.
+
+SQL> insert into "sys".bison_cs_schemaMiX(ID,V) values(1,10);
+
+1 rows affected.
+
+SQL> update sys.bison_cs_schemaMiX set V=11 where ID=1;
+
+1 rows affected.
+
+SQL> select /* case_sensitive_names */ V from "sys".bison_cs_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ sys.bison_cs_schemaMiX.V as V from sys.bison_cs_schemaMiX where ID=1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> delete from "sys".bison_cs_schemaMiX where ID=1;
+
+1 rows affected.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from sys.bison_cs_schemaMiX;
+
+V           
+------------
+0           
+
+1 rows fetched.
+
+SQL> alter table sys.bison_cs_schemaMiX add EXTRA int;
+
+Succeed.
+
+SQL> insert into "sys".bison_cs_schemaMiX(ID,V,EXTRA) values(2,20,30);
+
+1 rows affected.
+
+SQL> select /* case_sensitive_names */ EXTRA as V from sys.bison_cs_schemaMiX;
+
+V           
+------------
+30          
+
+1 rows fetched.
+
+SQL> drop table "sys".bison_cs_schemaMiX purge;
+
+Succeed.
+
+SQL> create or replace profile bison_cs_profMiX limit sessions_per_user unlimited;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BISON_CS_PROFMIX' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> alter profile bison_cs_profMiX limit failed_login_attempts 11;
+
+Succeed.
+
+SQL> alter profile bison_cs_profMiX limit sessions_per_user "unlimited";
+
+OG-00601, [1:56]Sql syntax error: invalid column name 'unlimited'
+SQL> create or replace profile "BisonCsProfQuoted" limit sessions_per_user UnLiMiTeD;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BisonCsProfQuoted' and RESOURCE_NAME = 'SESSIONS_PER_USER' and THRESHOLD = 'UNLIMITED';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> create or replace directory bison_cs_dirMiX as './';
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from MY_OBJECTS where OBJECT_TYPE = 'DIRECTORY' and OBJECT_NAME = 'BISON_CS_DIRMIX';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> create role bison_cs_roleMiX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_ROLES where ROLE = 'BISON_CS_ROLEMIX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> grant read on directory bison_cs_dirMiX to bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX' and PRIVILEGE = 'READ ON DIRECTORY';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> revoke read on directory bison_cs_dIRmIx from bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX' and PRIVILEGE = 'READ ON DIRECTORY';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> create directory "bison_cs_dirMiX" as './';
+
+Succeed.
+
+SQL> grant read on directory sys."bison_cs_dirMiX" to bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'bison_cs_dirMiX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'BISON_CS_DIRMIX';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> revoke read on directory sys."bison_cs_dirMiX" from bison_cs_ROLEMIX;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_CS_ROLEMIX' and OBJECT_NAME = 'bison_cs_dirMiX';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> drop directory "bison_cs_dirMiX";
+
+Succeed.
+
+SQL> drop role bison_cs_roleMiX;
+
+Succeed.
+
+SQL> create tenant bison_cs_teMiX tablespaces (USERS);
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from ADM_TENANTS where NAME = 'BISON_CS_TEMIX';
+
+V
+-
+1
+
+1 rows fetched.
+
+SQL> create tenant bison_cs_tEmIx tablespaces (USERS);
+
+OG-00753, The object tenant BISON_CS_TEMIX already exists.
+SQL> drop tenant bison_cs_temix;
+
+Succeed.
+
+SQL> select cast(count(*) as char(1)) as V from sys.dual where 1 = 0;
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> select cast("PMIX" as char(1)) as V from (select 1 as K, 9 as V from SYS.SYS_DUMMY) pivot (max(V) for K in (1 as pMiX));
+
+V
+-
+9
+
+1 rows fetched.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ a as V from bison_cs_false_1;
+
+V           
+------------
+11          
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ a as V from bison_cs_falsE_1;
+
+V           
+------------
+22          
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ falsE_1 as PlainMiX, Abort as "QuotedMiX", "qMiX" from sys.bison_cs_tMiX;
+
+PlainMiX     QuotedMiX    qMiX        
+------------ ------------ ------------
+1            2            3           
+
+1 rows fetched.
+
+SQL> select /* case_sensitive_names */ sys."BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+
+V           
+------------
+17          
+
+1 rows fetched.
+
+SQL> alter profile bison_cs_profMiX limit failed_login_attempts 12;
+
+Succeed.
+
+SQL> select /* case_sensitive_names */ cast(count(*) as int) as V from ADM_PROFILES where PROFILE = 'BISON_CS_PROFMIX' and RESOURCE_NAME = 'FAILED_LOGIN_ATTEMPTS' and THRESHOLD = '12';
+
+V           
+------------
+1           
+
+1 rows fetched.
+
+SQL> drop profile bison_cs_profMiX;
+
+Succeed.
+
+SQL> drop profile "BisonCsProfQuoted";
+
+Succeed.
+
+SQL> drop directory bison_cs_dirMiX;
+
+Succeed.
+
+SQL> drop function "BisonCsFuncMiX";
+
+Succeed.
+
+SQL> drop table bison_cs_tMiX purge;
+
+Succeed.
+
+SQL> drop table bison_cs_false_1 purge;
+
+Succeed.
+
+SQL> drop table bison_cs_falsE_1 purge;
+
+Succeed.
+
+SQL> 
+
+

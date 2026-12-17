@@ -1806,7 +1806,11 @@ static status_t db_grant_objpriv_to_role(knl_handle_t session, void *def, knl_ho
 
     /* not granted the privilege to the role yet */
     priv_item.objowner = owner_uid;
-    cm_text2str_with_upper(&grant_def->objname, priv_item.objname, OG_NAME_BUFFER_SIZE);
+    if (grant_def->objtype == OBJ_TYPE_DIRECTORY) {
+        OG_RETURN_IFERR(cm_text2str(&grant_def->objname, priv_item.objname, OG_NAME_BUFFER_SIZE));
+    } else {
+        cm_text2str_with_upper(&grant_def->objname, priv_item.objname, OG_NAME_BUFFER_SIZE);
+    }
     /* the largest objtype is not larger than uint32 */
     priv_item.objtype = (uint32)grant_def->objtype;
 
@@ -3152,7 +3156,7 @@ static status_t db_exec_grant_write_table(knl_handle_t session, knl_grant_def_t 
             priv = (knl_priv_def_t *)cm_galist_get(&def->privs, j);
             if (def->objtype == OBJ_TYPE_DIRECTORY) {
                 bool32 dire_exists = OG_FALSE;
-                if (db_fetch_directory_path(session, T2S(&def->objname), NULL, 0, &dire_exists) != OG_SUCCESS) {
+                if (db_directory_exists(session, &def->objname, &dire_exists) != OG_SUCCESS) {
                     return OG_ERROR;
                 }
 

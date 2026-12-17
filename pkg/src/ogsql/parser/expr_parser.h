@@ -215,24 +215,24 @@ static inline status_t sql_word_as_func(sql_stmt_t *stmt, word_t *word, var_word
 }
 
 static inline status_t sql_expr_copy_func_name(sql_stmt_t *stmt, expr_tree_t *list_expr,
-    word_type_t word_type, sql_text_t *sql_text, sql_text_t *dst)
+    sql_text_t *sql_text, sql_text_t *dst)
 {
     sql_text->value = list_expr->root->value.v_text;
     sql_text->loc = list_expr->root->loc;
-    return sql_copy_object_name_loc(stmt->context,
-        list_expr->root->ident_quoted ? WORD_TYPE_DQ_STRING : word_type, sql_text, dst);
+    dst->loc = sql_text->loc;
+    return sql_copy_text(stmt->context, &sql_text->value, &dst->value);
 }
 
 static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, var_word_t *var_word)
 {
-    /* the caller should check the list content, it should be all const string epxr in the list */
+    /* Bison supplies normalized name components as constant string expressions.
+     * Copy them without folding again, so quoted function and package names keep their spelling. */
     expr_tree_t *list_expr = cm_galist_get(list, 0);
     sql_text_t sql_text;
     sql_text.value = list_expr->root->value.v_text;
     sql_text.loc = list_expr->root->loc;
     if (list->count == 1) {
-        OG_RETURN_IFERR(
-            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -242,13 +242,12 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
         var_word->func.user.value = CM_NULL_TEXT;
         var_word->func.user.loc = sql_text.loc;
     } else if (list->count == 2) {
-        OG_RETURN_IFERR(sql_copy_object_name_loc(stmt->context, WORD_TYPE_UNKNOWN,
-                                                 &sql_text, &var_word->func.org_user));
-        OG_RETURN_IFERR(sql_copy_object_name_prefix_tenant_loc(stmt, WORD_TYPE_UNKNOWN,
-                                                               &sql_text, &var_word->func.user));
+        /* The first component may be a package or a schema: preserve the package
+         * candidate and normalize only the schema candidate as a user name. */
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.org_user));
+        OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        OG_RETURN_IFERR(
-            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
@@ -258,11 +257,9 @@ static inline status_t sql_expr_list_as_func(sql_stmt_t *stmt, galist_t *list, v
     } else if (list->count == 3) {
         OG_RETURN_IFERR(sql_copy_name_prefix_tenant_loc(stmt, &sql_text, &var_word->func.user));
         list_expr = cm_galist_get(list, 1);
-        OG_RETURN_IFERR(
-            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_UNKNOWN, &sql_text, &var_word->func.pack));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.pack));
         list_expr = cm_galist_get(list, 2);
-        OG_RETURN_IFERR(
-            sql_expr_copy_func_name(stmt, list_expr, WORD_TYPE_FUNCTION, &sql_text, &var_word->func.name));
+        OG_RETURN_IFERR(sql_expr_copy_func_name(stmt, list_expr, &sql_text, &var_word->func.name));
 
         /* we will deal with args later */
         var_word->func.args.value = CM_NULL_TEXT;
