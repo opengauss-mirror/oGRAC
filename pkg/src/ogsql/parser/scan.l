@@ -403,7 +403,8 @@ ident_cont        [A-Za-z\200-\377_0-9\$\#]
 identifier        {ident_start}{ident_cont}*
 
 typecast        "::"
-plus_join        "(+)"
+plus_join_start  "("{space}*"+"{space}*
+plus_join        {plus_join_start}")"
 dot_dot            \.\.
 colon_equals    ":="
 para_equals    "=>"
@@ -942,8 +943,14 @@ other            .
                     return PARA_EQUALS;
                 }
 
+"("{space}+       |
+{plus_join_start} |
 {self}            {
                     SET_YYLLOC();
+                    /* An incomplete (+) prefix starts an ordinary parenthesized expression. */
+                    if (yyleng > 1) {
+                        yyless(1);
+                    }
                     /*
                      * Get the semicolon which is not in proc body nor in the '( )', treat it
                      * as end flag of a single query and store it in locationlist.
