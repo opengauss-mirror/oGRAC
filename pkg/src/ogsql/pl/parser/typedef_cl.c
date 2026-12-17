@@ -2538,20 +2538,6 @@ static status_t plc_bison_copy_decl_name(pl_compiler_t *compiler, char *src, tex
     return pl_copy_name(compiler->entity, &name, dst);
 }
 
-static status_t plc_bison_check_attr_duplicate(pl_compiler_t *compiler, plv_record_t *record, char *attr_name,
-    source_location_t loc)
-{
-    text_t attr_text;
-    cm_str2text(attr_name, &attr_text);
-    plv_record_attr_t *attr =
-        udt_seek_field_by_name(compiler->stmt, record, (sql_text_t*)&attr_text, !IS_CASE_INSENSITIVE);
-    if (attr != NULL) {
-        OG_SRC_THROW_ERROR(loc, ERR_DUPLICATE_NAME, "attribute", attr_name);
-        return OG_ERROR;
-    }
-    return OG_SUCCESS;
-}
-
 static status_t plc_bison_check_record_attr_array(plv_record_attr_t *attr, source_location_t loc)
 {
     if (attr->type == UDT_SCALAR && attr->scalar_field->type_mode.is_array) {
@@ -2605,6 +2591,7 @@ static status_t plc_bison_compile_type_record_def(pl_compiler_t *compiler, plv_d
 {
     plv_record_attr_t *attr = NULL;
     record_attr_t *attr_def = NULL;
+    word_t field = { 0 };
     pl_entity_t *pl_entity = compiler->entity;
 
     decl->typdef.type = PLV_RECORD;
@@ -2613,14 +2600,17 @@ static status_t plc_bison_compile_type_record_def(pl_compiler_t *compiler, plv_d
 
     for (uint32 i = 0; i < record_attrs->count; i++) {
         attr_def = (record_attr_t *)cm_galist_get(record_attrs, i);
-        OG_RETURN_IFERR(plc_bison_check_attr_duplicate(compiler, &decl->typdef.record, attr_def->name, attr_def->loc));
+        field.type = attr_def->quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT;
+        field.loc = attr_def->loc;
+        cm_str2text(attr_def->name, &field.text.value);
+        OG_RETURN_IFERR(plc_check_attr_duplicate(compiler, &decl->typdef.record, &field));
 
         attr = udt_record_alloc_attr((void *)pl_entity, &decl->typdef.record);
         if (attr == NULL) {
             pl_check_and_set_loc(attr_def->loc);
             return OG_ERROR;
         }
-        OG_RETURN_IFERR(plc_bison_copy_decl_name(compiler, attr_def->name, &attr->name));
+        OG_RETURN_IFERR(pl_copy_object_name_ci(pl_entity, field.type, &field.text.value, &attr->name));
 
         if (attr_def->type->pl_rowtype || attr_def->type->pl_type) {
             OG_RETURN_IFERR(plc_bison_compile_inherit_record_attr(compiler, decls, attr, attr_def));

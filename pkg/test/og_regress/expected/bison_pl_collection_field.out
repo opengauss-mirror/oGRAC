@@ -1,0 +1,81 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (id NUMBER, "itemLabel" VARCHAR2(10));
+  3     TYPE tab_t IS TABLE OF rec_t;
+  4     items tab_t;
+  5     k INT := 1;
+  6     v NUMBER;
+  7 BEGIN
+  8     SELECT n, txt BULK COLLECT INTO items
+  9     FROM (SELECT 2 n, 'two' txt FROM sys_dummy UNION ALL SELECT 1 n, 'one' txt FROM sys_dummy)
+ 10     ORDER BY n;
+ 11     FOR i IN items.FIRST .. items.LAST LOOP
+ 12         DBE_OUTPUT.PRINT_LINE(items(i).id || '=' || items(i)."itemLabel");
+ 13     END LOOP;
+ 14     SELECT items(k + 1).id INTO v FROM sys_dummy;
+ 15     DBE_OUTPUT.PRINT_LINE('second=' || v);
+ 16 END;
+ 17 /
+
+1=one
+2=two
+second=2
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (id NUMBER);
+  3     TYPE tab_t IS TABLE OF rec_t;
+  4     items tab_t;
+  5 BEGIN
+  6     DBE_OUTPUT.PRINT_LINE(items(1).missing);
+  7 END;
+  8 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[6:36] PLC-00916 PL/SQL:syntax error(invalid field name 'MISSING')
+
+SQL>
+SQL> DECLARE
+  2     TYPE tab_t IS TABLE OF NUMBER;
+  3     items tab_t := tab_t(10);
+  4 BEGIN
+  5     DBE_OUTPUT.PRINT_LINE(items(1).id);
+  6 END;
+  7 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[5:27] PLC-00601 Sql syntax error: record collection element expected
+
+SQL>
+SQL> DECLARE
+  2     TYPE tab_t IS TABLE OF NUMBER;
+  3     items tab_t := tab_t(10);
+  4 BEGIN
+  5     DBE_OUTPUT.PRINT_LINE('scalar=' || items(1));
+  6 END;
+  7 /
+
+scalar=10
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
