@@ -2871,7 +2871,54 @@ SQL> INSERT INTO salary_updates VALUES (3, 7000, SYSDATE); -- 新员工王五
 
 1 rows affected.
 
-SQL> 
+SQL> COMMIT;
+
+Succeed.
+
+SQL>
+SQL> -- MERGE accepts block comments after branch keywords with and without an INSERT column list.
+SQL> MERGE INTO employees e USING salary_updates s ON (e.emp_id = s.emp_id)
+  2 WHEN MATCHED THEN UPDATE SET e.salary = s.new_salary
+  3 WHEN NOT MATCHED THEN INSERT/*+parallel(16)*/ (salary, emp_id) VALUES (s.new_salary, s.emp_id);
+
+2 rows affected.
+
+SQL> SELECT emp_id, salary FROM employees ORDER BY emp_id;
+
+EMP_ID                                   SALARY
+---------------------------------------- ----------------------------------------
+1                                        5500
+2                                        6000
+3                                        7000
+
+3 rows fetched.
+
+SQL> ROLLBACK;
+
+Succeed.
+
+SQL>
+SQL> MERGE INTO employees e USING salary_updates s ON (e.emp_id = s.emp_id)
+  2 WHEN MATCHED THEN UPDATE /*+parallel(2)*/ SET e.salary = s.new_salary
+  3 WHEN NOT MATCHED THEN INSERT /* new employee */ VALUES (s.emp_id, 'new', s.new_salary, s.update_date);
+
+2 rows affected.
+
+SQL> SELECT emp_id, salary FROM employees ORDER BY emp_id;
+
+EMP_ID                                   SALARY
+---------------------------------------- ----------------------------------------
+1                                        5500
+2                                        6000
+3                                        7000
+
+3 rows fetched.
+
+SQL> ROLLBACK;
+
+Succeed.
+
+SQL>
 SQL> MERGE INTO employees e
   2 USING salary_updates s
   3 ON (e.emp_id = s.emp_id)

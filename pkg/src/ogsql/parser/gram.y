@@ -7865,8 +7865,9 @@ opt_merge_where_condition:
             WHERE cond_tree_expr                { $$ = $2; }
             | /* EMPTY */                       { $$ = NULL; }        ;
 
+/* Consume branch comments like the native parser. Only MERGE supplies statement hints. */
 merge_update:
-            UPDATE SET set_clause_list
+            UPDATE hint_string SET set_clause_list
                 {
                     sql_update_t *update_context = NULL;
                     if (sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, sizeof(sql_update_t), (void **)&update_context) != OG_SUCCESS) {
@@ -7875,13 +7876,13 @@ merge_update:
                     if (sql_init_update(og_yyget_extra(yyscanner)->core_yy_extra.stmt, update_context) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init sql_update_t failed.");
                     }
-                    BISON_ABORT_IFERR(cm_galist_copy(update_context->pairs, $3));
+                    BISON_ABORT_IFERR(cm_galist_copy(update_context->pairs, $4));
                     $$ = update_context;
                 }
         ;
 
 merge_insert:
-            INSERT '(' insert_column_list ')' values_clause
+            INSERT hint_string '(' insert_column_list ')' values_clause
                 {
                     sql_insert_t *insert_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -7892,9 +7893,9 @@ merge_insert:
                         parser_abort_or_yyerror("init insert context failed ");
                     }
                     insert_ctx->flags |= INSERT_COLS_SPECIFIED;
-                    insert_ctx->pairs = $5;
+                    insert_ctx->pairs = $6;
                     column_value_pair_t *pair = NULL;
-                    galist_t *columns = $3;
+                    galist_t *columns = $4;
                     column_parse_info *column = NULL;
                     if (insert_ctx->pairs->count != columns->count) {
                         parser_yyerror("insert columns and values not matched");
@@ -7907,7 +7908,7 @@ merge_insert:
                     insert_ctx->pairs_count = ((column_value_pair_t*)cm_galist_get(insert_ctx->pairs, 0))->exprs->count;
                     $$ = insert_ctx;
                 }
-            | INSERT values_clause
+            | INSERT hint_string values_clause
                 {
                     sql_insert_t *insert_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -7917,7 +7918,7 @@ merge_insert:
                     if (sql_init_insert(stmt, insert_ctx) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init insert context failed ");
                     }
-                    insert_ctx->pairs = $2;
+                    insert_ctx->pairs = $3;
                     insert_ctx->pairs_count = ((column_value_pair_t*)cm_galist_get(insert_ctx->pairs, 0))->exprs->count;
                     $$ = insert_ctx;
                 }

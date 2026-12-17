@@ -912,6 +912,20 @@ CREATE TABLE salary_updates (
 );
 INSERT INTO salary_updates VALUES (1, 5500, SYSDATE); -- 张三加薪
 INSERT INTO salary_updates VALUES (3, 7000, SYSDATE); -- 新员工王五
+COMMIT;
+
+-- MERGE accepts block comments after branch keywords with and without an INSERT column list.
+MERGE INTO employees e USING salary_updates s ON (e.emp_id = s.emp_id)
+WHEN MATCHED THEN UPDATE SET e.salary = s.new_salary
+WHEN NOT MATCHED THEN INSERT/*+parallel(16)*/ (salary, emp_id) VALUES (s.new_salary, s.emp_id);
+SELECT emp_id, salary FROM employees ORDER BY emp_id;
+ROLLBACK;
+
+MERGE INTO employees e USING salary_updates s ON (e.emp_id = s.emp_id)
+WHEN MATCHED THEN UPDATE /*+parallel(2)*/ SET e.salary = s.new_salary
+WHEN NOT MATCHED THEN INSERT /* new employee */ VALUES (s.emp_id, 'new', s.new_salary, s.update_date);
+SELECT emp_id, salary FROM employees ORDER BY emp_id;
+ROLLBACK;
 
 MERGE INTO employees e
 USING salary_updates s
