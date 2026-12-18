@@ -2186,7 +2186,8 @@ void buf_leave_page(knl_session_t *session, bool32 changed)
             buf_pin_gbp_changed_page(session, ctrl);
             ctrl->is_readonly = 1;
             session->changed_pages[session->changed_count++] = ctrl;
-            if (ENABLE_PARA_LOG_FLUSH(session)) {
+            /* Replay applies existing redo without a local WAL copy to settle PENDING. */
+            if (ENABLE_PARA_LOG_FLUSH(session) && session->atomic_op) {
                 para_log_note_page_redo(session, ctrl);
             }
             knl_panic_log(session->changed_count <= KNL_MAX_ATOMIC_PAGES,

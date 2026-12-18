@@ -60,12 +60,15 @@ typedef struct st_para_repl_pos {
 } para_repl_pos_t;
 
 bool32 para_repl_read_durable_cut(knl_session_t *session, uint32 lane, para_repl_pos_t *position, int32 *lrc);
+bool32 para_repl_read_durable_progress(knl_session_t *session, uint32 lane, para_repl_pos_t *position,
+    int32 *lrc, uint64 *lsn, date_t *flush_time);
 bool32 para_repl_same_file(const para_repl_pos_t *left, const para_repl_pos_t *right);
 bool32 para_repl_position_valid(const para_repl_layout_t *layout, uint32 lane, const para_repl_pos_t *position);
 bool32 para_repl_range_follows(const para_repl_layout_t *layout, uint32 lane,
     const para_repl_pos_t *expected, const para_repl_pos_t *start, uint32 bytes);
 
 status_t para_repl_load_layout(knl_session_t *session, uint32 source, bool32 sender, para_repl_layout_t *layout);
+status_t para_repl_try_load_layout(knl_session_t *session, uint32 source, para_repl_layout_t *layout);
 status_t para_repl_make_plan(const para_repl_layout_t *layout, uint32 channels, para_repl_plan_t *plan);
 uint64 para_repl_all_lanes(uint32 lanes);
 const para_repl_file_map_t *para_repl_map_file(const para_repl_layout_t *layout, uint32 lane, uint32 slot);

@@ -560,10 +560,14 @@ finished:
 
 static int redo_mb_initialize_internal(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot, int parallel)
 {
+    /* A parallel BUILD can seal an absent source. Encoding below validates
+     * its membership version before either existing bank is cleared. */
+    uint32_t required = parallel ? (REDO_MB_INITIALIZED | REDO_MB_PARALLEL | REDO_MB_CERTIFICATE) :
+        (REDO_MB_INITIALIZED | REDO_MB_CONTINUOUS);
     if (!redo_mb_io_valid(io) || io->write == NULL || io->sync == NULL || snapshot == NULL ||
         snapshot->identity.node_id >= REDO_MB_SOURCE_COUNT ||
-        snapshot->flags != (parallel ? (REDO_MB_INITIALIZED | REDO_MB_PARALLEL | REDO_MB_CERTIFICATE) :
-            (REDO_MB_INITIALIZED | REDO_MB_CONTINUOUS)) || snapshot->reuse.prepared ||
+        (snapshot->flags != required && (!parallel || snapshot->flags != (required | REDO_MB_FINAL))) ||
+        snapshot->reuse.prepared ||
         (parallel && (snapshot->frontier_lsn == 0 || snapshot->frontier_lsn == UINT64_MAX)) ||
         redo_mb_point_compare(&snapshot->receive_end, &snapshot->continuous_end) != 0 ||
         snapshot->receive_end.lfn != snapshot->continuous_end.lfn) {

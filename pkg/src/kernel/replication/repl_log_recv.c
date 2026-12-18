@@ -6725,6 +6725,20 @@ static status_t lrcv_process_abr_req(lrcv_context_t *lrcv, rep_abr_req_t *abr_re
     return status;
 }
 
+status_t lrcv_para_receive_control(lrcv_context_t *receiver, const rep_abr_req_t *request)
+{
+    if (!para_log_dual_cluster_enabled(receiver->session) ||
+        request->blk_size != receiver->session->kernel->attr.page_size) {
+        return OG_ERROR;
+    }
+    uint32 size = sizeof(rep_msg_header_t) + sizeof(rep_abr_resp_t) + request->blk_size;
+    OG_RETURN_IFERR(cm_aligned_malloc(size, "parallel ABR response", &receiver->send_buf.read_buf));
+    rep_abr_req_t copy = *request;
+    status_t status = lrcv_process_abr_req(receiver, &copy);
+    cm_aligned_free(&receiver->send_buf.read_buf);
+    return status;
+}
+
 static bool32 lrcv_recovery_route_ready(knl_session_t *session, cluster_view_t *view, bool32 *full_restart)
 {
     knl_instance_t *kernel = session->kernel;
@@ -6790,13 +6804,14 @@ void lrcv_para_peer_view(knl_session_t *session, para_repl_channel_resp_t *respo
     }
 }
 
-status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_route_probe_req_t *req)
+status_t lrcv_process_route_probe_with_buffer(lrcv_context_t *lrcv, uint32 type,
+    const rep_route_probe_req_t *req, char *response_buffer)
 {
     if (!(db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session)) ||
-        (type != REP_ROUTE_PROBE_REQ && type != REP_ROUTE_REBALANCE_PROBE_REQ)) {
+        (type != REP_ROUTE_PROBE_REQ && type != REP_ROUTE_REBALANCE_PROBE_REQ) || response_buffer == NULL) {
         return OG_ERROR;
     }
-    rep_msg_header_t *resp_hdr = (rep_msg_header_t *)lrcv->send_buf.read_buf.aligned_buf;
+    rep_msg_header_t *resp_hdr = (rep_msg_header_t *)response_buffer;
     bool32 rebalance_probe = (type == REP_ROUTE_REBALANCE_PROBE_REQ);
     rep_route_probe_resp_t *resp = NULL;
     rep_route_recovery_probe_resp_t *recovery_resp = NULL;
@@ -6805,7 +6820,7 @@ status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_r
     uint64 *view_version = NULL;
     if (rebalance_probe) {
         rebalance_resp = (rep_route_rebalance_probe_resp_t *)
-            (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+            (response_buffer + sizeof(rep_msg_header_t));
         errno_t rebalance_err = memset_sp(rebalance_resp, sizeof(*rebalance_resp), 0,
                                            sizeof(*rebalance_resp));
         knl_securec_check(rebalance_err);
@@ -6814,7 +6829,7 @@ status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_r
         view_version = &rebalance_resp->view_version;
     } else {
         recovery_resp = (rep_route_recovery_probe_resp_t *)
-            (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+            (response_buffer + sizeof(rep_msg_header_t));
         knl_securec_check(memset_sp(recovery_resp, sizeof(*recovery_resp), 0, sizeof(*recovery_resp)));
         resp = &recovery_resp->route;
     }
@@ -6888,11 +6903,16 @@ status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_r
         sizeof(rep_route_rebalance_probe_resp_t) :
         (recovery_ready ? sizeof(rep_route_recovery_probe_resp_t) : sizeof(rep_route_probe_resp_t)));
     resp_hdr->type = rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_RESP : REP_ROUTE_PROBE_RESP;
-    if (cs_write_stream(lrcv->pipe, (char *)resp_hdr, resp_hdr->size,
+    if (cs_write_stream(lrcv->pipe, response_buffer, resp_hdr->size,
                         (int32)cm_atomic_get((atomic_t *)&kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
         return OG_ERROR;
     }
     return OG_SUCCESS;
+}
+
+status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_route_probe_req_t *req)
+{
+    return lrcv_process_route_probe_with_buffer(lrcv, type, req, lrcv->send_buf.read_buf.aligned_buf);
 }
 
 static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
@@ -7394,7 +7414,7 @@ static status_t lrcv_send_cluster_switch_request(lrcv_context_t *lrcv)
     return OG_SUCCESS;
 }
 
-static status_t lrcv_send_record_backupset(lrcv_context_t *lrcv)
+status_t lrcv_send_record_backupset(lrcv_context_t *lrcv)
 {
     bak_context_t *bak_ctx = &lrcv->session->kernel->backup_ctx;
     bak_record_t *record = &bak_ctx->bak.record;
@@ -7733,6 +7753,10 @@ bool32 lrcv_switchover_enabled(knl_session_t *session)
 
 void lrcv_trigger_backup_task(knl_session_t *session)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        para_repl_backup_trigger(session);
+        return;
+    }
     lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     if (lrcv == NULL) {
         return;
@@ -7752,6 +7776,9 @@ void lrcv_trigger_backup_task(knl_session_t *session)
 
 status_t lrcv_wait_task_process(knl_session_t *session)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        return para_repl_backup_wait(session);
+    }
     lrcv_context_t *lrcv = lrcv_get_local_stream(session);
     if (lrcv == NULL) {
         OG_THROW_ERROR(ERR_SEND_RECORD_REQ_FAILED);

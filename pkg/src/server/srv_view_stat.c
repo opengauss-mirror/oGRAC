@@ -16,6 +16,7 @@
 #include "knl_database.h"
 #include "dtc_database.h"
 #include "knl_parallel_log.h"
+#include "repl_para_channel.h"
 #include "dtc_drc.h"
 #include "cm_log.h"
 #include "knl_interface.h"
@@ -3063,6 +3064,216 @@ static status_t vw_para_log_writer_fetch(knl_handle_t session, knl_cursor_t *cur
     return OG_SUCCESS;
 }
 
+static knl_column_t g_para_repl_lane_columns[] = {
+    {0, "DIRECTION", 0, 0, OG_TYPE_VARCHAR, 8, 0, 0, OG_TRUE, 0, {0}},
+    {1, "SOURCE_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {2, "ARCH_DEST_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {3, "LANE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {4, "CHANNEL_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {5, "CHANNEL_COUNT", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {6, "CONNECTED", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {7, "INITIALIZED", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {8, "SYNC_ACTIVE", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {9, "GENERATION", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {10, "RST_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {11, "ASN", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {12, "FILE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {13, "DURABLE_OFFSET", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {14, "REQUEST_SEQUENCE", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {15, "ACK_SEQUENCE", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {16, "MAILBOX_REVISION", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {17, "PUBLISHED_REVISION", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {18, "ERROR_STAGE", 0, 0, OG_TYPE_VARCHAR, 24, 0, 0, OG_TRUE, 0, {0}},
+    {19, "ERROR_RESULT", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
+    {20, "FAILURE_COUNT", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {21, "PUBLISH_RESULT", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
+    {22, "PUBLISH_FAILURE_COUNT", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {23, "LOCAL_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {24, "NEED_REPAIR", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {25, "REPAIR_REASON", 0, 0, OG_TYPE_VARCHAR, 32, 0, 0, OG_TRUE, 0, {0}},
+    {26, "PRIMARY_VIEW_VERSION", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {27, "PRIMARY_LIVE_SOURCES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {28, "ACTIVE_ARCH_DEST_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {29, "PEER_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {30, "PEER_LIVE_SOURCES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {31, "PEER_FINAL_SOURCES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {32, "RECOVERY_SOURCE", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {33, "RECOVERY_RESULT", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
+    {34, "SOURCE_FINAL", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {35, "PEER_COMPLETE_FRONTIER", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {36, "LOCAL_DURABLE_POINT", 0, 0, OG_TYPE_VARCHAR, 96, 0, 0, OG_TRUE, 0, {0}},
+    {37, "SENT_POINT", 0, 0, OG_TYPE_VARCHAR, 96, 0, 0, OG_TRUE, 0, {0}},
+    {38, "RECEIVED_POINT", 0, 0, OG_TYPE_VARCHAR, 96, 0, 0, OG_TRUE, 0, {0}},
+    {39, "INFLIGHT_BYTES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {40, "DURABLE_ACK_LATENCY_US", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {41, "APPLIED_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {42, "PERSISTED_CHECKPOINT_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {43, "CERTIFIED_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {44, "SAME_FILE_BACKLOG_BYTES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {45, "PRIMARY_CURR_POINT", 0, 0, OG_TYPE_VARCHAR, 96, 0, 0, OG_TRUE, 0, {0}},
+    {46, "SOURCE_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {47, "BACKLOG_BYTES", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {48, "FLUSH_LAG_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {49, "REPLAY_LAG_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {50, "LAG_SAMPLE_AGE_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {51, "LOCAL_FLUSHED_LRC", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
+};
+#define PARA_REPL_LANE_COLS (sizeof(g_para_repl_lane_columns) / sizeof(knl_column_t))
+
+/* A point is rst/asn/global-file-id/end-offset. Offsets from different
+ * generations are never subtracted to invent a byte lag. */
+static status_t vw_para_repl_position(row_assist_t *ra, const para_repl_pos_t *point)
+{
+    if (point->asn == 0 || point->asn == OG_INVALID_ASN) {
+        return row_put_null(ra);
+    }
+    char text[96];
+    PRTS_RETURN_IFERR(snprintf_s(text, sizeof(text), sizeof(text) - 1, "%u/%u/%u/%llu",
+        point->rst_id, point->asn, point->file_id, (unsigned long long)point->end_offset));
+    return row_put_str(ra, text);
+}
+
+static status_t vw_para_repl_lane_fetch(knl_handle_t handle, knl_cursor_t *cursor)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    if (!para_log_dual_cluster_enabled(session)) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    uint32 owners = OG_MAX_PHYSICAL_STANDBY + (DB_IS_PRIMARY(&session->kernel->db) ? 0 : OG_MAX_INSTANCES);
+    uint64 index = cursor->rowid.vmid;
+    para_repl_lane_stat_t stat;
+    while (index < (uint64)owners * CPU_SEG_MAX_NUM) {
+        uint32 send_span = OG_MAX_PHYSICAL_STANDBY * CPU_SEG_MAX_NUM;
+        uint32 key = index < send_span ? ((uint32)index | PARA_REPL_STAT_SEND_FLAG) : (uint32)index - send_span;
+        index++;
+        if (para_repl_lane_stat(session, key, &stat)) {
+            row_assist_t ra;
+            row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, PARA_REPL_LANE_COLS);
+            OG_RETURN_IFERR(row_put_str(&ra, stat.sending ? "SEND" : "RECEIVE"));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.source));
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.destination));
+            } else {
+                OG_RETURN_IFERR(row_put_null(&ra));
+            }
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.lane));
+            if (stat.channels == 0) OG_RETURN_IFERR(row_put_null(&ra));
+            else OG_RETURN_IFERR(row_put_uint32(&ra, stat.channel));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.channels));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.connected));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.initialized));
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.synchronous));
+            } else {
+                OG_RETURN_IFERR(row_put_null(&ra));
+            }
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.generation));
+            if (stat.initialized) {
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.durable.rst_id));
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.durable.asn));
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.durable.file_id));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.durable.end_offset));
+            } else {
+                for (uint32 i = 0; i < 4; i++) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                }
+            }
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.sequence));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.acknowledged));
+                OG_RETURN_IFERR(row_put_null(&ra));
+                OG_RETURN_IFERR(row_put_null(&ra));
+            } else {
+                OG_RETURN_IFERR(row_put_null(&ra));
+                OG_RETURN_IFERR(row_put_null(&ra));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.revision));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.published_revision));
+            }
+            OG_RETURN_IFERR(row_put_str(&ra, para_repl_error_stage_name(stat.error_stage)));
+            OG_RETURN_IFERR(row_put_int32(&ra, stat.error_result));
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.failure_count));
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_null(&ra));
+                OG_RETURN_IFERR(row_put_null(&ra));
+            } else {
+                OG_RETURN_IFERR(row_put_int32(&ra, stat.publish_result));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.publish_failures));
+            }
+            OG_RETURN_IFERR(row_put_uint32(&ra, session->kernel->id));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.repair_reason != PARA_REPL_REPAIR_NONE));
+            OG_RETURN_IFERR(row_put_str(&ra, para_repl_repair_reason_name(stat.repair_reason)));
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.primary_version));
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.primary_sources));
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.active_destination));
+                if (stat.peer_node == OG_INVALID_ID32) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                } else {
+                    OG_RETURN_IFERR(row_put_uint32(&ra, stat.peer_node));
+                }
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.peer_sources));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.peer_finals));
+                if (stat.recovery_source == OG_INVALID_ID32) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                } else {
+                    OG_RETURN_IFERR(row_put_uint32(&ra, stat.recovery_source));
+                }
+                OG_RETURN_IFERR(row_put_int32(&ra, stat.recovery_result));
+                OG_RETURN_IFERR(row_put_null(&ra));
+            } else {
+                for (uint32 i = 0; i < 6; i++) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                }
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.source_final));
+            }
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.peer_complete_frontier));
+            } else {
+                OG_RETURN_IFERR(row_put_null(&ra));
+            }
+            OG_RETURN_IFERR(vw_para_repl_position(&ra, &stat.local_tail));
+            OG_RETURN_IFERR(vw_para_repl_position(&ra, &stat.sent));
+            OG_RETURN_IFERR(vw_para_repl_position(&ra, &stat.received));
+            if (stat.sending) {
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.inflight_bytes));
+                if (stat.ack_latency_us == 0) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                } else {
+                    OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.ack_latency_us));
+                }
+            } else {
+                OG_RETURN_IFERR(row_put_null(&ra));
+                OG_RETURN_IFERR(row_put_null(&ra));
+            }
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.applied_lsn));
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.checkpoint_lsn));
+            OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.certified_lsn));
+            if (stat.backlog_bytes < 0) {
+                OG_RETURN_IFERR(row_put_null(&ra));
+            } else {
+                OG_RETURN_IFERR(row_put_int64(&ra, stat.backlog_bytes));
+            }
+            OG_RETURN_IFERR(vw_para_repl_position(&ra, &stat.primary_tail));
+            if (stat.primary_tail.asn == 0) OG_RETURN_IFERR(row_put_null(&ra));
+            else OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.source_lsn));
+            if (stat.total_backlog_bytes < 0) OG_RETURN_IFERR(row_put_null(&ra));
+            else OG_RETURN_IFERR(row_put_int64(&ra, stat.total_backlog_bytes));
+            OG_RETURN_IFERR(row_put_int64(&ra, stat.flush_lag_ms));
+            OG_RETURN_IFERR(row_put_int64(&ra, stat.replay_lag_ms));
+            if (stat.sample_age_ms == OG_INVALID_ID64) OG_RETURN_IFERR(row_put_null(&ra));
+            else OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.sample_age_ms));
+            if (stat.local_flushed_lrc < 0) OG_RETURN_IFERR(row_put_null(&ra));
+            else OG_RETURN_IFERR(row_put_int32(&ra, stat.local_flushed_lrc));
+            cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);
+            cursor->rowid.vmid = index;
+            return OG_SUCCESS;
+        }
+    }
+    cursor->eof = OG_TRUE;
+    return OG_SUCCESS;
+}
+
 // one node view
 VW_DECL dv_memstat = { "SYS", "DV_MEM_STATS", MEMSTAT_COLS, g_memstat_columns, vw_memstat_open, vw_memstat_fetch };
 VW_DECL dv_sysstat = { "SYS", "DV_SYS_STATS", SYSSTAT_COLS, g_sysstat_columns, vw_sysstat_open, vw_sysstat_fetch };
@@ -3122,6 +3333,10 @@ VW_DECL dv_rcy_throughput = {
 VW_DECL dv_para_log_writer = {
     "SYS", "DV_PARA_LOG_WRITER", PARA_LOG_WRITER_COLS, g_para_log_writer_columns, vw_common_open,
     vw_para_log_writer_fetch
+};
+VW_DECL dv_para_repl_lanes = {
+    "SYS", "DV_PARA_REPL_LANES", PARA_REPL_LANE_COLS, g_para_repl_lane_columns,
+    vw_common_open, vw_para_repl_lane_fetch
 };
 // multi node view
 VW_DECL dv_latch = { "SYS", "DV_LATCHS", LATCH_COLS, g_latch_columns, vw_latch_open, vw_latch_fetch };
@@ -3190,6 +3405,9 @@ dynview_desc_t *vw_describe_stat(uint32 id)
 
         case DYN_VIEW_PARA_LOG_WRITER:
             return &dv_para_log_writer;
+
+        case DYN_VIEW_PARA_REPL_LANES:
+            return &dv_para_repl_lanes;
 
         default:
             return NULL;

@@ -45,6 +45,8 @@ typedef enum en_para_repl_repair_reason {
 /* A required retired source generation has no online or archived copy. */
 #define PARA_REPL_SOURCE_LOST 1001
 #define PARA_REPL_SOURCE_CORRUPT 1002
+/* Valid groups were read, but no complete aligned frame fits this window. */
+#define PARA_REPL_SOURCE_NEED_MORE 1003
 #define PARA_REPL_REPAIR_LANE_OFFSET 16u
 #define PARA_REPL_REPAIR_REASON_OFFSET 20u
 /* Parallel digest: signature[0:8], lanes[8:12], repair[16:24], reuse demand[24:32]. */
@@ -67,8 +69,10 @@ typedef struct st_para_repl_range {
 status_t para_repl_validate_payload(const para_repl_layout_t *layout, const para_repl_range_t *range,
     const char *payload, uint32 size, uint64 *max_lsn);
 /* Select a complete aligned prefix from a bounded disk read; never skip corrupt groups. */
+/* NEED_MORE requires a larger window, not a repair decision. */
 status_t para_repl_frame_prefix(const para_repl_layout_t *layout, para_repl_range_t *range,
     const char *payload, uint32 available, uint32 *bytes);
+status_t para_repl_grow_buffer(aligned_buf_t *buffer, uint32 *capacity);
 status_t para_repl_payload_bounds(const para_repl_layout_t *layout, const para_repl_range_t *range,
     const char *payload, uint32 size, uint64 *lowest, uint64 *highest);
 /* Recovery stops at the first invalid suffix; the caller enforces its published durable floor. */

@@ -21,6 +21,7 @@
 #include "dtc_dc.h"
 #include "dtc_txn_hot.h"
 #include "knl_table.h"
+#include "knl_parallel_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -342,6 +343,12 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
         return ret;
     }
 
+    /* The donor holds ctrl_latch while the standby initializes redo files. Bound one
+     * remote release attempt, never the BUILD lock or the caller's DDL wait. */
+    bool32 watch_build = lock_id->type == DR_TYPE_DDL && lock_id->id == DR_ID_DATABASE_CTRL &&
+        release_timeout_ticks == OG_INVALID_ID32 && para_log_dual_cluster_enabled(session);
+    date_t build_deadline = 0;
+
     for (;;) {
         lock_res = drc_get_local_resx_without_create(lock_id);
         if (lock_res == NULL) {
@@ -362,6 +369,15 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
             drc_unlock_local_resx(lock_res);
             OG_LOG_RUN_WAR("[DLS] lock type is DR_TYPE_SHUTDOWN, do not wait for release");
             return OG_ERROR;
+        }
+
+        if (watch_build && build_deadline == 0 && session->kernel->backup_ctx.bak.is_building) {
+            build_deadline = cm_monotonic_now() + MICROSECS_PER_SECOND;
+        } else if (build_deadline != 0 && cm_monotonic_now() >= build_deadline) {
+            *failure = DLS_FAILURE_RELEASE_TIMEOUT;
+            lock_res->is_releasing = OG_FALSE;
+            drc_unlock_local_resx(lock_res);
+            return OG_EAGAIN;
         }
 
         if (release_timeout_ticks != OG_INVALID_ID32 && times >= release_timeout_ticks) {
@@ -656,6 +672,10 @@ status_t dls_process_ask_master_for_latch(knl_session_t *session, mes_message_t 
                     return OG_ERROR;
                 }
                 drc_cancel_lock_owner_request(req_info.inst_id, lock_id);
+                if (ret == OG_EAGAIN && lock_id->type == DR_TYPE_DDL && lock_id->id == DR_ID_DATABASE_CTRL &&
+                    para_log_dual_cluster_enabled(session)) {
+                    return ret;
+                }
                 if (failure == DLS_FAILURE_BTREE_SPLITTING) {
                 } else {
                     OG_LOG_RUN_ERR("[DLS] owner(%u) release latch(%u/%u/%u/%u/%u) failed, requester(%u/%u), "

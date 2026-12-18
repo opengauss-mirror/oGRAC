@@ -24,6 +24,7 @@
 #include "dtc_ckpt.h"
 #include "cm_malloc.h"
 #include "knl_log_file.h"
+#include "repl_para_store.h"
 
 #define BAK_GET_CTRL_RETRY_TIMES 3
 #define ARCH_FORCE_ARCH_CHECK_INTERVAL_MS 1000
@@ -1219,8 +1220,63 @@ status_t dtc_bak_get_node_ctrl_by_instance(knl_session_t *session, uint32 target
     return dtc_bak_get_node_ctrl_request(session, target_id, node_ctrl, OG_FALSE);
 }
 
+static status_t dtc_bak_para_build_standby(knl_session_t *session, uint64 floor, dtc_node_ctrl_t *node)
+{
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) && DB_IS_OPEN(session)) {
+        para_repl_layout_t *layout = malloc(sizeof(*layout));
+        redo_mb_snapshot_t *snapshot = malloc(sizeof(*snapshot));
+        if (layout == NULL || snapshot == NULL) {
+            free(layout);
+            free(snapshot);
+            return OG_ERROR;
+        }
+        para_repl_pos_t cuts[CPU_SEG_MAX_NUM];
+        latch_t *reader = &session->kernel->redo_source_ctx.read_latch[session->kernel->id];
+        status_t status = OG_EAGAIN;
+        for (uint32 attempt = 0; attempt < BAK_GET_CTRL_RETRY_TIMES; attempt++) {
+            if (attempt != 0) cm_sleep(10);
+            if (session->killed || session->canceled || session->force_kill) {
+                status = OG_ERROR;
+                break;
+            }
+            /* Never wait for ctrl_lock under reader. Retry the whole snapshot
+             * after dropping reader so a pending checkpoint can complete. */
+            cm_latch_s(reader, session->id, OG_FALSE, NULL);
+            status = para_repl_try_load_layout(session, session->kernel->id, layout);
+            if (status == OG_SUCCESS) status = para_repl_cascade_snapshot(session, layout, snapshot, cuts);
+            if (status == OG_SUCCESS && snapshot->frontier_lsn < floor) status = OG_EAGAIN;
+            if (status == OG_SUCCESS) {
+                if (cm_spin_try_lock(&session->kernel->db.ctrl_lock)) {
+                    *node = *dtc_my_ctrl(session);
+                    cm_spin_unlock(&session->kernel->db.ctrl_lock);
+                } else {
+                    status = OG_EAGAIN;
+                }
+            }
+            cm_unlatch(reader, NULL);
+            if (status != OG_EAGAIN) break;
+        }
+        if (status == OG_SUCCESS) {
+            knl_securec_check(memset_sp(node->redo_build_last_lfn, sizeof(node->redo_build_last_lfn), 0,
+                sizeof(node->redo_build_last_lfn)));
+            for (uint32 id = 0; id < layout->file_hwm; id++) {
+                const redo_mb_file_t *file = &snapshot->files[id];
+                if (file->flags & REDO_MB_FILE_READY)
+                    node->redo_build_last_lfn[id] = ((uint64)file->asn << 32) | file->committed_end;
+            }
+            node->redo_build_end.lsn = snapshot->frontier_lsn;
+        }
+        free(layout);
+        free(snapshot);
+        return status;
+    }
+    return OG_ERROR;
+}
+
 static status_t dtc_bak_para_build_local(knl_session_t *session, uint64 floor, dtc_node_ctrl_t *node)
 {
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db))
+        return dtc_bak_para_build_standby(session, floor, node);
     if (!para_log_dual_cluster_enabled(session) || !DB_IS_PRIMARY(&session->kernel->db) || !DB_IS_OPEN(session)) {
         return OG_ERROR;
     }

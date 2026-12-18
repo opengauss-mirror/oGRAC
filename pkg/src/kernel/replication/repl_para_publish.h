@@ -21,6 +21,8 @@ status_t para_repl_report_damage(knl_session_t *session, uint32 source, uint32 l
     uint64 owner_epoch, uint64 build_id);
 status_t para_repl_reuse_checkpoint(knl_session_t *session, const redo_mb_snapshot_t *snapshot);
 status_t para_repl_mailbox_check(knl_session_t *session, const redo_mb_snapshot_t *snapshot);
+/* Read-latch holders must release it on OG_EAGAIN before retrying. */
+status_t para_repl_mailbox_try_check(knl_session_t *session, const redo_mb_snapshot_t *snapshot);
 status_t para_repl_mailbox_apply(knl_session_t *session, const redo_mb_snapshot_t *snapshot);
 status_t para_repl_mailbox_pending(knl_session_t *session, bool32 *pending, uint64 *bytes, bool32 *immediate);
 status_t para_repl_mailbox_limit(knl_session_t *session, uint64 *limit);

@@ -330,6 +330,8 @@ typedef struct __attribute__((aligned(128))) st_para_log_context {
         uint32 file_id;
         int32 lrc;
         uint64 end_offset;
+        uint64 lsn; /* telemetry only; coherent with the post-sync cut */
+        date_t flush_time;
     } repl_tail;
 
     atomic32_t session_bind_cpu;
@@ -504,6 +506,20 @@ typedef struct st_para_log_rcy_cursor {
     uint32 tail_file;
     int64 tail_end;
     uint64 tail_max_lsn;
+    /* Primary parallel replication only: CURRENT's physical tail, independent
+     * of checkpoint filtering. Consumed only when no replay tail was found. */
+    struct {
+        bool32 enabled;
+        bool32 seen;
+        bool32 valid;
+        bool32 complete;
+        bool32 suffix; /* invalid/unwritten suffix; a later valid group is a hole */
+        uint32 slot;
+        int64 end;
+        int64 payload_end; /* preserve the valid prefix when its last block is partial */
+        int64 clear_end;
+        uint64 max_lsn;
+    } source_tail;
     para_log_rcy_idx_ent_t *idx; /* when non-NULL idx_cap is allocated count; when NULL cap/count must be 0 */
     uint32 idx_count;
     uint32 idx_cap;

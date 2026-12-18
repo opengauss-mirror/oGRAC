@@ -13,6 +13,7 @@
 #include "knl_context.h"
 #include "knl_ckpt.h"
 #include "repl_para_publish.h"
+#include "repl_log_replay.h"
 #include "repl_para_layout.h"
 #include "repl_para_channel.h"
 #include "dtc_database.h"
@@ -51,13 +52,25 @@ static void para_repl_cache_publication(knl_session_t *session, const redo_mb_sn
         cm_spin_unlock(&ctx->lock);
         return;
     }
-    ctx->para_cache_sequence[snapshot->identity.node_id] = snapshot->sequence;
+    uint32 source = snapshot->identity.node_id;
+    ctx->para_cache_sequence[source] = snapshot->sequence;
+    ctx->para_view[source].certified_lsn = (snapshot->flags & REDO_MB_CERTIFICATE) ? snapshot->frontier_lsn : 0;
+    ctx->para_view[source].reason = PARA_REPL_REPAIR_NONE;
     if (snapshot->final_point.lfn > __atomic_load_n(&ctx->para_primary_view, __ATOMIC_RELAXED)) {
         __atomic_store_n(&ctx->para_primary_view, snapshot->final_point.lfn, __ATOMIC_RELEASE);
     }
     uint64 bit = UINT64_C(1) << snapshot->identity.node_id;
     bool32 final = (snapshot->flags & REDO_MB_FINAL) != 0;
     if (snapshot->flags & REDO_MB_REBUILD) {
+        uint32 lane, reason;
+        knl_securec_check(memcpy_sp(&lane, sizeof(lane), snapshot->last_batch_digest + PARA_REPL_REPAIR_LANE_OFFSET,
+            sizeof(lane)));
+        knl_securec_check(memcpy_sp(&reason, sizeof(reason), snapshot->last_batch_digest + PARA_REPL_REPAIR_REASON_OFFSET,
+            sizeof(reason)));
+        if (lane < session->kernel->db.ctrl.core.para_log_groups && reason < PARA_REPL_REPAIR_REASON_COUNT) {
+            ctx->para_view[source].lane = lane;
+            ctx->para_view[source].reason = reason;
+        }
         __atomic_fetch_or(&ctx->para_repair_sources, bit, __ATOMIC_RELEASE);
     } else if (ctx->para_damage[snapshot->identity.node_id].reason == PARA_REPL_REPAIR_NONE) {
         __atomic_fetch_and(&ctx->para_repair_sources, ~bit, __ATOMIC_RELEASE);
@@ -84,7 +97,11 @@ void para_repl_reset_peer_state(knl_session_t *session)
     cm_spin_lock(&ctx->lock, NULL);
     for (uint32 node = 0; node < OG_MAX_INSTANCES; node++) {
         ctx->para_cache_sequence[node] = 0;
+        ctx->para_view[node].certified_lsn = 0;
+        ctx->para_view[node].reason = PARA_REPL_REPAIR_NONE;
         __atomic_store_n(&ctx->para_final_version[node], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->para_applied_lsn[node], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->para_checkpoint_lsn[node], 0, __ATOMIC_RELEASE);
         ctx->para_damage[node].reason = PARA_REPL_REPAIR_NONE;
     }
     __atomic_store_n(&ctx->para_live_sources, 0, __ATOMIC_RELEASE);
@@ -137,6 +154,16 @@ status_t para_repl_refresh_peer_state(knl_session_t *session)
         }
         if (status == OG_SUCCESS && exists && para_repl_mailbox_check(session, snapshot) == OG_SUCCESS) {
             para_repl_cache_publication(session, snapshot, build);
+            log_point_t applied = {0};
+            lrpl_read_dtc_curr_point(session, node, &applied);
+            __atomic_store_n(&ctx->para_applied_lsn[node], applied.lsn, __ATOMIC_RELEASE);
+            dtc_node_ctrl_t control;
+            if (redo_mailbox_read_node(session, node, &control) == OG_SUCCESS) {
+                __atomic_store_n(&ctx->para_checkpoint_lsn[node], control.rcy_point.lsn, __ATOMIC_RELEASE);
+                /* On a receiving node that does not own replay, the persisted
+                 * checkpoint is a conservative, cluster-visible applied cut. */
+                __atomic_store_n(&ctx->para_applied_lsn[node], MAX(applied.lsn, control.rcy_point.lsn), __ATOMIC_RELEASE);
+            }
             cuts[node] = (para_repl_source_cut_t){snapshot->final_point.lfn,
                 (snapshot->flags & REDO_MB_CERTIFICATE) ? snapshot->frontier_lsn : 0,
                 (snapshot->flags & REDO_MB_FINAL) != 0};
@@ -144,6 +171,7 @@ status_t para_repl_refresh_peer_state(knl_session_t *session)
             cm_spin_lock(&ctx->lock, NULL);
             if (build == session->kernel->db.ctrl.core.redo_build_id &&
                 __atomic_load_n(&ctx->files_ready, __ATOMIC_ACQUIRE)) {
+                ctx->para_view[node].certified_lsn = 0;
                 __atomic_store_n(&ctx->para_final_version[node], 0, __ATOMIC_RELEASE);
                 __atomic_fetch_and(&ctx->para_live_sources, ~(UINT64_C(1) << node), __ATOMIC_RELEASE);
             }
@@ -197,8 +225,15 @@ status_t para_repl_report_damage(knl_session_t *session, uint32 source, uint32 l
     for (uint32 retry = 0; retry < 3; retry++) {
         bool32 exists = OG_FALSE;
         status = redo_mailbox_load(session, source, snapshot, &exists);
+        if (status == OG_SUCCESS && exists && build_id == session->kernel->db.ctrl.core.redo_build_id &&
+            snapshot->owner_epoch == owner_epoch) {
+            /* Replay corruption can be reported while read_latch S is held.
+             * Queue a busy validation for the background publisher instead of
+             * waiting for a checkpoint's ctrl_lock with the read latch pinned. */
+            status = para_repl_mailbox_try_check(session, snapshot);
+        }
         if (status != OG_SUCCESS || !exists || build_id != session->kernel->db.ctrl.core.redo_build_id ||
-            snapshot->owner_epoch != owner_epoch || para_repl_mailbox_check(session, snapshot) != OG_SUCCESS) {
+            snapshot->owner_epoch != owner_epoch) {
             if (status != OG_SUCCESS) {
                 /* The caller already diagnosed a published range. A temporary
                  * failure to reload control files must not lose that report. */
@@ -271,7 +306,8 @@ status_t para_repl_reuse_checkpoint(knl_session_t *session, const redo_mb_snapsh
     return ckpt_request_reuse(session, snapshot->identity.node_id, demand == 0 ? NULL : &target);
 }
 
-status_t para_repl_mailbox_check(knl_session_t *session, const redo_mb_snapshot_t *snapshot)
+static status_t para_repl_mailbox_check_impl(knl_session_t *session, const redo_mb_snapshot_t *snapshot,
+    bool32 nowait)
 {
     if (!para_log_dual_cluster_enabled(session) || !(snapshot->flags & REDO_MB_PARALLEL) ||
         redo_mb_validate(snapshot) != REDO_MB_OK) {
@@ -281,7 +317,12 @@ status_t para_repl_mailbox_check(knl_session_t *session, const redo_mb_snapshot_
     if (layout == NULL) {
         return OG_ERROR;
     }
-    status_t status = para_repl_load_layout(session, snapshot->identity.node_id, OG_FALSE, layout);
+    status_t status = nowait ? para_repl_try_load_layout(session, snapshot->identity.node_id, layout) :
+        para_repl_load_layout(session, snapshot->identity.node_id, OG_FALSE, layout);
+    if (status != OG_SUCCESS) {
+        free(layout);
+        return status;
+    }
     uint64 signature;
     uint32 lanes;
     knl_securec_check(memcpy_sp(&signature, sizeof(signature), snapshot->last_batch_digest, sizeof(signature)));
@@ -343,6 +384,16 @@ status_t para_repl_mailbox_check(knl_session_t *session, const redo_mb_snapshot_
     }
     free(layout);
     return status;
+}
+
+status_t para_repl_mailbox_check(knl_session_t *session, const redo_mb_snapshot_t *snapshot)
+{
+    return para_repl_mailbox_check_impl(session, snapshot, OG_FALSE);
+}
+
+status_t para_repl_mailbox_try_check(knl_session_t *session, const redo_mb_snapshot_t *snapshot)
+{
+    return para_repl_mailbox_check_impl(session, snapshot, OG_TRUE);
 }
 
 status_t para_repl_mailbox_apply(knl_session_t *session, const redo_mb_snapshot_t *snapshot)

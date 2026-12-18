@@ -982,6 +982,13 @@ def check_build_conditions(data, instance):
     return ok, parameters
 
 
+PARALLEL_SUMMARY_FIELDS = (
+    "SOURCE_NODE_ID", "ARCH_DEST_ID", "ACTIVE_ARCH_DEST_ID", "PEER_NODE_ID",
+    "LANE_COUNT", "CHANNEL_COUNT", "BOUND_CHANNELS", "READY_LANES", "CAUGHT_UP_LANES",
+    "CERTIFIED_LSN", "COMPLETE_LSN", "NEED_REPAIR",
+)
+
+
 def command_stat(data):
     probe = probe_instance(data)
     if probe.kind == "STOPPED":
@@ -1046,52 +1053,79 @@ def command_stat(data):
         print("数据库角色 : 查询失败：{}".format(error))
         exit_code = 1
 
-    if role == "PRIMARY":
+    parallel = False
+    try:
+        parameters = runtime_parameters(data, ["ENABLE_DUAL_CLUSTER", "ENABLE_PARA_LOG_FLUSH"])
+        parallel = all(parameters.get(name, {}).get("runtime", "").upper() == "TRUE"
+                       for name in ("ENABLE_DUAL_CLUSTER", "ENABLE_PARA_LOG_FLUSH"))
+    except SqlError as error:
+        print("复制模式查询失败：{}".format(error))
+        exit_code = 1
+    if parallel:
+        print("复制模式 : 并行刷盘双集群；摘要见 SYS.DV_PARA_REPL_STATUS，逐 lane 明细见 SYS.DV_PARA_REPL_LANES")
         print()
-        print("---------------- 发送流 ----------------")
+        print("---------------- 并行复制源状态 ----------------")
+        fields = ("DIRECTION", "STATUS", "LOCAL_NODE_ID") + PARALLEL_SUMMARY_FIELDS + (
+            "PEER_HOST", "PEER_PORT", "SYNC_ACTIVE")
         try:
-            rows = query_rows(
-                data,
-                "SELECT THREAD#, STATUS, LOCAL_HOST, ROLE_VALID, NET_MODE, PEER_HOST, PEER_PORT, "
-                "LOCAL_SEND_POINT, PEER_FLUSH_POINT, PEER_CONTFLUSH_POINT, PEER_BUILDING, "
-                "LOCAL_LFN, LOCAL_LSN, PEER_LFN, PEER_LSN, FLUSH_LAG, REPLAY_LAG "
-                "FROM SYS.DV_HA_SYNC_INFO",
-            )
+            rows = query_rows(data, "SELECT " + ", ".join(fields) + " FROM SYS.DV_PARA_REPL_STATUS")
+            if not rows:
+                print("无并行复制源记录；不能据此判断已经同步")
+            for index, row in enumerate(rows, 1):
+                if index > 1:
+                    print()
+                print_fields([(name, row.get(name, "")) for name in fields])
         except SqlError as error:
-            print("发送流查询失败：{}".format(error))
-            rows = None
+            print("并行复制源查询失败（请确认实例已更新并行观测视图）：{}".format(error))
             exit_code = 1
-        if rows is not None and not rows:
-            print("无发送流记录")
-        for index, row in enumerate(rows or [], 1):
-            if index > 1:
-                print()
-            print_fields([
-                ("THREAD#", row.get("THREAD#", "")),
-                ("STATUS", row.get("STATUS", "")),
-                ("LOCAL_HOST", row.get("LOCAL_HOST", "")),
-                ("ROLE_VALID", row.get("ROLE_VALID", "")),
-                ("NET_MODE", row.get("NET_MODE", "")),
-                ("PEER_HOST", row.get("PEER_HOST", "")),
-                ("PEER_PORT", row.get("PEER_PORT", "")),
-                ("LOCAL_SEND_POINT", row.get("LOCAL_SEND_POINT", "")),
-                ("PEER_FLUSH_POINT", row.get("PEER_FLUSH_POINT", "")),
-                ("PEER_CONTFLUSH_POINT", row.get("PEER_CONTFLUSH_POINT", "")),
-                ("PEER_BUILDING", row.get("PEER_BUILDING", "")),
-                ("LOCAL_LFN", row.get("LOCAL_LFN", "")),
-                ("LOCAL_LSN", row.get("LOCAL_LSN", "")),
-                ("PEER_LFN", row.get("PEER_LFN", "")),
-                ("PEER_LSN", row.get("PEER_LSN", "")),
-                ("FLUSH_LAG", format_lag(row.get("FLUSH_LAG", ""), "落盘")),
-                ("REPLAY_LAG", format_lag(row.get("REPLAY_LAG", ""), "回放")),
-            ])
+
+    if role == "PRIMARY":
+        if not parallel:
+            print()
+            print("---------------- 发送流 ----------------")
+            try:
+                rows = query_rows(
+                    data,
+                    "SELECT THREAD#, STATUS, LOCAL_HOST, ROLE_VALID, NET_MODE, PEER_HOST, PEER_PORT, "
+                    "LOCAL_SEND_POINT, PEER_FLUSH_POINT, PEER_CONTFLUSH_POINT, PEER_BUILDING, "
+                    "LOCAL_LFN, LOCAL_LSN, PEER_LFN, PEER_LSN, FLUSH_LAG, REPLAY_LAG "
+                    "FROM SYS.DV_HA_SYNC_INFO",
+                )
+            except SqlError as error:
+                print("发送流查询失败：{}".format(error))
+                rows = None
+                exit_code = 1
+            if rows is not None and not rows:
+                print("无发送流记录")
+            for index, row in enumerate(rows or [], 1):
+                if index > 1:
+                    print()
+                print_fields([
+                    ("THREAD#", row.get("THREAD#", "")),
+                    ("STATUS", row.get("STATUS", "")),
+                    ("LOCAL_HOST", row.get("LOCAL_HOST", "")),
+                    ("ROLE_VALID", row.get("ROLE_VALID", "")),
+                    ("NET_MODE", row.get("NET_MODE", "")),
+                    ("PEER_HOST", row.get("PEER_HOST", "")),
+                    ("PEER_PORT", row.get("PEER_PORT", "")),
+                    ("LOCAL_SEND_POINT", row.get("LOCAL_SEND_POINT", "")),
+                    ("PEER_FLUSH_POINT", row.get("PEER_FLUSH_POINT", "")),
+                    ("PEER_CONTFLUSH_POINT", row.get("PEER_CONTFLUSH_POINT", "")),
+                    ("PEER_BUILDING", row.get("PEER_BUILDING", "")),
+                    ("LOCAL_LFN", row.get("LOCAL_LFN", "")),
+                    ("LOCAL_LSN", row.get("LOCAL_LSN", "")),
+                    ("PEER_LFN", row.get("PEER_LFN", "")),
+                    ("PEER_LSN", row.get("PEER_LSN", "")),
+                    ("FLUSH_LAG", format_lag(row.get("FLUSH_LAG", ""), "落盘")),
+                    ("REPLAY_LAG", format_lag(row.get("REPLAY_LAG", ""), "回放")),
+                ])
         print()
         print("---------------- 归档目标（DEST_2/DEST_3） ----------------")
         try:
             rows = query_rows(
                 data,
                 "SELECT DEST_NAME, STATUS, DESTINATION FROM SYS.DV_ARCHIVE_DEST_STATUS "
-                "WHERE DEST_ID IN (2, 3)",
+                "WHERE DEST_NAME IN ('ARCHIVE_DEST_2', 'ARCHIVE_DEST_3')",
             )
         except SqlError as error:
             print("归档目标查询失败：{}".format(error))
@@ -1108,29 +1142,30 @@ def command_stat(data):
                 ("DESTINATION", row.get("DESTINATION", "")),
             ])
     elif role == "PHYSICAL_STANDBY":
-        print()
-        print("---------------- 接收流（RFS） ----------------")
-        try:
-            rows = query_rows(
-                data,
-                "SELECT NODE_ID, STATUS, PRIMARY_CURR_POINT, FLUSH_POINT FROM SYS.DV_STANDBYS "
-                "WHERE PROCESS = 'RFS'",
-            )
-        except SqlError as error:
-            print("RFS 接收流查询失败：{}".format(error))
-            rows = None
-            exit_code = 1
-        if rows is not None and not rows:
-            print("无 RFS 接收流")
-        for index, row in enumerate(rows or [], 1):
-            if index > 1:
-                print()
-            print_fields([
-                ("NODE_ID", row.get("NODE_ID", "")),
-                ("STATUS", row.get("STATUS", "")),
-                ("PRIMARY_CURR_POINT", row.get("PRIMARY_CURR_POINT", "")),
-                ("FLUSH_POINT", row.get("FLUSH_POINT", "")),
-            ])
+        if not parallel:
+            print()
+            print("---------------- 接收流（RFS） ----------------")
+            try:
+                rows = query_rows(
+                    data,
+                    "SELECT NODE_ID, STATUS, PRIMARY_CURR_POINT, FLUSH_POINT FROM SYS.DV_STANDBYS "
+                    "WHERE PROCESS = 'RFS'",
+                )
+            except SqlError as error:
+                print("RFS 接收流查询失败：{}".format(error))
+                rows = None
+                exit_code = 1
+            if rows is not None and not rows:
+                print("无 RFS 接收流")
+            for index, row in enumerate(rows or [], 1):
+                if index > 1:
+                    print()
+                print_fields([
+                    ("NODE_ID", row.get("NODE_ID", "")),
+                    ("STATUS", row.get("STATUS", "")),
+                    ("PRIMARY_CURR_POINT", row.get("PRIMARY_CURR_POINT", "")),
+                    ("FLUSH_POINT", row.get("FLUSH_POINT", "")),
+                ])
         print()
         print("---------------- 回放（MRP） ----------------")
         try:
@@ -1155,6 +1190,54 @@ def command_stat(data):
     elif role:
         print("数据库角色 : {}（未知角色，跳过复制状态）".format(role))
 
+    if parallel:
+        print()
+        print("---------------- 并行 lane 进度 ----------------")
+        progress_fields = (
+            "DIRECTION", "SOURCE_NODE_ID", "ARCH_DEST_ID", "LANE_ID", "CHANNEL_ID",
+            "LOCAL_DURABLE_POINT", "SENT_POINT", "RECEIVED_POINT", "PRIMARY_CURR_POINT",
+            "SOURCE_LSN", "APPLIED_LSN", "PERSISTED_CHECKPOINT_LSN", "CERTIFIED_LSN",
+            "BACKLOG_BYTES", "INFLIGHT_BYTES", "FLUSH_LAG_MS", "REPLAY_LAG_MS",
+            "DURABLE_ACK_LATENCY_US", "LAG_SAMPLE_AGE_MS",
+        )
+        try:
+            rows = query_rows(data, "SELECT {} FROM SYS.DV_PARA_REPL_LANES ORDER BY "
+                              "DIRECTION, SOURCE_NODE_ID, ARCH_DEST_ID, LANE_ID".format(
+                                  ", ".join(progress_fields)))
+            if not rows:
+                print("无并行 lane 进度记录")
+            else:
+                def progress_value(row, name):
+                    value = row.get(name, "")
+                    if value is None or value == "" or (name in ("FLUSH_LAG_MS", "REPLAY_LAG_MS") and str(value) == "-1"):
+                        return "未知"
+                    return str(value)
+
+                points = progress_fields[:9]
+                metrics = ("SOURCE_NODE_ID", "LANE_ID", "CHANNEL_ID") + progress_fields[9:]
+                print_table(points, [[progress_value(row, name) for name in points] for row in rows])
+                print()
+                print_table(metrics, [[progress_value(row, name) for name in metrics] for row in rows])
+                print("点位格式 rst/asn/file/offset；滞后为源端采样值，ACK 耗时独立统计；未知值不代表已追平。")
+        except SqlError as error:
+            print("并行进度查询失败：{}".format(error))
+            exit_code = 1
+        print()
+        print("---------------- 异常 lane ----------------")
+        try:
+            rows = query_rows(data,
+                "SELECT DIRECTION, SOURCE_NODE_ID, ARCH_DEST_ID, LANE_ID, CHANNEL_ID, ERROR_STAGE, "
+                "ERROR_RESULT, REPAIR_REASON, PUBLISH_RESULT FROM SYS.DV_PARA_REPL_LANES "
+                "WHERE NEED_REPAIR = 1 OR ERROR_RESULT <> 0 OR PUBLISH_RESULT <> 0")
+            if not rows:
+                print("未记录 lane 错误；是否追平请结合上述水位及就绪数量判断")
+            for row in rows:
+                print_fields([(name, row.get(name, "")) for name in (
+                    "DIRECTION", "SOURCE_NODE_ID", "ARCH_DEST_ID", "LANE_ID", "CHANNEL_ID",
+                    "ERROR_STAGE", "ERROR_RESULT", "REPAIR_REASON", "PUBLISH_RESULT")])
+        except SqlError as error:
+            print("并行 lane 查询失败（请确认实例已更新并行观测视图）：{}".format(error))
+            exit_code = 1
     return exit_code
 
 

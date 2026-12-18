@@ -29,6 +29,7 @@
 #include "bak_common.h"
 #include "cm_log.h"
 #include "cm_device.h"
+#include "cm_malloc.h"
 #include "srv_instance.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -1080,6 +1081,25 @@ static void para_arch_report_recovery_damage(knl_session_t *session, uint32 node
     }
 }
 
+static status_t para_arch_read_recovery_head(device_type_t type, int32 handle, log_file_head_t *head)
+{
+    /* The slot array and its embedded file heads are not DSS I/O aligned. */
+    log_file_head_t *buffer = cm_malloc_align(FILE_BLOCK_SIZE, sizeof(log_file_head_t));
+    if (buffer == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(log_file_head_t), "parallel archive recovery head");
+        return OG_ERROR;
+    }
+    status_t status = cm_read_device(type, handle, 0, buffer, (int32)sizeof(log_file_head_t));
+    if (status == OG_SUCCESS) {
+        *head = *buffer;
+    } else if (cm_get_error_code() == 0) {
+        /* Some device failures only log a message; SQL still needs an error. */
+        OG_THROW_ERROR(ERR_READ_FILE, EIO);
+    }
+    CM_FREE_PTR(buffer);
+    return status;
+}
+
 status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *cur)
 {
     uint32 start;
@@ -1183,7 +1203,7 @@ status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_l
             free(items);
             return OG_ERROR;
         }
-        if (cm_read_device(type, slot->handle, 0, &slot->file.head, (int32)sizeof(log_file_head_t)) != OG_SUCCESS) {
+        if (para_arch_read_recovery_head(type, slot->handle, &slot->file.head) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[PARA RCY] failed to read archive head %s", arch_ctrl->name);
             cur->arch_count = i + 1;
             para_arch_detach_recovery(cur);

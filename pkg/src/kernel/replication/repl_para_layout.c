@@ -25,7 +25,8 @@ uint64 para_repl_all_lanes(uint32 lanes)
     return lanes == 64 ? OG_INVALID_ID64 : ((UINT64_C(1) << lanes) - 1);
 }
 
-bool32 para_repl_read_durable_cut(knl_session_t *session, uint32 lane, para_repl_pos_t *position, int32 *lrc)
+bool32 para_repl_read_durable_progress(knl_session_t *session, uint32 lane, para_repl_pos_t *position,
+    int32 *lrc, uint64 *lsn, date_t *flush_time)
 {
     if (!para_log_dual_cluster_enabled(session) || !DB_IS_PRIMARY(&session->kernel->db) ||
         !session->kernel->para_log_init || position == NULL ||
@@ -45,9 +46,16 @@ bool32 para_repl_read_durable_cut(knl_session_t *session, uint32 lane, para_repl
         position->reserved = 0;
         position->end_offset = writer->repl_tail.end_offset;
         *lrc = writer->repl_tail.lrc;
+        if (lsn != NULL) *lsn = writer->repl_tail.lsn;
+        if (flush_time != NULL) *flush_time = writer->repl_tail.flush_time;
     }
     cm_spin_unlock(&writer->repl_tail_lock);
     return valid;
+}
+
+bool32 para_repl_read_durable_cut(knl_session_t *session, uint32 lane, para_repl_pos_t *position, int32 *lrc)
+{
+    return para_repl_read_durable_progress(session, lane, position, lrc, NULL, NULL);
 }
 
 bool32 para_repl_same_file(const para_repl_pos_t *left, const para_repl_pos_t *right)
@@ -94,7 +102,8 @@ static uint64 para_repl_hash(uint64 hash, uint64 value)
     return hash;
 }
 
-status_t para_repl_load_layout(knl_session_t *session, uint32 source, bool32 sender, para_repl_layout_t *layout)
+static status_t para_repl_load_layout_impl(knl_session_t *session, uint32 source, bool32 sender,
+    para_repl_layout_t *layout, bool32 nowait)
 {
     knl_instance_t *kernel = session->kernel;
     database_t *db = &kernel->db;
@@ -111,7 +120,13 @@ status_t para_repl_load_layout(knl_session_t *session, uint32 source, bool32 sen
     uint64 signature = para_repl_hash(UINT64_C(14695981039346656037), source);
     signature = para_repl_hash(signature, layout->lane_count);
     status_t result = OG_SUCCESS;
-    cm_spin_lock(&db->ctrl_lock, NULL);
+    if (nowait) {
+        if (!cm_spin_try_lock(&db->ctrl_lock)) {
+            return OG_EAGAIN;
+        }
+    } else {
+        cm_spin_lock(&db->ctrl_lock, NULL);
+    }
     layout->file_hwm = dtc_get_ctrl(session, source)->log_hwm;
     if (layout->file_hwm == 0 || layout->file_hwm > OG_MAX_LOG_FILES) {
         cm_spin_unlock(&db->ctrl_lock);
@@ -180,6 +195,16 @@ status_t para_repl_load_layout(knl_session_t *session, uint32 source, bool32 sen
     }
     layout->signature = signature;
     return OG_SUCCESS;
+}
+
+status_t para_repl_load_layout(knl_session_t *session, uint32 source, bool32 sender, para_repl_layout_t *layout)
+{
+    return para_repl_load_layout_impl(session, source, sender, layout, OG_FALSE);
+}
+
+status_t para_repl_try_load_layout(knl_session_t *session, uint32 source, para_repl_layout_t *layout)
+{
+    return para_repl_load_layout_impl(session, source, OG_FALSE, layout, OG_TRUE);
 }
 
 const para_repl_file_map_t *para_repl_map_file(const para_repl_layout_t *layout, uint32 lane, uint32 slot)
