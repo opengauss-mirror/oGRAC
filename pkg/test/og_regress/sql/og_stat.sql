@@ -21,6 +21,12 @@ drop table t_stat_1;
 -- end of stat
 alter system set sql_stat = false;
 
+create role r_stat_v_database;
+grant select on v$database to r_stat_v_database;
+select count(*) from v$database where current_scn is not null;
+revoke select on v$database from r_stat_v_database;
+drop role r_stat_v_database;
+
 select * from v$sysstat where NAME = 'CPU time' and VALUE < 0; -- 0 row
 
 select count(*) from v$sgastat where value like '0x%';

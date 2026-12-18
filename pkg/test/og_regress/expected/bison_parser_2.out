@@ -1266,7 +1266,7 @@ SQL> alter table bison_t1 add constraint p_key primary key (b) enable disable us
 Succeed.
 
 SQL> 
-SQL> CREATE USER "XBIN" IDENTIFIED BY Huawei123;
+SQL> SQL CONTAINS:CREATE USER OR ROLE;
 
 Succeed.
 

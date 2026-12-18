@@ -1068,6 +1068,8 @@ void ogsql_erase_string(char *str)
     }
 }
 
+#define OGSQL_ACCOUNT_MASK "SQL CONTAINS:CREATE USER OR ROLE"
+
 void ogsql_regular_match_sensitive(const char *sql, uint32 sql_len, text_t *output_sql)
 {
     text_t matched_sql;
@@ -1082,6 +1084,23 @@ void ogsql_regular_match_sensitive(const char *sql, uint32 sql_len, text_t *outp
         if (matched == OG_TRUE) {
             matched_sql.str = g_key_pattern[match_type].type_desc;
             matched_sql.len = (uint32)strlen(g_key_pattern[match_type].type_desc);
+        }
+    }
+#else
+    int32 pos = 0;
+    cm_text_reg_match(&matched_sql, "^\\s*CREATE\\s+(USER|ROLE)\\b[\\s\\S]*?\\bIDENTIFIED\\s+BY\\b", &pos, CHARSET_GBK);
+    if (pos != 0) {
+        // Spool receives raw lines, while -a adds its own statement terminator.
+        bool32 newline = CM_TEXT_END(&matched_sql) == '\n';
+        bool32 crlf = newline && CM_TEXT_SECONDTOLAST(&matched_sql) == '\r';
+        cm_rtrim_text(&matched_sql);
+        bool32 terminated = CM_TEXT_END(&matched_sql) == ';';
+        if (crlf) {
+            cm_str2text(terminated ? OGSQL_ACCOUNT_MASK ";\r\n" : OGSQL_ACCOUNT_MASK "\r\n", &matched_sql);
+        } else if (newline) {
+            cm_str2text(terminated ? OGSQL_ACCOUNT_MASK ";\n" : OGSQL_ACCOUNT_MASK "\n", &matched_sql);
+        } else {
+            cm_str2text(terminated ? OGSQL_ACCOUNT_MASK ";" : OGSQL_ACCOUNT_MASK, &matched_sql);
         }
     }
 #endif
