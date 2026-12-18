@@ -29,6 +29,18 @@
 #define CM_DL_PROC_VER (1)
 #define CM_MAX_RETRY_WAIT_TIME_MS (200)
 
+/*
+ * Disk lock timestamps are shared between CMS and DSS, whose g_timer()
+ * host_tz_offset may differ (CMS may be UTC+8 while DSS writes UTC).  Use
+ * UTC for every timestamp persisted to the lock device or compared across
+ * processes; cm_now() must not be used here because it adds the local
+ * process's timezone offset.
+ */
+static inline date_t cm_dl_shared_now(void)
+{
+    return cm_utc_now();
+}
+
 typedef enum e_lockstatus { LS_NO_LOCK = 0, LS_PRE_LOCK = 1, LS_LOCKED = 2 } lockstatus_t;
 typedef enum e_locktype { LT_NORMAL = 0, LT_LEASE = 1} locktype_t;
 typedef enum e_checkperiod {CP_PRE_CHECK = 0, CP_CONFIRM = 1} checkperiod_t;
@@ -200,6 +212,30 @@ int cm_dl_dealloc(unsigned int lock_id)
     return OG_SUCCESS;
 }
 
+/*
+ * Both cm_dl_getlockstat() and cm_dl_check_lock() read the peer slots.  Keep
+ * the lease heartbeat observation in one place so a peer that has already
+ * been watched for a full lease through cm_dl_getowner() is not given a
+ * second full lease window when cm_dl_lock() later calls cm_dl_check_lock().
+ */
+static void cm_dl_track_peer_hb(unsigned int lock_id, cm_dl_t *lock_info, unsigned long long inst_id,
+    date_t lock_time)
+{
+    dl_hb_t *hb;
+
+    if (lock_info->type != LT_LEASE || lock_info->hb == NULL || inst_id >= CM_MAX_INST_COUNT) {
+        return;
+    }
+    hb = &lock_info->hb[inst_id];
+    if (lock_time == hb->peer_lock_time) {
+        return;
+    }
+    hb->peer_lock_time = lock_time;
+    hb->lock_hb_time = cm_monotonic_now();
+    LOG("DL:update hb:peer_lock_time=%lld,lock_hb_time=%lld,lock_id:%u.",
+        hb->peer_lock_time, hb->lock_hb_time, lock_id);
+}
+
 static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
 {
     cm_dl_t *lock_info = &g_dl_ctx.lock_info[lock_id];
@@ -215,7 +251,7 @@ static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
         if (inst_id == lock_info->inst_id) {
             continue;
         }
-        
+
         lock_stat = &lock_info->lock_stat[inst_id + 1];
         if (lock_stat->magic != CM_DL_MAGIC) {
             continue;
@@ -236,19 +272,14 @@ static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
 
             dl_hb_t *hb = &lock_info->hb[inst_id];
             LOG("DL:lock_time=%lld,peer_lock_time=%lld,lock_id:%u.", lock_stat->lock_time, hb->peer_lock_time, lock_id);
-            if (lock_stat->lock_time != hb->peer_lock_time) {
-                hb->peer_lock_time = lock_stat->lock_time;
-                hb->lock_hb_time = cm_now();
-                LOG("DL:update hb:peer_lock_time=%lld,lock_hb_time=%lld,lock_id:%u.",
-                    hb->peer_lock_time, hb->lock_hb_time, lock_id);
-            }
+            cm_dl_track_peer_hb(lock_id, lock_info, inst_id, lock_stat->lock_time);
 
-            LOG("DL:now=%lld,lock_hb_time=%lld,lease_ns=%lld.", 
-                cm_now(),
-                hb->lock_hb_time, 
+            LOG("DL:now=%lld,lock_hb_time=%lld,lease_ns=%lld.",
+                cm_monotonic_now(),
+                hb->lock_hb_time,
                 lock_info->lease_sec * MICROSECS_PER_SECOND);
 
-            if (cm_now() - hb->lock_hb_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
+            if (cm_monotonic_now() - hb->lock_hb_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
                 LOG("DL:release lock,inst_id=%llu,lock_id:%u.", inst_id, lock_id);
                 cm_dl_unlock_inner(lock_id, inst_id);
             } else {
@@ -276,7 +307,7 @@ static int cm_dl_lock_inner(unsigned int lock_id)
     lock_stat->magic = CM_DL_MAGIC;
     lock_stat->proc_ver = CM_DL_PROC_VER;
     lock_stat->inst_id = lock_info->inst_id;
-    lock_stat->lock_time = cm_now();
+    lock_stat->lock_time = cm_dl_shared_now();
     lock_stat->locked = LS_PRE_LOCK;
     MEMS_RETURN_IFERR(memcpy_s(lock_stat->data, DISK_LOCK_BODY_LEN, lock_info->data, DISK_LOCK_BODY_LEN));
     ssize_t size = pwrite(
@@ -321,14 +352,14 @@ int cm_dl_lock(unsigned int lock_id, int timeout_ms)
         return CM_DL_ERR_INVALID_LOCK_ID;
     }
 
-    unsigned long long start = cm_now();
+    unsigned long long start = cm_monotonic_now();
     do {
         ret = cm_dl_lock_inner(lock_id);
         if (ret != CM_DL_ERR_OCCUPIED) {
             break;
         }
 
-        unsigned long long now = cm_now();
+        unsigned long long now = cm_monotonic_now();
         if (timeout_ms >= 0) {
             if (now - start > (unsigned long long)timeout_ms * MICROSECS_PER_MILLISEC) {
                 LOG("DL:lock timeout lock_id:%u, start:%llu, end:%llu.", lock_id, start, now);
@@ -360,7 +391,7 @@ static int cm_dl_unlock_inner(unsigned int lock_id, unsigned long long inst_id)
     lock_stat->magic = CM_DL_MAGIC;
     lock_stat->proc_ver = CM_DL_PROC_VER;
     lock_stat->inst_id = inst_id;
-    lock_stat->unlock_time = cm_now();
+    lock_stat->unlock_time = cm_dl_shared_now();
     lock_stat->locked = LS_NO_LOCK;
 
     ssize_t size = 
@@ -428,7 +459,20 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
 
     *lock_stat = NULL;
     for (unsigned long long x_inst_id = 0; x_inst_id < CM_MAX_INST_COUNT; x_inst_id++) {
-        if (lock_stat_x[x_inst_id + 1].locked == LS_LOCKED) {
+        dl_stat_t *peer = &lock_stat_x[x_inst_id + 1];
+
+        /*
+         * The standby polls cm_dl_getowner() every 500ms while a peer owns
+         * the lock.  Track the peer lock_time here too, so when the peer
+         * stops refreshing the observation window already covers the lease
+         * period and cm_dl_check_lock() does not start a second full lease
+         * wait before reclaiming the expired slot.
+         */
+        if (x_inst_id != lock_info->inst_id && peer->magic == CM_DL_MAGIC &&
+            peer->locked != LS_NO_LOCK) {
+            cm_dl_track_peer_hb(lock_id, lock_info, x_inst_id, peer->lock_time);
+        }
+        if (peer->locked == LS_LOCKED) {
             /*
              * An expired lease belongs to a dead owner.  Reporting it as the
              * owner would keep the surviving standby from ever trying to take
@@ -436,15 +480,15 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
              * fault; treat an expired slot as unlocked here.
              */
             if (lock_info->type == LT_LEASE) {
-                unsigned long long now = cm_now();
-                unsigned long long lock_time = lock_stat_x[x_inst_id + 1].lock_time;
+                unsigned long long now = cm_dl_shared_now();
+                unsigned long long lock_time = peer->lock_time;
                 if (now > lock_time &&
                     now - lock_time > (unsigned long long)lock_info->lease_sec * MICROSECS_PER_SECOND) {
                     continue;
                 }
             }
             if (*lock_stat == NULL) {
-                *lock_stat = &lock_stat_x[x_inst_id + 1];
+                *lock_stat = peer;
             } else {
                 LOG("DL:This lock hash more than one owner:inst1=%lld,inst2=%lld.", (*lock_stat)->inst_id, x_inst_id);
                 return CM_DL_ERR_INVALID_LOCKSTAT;
@@ -497,7 +541,7 @@ int cm_dl_get_data(unsigned int lock_id, char* data, uint32 size)
         return OG_SUCCESS;
     }
     cm_dl_t *lock_info = &g_dl_ctx.lock_info[lock_id];
-    unsigned long long now = cm_now();
+    unsigned long long now = cm_dl_shared_now();
     if (lock_info->type == LT_LEASE) {
         if (now > lock_stat->lock_time && now - lock_stat->lock_time > lock_info->lease_sec * MICROSECS_PER_SECOND) {
             LOG("DL:Get lock data, the lock is timeout, lock_time:%llu, now:%llu, release_sec:%u, lock_id:%u.",
