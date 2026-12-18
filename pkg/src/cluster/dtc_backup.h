@@ -124,6 +124,9 @@ EXTER_ATTACK void dtc_process_set_lsn(void *sess, mes_message_t *receive_msg);
 status_t dtc_bak_set_log_point(knl_session_t *session, bak_ctrlinfo_t *ctrlinfo,
                                bool32 update, bool32 force_switch);
 status_t dtc_bak_get_node_ctrl_by_instance(knl_session_t *session, uint32 target_id, dtc_node_ctrl_t *node_ctrl);
+/* BUILD-only request: publish every lane head after a reservation barrier. */
+#define DTC_BAK_PARA_BUILD 0x50424c44U
+status_t dtc_bak_get_para_build_ctrl(knl_session_t *session, uint32 target_id, dtc_node_ctrl_t *node_ctrl);
 status_t dtc_bak_read_all_logfiles(knl_session_t *session);
 status_t dtc_bak_get_node_ctrl_by_device(knl_session_t *session, uint32 node_id);
 status_t dtc_bak_get_ctrl_all(knl_session_t *session);

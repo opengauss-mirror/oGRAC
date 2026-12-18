@@ -25,6 +25,7 @@
 #include "mes_func.h"
 #include "knl_redo_source.h"
 #include "knl_redo_mailbox.h"
+#include "repl_para_layout.h"
 
 #define SUSPEND_INTERVAL 1000
 #define EMPTY_LOG_POINT(pt) (((pt).rst_id == 0) && ((pt).asn == 0) && ((pt).offset == 0) && ((pt).lfn == 0))
@@ -748,6 +749,9 @@ bool32 lrcv_has_active_session(knl_session_t *session)
 
 bool32 lrcv_has_status(knl_session_t *session, lrcv_status_t status)
 {
+    if (para_log_dual_cluster_enabled(session) && status == LRCV_NEED_REPAIR) {
+        return para_repl_receiver_needs_repair(session);
+    }
     if (!db_dual_cluster_enabled(session)) {
         lrcv_context_t *lrcv = &session->kernel->lrcv_mgr.streams[0];
         cm_spin_lock(&lrcv->lock, NULL);
@@ -3073,6 +3077,53 @@ static status_t lrcv_file_init(lrcv_context_t *receiver)
     return status;
 }
 
+static status_t lrcv_para_build_handoff(knl_session_t *session)
+{
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    para_repl_layout_t *layout = malloc(sizeof(*layout));
+    redo_mb_snapshot_t *snapshot = malloc(sizeof(*snapshot));
+    if (layout == NULL || snapshot == NULL) {
+        free(layout);
+        free(snapshot);
+        return OG_ERROR;
+    }
+    status_t status = OG_SUCCESS;
+    for (uint32 id = 0; id < core->node_count && status == OG_SUCCESS; id++) {
+        dtc_node_ctrl_t *node = dtc_get_ctrl(session, id);
+        bool32 exists = OG_FALSE;
+        status = para_repl_load_layout(session, id, OG_FALSE, layout);
+        if (status == OG_SUCCESS) {
+            status = redo_mailbox_recover(session, id, snapshot, &exists);
+        }
+        uint64 signature = 0;
+        if (status == OG_SUCCESS && exists) {
+            knl_securec_check(memcpy_sp(&signature, sizeof(signature), snapshot->last_batch_digest, sizeof(signature)));
+            if (node->redo_build_id != core->redo_build_id ||
+                node->redo_build_id == 0 || signature != layout->signature ||
+                snapshot->frontier_lsn != node->redo_build_end.lsn ||
+                (snapshot->flags & (REDO_MB_PARALLEL | REDO_MB_CERTIFICATE)) !=
+                    (REDO_MB_PARALLEL | REDO_MB_CERTIFICATE)) {
+                status = OG_ERROR;
+            }
+        } else if (status == OG_SUCCESS) {
+            status = OG_ERROR;
+        }
+        if (status == OG_SUCCESS) {
+            status = redo_mailbox_apply(session, snapshot);
+        }
+    }
+    free(snapshot);
+    free(layout);
+    if (status == OG_SUCCESS) {
+        core->redo_build_phase = REDO_BUILD_HANDOFF;
+        status = db_save_core_ctrl(session);
+        if (status != OG_SUCCESS) {
+            core->redo_build_phase = REDO_BUILD_VERIFIED;
+        }
+    }
+    return status;
+}
+
 /* Exclusive BUILD bootstrap runs before files_ready; all runtime publishers
  * remain gated until every source has a stable baseline. */
 status_t lrcv_build_handoff(knl_session_t *session)
@@ -3086,6 +3137,9 @@ status_t lrcv_build_handoff(knl_session_t *session)
     if (core->redo_build_phase != REDO_BUILD_VERIFIED || !rc_is_master()) {
         OG_LOG_RUN_ERR("[BUILD REDO] handoff requires verified layout and the RC master");
         return OG_ERROR;
+    }
+    if (para_log_dual_cluster_enabled(session)) {
+        return lrcv_para_build_handoff(session);
     }
     lrcv_context_t *receiver = calloc(1, sizeof(*receiver));
     if (receiver == NULL) {
@@ -6714,6 +6768,133 @@ static bool32 lrcv_recovery_route_ready(knl_session_t *session, cluster_view_t *
         info->reform_list[REFORM_LIST_LEAVE].inst_id_count == 0;
 }
 
+void lrcv_para_peer_view(knl_session_t *session, para_repl_channel_resp_t *response)
+{
+    cluster_view_t view = {0};
+    rc_get_cluster_view(&view, OG_FALSE);
+    (void)lrcv_recovery_route_ready(session, &view, NULL);
+    response->receiver_node_id = session->kernel->id;
+    response->receiver_epoch = session->kernel->db.ctrl.core.cluster_epoch;
+    response->receiver_bitmap = view.bitmap;
+    response->receiver_view_version = view.version;
+    response->receiver_view_stable = view.is_stable;
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    response->receiver_sources = __atomic_load_n(&ctx->para_live_sources, __ATOMIC_ACQUIRE);
+    response->receiver_complete_frontier = __atomic_load_n(&ctx->para_complete_frontier, __ATOMIC_ACQUIRE);
+    response->receiver_finals = 0;
+    uint64 primary_version = response->request.identity.primary_view_version;
+    for (uint32 node = 0; primary_version != 0 && node < session->kernel->db.ctrl.core.node_count; node++) {
+        if (__atomic_load_n(&ctx->para_final_version[node], __ATOMIC_ACQUIRE) == primary_version) {
+            response->receiver_finals |= UINT64_C(1) << node;
+        }
+    }
+}
+
+status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_route_probe_req_t *req)
+{
+    if (!(db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session)) ||
+        (type != REP_ROUTE_PROBE_REQ && type != REP_ROUTE_REBALANCE_PROBE_REQ)) {
+        return OG_ERROR;
+    }
+    rep_msg_header_t *resp_hdr = (rep_msg_header_t *)lrcv->send_buf.read_buf.aligned_buf;
+    bool32 rebalance_probe = (type == REP_ROUTE_REBALANCE_PROBE_REQ);
+    rep_route_probe_resp_t *resp = NULL;
+    rep_route_recovery_probe_resp_t *recovery_resp = NULL;
+    rep_route_rebalance_probe_resp_t *rebalance_resp = NULL;
+    uint64 *source_stream_bitmap = NULL;
+    uint64 *view_version = NULL;
+    if (rebalance_probe) {
+        rebalance_resp = (rep_route_rebalance_probe_resp_t *)
+            (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+        errno_t rebalance_err = memset_sp(rebalance_resp, sizeof(*rebalance_resp), 0,
+                                           sizeof(*rebalance_resp));
+        knl_securec_check(rebalance_err);
+        resp = &rebalance_resp->route;
+        source_stream_bitmap = &rebalance_resp->source_stream_bitmap;
+        view_version = &rebalance_resp->view_version;
+    } else {
+        recovery_resp = (rep_route_recovery_probe_resp_t *)
+            (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
+        knl_securec_check(memset_sp(recovery_resp, sizeof(*recovery_resp), 0, sizeof(*recovery_resp)));
+        resp = &recovery_resp->route;
+    }
+    knl_instance_t *kernel = lrcv->session->kernel;
+    lrcv_mgr_t *mgr = &kernel->lrcv_mgr;
+    cluster_view_t view = { 0 };
+
+    errno_t err = memset_sp(resp, sizeof(*resp), 0, sizeof(*resp));
+    knl_securec_check(err);
+    rc_get_cluster_view(&view, OG_FALSE);
+    /* An aborted owner has already been fenced when remaster finishes.
+     * Recovery may need its replacement RFS to publish a newer drain
+     * certificate. Waiting for REFORM_DONE here creates a cycle. */
+    bool32 recovery_ready = !rebalance_probe && lrcv_recovery_route_ready(lrcv->session, &view,
+        &recovery_resp->full_restart);
+    if (recovery_resp != NULL) {
+        recovery_resp->view_version = view.version;
+        recovery_resp->recovery_ready = recovery_ready;
+    }
+    resp->standby_dbid = kernel->db.ctrl.core.dbid;
+    resp->standby_node_id = kernel->id;
+    resp->cluster_epoch = kernel->db.ctrl.core.cluster_epoch;
+    resp->alive_bitmap = view.bitmap;
+    resp->view_stable = view.is_stable;
+    resp->is_physical_standby = DB_IS_PHYSICAL_STANDBY(&kernel->db);
+    resp->is_ready = OG_FALSE;
+    if (view_version != NULL) {
+        *view_version = view.version;
+    }
+
+    if (db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session) && resp->is_physical_standby &&
+        ((kernel->db.status == DB_STATUS_OPEN && view.is_stable) || recovery_ready) &&
+        (!rebalance_probe || (!DB_CLUSTER_NO_CMS && g_rc_ctx->status == REFORM_DONE)) &&
+        !dtc_failover_active() && !dtc_switch_in_progress() &&
+        req->src_node_id < kernel->db.ctrl.core.node_count &&
+        kernel->id < 64 && (view.bitmap & ((uint64)1 << kernel->id)) != 0 &&
+        req->src_dbid == kernel->db.ctrl.core.dbid) {
+        if (para_log_dual_cluster_enabled(lrcv->session)) {
+            uint64 sources = para_repl_receiver_sources(lrcv->session);
+            resp->active_stream_count = (uint32)__builtin_popcountll(sources);
+            if (source_stream_bitmap != NULL) {
+                *source_stream_bitmap = sources;
+            }
+        } else {
+            cm_spin_lock(&mgr->lock, NULL);
+            for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
+                lrcv_context_t *stream = &mgr->streams[i];
+                if (stream->stream_bound && !stream->taken_over && stream->src_dbid == req->src_dbid &&
+                    (stream->status == LRCV_PREPARE || stream->status == LRCV_READY)) {
+                    resp->active_stream_count++;
+                    if (source_stream_bitmap != NULL && stream->src_node_id < 64) {
+                        *source_stream_bitmap |= ((uint64)1 << stream->src_node_id);
+                    }
+                }
+            }
+            cm_spin_unlock(&mgr->lock);
+        }
+        resp->is_ready = OG_TRUE;
+        if (rebalance_resp != NULL) {
+            dtc_node_ctrl_t saved;
+            if (redo_mailbox_read_node(lrcv->session, req->src_node_id, &saved) == OG_SUCCESS) {
+                rebalance_resp->contflush_point = saved.rcy_point;
+            } else {
+                cm_reset_error();
+                resp->is_ready = OG_FALSE;
+            }
+        }
+    }
+
+    resp_hdr->size = sizeof(rep_msg_header_t) + (rebalance_probe ?
+        sizeof(rep_route_rebalance_probe_resp_t) :
+        (recovery_ready ? sizeof(rep_route_recovery_probe_resp_t) : sizeof(rep_route_probe_resp_t)));
+    resp_hdr->type = rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_RESP : REP_ROUTE_PROBE_RESP;
+    if (cs_write_stream(lrcv->pipe, (char *)resp_hdr, resp_hdr->size,
+                        (int32)cm_atomic_get((atomic_t *)&kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
 {
     lrcv_context_t *lrcv = *lrcv_ptr;
@@ -6805,95 +6986,8 @@ static status_t lrcv_process_message(lrcv_context_t **lrcv_ptr)
 
         case REP_ROUTE_PROBE_REQ:
         case REP_ROUTE_REBALANCE_PROBE_REQ: {
-            rep_msg_header_t *resp_hdr = (rep_msg_header_t *)lrcv->send_buf.read_buf.aligned_buf;
-            bool32 rebalance_probe = (lrcv->header.type == REP_ROUTE_REBALANCE_PROBE_REQ);
-            rep_route_probe_resp_t *resp = NULL;
-            rep_route_recovery_probe_resp_t *recovery_resp = NULL;
-            rep_route_rebalance_probe_resp_t *rebalance_resp = NULL;
-            uint64 *source_stream_bitmap = NULL;
-            uint64 *view_version = NULL;
-            if (rebalance_probe) {
-                rebalance_resp = (rep_route_rebalance_probe_resp_t *)
-                    (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
-                errno_t rebalance_err = memset_sp(rebalance_resp, sizeof(*rebalance_resp), 0,
-                                                   sizeof(*rebalance_resp));
-                knl_securec_check(rebalance_err);
-                resp = &rebalance_resp->route;
-                source_stream_bitmap = &rebalance_resp->source_stream_bitmap;
-                view_version = &rebalance_resp->view_version;
-            } else {
-                recovery_resp = (rep_route_recovery_probe_resp_t *)
-                    (lrcv->send_buf.read_buf.aligned_buf + sizeof(rep_msg_header_t));
-                knl_securec_check(memset_sp(recovery_resp, sizeof(*recovery_resp), 0, sizeof(*recovery_resp)));
-                resp = &recovery_resp->route;
-            }
-            rep_route_probe_req_t *req = (rep_route_probe_req_t *)extend_buf;
-            knl_instance_t *kernel = lrcv->session->kernel;
-            lrcv_mgr_t *mgr = &kernel->lrcv_mgr;
-            cluster_view_t view = { 0 };
-
-            errno_t err = memset_sp(resp, sizeof(*resp), 0, sizeof(*resp));
-            knl_securec_check(err);
-            rc_get_cluster_view(&view, OG_FALSE);
-            /* An aborted owner has already been fenced when remaster finishes.
-             * Recovery may need its replacement RFS to publish a newer drain
-             * certificate. Waiting for REFORM_DONE here creates a cycle. */
-            bool32 recovery_ready = !rebalance_probe && lrcv_recovery_route_ready(lrcv->session, &view,
-                &recovery_resp->full_restart);
-            if (recovery_resp != NULL) {
-                recovery_resp->view_version = view.version;
-                recovery_resp->recovery_ready = recovery_ready;
-            }
-            resp->standby_dbid = kernel->db.ctrl.core.dbid;
-            resp->standby_node_id = kernel->id;
-            resp->cluster_epoch = kernel->db.ctrl.core.cluster_epoch;
-            resp->alive_bitmap = view.bitmap;
-            resp->view_stable = view.is_stable;
-            resp->is_physical_standby = DB_IS_PHYSICAL_STANDBY(&kernel->db);
-            resp->is_ready = OG_FALSE;
-            if (view_version != NULL) {
-                *view_version = view.version;
-            }
-
-            if (db_dual_cluster_enabled(lrcv->session) && DB_IS_CLUSTER(lrcv->session) && resp->is_physical_standby &&
-                ((kernel->db.status == DB_STATUS_OPEN && view.is_stable) || recovery_ready) &&
-                (!rebalance_probe || (!DB_CLUSTER_NO_CMS && g_rc_ctx->status == REFORM_DONE)) &&
-                !dtc_failover_active() && !dtc_switch_in_progress() &&
-                req->src_node_id < kernel->db.ctrl.core.node_count &&
-                kernel->id < 64 && (view.bitmap & ((uint64)1 << kernel->id)) != 0 &&
-                req->src_dbid == kernel->db.ctrl.core.dbid) {
-                cm_spin_lock(&mgr->lock, NULL);
-                for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
-                    lrcv_context_t *stream = &mgr->streams[i];
-                    if (stream->stream_bound && !stream->taken_over && stream->src_dbid == req->src_dbid &&
-                        (stream->status == LRCV_PREPARE || stream->status == LRCV_READY)) {
-                        resp->active_stream_count++;
-                        if (source_stream_bitmap != NULL && stream->src_node_id < 64) {
-                            *source_stream_bitmap |= ((uint64)1 << stream->src_node_id);
-                        }
-                    }
-                }
-                cm_spin_unlock(&mgr->lock);
-                resp->is_ready = OG_TRUE;
-                if (rebalance_resp != NULL) {
-                    dtc_node_ctrl_t saved;
-                    if (redo_mailbox_read_node(lrcv->session, req->src_node_id, &saved) == OG_SUCCESS) {
-                        rebalance_resp->contflush_point = saved.rcy_point;
-                    } else {
-                        cm_reset_error();
-                        resp->is_ready = OG_FALSE;
-                    }
-                }
-            }
-
-            resp_hdr->size = sizeof(rep_msg_header_t) + (rebalance_probe ?
-                sizeof(rep_route_rebalance_probe_resp_t) :
-                (recovery_ready ? sizeof(rep_route_recovery_probe_resp_t) : sizeof(rep_route_probe_resp_t)));
-            resp_hdr->type = rebalance_probe ? REP_ROUTE_REBALANCE_PROBE_RESP : REP_ROUTE_PROBE_RESP;
-            if (cs_write_stream(lrcv->pipe, (char *)resp_hdr, resp_hdr->size,
-                                (int32)cm_atomic_get((atomic_t *)&kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
-                return OG_ERROR;
-            }
+            OG_RETURN_IFERR(lrcv_process_route_probe(lrcv, lrcv->header.type,
+                (const rep_route_probe_req_t *)extend_buf));
             break;
         }
 

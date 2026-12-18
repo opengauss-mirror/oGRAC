@@ -455,6 +455,10 @@ typedef struct st_para_arch_rcy_slot {
 } para_arch_rcy_slot_t;
 
 typedef struct st_para_log_rcy_cursor {
+    knl_session_t *publication_session;
+    uint32 publication_source;
+    uint64 publication_owner;
+    uint64 publication_build;
     uint32 group_id;
     uint32 compact_count;
     uint32 first_idx;
@@ -465,6 +469,7 @@ typedef struct st_para_log_rcy_cursor {
     uint32 blk_size;
     log_file_t *files[CPU_SEG_MAX_NUM];
     int32 handles[CPU_SEG_MAX_NUM];
+    log_file_t *bounded_files; /* private heads for an immutable standby publication */
     aligned_buf_t cache;
     int64 cache_off;
     uint32 cache_valid;
@@ -477,6 +482,8 @@ typedef struct st_para_log_rcy_cursor {
     bool32 has_group;
     bool32 eof;
     bool32 garbage_skip;   /* just skipped padding/CRC misalignment; leftover fragments are not end-of-file */
+    bool32 published_limit; /* standby replication scans only the published durable range */
+    uint64 replay_limit;    /* source-complete global LSN cut; INVALID for ordinary recovery */
     /*
      * Where this writer keeps appending after replay. tail_file and tail_max_lsn follow
      * groups with lsn > rcy only. A later lsn <= rcy group extends tail_end only inside
@@ -538,6 +545,9 @@ status_t para_log_request_archive_switch(knl_session_t *session, para_log_contex
 status_t para_log_switch_logfile(knl_session_t *session);
 /* Drain copied redo and write file heads so backup can read a stable last_lsn. */
 status_t para_log_backup_sync(knl_session_t *session);
+/* BUILD-only, transient per-global-file vector: high 32 bits ASN, low 32 bits
+ * durable end in blocks; zero denotes an uninitialized/dropped slot. */
+status_t para_log_backup_snapshot(knl_session_t *session, uint64 *files, uint32 file_hwm);
 status_t para_log_file_load(knl_session_t *session);
 void para_log_close(knl_session_t *session);
 status_t para_log_self_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, uint64 *lsn);
@@ -639,6 +649,9 @@ uint32 para_log_rcy_group_visit_gen(void);
 bool32 para_log_rcy_stream_visit_matches(const para_log_rcy_stream_t *stream, uint32 gen);
 status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint64 rcy_lsn, const int32 *handles,
                                     para_log_rcy_stream_t **stream);
+struct redo_mb_snapshot;
+status_t para_log_rcy_stream_create_bounded(knl_session_t *session, uint8 node_id, uint64 rcy_lsn,
+    const int32 *handles, uint64 limit, const struct redo_mb_snapshot *publication, para_log_rcy_stream_t **stream);
 void para_log_rcy_stream_close(para_log_rcy_stream_t *stream);
 status_t para_log_rcy_stream_reset(para_log_rcy_stream_t *stream);
 bool32 para_log_rcy_stream_reusable(const para_log_rcy_stream_t *stream, uint64 rcy_lsn);

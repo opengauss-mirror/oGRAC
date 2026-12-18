@@ -23,6 +23,7 @@
 #include "dtc_log.h"
 #include "dtc_ckpt.h"
 #include "cm_malloc.h"
+#include "knl_log_file.h"
 
 #define BAK_GET_CTRL_RETRY_TIMES 3
 #define ARCH_FORCE_ARCH_CHECK_INTERVAL_MS 1000
@@ -636,6 +637,11 @@ status_t dtc_bak_read_logfiles_dbstor(knl_session_t *session, uint32 inst_id)
 
 status_t dtc_bak_read_all_logfiles(knl_session_t *session)
 {
+    if (para_log_dual_cluster_enabled(session) &&
+        BAK_IS_FULL_BUILDING(&session->kernel->backup_ctx.bak) &&
+        !BAK_IS_DBSOTR(&session->kernel->backup_ctx.bak)) {
+        return OG_SUCCESS;
+    }
     status_t status;
     for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
         if (SECUREC_UNLIKELY(i == g_dtc->profile.inst_id)) {
@@ -1155,15 +1161,34 @@ void dtc_process_set_lsn(void *sess, mes_message_t *receive_msg)
     }
 }
 
-status_t dtc_bak_get_node_ctrl_by_instance(knl_session_t *session, uint32 target_id, dtc_node_ctrl_t *node_ctrl)
+typedef struct st_dtc_para_build_request {
+    uint32 mode;
+    uint32 reserved;
+    uint64 floor;
+} dtc_para_build_request_t;
+
+static uint64 dtc_bak_para_build_floor(knl_session_t *session)
+{
+    bak_ctrlinfo_t *info = &session->kernel->backup_ctx.bak.record.ctrlinfo;
+    uint64 floor = info->lrp_point.lsn;
+    for (uint32 id = 0; id < session->kernel->db.ctrl.core.node_count; id++) {
+        floor = MAX(floor, info->dtc_lrp_point[id].lsn);
+    }
+    return floor;
+}
+
+static status_t dtc_bak_get_node_ctrl_request(knl_session_t *session, uint32 target_id,
+    dtc_node_ctrl_t *node_ctrl, bool32 para_build)
 {
     mes_message_head_t head;
+    dtc_para_build_request_t request = {DTC_BAK_PARA_BUILD, 0, para_build ? dtc_bak_para_build_floor(session) : 0};
     mes_message_t  msg;
 
-    mes_init_send_head(&head, MES_CMD_BAK_GET_CTRL, sizeof(mes_message_head_t), OG_INVALID_ID32,
+    uint32 size = sizeof(mes_message_head_t) + (para_build ? sizeof(request) : 0);
+    mes_init_send_head(&head, MES_CMD_BAK_GET_CTRL, size, OG_INVALID_ID32,
                        session->kernel->dtc_attr.inst_id, target_id, session->id, OG_INVALID_ID16);
 
-    if (mes_send_data((void *)&head) != OG_SUCCESS) {
+    if ((para_build ? mes_send_data2(&head, &request) : mes_send_data(&head)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[BACKUP] %s failed", "send bak get ctrl mes ");
         return OG_ERROR;
     }
@@ -1173,15 +1198,61 @@ status_t dtc_bak_get_node_ctrl_by_instance(knl_session_t *session, uint32 target
         return OG_ERROR;
     }
 
-    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BAK_GET_CTRL_ACK)) {
+    if (SECUREC_UNLIKELY(msg.head->cmd != MES_CMD_BAK_GET_CTRL_ACK ||
+        msg.head->size != sizeof(mes_message_head_t) + sizeof(dtc_node_ctrl_t))) {
         mes_release_message_buf(msg.buffer);
         return OG_ERROR;
     }
 
     *node_ctrl = *(dtc_node_ctrl_t *)(msg.buffer + sizeof(mes_message_head_t));
     mes_release_message_buf(msg.buffer);
+    if (para_build && (node_ctrl->redo_build_end.lsn == 0 || node_ctrl->redo_build_end.lsn < request.floor)) {
+        OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "source rejected the parallel redo barrier");
+        return OG_ERROR;
+    }
 
     return OG_SUCCESS;
+}
+
+status_t dtc_bak_get_node_ctrl_by_instance(knl_session_t *session, uint32 target_id, dtc_node_ctrl_t *node_ctrl)
+{
+    return dtc_bak_get_node_ctrl_request(session, target_id, node_ctrl, OG_FALSE);
+}
+
+static status_t dtc_bak_para_build_local(knl_session_t *session, uint64 floor, dtc_node_ctrl_t *node)
+{
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PRIMARY(&session->kernel->db) || !DB_IS_OPEN(session)) {
+        return OG_ERROR;
+    }
+    /* Reservations precede LSN allocation. self_flush, called by backup_sync,
+     * snapshots the authoritative reservation counters after this cut. */
+    dtc_update_lsn(session, floor);
+    uint64 cut = DB_CURR_LSN(session);
+    cm_spin_lock(&session->kernel->db.ctrl_lock, NULL);
+    *node = *dtc_my_ctrl(session);
+    cm_spin_unlock(&session->kernel->db.ctrl_lock);
+    /* Reuse the response's per-file scratch array. These packed ASN/end pairs
+     * are transient BUILD evidence, not persisted LFNs or runtime lane state. */
+    OG_RETURN_IFERR(para_log_backup_snapshot(session, node->redo_build_last_lfn, node->log_hwm));
+    cm_spin_lock(&session->kernel->db.ctrl_lock, NULL);
+    dtc_my_ctrl(session)->lsn = MAX((uint64)dtc_my_ctrl(session)->lsn, cut);
+    cm_spin_unlock(&session->kernel->db.ctrl_lock);
+    OG_RETURN_IFERR(dtc_save_ctrl(session, session->kernel->id));
+    node->redo_build_end.lsn = cut;
+    return OG_SUCCESS;
+}
+
+status_t dtc_bak_get_para_build_ctrl(knl_session_t *session, uint32 target_id, dtc_node_ctrl_t *node_ctrl)
+{
+    if (!para_log_dual_cluster_enabled(session) || target_id >= session->kernel->db.ctrl.core.node_count ||
+        node_ctrl == NULL) {
+        return OG_ERROR;
+    }
+    if (target_id != session->kernel->id) {
+        /* No offline fallback: a stale LRP cannot certify a live BUILD cut. */
+        return dtc_bak_get_node_ctrl_request(session, target_id, node_ctrl, OG_TRUE);
+    }
+    return dtc_bak_para_build_local(session, dtc_bak_para_build_floor(session), node_ctrl);
 }
 
 status_t dtc_bak_log_ckpt_trigger_local(knl_session_t *session, bak_ctrlinfo_t *ctrlinfo, uint32 inst_id,
@@ -1569,7 +1640,15 @@ status_t dtc_bak_get_ctrl_all(knl_session_t *session)
 
 void dtc_process_bak_get_ctrl(void *sess, mes_message_t * receive_msg)
 {
-    if (sizeof(mes_message_head_t) != receive_msg->head->size) {
+    bool32 para_build = receive_msg->head->size == sizeof(mes_message_head_t) + sizeof(dtc_para_build_request_t);
+    dtc_para_build_request_t request = {0};
+    if (para_build) {
+        knl_securec_check(memcpy_sp(&request, sizeof(request),
+            receive_msg->buffer + sizeof(mes_message_head_t), sizeof(request)));
+    }
+    if ((!para_build && sizeof(mes_message_head_t) != receive_msg->head->size) ||
+        (para_build && (request.mode != DTC_BAK_PARA_BUILD || request.reserved != 0 ||
+                       request.floor == OG_INVALID_ID64))) {
         OG_LOG_RUN_ERR("dtc_process_bak_get_ctrl msg size is invalid, msg size %u.", receive_msg->head->size);
         mes_release_message_buf(receive_msg->buffer);
         return;
@@ -1590,6 +1669,12 @@ void dtc_process_bak_get_ctrl(void *sess, mes_message_t * receive_msg)
     cm_spin_lock(&db->ctrl_lock, NULL);
     *node_ctrl = *(dtc_my_ctrl(session));
     cm_spin_unlock(&db->ctrl_lock);
+    if (para_build) {
+        /* Failed barriers return an explicit rejection rather than timing out. */
+        if (dtc_bak_para_build_local(session, request.floor, node_ctrl) != OG_SUCCESS) {
+            node_ctrl->redo_build_end.lsn = 0;
+        }
+    }
 
     mes_init_ack_head(receive_msg->head, &head, MES_CMD_BAK_GET_CTRL_ACK,
                       (sizeof(mes_message_head_t) + sizeof(dtc_node_ctrl_t)), session->id);
@@ -2257,6 +2342,48 @@ status_t dtc_rst_amend_all_arch_file_dbstor(knl_session_t *session)
     return OG_SUCCESS;
 }
 
+static status_t dtc_rst_create_parallel_logfiles(knl_session_t *session)
+{
+    knl_instance_t *kernel = session->kernel;
+    uint32 count = 0;
+    for (uint32 node = 0; node < kernel->db.ctrl.core.node_count; node++) {
+        uint32 hwm = dtc_get_ctrl(session, node)->log_hwm;
+        if (hwm > OG_MAX_LOG_FILES) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "restored redo file count");
+            return OG_ERROR;
+        }
+        for (uint32 id = 0; id < hwm; id++) {
+            log_file_ctrl_t *file = kernel->db.logfile_sets[node].items[id].ctrl;
+            if (!LOG_IS_DROPPED(file->flg)) {
+                count++;
+            }
+        }
+    }
+    if (count == 0) {
+        return OG_SUCCESS;
+    }
+    log_file_ctrl_t **files = calloc(count, sizeof(log_file_ctrl_t *));
+    if (files == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY_REACH_LIMIT, (int64)(count * sizeof(log_file_ctrl_t *)));
+        return OG_ERROR;
+    }
+    uint32 slot = 0;
+    for (uint32 node = 0; node < kernel->db.ctrl.core.node_count; node++) {
+        for (uint32 id = 0; id < dtc_get_ctrl(session, node)->log_hwm; id++) {
+            log_file_ctrl_t *file = kernel->db.logfile_sets[node].items[id].ctrl;
+            if (!LOG_IS_DROPPED(file->flg)) {
+                files[slot++] = file;
+            }
+        }
+    }
+    bak_t *bak = &kernel->backup_ctx.bak;
+    bool32 resume = !bak->is_first_link &&
+        bak_get_build_stage(&bak->progress.build_progress.stage) >= BUILD_LOG_STAGE;
+    status_t status = log_build_files_for_build(session, files, count, resume);
+    free(files);
+    return status;
+}
+
 status_t dtc_rst_create_logfiles(knl_session_t *session)
 {
     knl_instance_t *kernel = session->kernel;
@@ -2270,6 +2397,13 @@ status_t dtc_rst_create_logfiles(knl_session_t *session)
         dtc_rst_db_init_logfile_ctrl_by_dbstor(session, &session->kernel->db.ctrl.log_segment);
     } else {
         dtc_rst_db_init_logfile_ctrl(session, &session->kernel->db.ctrl.log_segment);
+    }
+
+    bak_t *bak = &kernel->backup_ctx.bak;
+    bool32 full_para_build = BAK_IS_FULL_BUILDING(bak) && ENABLE_PARA_LOG_FLUSH(session) &&
+        db_dual_cluster_enabled(session);
+    if (!is_dbstor && full_para_build) {
+        return dtc_rst_create_parallel_logfiles(session);
     }
 
     for (uint32 i = 0; i < kernel->db.ctrl.core.node_count; i++) {

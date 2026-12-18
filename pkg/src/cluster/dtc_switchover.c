@@ -2229,6 +2229,10 @@ void dtc_switch_fill_resp(rep_cluster_switch_resp_t *resp)
 /* --------------------------------------------------------------------- */
 static status_t dtc_switch_common_check(knl_session_t *session)
 {
+    if (ENABLE_PARA_LOG_FLUSH(session) && db_dual_cluster_enabled(session)) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "switchover/failover with parallel dual-cluster replication");
+        return OG_ERROR;
+    }
     knl_instance_t *kernel = session->kernel;
     database_t *db = &kernel->db;
 

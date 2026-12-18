@@ -30,10 +30,17 @@
 #include "cm_file.h"
 #include "knl_archive.h"
 #include "knl_recovery.h"
+#include "repl_para_store.h"
+#include "knl_para_archive.h"
+#include "knl_redo_source.h"
 
 #define BUILD_REDO_MAGIC 0x52444c31U
 #define BUILD_REDO_ARCHIVE_ID OG_INVALID_ID32
 #define BUILD_REDO_SNAPSHOT_RETRIES 8
+#define BUILD_PARA_REDO_MAGIC 0x50424c31U
+
+static status_t build_para_send(knl_session_t *session);
+static status_t build_para_receive(knl_session_t *session, const void *header);
 
 typedef struct st_build_redo_header {
     uint32 magic;
@@ -245,7 +252,7 @@ static status_t build_redo_body(knl_session_t *session, uint32 mode, int32 handl
 }
 
 static status_t build_redo_snapshot_file(knl_session_t *session, uint32 id, uint32 slot,
-    const dtc_node_ctrl_t *node, build_redo_source_file_t *source)
+    const dtc_node_ctrl_t *node, build_redo_source_file_t *source, bool32 physical_head)
 {
     log_file_ctrl_t *ctrl = (log_file_ctrl_t *)db_get_log_ctrl_item(session->kernel->db.ctrl.pages, slot,
         sizeof(log_file_ctrl_t), session->kernel->db.ctrl.log_segment, id);
@@ -280,10 +287,13 @@ static status_t build_redo_snapshot_file(knl_session_t *session, uint32 id, uint
         status = log_verify_head_checksum(session, &file->head, source->name);
     }
     if (status == OG_SUCCESS) {
-        if (!active) {
-            file->head.write_pos = file->block_size;
-        } else if (slot == node->log_last && LOG_POINT_FILE_EQUAL(node->lrp_point, file->head)) {
-            file->head.write_pos = (uint64)node->lrp_point.block_id * file->block_size;
+        /* Parallel files use the synchronized physical head of each lane. */
+        if (!physical_head) {
+            if (!active) {
+                file->head.write_pos = file->block_size;
+            } else if (slot == node->log_last && LOG_POINT_FILE_EQUAL(node->lrp_point, file->head)) {
+                file->head.write_pos = (uint64)node->lrp_point.block_id * file->block_size;
+            }
         }
         if (file->head.block_size != file->block_size || file->head.write_pos < file->block_size ||
             file->head.write_pos > file->size || file->head.write_pos % file->block_size != 0) {
@@ -309,7 +319,7 @@ static status_t build_redo_snapshot_node(knl_session_t *session, uint32 id, dtc_
         }
         status_t status = OG_SUCCESS;
         for (uint32 slot = 0; slot < node->log_hwm && status == OG_SUCCESS; slot++) {
-            status = build_redo_snapshot_file(session, id, slot, node, &files[slot]);
+            status = build_redo_snapshot_file(session, id, slot, node, &files[slot], OG_FALSE);
         }
         dtc_node_ctrl_t after;
         OG_RETURN_IFERR(build_redo_node(session, id, &after));
@@ -573,6 +583,13 @@ status_t bak_send_redo_layout(knl_session_t *session)
     }
     /* Do not sample layout while the receiver is still creating its groups. */
     OG_RETURN_IFERR(bak_agent_wait_pkg(&session->kernel->backup_ctx.bak, BAK_PKG_ACK));
+    if (para_log_dual_cluster_enabled(session)) {
+        status_t status = build_para_send(session);
+        if (status != OG_SUCCESS && cm_get_error_code() == 0) {
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "parallel redo manifest/body transfer failed");
+        }
+        return status;
+    }
     core_ctrl_t *core = &session->kernel->db.ctrl.core;
     build_redo_header_t header = {BUILD_REDO_MAGIC, core->dbid, core->node_count, core->resetlogs.rst_id,
         (uint64)cm_now()};
@@ -950,6 +967,788 @@ static status_t build_redo_archives(knl_session_t *session, uint32 id, const log
     return OG_SUCCESS;
 }
 
+/* Parallel BUILD uses the same HEAD stream and physical range validator as
+ * online replication. Its certificate is a reservation barrier, never max(LSN)
+ * observed in one file. Archive and online generations form one lane sequence. */
+typedef struct st_build_para_file {
+    build_redo_file_t file;
+    uint32 lane;
+    bool32 archive;
+} build_para_file_t;
+
+typedef struct st_build_para_source {
+    build_para_file_t wire;
+    device_type_t type;
+    char name[OG_FILE_NAME_BUFFER_SIZE];
+} build_para_source_t;
+
+typedef struct st_build_para_node {
+    uint64 signature;
+    uint64 cut;
+    uint32 count;
+    uint32 reserved;
+} build_para_node_t;
+
+static int build_para_compare(const void *left, const void *right)
+{
+    const build_para_file_t *a = &((const build_para_source_t *)left)->wire;
+    const build_para_file_t *b = &((const build_para_source_t *)right)->wire;
+    if (a->lane != b->lane) {
+        return a->lane < b->lane ? -1 : 1;
+    }
+    return a->file.head.asn == b->file.head.asn ? 0 : a->file.head.asn < b->file.head.asn ? -1 : 1;
+}
+
+/* mode 0: receive/write, 1: validate/send, 2: validate private staging file.
+ * Framing each complete range avoids interpreting raw groups as serial batches. */
+static status_t build_para_body(knl_session_t *session, const para_repl_layout_t *layout,
+    build_para_file_t *item, uint32 mode, device_type_t type, int32 handle)
+{
+    build_redo_file_t *file = &item->file;
+    aligned_buf_t buffer;
+    OG_RETURN_IFERR(cm_aligned_malloc(SIZE_M(2), "BUILD parallel range", &buffer));
+    para_repl_pos_t position = {file->head.rst_id, file->head.asn, file->id, 0, file->block_size};
+    status_t status = OG_SUCCESS;
+    uint64 lowest = OG_INVALID_ID64, highest = 0;
+    while (position.end_offset < file->head.write_pos && status == OG_SUCCESS) {
+        status = bak_check_session_status(session);
+        if (status != OG_SUCCESS) {
+            break;
+        }
+        para_repl_range_t range = {0};
+        range.start = position;
+        range.lane = item->lane;
+        uint32 available = (uint32)MIN((uint64)SIZE_M(2), file->head.write_pos - position.end_offset);
+        if (mode == 0) {
+            status = build_redo_read(session, &range, sizeof(range));
+            if (status == OG_SUCCESS && (range.lane != item->lane || range.bytes == 0 ||
+                range.bytes > available || memcmp(&position, &range.start, sizeof(position)) != 0)) {
+                status = OG_ERROR;
+            }
+            if (status == OG_SUCCESS) {
+                status = build_redo_read(session, buffer.aligned_buf, range.bytes);
+            }
+        } else {
+            status = cm_read_device(type, handle, position.end_offset, buffer.aligned_buf, available);
+            if (status == OG_SUCCESS) {
+                uint32 framed;
+                status = para_repl_frame_prefix(layout, &range, buffer.aligned_buf, available, &framed);
+            }
+        }
+        uint64 low, high;
+        if (status == OG_SUCCESS) {
+            status = para_repl_payload_bounds(layout, &range, buffer.aligned_buf, range.bytes, &low, &high);
+        }
+        if (status == OG_SUCCESS && mode == 1) {
+            status = build_redo_send(session, &range, sizeof(range));
+            if (status == OG_SUCCESS) {
+                status = build_redo_send(session, buffer.aligned_buf, range.bytes);
+            }
+        } else if (status == OG_SUCCESS && mode == 0) {
+            status = cm_write_device(type, handle, position.end_offset, buffer.aligned_buf, range.bytes);
+        }
+        if (status == OG_SUCCESS) {
+            lowest = MIN(lowest, low);
+            highest = MAX(highest, high);
+            position.end_offset += range.bytes;
+        }
+    }
+    cm_aligned_free(&buffer);
+    if (status == OG_SUCCESS) {
+        /* Physical LSN order may decrease. Reclamation must use the maximum of
+         * ALL groups; first_lsn is their minimum, not the first physical group. */
+        file->head.first_lsn = highest == 0 ? 0 : lowest;
+        file->head.last_lsn = highest;
+    }
+    return status;
+}
+
+static status_t build_para_refresh_catalog(knl_session_t *session, uint32 source, dtc_node_ctrl_t *catalog)
+{
+    if (source == session->kernel->id) {
+        cm_spin_lock(&session->kernel->db.ctrl_lock, NULL);
+        *catalog = *dtc_my_ctrl(session);
+        cm_spin_unlock(&session->kernel->db.ctrl_lock);
+        return catalog->archived_start < OG_MAX_ARCH_NUM && catalog->archived_end < OG_MAX_ARCH_NUM ?
+            OG_SUCCESS : OG_ERROR;
+    }
+    OG_RETURN_IFERR(dtc_bak_get_node_ctrl_by_instance(session, source, catalog));
+    if (catalog->archived_start >= OG_MAX_ARCH_NUM || catalog->archived_end >= OG_MAX_ARCH_NUM) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(arch_update_arch_ctrl(source));
+    /* The exact-archive opener uses the node's ring bounds as well as catalog
+     * pages. Refresh only those cached bounds; never replace/save its checkpoint. */
+    cm_spin_lock(&session->kernel->db.ctrl_lock, NULL);
+    dtc_node_ctrl_t *cached = dtc_get_ctrl(session, source);
+    cached->archived_start = catalog->archived_start;
+    cached->archived_end = catalog->archived_end;
+    cm_spin_unlock(&session->kernel->db.ctrl_lock);
+    return OG_SUCCESS;
+}
+
+static status_t build_para_stage_copy(knl_session_t *session, const para_repl_layout_t *layout,
+    build_para_source_t *source, device_type_t type, int32 handle, int32 stage, char *buffer)
+{
+    build_redo_file_t *file = &source->wire.file;
+    for (uint64 offset = file->block_size; offset < file->head.write_pos;) {
+        uint32 bytes = (uint32)MIN((uint64)SIZE_M(2), file->head.write_pos - offset);
+        OG_RETURN_IFERR(bak_check_session_status(session));
+        OG_RETURN_IFERR(cm_read_device(type, handle, offset, buffer, bytes));
+        OG_RETURN_IFERR(cm_write_device(DEV_TYPE_FILE, stage, offset, buffer, bytes));
+        offset += bytes;
+    }
+    /* Reuse may happen after the source head was read. Validate the private
+     * bytes before publishing metadata, and let the caller retry the archive. */
+    return build_para_body(session, layout, &source->wire, 2, DEV_TYPE_FILE, stage);
+}
+
+static status_t build_para_stage(knl_session_t *session, const para_repl_layout_t *layout,
+    build_para_source_t *source, int32 stage)
+{
+    build_redo_file_t *file = &source->wire.file;
+    aligned_buf_t buffer;
+    OG_RETURN_IFERR(cm_aligned_malloc(SIZE_M(2), "BUILD parallel staging", &buffer));
+    status_t status = OG_ERROR;
+    for (uint32 attempt = 0; attempt < 2; attempt++) {
+        int32 handle = OG_INVALID_HANDLE;
+        device_type_t type = source->type;
+        log_file_head_t head = {0};
+        if (attempt == 0) {
+            status = cm_open_device(source->name, type, knl_redo_io_flag(session), &handle);
+            if (status == OG_SUCCESS) {
+                status = cm_read_device(type, handle, 0, buffer.aligned_buf, file->block_size);
+            }
+            if (status == OG_SUCCESS) {
+                head = *(log_file_head_t *)buffer.aligned_buf;
+                status = log_verify_head_checksum(session, &head, source->name);
+            }
+        } else {
+            dtc_node_ctrl_t catalog;
+            status = build_para_refresh_catalog(session, layout->source, &catalog);
+            if (status == OG_SUCCESS) {
+                status = para_arch_open_replica(session, layout->source, source->wire.lane,
+                    file->head.rst_id, file->head.asn, &handle, &type, &head);
+            }
+        }
+        if (status == OG_SUCCESS && (!LOG_POINT_FILE_EQUAL(head, file->head) ||
+            head.block_size != file->block_size || head.cmp_algorithm != COMPRESS_NONE ||
+            head.write_pos < file->head.write_pos ||
+            (head.dbid != 0 && head.dbid != session->kernel->db.ctrl.core.dbid))) {
+            status = OG_ERROR;
+        }
+        if (status == OG_SUCCESS) {
+            status = build_para_stage_copy(session, layout, source, type, handle, stage, buffer.aligned_buf);
+        }
+        cm_close_device(type, &handle);
+        if (status == OG_SUCCESS || attempt == 1) {
+            break;
+        }
+        /* Cancellation is not an archive-lookup failure. */
+        if (bak_check_session_status(session) != OG_SUCCESS) {
+            break;
+        }
+        cm_reset_error();
+    }
+    cm_aligned_free(&buffer);
+    return status;
+}
+
+static status_t build_para_send_file(knl_session_t *session, const para_repl_layout_t *layout,
+    build_para_source_t *source)
+{
+    build_redo_file_t *file = &source->wire.file;
+    if (LOG_IS_DROPPED(file->flags) || file->head.write_pos == file->block_size) {
+        file->head.rcy_off = 0;
+        log_head_set_file_id(&file->head, file->id);
+        log_calc_head_checksum(session, &file->head);
+        return build_redo_send(session, &source->wire, sizeof(source->wire));
+    }
+    char name[OG_FILE_NAME_BUFFER_SIZE];
+    knl_securec_check_ss(snprintf_s(name, sizeof(name), sizeof(name) - 1, "%s/build_para_%u_%u.tmp",
+        session->kernel->backup_ctx.bak.record.path, layout->source, file->id));
+    int32 stage = OG_INVALID_HANDLE;
+    OG_RETURN_IFERR(cm_create_file(name, O_BINARY | O_RDWR | O_EXCL, &stage));
+    status_t status = build_para_stage(session, layout, source, stage);
+    if (status == OG_SUCCESS) {
+        file->head.rcy_off = 0;
+        log_head_set_file_id(&file->head, file->id);
+        log_calc_head_checksum(session, &file->head);
+        status = build_redo_send(session, &source->wire, sizeof(source->wire));
+    }
+    if (status == OG_SUCCESS) {
+        status = build_para_body(session, layout, &source->wire, 1, DEV_TYPE_FILE, stage);
+    }
+    cm_close_file(stage);
+    if (cm_remove_file(name) != OG_SUCCESS && status == OG_SUCCESS) {
+        status = OG_ERROR;
+    }
+    return status;
+}
+
+static status_t build_para_frozen_file(knl_session_t *session, const para_repl_layout_t *layout,
+    const dtc_node_ctrl_t *node, uint32 slot, build_para_source_t *entry)
+{
+    const log_file_ctrl_t *ctrl = layout->files[slot].ctrl;
+    knl_securec_check(memset_sp(entry, sizeof(*entry), 0, sizeof(*entry)));
+    entry->wire.lane = ctrl->group_id;
+    entry->type = ctrl->type;
+    knl_securec_check(strcpy_sp(entry->name, sizeof(entry->name), ctrl->name));
+    build_redo_file_t *file = &entry->wire.file;
+    file->id = slot;
+    file->flags = ctrl->flg;
+    file->size = ctrl->size;
+    file->block_size = ctrl->block_size;
+    uint64 frozen = node->redo_build_last_lfn[slot];
+    file->head.asn = OG_INVALID_ASN;
+    file->head.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    file->head.block_size = ctrl->block_size;
+    file->head.write_pos = ctrl->block_size;
+    if (LOG_IS_DROPPED(ctrl->flg) || frozen == 0) {
+        return OG_SUCCESS;
+    }
+    uint32 asn = (uint32)(frozen >> 32);
+    uint64 end = (uint64)(uint32)frozen * ctrl->block_size;
+    if (asn == 0 || asn == OG_INVALID_ASN || end < ctrl->block_size || end > (uint64)ctrl->size) {
+        return OG_ERROR;
+    }
+    if (end == ctrl->block_size) {
+        /* The frozen, synced vector proves this generation has no body. Its
+         * online slot may already have been reused, with no legacy archive file. */
+        file->head.asn = asn;
+        file->head.dbid = session->kernel->db.ctrl.core.dbid;
+        file->head.first = file->head.last = OG_INVALID_ID64;
+        return OG_SUCCESS;
+    }
+    build_redo_source_file_t raw;
+    status_t status = build_redo_snapshot_file(session, layout->source, slot, node, &raw, OG_TRUE);
+    log_file_head_t head = raw.file.head;
+    if (status != OG_SUCCESS || head.asn != asn || head.rst_id != file->head.rst_id || head.write_pos < end) {
+        cm_reset_error();
+        dtc_node_ctrl_t catalog;
+        OG_RETURN_IFERR(build_para_refresh_catalog(session, layout->source, &catalog));
+        int32 handle = OG_INVALID_HANDLE;
+        device_type_t type = ctrl->type;
+        status = para_arch_open_replica(session, layout->source, entry->wire.lane,
+            file->head.rst_id, asn, &handle, &type, &head);
+        cm_close_device(type, &handle);
+    }
+    if (status != OG_SUCCESS || head.write_pos < end || head.block_size != file->block_size) {
+        return OG_ERROR;
+    }
+    file->head = head;
+    file->head.write_pos = end; /* Never adopt a later, possibly pre-sync source head. */
+    file->head.rcy_off = 0;
+    return OG_SUCCESS;
+}
+
+static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *layout,
+    build_para_source_t *files, build_para_node_t *manifest)
+{
+    uint32 id = layout->source;
+    dtc_node_ctrl_t node;
+    OG_RETURN_IFERR(dtc_bak_get_para_build_ctrl(session, id, &node));
+    manifest->cut = node.redo_build_end.lsn;
+    manifest->signature = layout->signature;
+    manifest->count = layout->file_hwm;
+    manifest->reserved = 0;
+    if (node.log_hwm != layout->file_hwm || manifest->cut == 0 || manifest->cut == OG_INVALID_ID64 ||
+        manifest->cut < session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_lrp_point[id].lsn) {
+        return OG_ERROR;
+    }
+    uint32 minimum[CPU_SEG_MAX_NUM], maximum[CPU_SEG_MAX_NUM] = {0};
+    for (uint32 lane = 0; lane < layout->lane_count; lane++) {
+        minimum[lane] = OG_INVALID_ASN;
+    }
+    for (uint32 slot = 0; slot < layout->file_hwm; slot++) {
+        build_para_source_t *entry = &files[slot];
+        const log_file_ctrl_t *ctrl = layout->files[slot].ctrl;
+        OG_RETURN_IFERR(build_para_frozen_file(session, layout, &node, slot, entry));
+        if (!LOG_IS_DROPPED(ctrl->flg) && entry->wire.file.head.asn != 0 && entry->wire.file.head.asn != OG_INVALID_ASN) {
+            minimum[ctrl->group_id] = MIN(minimum[ctrl->group_id], entry->wire.file.head.asn);
+            maximum[ctrl->group_id] = MAX(maximum[ctrl->group_id], entry->wire.file.head.asn);
+        }
+    }
+    /* Refresh the remote source's catalog after head capture. A source may have
+     * archived a frozen generation while we were reading its online files. */
+    dtc_node_ctrl_t catalog;
+    OG_RETURN_IFERR(build_para_refresh_catalog(session, id, &catalog));
+    for (uint32 slot = catalog.archived_start; slot != catalog.archived_end; slot = (slot + 1) % OG_MAX_ARCH_NUM) {
+        arch_ctrl_t *arch = db_get_arch_ctrl(session, slot, id);
+        if (arch == NULL || arch->recid == 0 || arch->rst_id != session->kernel->db.ctrl.core.resetlogs.rst_id) {
+            continue;
+        }
+        if (arch->end_lsn == 0 && arch->blocks == 1 && arch->block_size >= sizeof(log_file_head_t) &&
+            (arch->real_size == 0 || arch->real_size == arch->block_size)) {
+            continue; /* A confirmed header-only generation has no BUILD redo. */
+        }
+        /* Match parallel recovery: an archive wholly covered by the backup's
+         * initial checkpoint is unnecessary, even between required ASNs.
+         * Keep unknown end-LSN entries for full body validation. */
+        uint64 rcy_lsn = session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_rcy_point[id].lsn;
+        if (arch->end_lsn != 0 && arch->end_lsn != OG_INVALID_ID64 && arch->end_lsn <= rcy_lsn) {
+            continue;
+        }
+        uint32 lane;
+        knl_securec_check(memcpy_sp(&lane, sizeof(lane), arch->reserve, sizeof(lane)));
+        if (lane >= layout->lane_count || minimum[lane] == OG_INVALID_ASN) {
+            return OG_ERROR;
+        }
+        bool32 online = OG_FALSE;
+        for (uint32 n = 0; n < layout->file_hwm; n++) {
+            const build_para_file_t *entry = &files[n].wire;
+            online |= !LOG_IS_DROPPED(entry->file.flags) && entry->lane == lane &&
+                entry->file.head.asn == arch->asn && entry->file.head.rst_id == arch->rst_id;
+        }
+        if (online || arch->asn > maximum[lane]) {
+            continue;
+        }
+        build_para_source_t *entry = &files[manifest->count++];
+        entry->wire.lane = lane;
+        entry->wire.archive = OG_TRUE;
+        entry->wire.file.flags = 0;
+        entry->wire.file.status = LOG_FILE_ACTIVE;
+        entry->type = arch_get_device_type(arch->name);
+        knl_securec_check(strcpy_sp(entry->name, sizeof(entry->name), arch->name));
+        int32 handle = OG_INVALID_HANDLE;
+        log_file_head_t head;
+        device_type_t type;
+        OG_RETURN_IFERR(para_arch_open_replica(session, id, lane, arch->rst_id, arch->asn, &handle, &type, &head));
+        cm_close_device(type, &handle);
+        uint32 representative = OG_INVALID_ID32;
+        for (uint32 n = 0; n < layout->lanes[lane].file_count; n++) {
+            uint32 candidate = layout->lanes[lane].file_ids[n];
+            const log_file_ctrl_t *ctrl = layout->files[candidate].ctrl;
+            if (!LOG_IS_DROPPED(ctrl->flg) && ctrl->block_size == head.block_size &&
+                (uint64)ctrl->size >= head.write_pos) {
+                representative = candidate;
+                if (candidate == log_head_file_id(&head)) {
+                    break;
+                }
+            }
+        }
+        if (representative == OG_INVALID_ID32 || head.write_pos < head.block_size ||
+            head.write_pos % head.block_size != 0) {
+            return OG_ERROR;
+        }
+        entry->wire.file.id = representative;
+        entry->wire.file.size = layout->files[representative].ctrl->size;
+        entry->wire.file.block_size = layout->files[representative].ctrl->block_size;
+        entry->wire.file.head = head;
+    }
+    for (uint32 lane = 0; lane < layout->lane_count; lane++) {
+        if (maximum[lane] == 0) {
+            return OG_ERROR;
+        }
+    }
+    for (uint32 slot = 0; slot < layout->file_hwm; slot++) {
+        build_para_file_t *entry = &files[slot].wire;
+        entry->file.status = entry->file.head.asn == maximum[entry->lane] ? LOG_FILE_CURRENT : LOG_FILE_ACTIVE;
+    }
+    qsort(files, manifest->count, sizeof(*files), build_para_compare);
+    return OG_SUCCESS;
+}
+
+static status_t build_para_send(knl_session_t *session)
+{
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    build_redo_header_t header = {BUILD_PARA_REDO_MAGIC, core->dbid, core->node_count,
+        core->resetlogs.rst_id, (uint64)cm_now()};
+    for (uint32 id = 0; id < core->node_count; id++) {
+        OG_RETURN_IFERR(arch_build_retain(session, id, header.build_id,
+            session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_rcy_point[id]));
+    }
+    OG_RETURN_IFERR(build_redo_send(session, &header, sizeof(header)));
+    para_repl_layout_t *layout = malloc(sizeof(*layout));
+    build_para_source_t *files = calloc(OG_MAX_LOG_FILES + OG_MAX_ARCH_NUM, sizeof(*files));
+    if (layout == NULL || files == NULL) {
+        free(layout);
+        free(files);
+        return OG_ERROR;
+    }
+    status_t status = OG_SUCCESS;
+    for (uint32 id = 0; id < header.nodes && status == OG_SUCCESS; id++) {
+        build_para_node_t manifest = {0};
+        status = para_repl_load_layout(session, id, OG_FALSE, layout);
+        if (status == OG_SUCCESS) {
+            status = build_para_manifest(session, layout, files, &manifest);
+        }
+        if (status == OG_SUCCESS) {
+            status = build_redo_send(session, &manifest, sizeof(manifest));
+        }
+        for (uint32 n = 0; n < manifest.count && status == OG_SUCCESS; n++) {
+            status = build_para_send_file(session, layout, &files[n]);
+        }
+        if (status == OG_SUCCESS) {
+            status = para_repl_load_layout(session, id, OG_FALSE, layout);
+            if (status == OG_SUCCESS && layout->signature != manifest.signature) {
+                status = OG_ERROR;
+            }
+        }
+        OG_LOG_RUN_INF("[BUILD PARA] source %u cut %llu files %u status %d", id,
+            (unsigned long long)manifest.cut, manifest.count, status);
+    }
+    free(files);
+    free(layout);
+    if (status != OG_SUCCESS || core->dbid != header.dbid || core->node_count != header.nodes ||
+        core->resetlogs.rst_id != header.history) {
+        return OG_ERROR;
+    }
+    return build_redo_send(session, &header, sizeof(header));
+}
+
+static status_t build_para_archive_name(knl_session_t *session, uint64 build_id, uint32 source, uint32 lane,
+    uint32 rst_id, uint32 asn, char *name)
+{
+    const char *dest = session->kernel->attr.arch_attr[0].local_path;
+    if (dest[0] == '\0') {
+        OG_LOG_RUN_ERR("[BUILD PARA] local archive destination is required");
+        return OG_ERROR;
+    }
+    PRTS_RETURN_IFERR(snprintf_s(name, OG_FILE_NAME_BUFFER_SIZE, OG_FILE_NAME_BUFFER_SIZE - 1,
+        "%s/build_%llu_%u_%u_%u_%u.arc", dest, (unsigned long long)build_id, source, lane, rst_id, asn));
+    return OG_SUCCESS;
+}
+
+static status_t build_para_remove_archives(knl_session_t *session, uint32 source, uint64 build_id)
+{
+    uint32 start = arch_get_arch_start(session, source);
+    uint32 end = arch_get_arch_end(session, source);
+    if (start >= OG_MAX_ARCH_NUM || end >= OG_MAX_ARCH_NUM) {
+        return OG_ERROR;
+    }
+    for (uint32 i = start; i != end; i = (i + 1) % OG_MAX_ARCH_NUM) {
+        arch_ctrl_t *arch = db_get_arch_ctrl(session, i, source);
+        uint32 lane;
+        knl_securec_check(memcpy_sp(&lane, sizeof(lane), arch->reserve, sizeof(lane)));
+        char name[OG_FILE_NAME_BUFFER_SIZE];
+        OG_RETURN_IFERR(build_para_archive_name(session, build_id, source, lane, arch->rst_id, arch->asn, name));
+        /* Never unlink by prefix or by a path supplied by the restored control file. */
+        if (strncmp(name, arch->name, sizeof(arch->name)) != 0) {
+            continue;
+        }
+        device_type_t type = arch_get_device_type(name);
+        if (cm_remove_device(type, name) != OG_SUCCESS) {
+            if (!para_arch_file_missing(type, name)) {
+                OG_LOG_RUN_ERR("[BUILD PARA] failed to remove archive %s", name);
+                return OG_ERROR;
+            }
+            cm_reset_error();
+        }
+    }
+    return OG_SUCCESS;
+}
+
+status_t rst_reset_para_build_archives(knl_session_t *session)
+{
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    if (core->build_completed || core->node_count == 0 || core->node_count > OG_MAX_INSTANCES ||
+        (core->redo_build_phase != REDO_BUILD_RESTORING && core->redo_build_phase != REDO_BUILD_VERIFIED)) {
+        OG_LOG_RUN_ERR("[BUILD PARA] invalid control state for archive cleanup");
+        return OG_ERROR;
+    }
+    /* Fence even a partially persisted VERIFIED trailer. Keep the old ID until
+     * every source is reset so an interrupted cleanup can repeat the same work. */
+    core->redo_build_phase = REDO_BUILD_RESTORING;
+    __atomic_store_n(&session->kernel->redo_source_ctx.files_ready, OG_FALSE, __ATOMIC_RELEASE);
+    OG_RETURN_IFERR(db_save_core_ctrl(session));
+    for (uint32 id = 0; id < core->node_count; id++) {
+        if (core->redo_build_id != 0) {
+            OG_RETURN_IFERR(build_para_remove_archives(session, id, core->redo_build_id));
+        }
+        dtc_node_ctrl_t *node = dtc_get_ctrl(session, id);
+        node->archived_start = node->archived_end = 0;
+        session->kernel->redo_source_ctx.consumer_sequence[id] = 0;
+        OG_RETURN_IFERR(dtc_save_ctrl(session, id));
+    }
+    core->redo_build_id = 0;
+    return db_save_core_ctrl(session);
+}
+
+static status_t build_para_reserve_archive(knl_session_t *session, uint32 source, uint32 lane,
+    const char *name, const log_file_head_t *head, uint32 *slot)
+{
+    uint32 start = arch_get_arch_start(session, source);
+    uint32 end = arch_get_arch_end(session, source);
+    uint32 next = (end + 1) % OG_MAX_ARCH_NUM;
+    if (next == start) {
+        OG_LOG_RUN_ERR("[BUILD PARA] source %u archive catalog is full", source);
+        return OG_ERROR;
+    }
+    arch_ctrl_t *arch = db_get_arch_ctrl(session, end, source);
+    knl_securec_check(memset_sp(arch, sizeof(*arch), 0, sizeof(*arch)));
+    /* A zero recid is not readable. Persist ownership before transferring
+     * the body so a crash during a large archive leaves a reclaimable slot. */
+    arch->dest_id = ARCH_DEFAULT_DEST;
+    arch->rst_id = head->rst_id;
+    arch->asn = head->asn;
+    arch->block_size = head->block_size;
+    arch->blocks = (int32)(head->write_pos / head->block_size);
+    arch->real_size = head->write_pos;
+    arch->first = head->first;
+    arch->last = head->last;
+    knl_securec_check(memcpy_sp(arch->reserve, sizeof(arch->reserve), &lane, sizeof(lane)));
+    knl_securec_check(strcpy_sp(arch->name, sizeof(arch->name), name));
+    OG_RETURN_IFERR(db_save_arch_ctrl(session, end, source, start, next));
+    *slot = end;
+    return OG_SUCCESS;
+}
+
+static status_t build_para_record_archive(knl_session_t *session, uint32 source, uint32 slot,
+    const log_file_head_t *head)
+{
+    arch_ctrl_t *arch = db_get_arch_ctrl(session, slot, source);
+    arch->start_lsn = head->first_lsn;
+    arch->end_lsn = head->last_lsn;
+    arch->recid = slot + 1;
+    return db_save_arch_ctrl(session, slot, source, arch_get_arch_start(session, source),
+        arch_get_arch_end(session, source));
+}
+
+static status_t build_para_restore_file(knl_session_t *session, const para_repl_layout_t *layout,
+    build_para_file_t *item, uint64 build_id)
+{
+    build_redo_file_t *file = &item->file;
+    if (file->id >= layout->file_hwm || item->lane >= layout->lane_count ||
+        layout->files[file->id].lane != item->lane || item->archive > OG_TRUE) {
+        return OG_ERROR;
+    }
+    const log_file_ctrl_t *ctrl = layout->files[file->id].ctrl;
+    if (file->size != (uint64)ctrl->size || file->block_size != ctrl->block_size ||
+        file->status > LOG_FILE_CURRENT ||
+        (!item->archive && LOG_IS_DROPPED(file->flags) != LOG_IS_DROPPED(ctrl->flg)) ||
+        (item->archive && (LOG_IS_DROPPED(file->flags) || LOG_IS_DROPPED(ctrl->flg)))) {
+        return OG_ERROR;
+    }
+    if (LOG_IS_DROPPED(file->flags)) {
+        return OG_SUCCESS;
+    }
+    if (file->block_size < sizeof(file->head) || file->block_size > SIZE_M(2) ||
+        file->head.block_size != file->block_size || file->head.write_pos < file->block_size ||
+        file->head.write_pos > file->size || file->head.write_pos % file->block_size != 0 ||
+        log_head_file_id(&file->head) != file->id || file->head.cmp_algorithm != COMPRESS_NONE ||
+        (file->head.dbid != 0 && file->head.dbid != session->kernel->db.ctrl.core.dbid) ||
+        log_verify_head_checksum(session, &file->head, "BUILD parallel head") != OG_SUCCESS ||
+        ((file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) && file->head.write_pos != file->block_size) ||
+        (item->archive && (file->head.asn == 0 || file->head.asn == OG_INVALID_ASN)) ||
+        (file->head.asn != 0 && file->head.asn != OG_INVALID_ASN &&
+         file->head.rst_id != session->kernel->db.ctrl.core.resetlogs.rst_id)) {
+        return OG_ERROR;
+    }
+    char archive_name[OG_FILE_NAME_BUFFER_SIZE];
+    const char *name = ctrl->name;
+    device_type_t type = ctrl->type;
+    if (item->archive) {
+        OG_RETURN_IFERR(build_para_archive_name(session, build_id, layout->source, item->lane,
+            file->head.rst_id, file->head.asn, archive_name));
+        name = archive_name;
+        type = arch_get_device_type(name);
+    }
+    aligned_buf_t buffer;
+    OG_RETURN_IFERR(cm_aligned_malloc(file->block_size, "BUILD parallel head", &buffer));
+    int32 handle = OG_INVALID_HANDLE;
+    status_t status = item->archive ? cm_create_device(name, type, O_BINARY | O_RDWR | O_EXCL, &handle) :
+        cm_open_device(name, type, knl_redo_io_flag(session), &handle);
+    bool32 created = item->archive && status == OG_SUCCESS;
+    uint32 slot = OG_INVALID_ID32;
+    if (created) {
+        status = build_para_reserve_archive(session, layout->source, item->lane, name, &file->head, &slot);
+    }
+    if (status == OG_SUCCESS) {
+        status = build_para_body(session, layout, item, 0, type, handle);
+    }
+    if (status == OG_SUCCESS) {
+        status = cm_fdatasync_device(type, handle);
+    }
+    if (status == OG_SUCCESS) {
+        if (item->archive) {
+            knl_securec_check(memset_sp(buffer.aligned_buf, file->block_size, 0, file->block_size));
+        } else {
+            /* Keep the logfile-control backup in the rest of block zero. */
+            status = cm_read_device(type, handle, 0, buffer.aligned_buf, file->block_size);
+        }
+    }
+    if (status == OG_SUCCESS) {
+        file->head.rcy_off = 0;
+        file->head.dbid = session->kernel->db.ctrl.core.dbid;
+        log_calc_head_checksum(session, &file->head);
+        knl_securec_check(memcpy_sp(buffer.aligned_buf, file->block_size, &file->head, sizeof(file->head)));
+        status = cm_write_device(type, handle, 0, buffer.aligned_buf, file->block_size);
+    }
+    if (status == OG_SUCCESS) {
+        status = cm_fdatasync_device(type, handle);
+    }
+    cm_close_device(type, &handle);
+    cm_aligned_free(&buffer);
+    if (status == OG_SUCCESS && item->archive) {
+        status = build_para_record_archive(session, layout->source, slot, &file->head);
+    }
+    /* Without a durable reservation this empty file may not be reachable
+     * from the catalog. All reserved files are reclaimed by trailer rollback. */
+    if (status != OG_SUCCESS && created && slot == OG_INVALID_ID32 && cm_remove_device(type, name) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[BUILD PARA] failed to remove unreserved archive %s", name);
+    }
+    return status;
+}
+
+static status_t build_para_receive_node(knl_session_t *session, uint32 source, uint64 build_id,
+    para_repl_layout_t *layout, redo_mb_snapshot_t *mailbox)
+{
+    OG_RETURN_IFERR(para_repl_load_layout(session, source, OG_FALSE, layout));
+    build_para_node_t manifest;
+    OG_RETURN_IFERR(build_redo_read(session, &manifest, sizeof(manifest)));
+    bak_ctrlinfo_t *ctrlinfo = &session->kernel->backup_ctx.bak.record.ctrlinfo;
+    if (manifest.reserved != 0 || manifest.signature != layout->signature ||
+        manifest.count < layout->file_hwm || manifest.count > layout->file_hwm + OG_MAX_ARCH_NUM ||
+        manifest.cut == 0 || manifest.cut == OG_INVALID_ID64 ||
+        manifest.cut < dtc_bak_get_max_lrp_lsn(ctrlinfo)) {
+        return OG_ERROR;
+    }
+    knl_securec_check(memset_sp(mailbox, sizeof(*mailbox), 0, sizeof(*mailbox)));
+    redo_mailbox_identity(session, source, &mailbox->identity);
+    mailbox->owner_epoch = 1;
+    mailbox->flags = REDO_MB_INITIALIZED | REDO_MB_PARALLEL | REDO_MB_CERTIFICATE;
+    mailbox->file_hwm = layout->file_hwm;
+    mailbox->frontier_lsn = manifest.cut;
+    knl_securec_check(memcpy_sp(mailbox->last_batch_digest, sizeof(mailbox->last_batch_digest),
+        &layout->signature, sizeof(layout->signature)));
+    knl_securec_check(memcpy_sp(mailbox->last_batch_digest + sizeof(uint64),
+        sizeof(mailbox->last_batch_digest) - sizeof(uint64), &layout->lane_count, sizeof(layout->lane_count)));
+    uint32 previous[CPU_SEG_MAX_NUM] = {0};
+    uint32 current[CPU_SEG_MAX_NUM];
+    bool32 seen[OG_MAX_LOG_FILES] = {0};
+    for (uint32 lane = 0; lane < layout->lane_count; lane++) {
+        current[lane] = OG_INVALID_ID32;
+    }
+    dtc_node_ctrl_t *node = dtc_get_ctrl(session, source);
+    for (uint32 n = 0; n < manifest.count; n++) {
+        build_para_file_t item;
+        OG_RETURN_IFERR(build_redo_read(session, &item, sizeof(item)));
+        if (item.lane >= layout->lane_count || item.file.id >= layout->file_hwm ||
+            (!item.archive && seen[item.file.id])) {
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(build_para_restore_file(session, layout, &item, build_id));
+        build_redo_file_t *file = &item.file;
+        if (!item.archive) {
+            seen[file->id] = OG_TRUE;
+        }
+        if (LOG_IS_DROPPED(file->flags)) {
+            mailbox->files[file->id].flags = REDO_MB_FILE_DROPPED;
+            continue;
+        }
+        if (file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
+            continue;
+        }
+        uint32 lane = item.lane;
+        /* This is a checkpoint-based BUILD inventory, not an online SWITCH.
+         * Parallel archive cleanup may have removed fully checkpointed ASNs
+         * before BUILD began. Retained generations must be unique and ordered;
+         * missing/unreadable catalog files still fail transfer on the source. */
+        if (previous[lane] != 0 && file->head.asn <= previous[lane]) {
+            OG_LOG_RUN_ERR("[BUILD PARA] source %u lane %u unordered/duplicate generation %u -> %u",
+                source, lane, previous[lane], file->head.asn);
+            return OG_ERROR;
+        }
+        previous[lane] = file->head.asn;
+        if (item.archive) {
+            continue;
+        }
+        uint32 begin = 1, end = (uint32)(file->head.write_pos / file->block_size);
+        uint64 tags = 0;
+        uint32 flags = REDO_MB_FILE_READY | REDO_MB_FILE_SEALED;
+        if (file->status == LOG_FILE_CURRENT) {
+            if (current[lane] != OG_INVALID_ID32) {
+                return OG_ERROR;
+            }
+            current[lane] = file->id;
+            flags &= ~REDO_MB_FILE_SEALED;
+            tags = REDO_MB_PARA_CURRENT | REDO_MB_PARA_COVERED | end;
+        }
+        mailbox->files[file->id] = (redo_mb_file_t){file->head.rst_id, file->head.asn, flags, begin, end, tags};
+    }
+    for (uint32 id = 0; id < layout->file_hwm; id++) {
+        if (!seen[id]) {
+            return OG_ERROR;
+        }
+    }
+    for (uint32 lane = 0; lane < layout->lane_count; lane++) {
+        if (current[lane] == OG_INVALID_ID32 || mailbox->files[current[lane]].asn != previous[lane]) {
+            return OG_ERROR;
+        }
+        node->para_log_last[lane] = layout->files[current[lane]].slot;
+        uint32 first = current[lane];
+        for (uint32 n = 0; n < layout->lanes[lane].file_count; n++) {
+            uint32 id = layout->lanes[lane].file_ids[n];
+            if ((mailbox->files[id].flags & REDO_MB_FILE_READY) && mailbox->files[id].asn < mailbox->files[first].asn) {
+                first = id;
+            }
+        }
+        node->para_log_first[lane] = layout->files[first].slot;
+    }
+    mailbox->current_file = current[0];
+    mailbox->active_file = current[0];
+    node->redo_build_id = build_id;
+    knl_securec_check(memset_sp(&node->redo_build_end, sizeof(node->redo_build_end), 0, sizeof(node->redo_build_end)));
+    node->redo_build_end.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+    node->redo_build_end.lsn = manifest.cut;
+    node->redo_build_end.lfn = manifest.cut;
+    OG_RETURN_IFERR(dtc_save_ctrl(session, source));
+    OG_RETURN_IFERR(redo_mailbox_init_build(session, mailbox));
+    OG_LOG_RUN_INF("[BUILD PARA] installed source %u lanes %u cut %llu files %u", source,
+        layout->lane_count, (unsigned long long)manifest.cut, manifest.count);
+    return OG_SUCCESS;
+}
+
+static status_t build_para_receive(knl_session_t *session, const void *data)
+{
+    const build_redo_header_t *header = data;
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    if (header->magic != BUILD_PARA_REDO_MAGIC || header->dbid != core->dbid ||
+        header->nodes != core->node_count || header->history != core->resetlogs.rst_id ||
+        header->build_id == 0 || core->redo_build_phase != REDO_BUILD_RESTORING ||
+        core->para_log_mode != PARA_LOG_DB_MODE_PARA || core->para_log_groups == 0 ||
+        core->para_log_groups > CPU_SEG_MAX_NUM) {
+        return OG_ERROR;
+    }
+    /* Mailbox configuration is salted with redo_build_id. Install this
+     * identity while RESTORING still fences mount and runtime publishers,
+     * before initializing any source mailbox with the new baseline. */
+    core->redo_build_id = header->build_id;
+    if (db_save_core_ctrl(session) != OG_SUCCESS) {
+        core->redo_build_id = 0;
+        return OG_ERROR;
+    }
+    para_repl_layout_t *layout = malloc(sizeof(*layout));
+    redo_mb_snapshot_t *mailbox = malloc(sizeof(*mailbox));
+    if (layout == NULL || mailbox == NULL) {
+        free(layout);
+        free(mailbox);
+        return OG_ERROR;
+    }
+    status_t status = OG_SUCCESS;
+    for (uint32 id = 0; id < header->nodes && status == OG_SUCCESS; id++) {
+        status = build_para_receive_node(session, id, header->build_id, layout, mailbox);
+    }
+    free(mailbox);
+    free(layout);
+    build_redo_header_t commit;
+    if (status == OG_SUCCESS) {
+        status = build_redo_read(session, &commit, sizeof(commit));
+    }
+    if (status != OG_SUCCESS || memcmp(header, &commit, sizeof(commit)) != 0) {
+        return OG_ERROR;
+    }
+    core->redo_build_id = header->build_id;
+    core->redo_build_phase = REDO_BUILD_VERIFIED;
+    status = db_save_core_ctrl(session);
+    if (status != OG_SUCCESS) {
+        /* Retain ownership until RESTORING is durable on every mirror. */
+        core->redo_build_phase = REDO_BUILD_RESTORING;
+    }
+    return status;
+}
+
 status_t rst_receive_redo_layout(knl_session_t *session)
 {
     if (!build_redo_enabled(session)) {
@@ -961,6 +1760,13 @@ status_t rst_receive_redo_layout(knl_session_t *session)
     if (build_redo_read(session, &header, sizeof(header)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[BUILD TRACE] read layout header failed");
         return OG_ERROR;
+    }
+    if (para_log_dual_cluster_enabled(session)) {
+        status_t status = build_para_receive(session, &header);
+        if (status != OG_SUCCESS && cm_get_error_code() == 0) {
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "parallel redo manifest/body verification failed");
+        }
+        return status;
     }
     OG_LOG_RUN_INF("[BUILD TRACE] layout header magic=%u dbid=%u nodes=%u history=%u build_id=%llu",
         header.magic, header.dbid, header.nodes, header.history, header.build_id);

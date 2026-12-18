@@ -171,7 +171,10 @@ int redo_mb_validate(const redo_mb_snapshot_t *snapshot)
         return REDO_MB_INVALID;
     }
     if (snapshot->flags & REDO_MB_PARALLEL) {
-        if (snapshot->reuse.prepared || (snapshot->flags & (REDO_MB_FINAL | REDO_MB_REBUILD | REDO_MB_WAIT_REUSE))) {
+        if (snapshot->reuse.prepared || (snapshot->flags & REDO_MB_WAIT_REUSE) ||
+            ((snapshot->flags & REDO_MB_REBUILD) && (snapshot->flags & (REDO_MB_CERTIFICATE | REDO_MB_FINAL))) ||
+            ((snapshot->flags & REDO_MB_FINAL) &&
+             (!(snapshot->flags & REDO_MB_CERTIFICATE) || snapshot->final_point.lfn == 0))) {
             return REDO_MB_INVALID;
         }
         for (uint32_t id = 0; id < snapshot->file_hwm; id++) {
@@ -555,11 +558,13 @@ finished:
     return result;
 }
 
-int redo_mb_initialize(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)
+static int redo_mb_initialize_internal(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot, int parallel)
 {
     if (!redo_mb_io_valid(io) || io->write == NULL || io->sync == NULL || snapshot == NULL ||
         snapshot->identity.node_id >= REDO_MB_SOURCE_COUNT ||
-        snapshot->flags != (REDO_MB_INITIALIZED | REDO_MB_CONTINUOUS) || snapshot->reuse.prepared ||
+        snapshot->flags != (parallel ? (REDO_MB_INITIALIZED | REDO_MB_PARALLEL | REDO_MB_CERTIFICATE) :
+            (REDO_MB_INITIALIZED | REDO_MB_CONTINUOUS)) || snapshot->reuse.prepared ||
+        (parallel && (snapshot->frontier_lsn == 0 || snapshot->frontier_lsn == UINT64_MAX)) ||
         redo_mb_point_compare(&snapshot->receive_end, &snapshot->continuous_end) != 0 ||
         snapshot->receive_end.lfn != snapshot->continuous_end.lfn) {
         return REDO_MB_INVALID;
@@ -572,7 +577,7 @@ int redo_mb_initialize(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)
         return REDO_MB_IO_ERROR;
     }
     /* Validate the freshly scanned baseline before destroying any old bank.
-     * Only the fenced primary demotion caller may start a new lifetime. */
+     * Only fenced demotion or exclusive parallel BUILD may start a new lifetime. */
     snapshot->sequence = 1;
     snapshot->owner_epoch = 1;
     int result = redo_mb_encode(snapshot, bank);
@@ -610,6 +615,16 @@ done:
     free(verified);
     free(bank);
     return result;
+}
+
+int redo_mb_initialize(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)
+{
+    return redo_mb_initialize_internal(io, snapshot, 0);
+}
+
+int redo_mb_initialize_parallel(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)
+{
+    return redo_mb_initialize_internal(io, snapshot, 1);
 }
 
 int redo_mb_publish(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot)

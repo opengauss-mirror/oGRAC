@@ -26,5 +26,6 @@
 /* BUILD-only trailer in the existing HEAD stream. No additional redo files. */
 status_t bak_send_redo_layout(knl_session_t *session);
 status_t rst_receive_redo_layout(knl_session_t *session);
+status_t rst_reset_para_build_archives(knl_session_t *session);
 
 #endif

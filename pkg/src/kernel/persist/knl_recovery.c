@@ -2368,6 +2368,7 @@ bool32 rcy_pp_enabled(knl_session_t *session)
      * half way and unwind it), so those instances stay on the legacy scheduler.
      */
     return (bool32)(kernel->attr.rcy_page_parallel != RCY_PAGE_PARALLEL_OFF && DB_IS_CLUSTER(session) &&
+                    !ENABLE_PARA_LOG_FLUSH(session) &&
                     !KNL_RECOVERY_WITH_RBP(kernel) && db_dual_cluster_standby(session));
 }
 

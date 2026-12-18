@@ -36,6 +36,7 @@
 #include "dtc_reform.h"
 #include "knl_recovery.h"
 #include "knl_redo_source.h"
+#include "redo_mailbox.h"
 #include "cm_types.h"
 
 #ifdef __cplusplus
@@ -441,6 +442,8 @@ typedef struct st_dtc_rcy_node {
     uint64 latest_rcy_end_lsn;
     dtc_rcy_lsn_records_t lsn_records; // lsn records for reduce redundant log
     void *para_stream;
+    uint64 para_frontier_lsn; /* source certificate from the very same bounded file snapshot */
+    redo_mb_snapshot_t para_publication;
     bool32 para_peek_ready;
     /*
      * Per-source reader: each rcy node owns one reader thread that fills only
@@ -551,6 +554,8 @@ typedef struct st_dtc_rcy_context {
     bool32 standby_recovery_lrp_targets;
     bool8 is_end_restore_recover;
     uint32 node_count;
+    uint64 para_replay_limit;
+    uint64 para_replay_view; /* member view used to admit terminal parallel sources */
     uint32 finished_count;
     dtc_rcy_phase_e phase;
     rcy_set_t rcy_set;

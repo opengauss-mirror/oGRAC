@@ -1461,6 +1461,13 @@ void dtc_lrpl_proc_loop(thread_t *thread)
             bool32 retry_lrp = __atomic_exchange_n(&lrpl->retry_recovery_lrp, OG_FALSE, __ATOMIC_ACQ_REL);
             bool32 draining = dtc_failover_drain_begin();
             if (dtc_lrpl_recover(session, first_cycle || retry_lrp) != OG_SUCCESS) {
+                if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+                    (thread->closed || __atomic_load_n(&lrpl->is_closing, __ATOMIC_ACQUIRE))) {
+                    /* Parallel admission can wait for an unavailable source.
+                     * Its canceled recovery has unwound before ownership is released. */
+                    lrpl->is_replaying = OG_FALSE;
+                    break;
+                }
                 CM_ABORT_REASONABLE(0, "ABORT INFO: [DTC LRPL]dtc lrpl recovery failed");
                 return;
             }

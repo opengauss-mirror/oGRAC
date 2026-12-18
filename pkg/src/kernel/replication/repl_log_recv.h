@@ -230,6 +230,7 @@ typedef struct st_lrcv_mgr {
 } lrcv_mgr_t;
 
 status_t lrcv_proc(lrcv_context_t *lrcv);
+status_t lrcv_process_route_probe(lrcv_context_t *lrcv, uint32 type, const rep_route_probe_req_t *req);
 status_t lrcv_get_primary_server(knl_session_t *session, int32 retry_count, char *host,
     uint32 host_buf_size, uint16 *port);
 status_t lrcv_buf_alloc(knl_session_t *session, lrcv_context_t *lrcv);

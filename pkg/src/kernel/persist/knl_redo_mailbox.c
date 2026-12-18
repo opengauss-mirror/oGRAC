@@ -21,9 +21,12 @@
 #include "knl_persist_module.h"
 #include "knl_database.h"
 #include "knl_redo_mailbox.h"
+#include "repl_para_publish.h"
+#include "knl_parallel_log.h"
 #include "knl_context.h"
 #include "knl_db_ctrl.h"
 #include "dtc_database.h"
+#include "dtc_dls.h"
 #include "knl_ckpt.h"
 #include "rc_reform.h"
 #include "dtc_switchover.h"
@@ -266,7 +269,7 @@ status_t redo_mailbox_load(knl_session_t *session, uint32 node_id, redo_mb_snaps
     return result == REDO_MB_OK || result == REDO_MB_EMPTY ? OG_SUCCESS : OG_ERROR;
 }
 
-status_t redo_mailbox_save(knl_session_t *session, redo_mb_snapshot_t *snapshot)
+static status_t redo_mailbox_save_internal(knl_session_t *session, redo_mb_snapshot_t *snapshot, uint64 build_id)
 {
     if (snapshot->identity.node_id >= OG_MAX_INSTANCES) {
         return OG_ERROR;
@@ -276,7 +279,78 @@ status_t redo_mailbox_save(knl_session_t *session, redo_mb_snapshot_t *snapshot)
     OG_RETURN_IFERR(redo_mailbox_device_open(session, &device, &io));
     latch_t *publisher = &session->kernel->redo_source_ctx.publisher_latch[snapshot->identity.node_id];
     cm_latch_x(publisher, session->id, NULL);
-    int result = redo_mb_publish(&io, snapshot);
+    bool32 parallel = para_log_dual_cluster_enabled(session) && (snapshot->flags & REDO_MB_PARALLEL) &&
+        DB_IS_CLUSTER(session) && !DB_CLUSTER_NO_CMS;
+    drlatch_t *shared = &session->kernel->redo_source_ctx.para_publication_latch[snapshot->identity.node_id];
+    if (parallel) {
+        dls_latch_x(session, shared, session->id, NULL);
+    }
+    int result = REDO_MB_CONFLICT;
+    if (build_id == 0) {
+        result = redo_mb_publish(&io, snapshot);
+    } else {
+        /* Replay may report damage on a different node from the receiver.
+         * Check the persisted BUILD lifetime under the same publication lock
+         * used by BUILD initialization, rather than relying on a local core. */
+        dtc_node_ctrl_t control;
+        if (__atomic_load_n(&session->kernel->redo_source_ctx.files_ready, __ATOMIC_ACQUIRE) &&
+            session->kernel->db.ctrl.core.redo_build_id == build_id &&
+            redo_mailbox_read_node(session, snapshot->identity.node_id, &control) == OG_SUCCESS &&
+            control.redo_build_id == build_id) {
+            result = redo_mb_publish(&io, snapshot);
+        }
+    }
+    if (parallel) {
+        dls_unlatch(session, shared, NULL);
+    }
+    cm_unlatch(publisher, NULL);
+    redo_mailbox_device_close(&device);
+    return result == REDO_MB_OK ? OG_SUCCESS : OG_ERROR;
+}
+
+status_t redo_mailbox_save(knl_session_t *session, redo_mb_snapshot_t *snapshot)
+{
+    return redo_mailbox_save_internal(session, snapshot, 0);
+}
+
+status_t redo_mailbox_save_repair(knl_session_t *session, redo_mb_snapshot_t *snapshot, uint64 build_id)
+{
+    if (!para_log_dual_cluster_enabled(session) || build_id == 0 || !(snapshot->flags & REDO_MB_REBUILD)) {
+        return OG_ERROR;
+    }
+    return redo_mailbox_save_internal(session, snapshot, build_id);
+}
+
+status_t redo_mailbox_init_build(knl_session_t *session, redo_mb_snapshot_t *snapshot)
+{
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db) ||
+        session->kernel->db.ctrl.core.redo_build_phase != REDO_BUILD_RESTORING || snapshot == NULL ||
+        snapshot->identity.node_id >= session->kernel->db.ctrl.core.node_count ||
+        __atomic_load_n(&session->kernel->redo_source_ctx.files_ready, __ATOMIC_ACQUIRE)) {
+        return OG_ERROR;
+    }
+    redo_mb_identity_t identity;
+    redo_mailbox_identity(session, snapshot->identity.node_id, &identity);
+    if (memcmp(&identity, &snapshot->identity, sizeof(identity)) != 0 ||
+        !(snapshot->flags & REDO_MB_PARALLEL)) {
+        return OG_ERROR;
+    }
+    snapshot->sequence = 1;
+    OG_RETURN_IFERR(para_repl_mailbox_check(session, snapshot));
+    redo_mailbox_device_t device;
+    redo_mb_io_t io;
+    OG_RETURN_IFERR(redo_mailbox_device_open(session, &device, &io));
+    latch_t *publisher = &session->kernel->redo_source_ctx.publisher_latch[snapshot->identity.node_id];
+    cm_latch_x(publisher, session->id, NULL);
+    bool32 clustered = DB_IS_CLUSTER(session) && !DB_CLUSTER_NO_CMS;
+    drlatch_t *shared = &session->kernel->redo_source_ctx.para_publication_latch[snapshot->identity.node_id];
+    if (clustered) {
+        dls_latch_x(session, shared, session->id, NULL);
+    }
+    int result = redo_mb_initialize_parallel(&io, snapshot);
+    if (clustered) {
+        dls_unlatch(session, shared, NULL);
+    }
     cm_unlatch(publisher, NULL);
     redo_mailbox_device_close(&device);
     return result == REDO_MB_OK ? OG_SUCCESS : OG_ERROR;
@@ -400,6 +474,13 @@ status_t redo_mailbox_adjust_head(knl_session_t *session, uint32 node_id, uint32
         return OG_ERROR;
     }
     status_t status = redo_mailbox_load(session, node_id, snapshot, exists);
+    if (status == OG_SUCCESS && *exists && (snapshot->flags & REDO_MB_PARALLEL)) {
+        /* Startup needs raw durable heads to reconcile an unpublished suffix.
+         * The parallel consumer installs its bounded view separately per lane. */
+        *exists = OG_FALSE;
+        free(snapshot);
+        return para_log_dual_cluster_enabled(session) ? OG_SUCCESS : OG_ERROR;
+    }
     if (status == OG_SUCCESS && *exists) {
         if (file_id >= snapshot->file_hwm || !(snapshot->files[file_id].flags & REDO_MB_FILE_READY)) {
             status = OG_ERROR;
@@ -464,6 +545,9 @@ static status_t redo_mailbox_apply_internal(knl_session_t *session, const redo_m
     }
     if (node_id >= db->ctrl.core.node_count) {
         return OG_ERROR;
+    }
+    if (snapshot->flags & REDO_MB_PARALLEL) {
+        return para_log_dual_cluster_enabled(session) ? para_repl_mailbox_apply(session, snapshot) : OG_ERROR;
     }
     dtc_node_ctrl_t *node = dtc_get_ctrl(session, node_id);
     redo_source_context_t *source = &session->kernel->redo_source_ctx;
@@ -581,6 +665,11 @@ static bool32 redo_mailbox_layout_visible(knl_session_t *session, const redo_mb_
     if (node_id >= session->kernel->db.ctrl.core.node_count) {
         return OG_FALSE;
     }
+    if (snapshot->flags & REDO_MB_PARALLEL) {
+        return para_log_dual_cluster_enabled(session) &&
+            session->kernel->redo_source_ctx.consumer_sequence[node_id] == snapshot->sequence &&
+            !session->kernel->redo_source_ctx.consumer_layout_dirty[node_id];
+    }
     if (session->kernel->redo_source_ctx.consumer_sequence[node_id] == 0 ||
         session->kernel->redo_source_ctx.consumer_layout_dirty[node_id]) {
         OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
@@ -631,6 +720,16 @@ void redo_mailbox_project_frontier(const redo_mb_snapshot_t *mailbox, redo_front
     frontier->publication_sequence = mailbox->sequence;
     frontier->owner_epoch = mailbox->owner_epoch;
     frontier->configuration = mailbox->identity.configuration;
+    if (mailbox->flags & REDO_MB_PARALLEL) {
+        frontier->frontier_valid = (mailbox->flags & REDO_MB_CERTIFICATE) != 0;
+        frontier->frontier_lsn = mailbox->frontier_lsn;
+        frontier->receive_end = (log_point_t){0};
+        frontier->receive_end.rst_id = mailbox->receive_end.rst_id;
+        frontier->receive_end.lfn = frontier->receive_end.lsn = mailbox->frontier_lsn;
+        frontier->covered_point = frontier->receive_end;
+        frontiers->sequence += mailbox->sequence;
+        return;
+    }
     frontier->waiting_reuse = (mailbox->flags & REDO_MB_WAIT_REUSE) != 0;
     frontier->frontier_valid = (mailbox->flags & REDO_MB_CONTINUOUS) != 0 &&
         (mailbox->flags & REDO_MB_REBUILD) == 0 &&
@@ -644,6 +743,9 @@ void redo_mailbox_project_frontier(const redo_mb_snapshot_t *mailbox, redo_front
 
 static status_t redo_mailbox_request_reuse_checkpoint(knl_session_t *session, const redo_mb_snapshot_t *snapshot)
 {
+    if (snapshot->flags & REDO_MB_PARALLEL) {
+        return para_log_dual_cluster_enabled(session) ? para_repl_reuse_checkpoint(session, snapshot) : OG_ERROR;
+    }
     uint32 node_id = snapshot->identity.node_id;
     if (!(snapshot->flags & REDO_MB_WAIT_REUSE)) {
         return ckpt_request_reuse(session, node_id, NULL);
@@ -733,7 +835,8 @@ static status_t redo_mailbox_poll_frontiers_internal(knl_session_t *session, red
             continue;
         }
         waiting_reuse |= (snapshot->flags & REDO_MB_WAIT_REUSE) != 0;
-        if (update_reuse && redo_mailbox_request_reuse_checkpoint(session, snapshot) != OG_SUCCESS) {
+        if (update_reuse &&
+            redo_mailbox_request_reuse_checkpoint(session, snapshot) != OG_SUCCESS) {
             status = OG_ERROR;
             break;
         }
@@ -746,7 +849,8 @@ static status_t redo_mailbox_poll_frontiers_internal(knl_session_t *session, red
          */
         cm_latch_x(consumer, session->id, NULL);
         if (session->kernel->redo_source_ctx.consumer_sequence[node_id] != snapshot->sequence ||
-            node->log_first != snapshot->active_file || node->log_last != snapshot->current_file ||
+            (!(snapshot->flags & REDO_MB_PARALLEL) &&
+                (node->log_first != snapshot->active_file || node->log_last != snapshot->current_file)) ||
             session->kernel->redo_source_ctx.consumer_layout_dirty[node_id]) {
             /*
              * Drop consumer_latch before apply. apply -> db_save_ctrl_page ->
@@ -774,7 +878,9 @@ static status_t redo_mailbox_poll_frontiers_internal(knl_session_t *session, red
     free(snapshot);
     bool32 request_checkpoint = waiting_reuse && DB_STATUS(session) >= DB_STATUS_RECOVERY &&
         cm_monotonic_now() - session->kernel->redo_source_ctx.reuse_checkpoint_time >= MICROSECS_PER_SECOND;
-    if (request_checkpoint) {
+    /* Parallel reuse demands use the existing per-source request queue rather
+     * than WAIT_REUSE. Still throttle their polling when no serial flag is set. */
+    if (request_checkpoint || (update_reuse && status == OG_SUCCESS && para_log_dual_cluster_enabled(session))) {
         session->kernel->redo_source_ctx.reuse_checkpoint_time = cm_monotonic_now();
     }
     if (request_checkpoint) {

@@ -28,6 +28,7 @@
 #include "dtc_dls.h"
 #include "knl_redo_source.h"
 #include "knl_redo_mailbox.h"
+#include "repl_para_publish.h"
 #include "repl_log_replay.h"
 #include "dtc_drc.h"
 #include "dtc_rbp_rt_aly.h"
@@ -1791,6 +1792,9 @@ static status_t db_build_restore(knl_session_t *session, knl_build_def_t *def)
     }
 
     __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_FALSE, __ATOMIC_RELEASE);
+    if (para_log_dual_cluster_enabled(session)) {
+        para_repl_reset_peer_state(session);
+    }
     db->status = def->param_ctrl.is_increment || def->param_ctrl.is_repair ? db->status : DB_STATUS_CREATING;
     db->ctrl.core.db_role = REPL_ROLE_PHYSICAL_STANDBY;
     bak->build_retry_time = BAK_BUILD_INIT_RETRY_TIME;

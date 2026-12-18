@@ -36,6 +36,7 @@
 #include "cm_io_record.h"
 #include "dtc_backup.h"
 #include "knl_parallel_log.h"
+#include "repl_para_publish.h"
 #include "knl_redo_mailbox.h"
 #include "knl_redo_source.h"
 #include "dtc_switchover.h"
@@ -3271,6 +3272,13 @@ static inline bool32 dtc_rcy_standby_replay(knl_session_t *session)
     return (session != NULL && db_dual_cluster_standby(session) && DB_IS_CLUSTER(session));
 }
 
+/* Parallel redo groups are wrapped in memory for dispatch. Their batch size
+ * and point are not a disk batch's block-aligned size and physical cursor. */
+static inline bool32 dtc_rcy_batch_has_source_blocks(knl_session_t *session)
+{
+    return !cm_dbs_is_enable_dbs() && !para_log_dual_cluster_enabled(session);
+}
+
 static inline bool32 dtc_rcy_standby_file_source(knl_session_t *session)
 {
     return (dtc_rcy_standby_replay(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
@@ -3612,6 +3620,9 @@ status_t dtc_rcy_mailbox_pending(knl_session_t *session, bool32 *pending, uint64
     *pending = OG_FALSE;
     *pending_bytes = 0;
     *force_immediate = OG_FALSE;
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return para_repl_mailbox_pending(session, pending, pending_bytes, force_immediate);
+    }
     if (!dtc_rcy_standby_replay(session) || cm_dbs_is_enable_dbs()) {
         return OG_SUCCESS;
     }
@@ -3711,6 +3722,21 @@ static bool32 dtc_rcy_waiting_reuse(knl_session_t *session)
  * stay alive (sleep and retry) instead of letting dtc_recover_check abort the
  * whole recovery with OG-00711.
  */
+static bool32 dtc_rcy_para_cut_exhausted(dtc_rcy_context_t *rcy)
+{
+    if (rcy->para_replay_limit == 0 || rcy->para_replay_limit == OG_INVALID_ID64 || rcy->node_count == 0) {
+        return OG_FALSE;
+    }
+    for (uint32 i = 0; i < rcy->node_count; i++) {
+        para_log_rcy_stream_t *stream = rcy->rcy_nodes[i].para_stream;
+        if (stream == NULL || !stream->idx_ready || !stream->done ||
+            !rcy->rcy_nodes[i].recover_done || stream->recovered_end > rcy->para_replay_limit) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
 static bool32 dtc_rcy_standby_startup_waiting(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -3719,6 +3745,14 @@ static bool32 dtc_rcy_standby_startup_waiting(knl_session_t *session)
         return OG_FALSE;
     }
     if (dtc_rcy->startup_safe_cut_reached) {
+        return OG_FALSE;
+    }
+    /* A sparse parallel source need not contain a group at the common cut.
+     * End this bounded cycle so workers can drain, then complete_cut publishes
+     * the proven interval. Waiting for a physical group here prevents that
+     * completion forever; do not advance any applied point before the drain. */
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+        dtc_rcy_para_cut_exhausted(dtc_rcy)) {
         return OG_FALSE;
     }
     for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
@@ -5316,10 +5350,12 @@ status_t dtc_rcy_init_standby_logfiles(knl_session_t *session)
             file->ctrl = (log_file_ctrl_t *)db_get_log_ctrl_item(session->kernel->db.ctrl.pages, i,
                 sizeof(log_file_ctrl_t), session->kernel->db.ctrl.log_segment, node_id);
             if (LOG_IS_DROPPED(file->ctrl->flg) || file->ctrl->type == DEV_TYPE_ULOG ||
-                (exists ? i != snapshot.current_file : file->ctrl->status != LOG_FILE_CURRENT)) {
+                (exists ? ((snapshot.flags & REDO_MB_PARALLEL) ?
+                    !(snapshot.files[i].last_lfn & REDO_MB_PARA_CURRENT) : i != snapshot.current_file) :
+                    file->ctrl->status != LOG_FILE_CURRENT)) {
                 continue;
             }
-            if (exists) {
+            if (exists && !(snapshot.flags & REDO_MB_PARALLEL)) {
                 file->head = *(log_file_head_t *)snapshot.current_head;
                 status = log_verify_head_checksum(session, &file->head, file->ctrl->name);
                 continue;
@@ -5369,12 +5405,27 @@ static status_t dtc_init_node_logset(knl_session_t *session, uint8 idx)
     redo_mb_snapshot_t snapshot;
     bool32 published = OG_FALSE;
     bool32 pending_publication = OG_FALSE;
+    rcy_node->para_frontier_lsn = 0;
     if (db_dual_cluster_enabled(session) && init_all_files && !cm_dbs_is_enable_dbs()) {
         status_t loaded = redo_mailbox_load(session, rcy_node->node_id, &snapshot, &published);
         if (loaded != OG_SUCCESS && loaded != OG_TIMEDOUT) {
             return loaded;
         }
         pending_publication = loaded == OG_TIMEDOUT;
+    }
+    if (para_log_dual_cluster_enabled(session) && init_all_files) {
+        if (pending_publication || !published || !(snapshot.flags & REDO_MB_PARALLEL) ||
+            !(snapshot.flags & REDO_MB_CERTIFICATE)) {
+            return OG_EAGAIN;
+        }
+        OG_RETURN_IFERR(para_repl_mailbox_check(session, &snapshot));
+        rcy_node->para_frontier_lsn = snapshot.frontier_lsn;
+        uint64 view = MAX(dtc_rcy->para_replay_view,
+            __atomic_load_n(&session->kernel->redo_source_ctx.para_primary_view, __ATOMIC_ACQUIRE));
+        if (!para_repl_publication_covers(&snapshot, dtc_rcy->para_replay_limit, view)) {
+            return OG_EAGAIN;
+        }
+        rcy_node->para_publication = snapshot;
     }
     for (uint32 i = 0; i < file_set->logfile_hwm; i++) {
         file = &file_set->items[i];
@@ -5415,7 +5466,7 @@ static status_t dtc_init_node_logset(knl_session_t *session, uint8 idx)
             break;
         }
         status_t read_status;
-        if (published && i == snapshot.current_file) {
+        if (published && !(snapshot.flags & REDO_MB_PARALLEL) && i == snapshot.current_file) {
             errno_t copied = memcpy_sp(buf, sizeof(log_file_head_t), snapshot.current_head, sizeof(log_file_head_t));
             knl_securec_check(copied);
             read_status = OG_SUCCESS;
@@ -5452,7 +5503,7 @@ static status_t dtc_init_node_logset(knl_session_t *session, uint8 idx)
         if (published) {
             const redo_mb_file_t *range = &snapshot.files[i];
             if (file->head.rst_id != range->rst_id || file->head.asn != range->asn) {
-                return OG_ERROR;
+                return (snapshot.flags & REDO_MB_PARALLEL) ? OG_EAGAIN : OG_ERROR;
             }
             file->head.write_pos = (uint64)range->committed_end * file->ctrl->block_size;
         }
@@ -6610,6 +6661,49 @@ status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_
     return OG_SUCCESS;
 }
 
+/* Like serial source WAIT, missing publications suspend admission, not the
+ * instance. The threshold is an alarm, never evidence of redo corruption. */
+#define DTC_RCY_PARA_CERT_WARN_US ((date_t)300 * MICROSECS_PER_SECOND)
+static bool32 dtc_rcy_para_wait_failed(knl_session_t *session, date_t begin)
+{
+    dtc_rcy_context_t *rcy = DTC_RCY_CONTEXT;
+    if (session->killed || session->canceled || (rcy->in_progress && (rcy->canceled || rcy->failed))) {
+        return OG_TRUE;
+    }
+    lrpl_context_t *lrpl = &session->kernel->lrpl_ctx;
+    if (lrpl->is_replaying &&
+        (__atomic_load_n(&lrpl->is_closing, __ATOMIC_ACQUIRE) || lrpl->thread.closed)) {
+        return OG_TRUE;
+    }
+    if (cm_monotonic_now() - begin >= DTC_RCY_PARA_CERT_WARN_US) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[PARA REPL] recovery admission still waiting after 300 seconds for source publications; "
+            "persisted checkpoint unchanged; receiver may continue publishing");
+    }
+    OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+        "[PARA REPL] waiting for complete source publications, elapsed_us=%lld warning_us=%lld",
+        (int64)(cm_monotonic_now() - begin), (int64)DTC_RCY_PARA_CERT_WARN_US);
+    return OG_FALSE;
+}
+
+static status_t dtc_rcy_prepare_frontiers(knl_session_t *session)
+{
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return dtc_rcy_refresh_frontiers(session, OG_TRUE);
+    }
+    date_t begin = cm_monotonic_now();
+    for (;;) {
+        status_t status = dtc_rcy_refresh_frontiers(session, OG_TRUE);
+        if (status != OG_TIMEDOUT) {
+            return status;
+        }
+        if (dtc_rcy_para_wait_failed(session, begin)) {
+            return OG_ERROR;
+        }
+        cm_sleep(10);
+    }
+}
+
 static status_t dtc_read_all_logs(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -6617,11 +6711,42 @@ static status_t dtc_read_all_logs(knl_session_t *session)
     if (dtc_rcy_standby_replay(session)) {
         OG_RETURN_IFERR(redo_source_prepare_replay(session, OG_FALSE));
         /* Every replay round owns a fresh snapshot and fresh EOF proofs. */
-        OG_RETURN_IFERR(dtc_rcy_refresh_frontiers(session, OG_TRUE));
+        OG_RETURN_IFERR(dtc_rcy_prepare_frontiers(session));
+    }
+
+    bool32 live_parallel = para_log_dual_cluster_enabled(session) &&
+        DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
+    if (!live_parallel) {
+        dtc_rcy->para_replay_limit = OG_INVALID_ID64;
+        dtc_rcy->para_replay_view = 0;
+    } else {
+        if (dtc_rcy->node_count != session->kernel->db.ctrl.core.node_count) {
+            OG_LOG_RUN_ERR("[PARA REPL] replay requires every source node, have=%u expected=%u",
+                dtc_rcy->node_count, session->kernel->db.ctrl.core.node_count);
+            return OG_ERROR;
+        }
+        /* Analysis and replay must enumerate the same globally complete cut.
+         * Receiver publications can advance between these two phases. */
+        date_t wait_begin = cm_monotonic_now();
+        while (dtc_rcy->phase == PHASE_ANALYSIS || dtc_rcy->para_replay_limit == 0 ||
+            dtc_rcy->para_replay_limit == OG_INVALID_ID64) {
+            status_t status = para_repl_mailbox_cut(session, &dtc_rcy->para_replay_limit,
+                &dtc_rcy->para_replay_view);
+            if (status == OG_SUCCESS) {
+                break;
+            }
+            if (status != OG_EAGAIN || dtc_rcy_para_wait_failed(session, wait_begin)) {
+                return OG_ERROR;
+            }
+            cm_sleep(10);
+        }
     }
 
     // load redo log into buffer
     for (uint32 i = 0; i < dtc_rcy->node_count; i++) {
+        if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+            continue; /* Load and index each parallel publication under its source read latch below. */
+        }
         if (dtc_init_node_logset(session, i) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DTC RCY] failed to init logset for crashed node=%u", dtc_rcy->rcy_nodes[i].node_id);
             return OG_ERROR;
@@ -6643,7 +6768,7 @@ static status_t dtc_read_all_logs(knl_session_t *session)
             para_log_rcy_stream_t *stream = NULL;
             uint64 rcy_lsn = dtc_rcy->rcy_log_points[i].rcy_point.lsn;
 
-            if (para_log_rcy_stream_reusable(existing, rcy_lsn)) {
+            if (!live_parallel && para_log_rcy_stream_reusable(existing, rcy_lsn)) {
                 if (para_log_rcy_stream_reset(existing) != OG_SUCCESS) {
                     return OG_ERROR;
                 }
@@ -6658,8 +6783,27 @@ static status_t dtc_read_all_logs(knl_session_t *session)
                 rcy_node->para_stream = NULL;
             }
 
-            if (para_log_rcy_stream_create(session, rcy_node->node_id, rcy_lsn, rcy_node->handle, &stream) !=
-                OG_SUCCESS) {
+            status_t opened;
+            if (live_parallel) {
+                latch_t *reader = &session->kernel->redo_source_ctx.read_latch[rcy_node->node_id];
+                date_t wait_begin = cm_monotonic_now();
+                for (;;) {
+                    cm_latch_s(reader, session->id, OG_FALSE, NULL);
+                    opened = dtc_init_node_logset(session, i);
+                    if (opened == OG_SUCCESS) {
+                        opened = para_log_rcy_stream_create_bounded(session, rcy_node->node_id, rcy_lsn,
+                            rcy_node->handle, dtc_rcy->para_replay_limit, &rcy_node->para_publication, &stream);
+                    }
+                    cm_unlatch(reader, NULL);
+                    if (opened != OG_EAGAIN || dtc_rcy_para_wait_failed(session, wait_begin)) {
+                        break;
+                    }
+                    cm_sleep(10); /* Receiver/publication can proceed while no reader latch is held. */
+                }
+            } else {
+                opened = para_log_rcy_stream_create(session, rcy_node->node_id, rcy_lsn, rcy_node->handle, &stream);
+            }
+            if (opened != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("[DTC RCY] failed to open para rcy stream for node=%u", rcy_node->node_id);
                 return OG_ERROR;
             }
@@ -7768,7 +7912,17 @@ static status_t dtc_rcy_para_reopen_stream(knl_session_t *session, uint32 node_i
         para_log_rcy_stream_close(existing);
         node->para_stream = NULL;
     }
-    if (para_log_rcy_stream_create(session, node->node_id, lsn, node->handle, &stream) != OG_SUCCESS) {
+    status_t opened;
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        latch_t *reader = &session->kernel->redo_source_ctx.read_latch[node->node_id];
+        cm_latch_s(reader, session->id, OG_FALSE, NULL);
+        opened = para_log_rcy_stream_create_bounded(session, node->node_id, lsn, node->handle,
+            rcy->para_replay_limit, &node->para_publication, &stream);
+        cm_unlatch(reader, NULL);
+    } else {
+        opened = para_log_rcy_stream_create(session, node->node_id, lsn, node->handle, &stream);
+    }
+    if (opened != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY][RBP][para] failed to reopen stream node=%u lsn=%llu", node->node_id, lsn);
         return OG_ERROR;
     }
@@ -9136,6 +9290,33 @@ status_t dtc_rcy_process_batch(knl_session_t *session, log_batch_t *batch)
     return OG_SUCCESS;
 }
 
+static status_t dtc_rcy_para_complete_cut(knl_session_t *session)
+{
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return OG_SUCCESS;
+    }
+    dtc_rcy_context_t *rcy = DTC_RCY_CONTEXT;
+    if (rcy->para_replay_limit == 0 || rcy->para_replay_limit == OG_INVALID_ID64 ||
+        rcy->failed || rcy->canceled || session->canceled || session->killed) {
+        return OG_ERROR;
+    }
+    /* A sparse source can have no record at C. Only exhausted bounded indexes,
+     * after replay workers drain, prove the entire common interval applied. */
+    if (!dtc_rcy_para_cut_exhausted(rcy)) {
+        OG_LOG_RUN_ERR("[PARA REPL] incomplete bounded replay cut=%llu", rcy->para_replay_limit);
+        return OG_ERROR;
+    }
+    for (uint32 i = 0; i < rcy->node_count; i++) {
+        reform_rcy_node_t *node = &rcy->rcy_log_points[i];
+        node->rcy_point.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
+        node->rcy_point.asn = node->rcy_point.block_id = 0;
+        node->rcy_point.lfn = node->rcy_point.lsn = rcy->para_replay_limit;
+        node->lsn = MAX(node->lsn, rcy->para_replay_limit);
+        lrpl_publish_dtc_curr_point(session, node->node_id, &node->rcy_point);
+    }
+    return OG_SUCCESS;
+}
+
 static status_t dtc_rcy_para_sync_and_reset(knl_session_t *session)
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -9144,10 +9325,16 @@ static status_t dtc_rcy_para_sync_and_reset(knl_session_t *session)
     if (!ENABLE_PARA_LOG_FLUSH(session)) {
         return OG_SUCCESS;
     }
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        OG_RETURN_IFERR(dtc_rcy_para_complete_cut(session));
+    }
 
     for (i = 0; i < dtc_rcy->node_count; i++) {
         para_log_rcy_stream_t *stream = (para_log_rcy_stream_t *)dtc_rcy->rcy_nodes[i].para_stream;
         uint64 end = para_log_rcy_stream_recovered_end(stream);
+        if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+            end = MAX(end, dtc_rcy->para_replay_limit);
+        }
         uint64 last_curr_lsn = dtc_rcy->rcy_log_points[i].lsn;
         dtc_rcy->rcy_log_points[i].rcy_point.asn = 0;
         dtc_rcy->rcy_log_points[i].rcy_point.block_id = 0;
@@ -10248,7 +10435,7 @@ static bool32 dtc_rcy_slot_batch_view(uint32 idx, uint64 *lsn, uint32 *space_siz
         *lsn = batch->lsn;
         *space_size = batch->space_size;
         *point = batch->head.point;
-        if (tr != NULL && !cm_dbs_is_enable_dbs()) {
+        if (tr != NULL && dtc_rcy_batch_has_source_blocks(DTC_RCY_CONTEXT->ss)) {
             uint32 node_idx = tr->node_idx;
             if (node_idx >= DTC_RCY_CONTEXT->node_count ||
                 !dtc_rcy_batch_end_valid(batch, DTC_RCY_CONTEXT->rcy_nodes[node_idx].blk_size)) {
@@ -11941,7 +12128,8 @@ static status_t dtc_rcy_replay_batches_paral(knl_session_t *session)
         rcy_batch_trace_t *batch_trace = rcy->pp.on ? &pp_slot->trace :
             (DTC_RCY_CONTEXT->replay_ctx.batch_trace == NULL ? NULL :
              &DTC_RCY_CONTEXT->replay_ctx.batch_trace[idx]);
-        bool32 source_block_cursor = (bool32)(dtc_rcy_standby_replay(session) && !cm_dbs_is_enable_dbs());
+        bool32 source_block_cursor = (bool32)(dtc_rcy_standby_replay(session) &&
+            dtc_rcy_batch_has_source_blocks(session));
         if (source_block_cursor && !dtc_rcy_batch_end_valid(batch, dtc_rcy->rcy_nodes[curr_node_idx].blk_size)) {
             OG_THROW_ERROR(ERR_INVALID_BATCH, "invalid source batch end position");
             status = OG_ERROR;
@@ -13882,11 +14070,17 @@ static status_t dtc_rcy_finish_async_round(knl_session_t *session)
         const redo_frontier_t *source = &frontier->snapshot.sources[node->node_id];
         log_point_t completed;
         lrpl_read_dtc_curr_point(session, node->node_id, &completed);
+        bool32 covered = source->receive_end.lfn >= node->rcy_point.lfn &&
+            redo_mb_point_compare(&source->receive_end, &node->rcy_point) >= 0;
+        if (para_log_dual_cluster_enabled(session)) {
+            const redo_mb_snapshot_t *publication = &dtc_rcy->rcy_nodes[i].para_publication;
+            covered = publication->owner_epoch == source->owner_epoch &&
+                publication->identity.configuration == source->configuration &&
+                (publication->flags & REDO_MB_CERTIFICATE) && publication->frontier_lsn >= node->rcy_point.lsn;
+        }
         valid = rcy->node_current_owner_epoch[node->node_id] == source->owner_epoch &&
             rcy->node_current_configuration[node->node_id] == source->configuration &&
-            !dtc_rcy_batch_point_after(&node->rcy_point, &completed) &&
-            source->receive_end.lfn >= node->rcy_point.lfn &&
-            redo_mb_point_compare(&source->receive_end, &node->rcy_point) >= 0;
+            !dtc_rcy_batch_point_after(&node->rcy_point, &completed) && covered;
     }
     uint64 runtime = frontier->snapshot.runtime_id;
     cm_spin_unlock(&frontier->lock);
@@ -13913,6 +14107,14 @@ static status_t dtc_rcy_finish_async_round(knl_session_t *session)
                 dtc_rcy_read_recv_point(reader, source->owner_epoch, source->configuration, &scanned) &&
                 redo_mb_point_compare(&scanned, resume) >= 0 && scanned.lfn >= resume->lfn &&
                 (redo_mb_point_compare(&scanned, resume) != 0 || scanned.lsn == resume->lsn);
+            if (para_log_dual_cluster_enabled(session)) {
+                const redo_mb_snapshot_t *publication = &reader->para_publication;
+                const para_log_rcy_stream_t *stream = reader->para_stream;
+                dtc_rcy->standby_resume_proven[id] = stream != NULL && stream->done && reader->recover_done &&
+                    publication->owner_epoch == source->owner_epoch &&
+                    publication->identity.configuration == source->configuration &&
+                    publication->frontier_lsn >= resume->lsn;
+            }
         }
         cm_spin_unlock(&ckpt->queue.lock);
     }
@@ -13966,13 +14168,18 @@ static status_t dtc_rcy_full_recovery(knl_session_t *session)
 
     RC_STEP_BEGIN(rf_detail->recovery_replay_elapsed);
     dtc_rcy->recovery_status = RECOVERY_REPLAY;
-    if (!(dtc_rcy->standby_recovery_lrp_targets && dtc_standby_rcy_end(session)) &&
+    if ((para_log_dual_cluster_enabled(session) ||
+        !(dtc_rcy->standby_recovery_lrp_targets && dtc_standby_rcy_end(session))) &&
         dtc_rcy_full_recovery_replay(session, stat) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY] redo replay failed");
         RC_STEP_END(rf_detail->recovery_replay_elapsed, RC_STEP_FAILED);
         return OG_ERROR;
     }
 
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+        dtc_rcy_para_complete_cut(session) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     if (dtc_recover_check(session) != OG_SUCCESS) {
         if (!DB_IS_MAXFIX(session)) {
             RC_STEP_END(rf_detail->recovery_replay_elapsed, RC_STEP_FAILED);
@@ -14310,6 +14517,8 @@ static status_t dtc_rcy_init_context(knl_session_t *session, dtc_rcy_context_t *
     dtc_rcy->end_lsn_restore_recovery = OG_INVALID_ID64;
     dtc_rcy->full_recovery = full_recovery;
     dtc_rcy->phase = dtc_rcy_get_recover_phase(session, full_recovery);
+    dtc_rcy->para_replay_limit = OG_INVALID_ID64;
+    dtc_rcy->para_replay_view = 0;
     dtc_rcy->replay_thread_num = session->kernel->attr.log_replay_processes;
     dtc_rcy->canceled = OG_FALSE;
     dtc_rcy->failed = OG_FALSE;
@@ -15019,7 +15228,7 @@ status_t dtc_recover(knl_session_t *session)
 
     if (dtc_rcy_standby_replay(session) && !cm_dbs_is_enable_dbs() &&
         (DB_CLUSTER_NO_CMS || can_recover)) {
-        OG_RETURN_IFERR(dtc_rcy_refresh_frontiers(session, OG_TRUE));
+        OG_RETURN_IFERR(dtc_rcy_prepare_frontiers(session));
     }
     log_reset_point(session, &lrp_point);
     ckpt_set_trunc_point(session, &curr_point);
@@ -15109,7 +15318,7 @@ status_t dtc_lrpl_recover(knl_session_t *session, bool32 sync_recovery)
         return dtc_recover(session);
     }
 
-    OG_RETURN_IFERR(dtc_rcy_refresh_frontiers(session, OG_TRUE));
+    OG_RETURN_IFERR(dtc_rcy_prepare_frontiers(session));
     dtc_rcy_frontier_ctx_t *frontier = &dtc_rcy->frontier_ctx;
     cm_spin_lock(&frontier->lock, NULL);
     redo_frontier_snapshot_t frontiers = frontier->snapshot;

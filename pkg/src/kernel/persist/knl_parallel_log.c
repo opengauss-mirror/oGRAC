@@ -31,6 +31,7 @@
 #include "cm_log.h"
 #include "cm_checksum.h"
 #include "repl_para_channel.h"
+#include "repl_para_publish.h"
 #include "knl_redo_source.h"
 #include "knl_redo_mailbox.h"
 #include <numa.h>
@@ -676,6 +677,11 @@ status_t para_log_check_unsupported(knl_session_t *session)
     }
 
     kernel = session->kernel;
+
+    if (para_log_dual_cluster_enabled(session) && kernel->attr.rcy_page_parallel != RCY_PAGE_PARALLEL_OFF) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "page-parallel replay with parallel dual-cluster replication");
+        return OG_ERROR;
+    }
 
     /*
      * Page shipping and partial recovery use the durable curr_lsn prefix. The runtime
@@ -3046,7 +3052,7 @@ status_t para_log_request_archive_switch(knl_session_t *session, para_log_contex
  * head matches that flush. kernel->lsn can stay ahead: a Lamport update from
  * the peer does not write a redo record on this node.
  */
-status_t para_log_backup_sync(knl_session_t *session)
+static status_t para_log_backup_sync_internal(knl_session_t *session, uint64 *ends, uint32 file_hwm)
 {
     uint32 groups;
     uint32 g;
@@ -3071,6 +3077,9 @@ status_t para_log_backup_sync(knl_session_t *session)
         uint32 i;
 
         if (ogx == NULL) {
+            if (ends != NULL) {
+                return OG_ERROR;
+            }
             continue;
         }
         home = para_log_file_ogx_of(session, ogx);
@@ -3082,8 +3091,25 @@ status_t para_log_backup_sync(knl_session_t *session)
         for (i = 0; i < n; i++) {
             log_file_t *file = ogx->files[i];
 
-            if (file == NULL || file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg) ||
-                file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
+            if (file == NULL || file->ctrl == NULL) {
+                if (ends != NULL) {
+                    cm_spin_unlock(&home->b_flush_lock.lock);
+                    return OG_ERROR;
+                }
+                continue;
+            }
+            if (LOG_IS_DROPPED(file->ctrl->flg)) {
+                continue;
+            }
+            uint32 id = (uint32)file->ctrl->file_id;
+            if (ends != NULL && (id >= file_hwm || ends[id] != 0 || file->ctrl->group_id != g)) {
+                cm_spin_unlock(&home->b_flush_lock.lock);
+                return OG_ERROR;
+            }
+            if (file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
+                if (ends != NULL) {
+                    ends[id] = OG_INVALID_ID64; /* visited slot, no initialized generation */
+                }
                 continue;
             }
             if (log_flush_head(session, file) != OG_SUCCESS) {
@@ -3091,10 +3117,53 @@ status_t para_log_backup_sync(knl_session_t *session)
                 OG_LOG_RUN_ERR("[PARA LOG] backup sync head flush failed group=%u slot=%u", g, i);
                 return OG_ERROR;
             }
+            if (ends != NULL) {
+                uint32 block = file->ctrl->block_size;
+                /* The head can advance before the normal round's sync. Hold
+                 * its flush lock and sync before freezing any BUILD endpoint. */
+                if (block == 0 ||
+                    file->head.write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), block) ||
+                    file->head.write_pos > (uint64)file->ctrl->size || file->head.write_pos % block != 0 ||
+                    file->head.write_pos / block > OG_INVALID_ID32 ||
+                    cm_fdatasync_device(file->ctrl->type, file->handle) != OG_SUCCESS) {
+                    cm_spin_unlock(&home->b_flush_lock.lock);
+                    return OG_ERROR;
+                }
+                ends[id] = ((uint64)file->head.asn << 32) | (file->head.write_pos / block);
+            }
         }
         cm_spin_unlock(&home->b_flush_lock.lock);
     }
     OG_LOG_RUN_INF("[PARA LOG] backup sync published redo heads");
+    return OG_SUCCESS;
+}
+
+status_t para_log_backup_sync(knl_session_t *session)
+{
+    return para_log_backup_sync_internal(session, NULL, 0);
+}
+
+status_t para_log_backup_snapshot(knl_session_t *session, uint64 *files, uint32 file_hwm)
+{
+    if (!para_log_dual_cluster_enabled(session) || files == NULL || file_hwm == 0 || file_hwm > OG_MAX_LOG_FILES ||
+        SYS_NUMA_GROUP_COUNT == 0 || SYS_NUMA_GROUP_COUNT > CPU_SEG_MAX_NUM ||
+        SYS_NUMA_GROUP_COUNT != session->kernel->db.ctrl.core.para_log_groups) {
+        return OG_ERROR;
+    }
+    knl_securec_check(memset_sp(files, file_hwm * sizeof(uint64), 0, file_hwm * sizeof(uint64)));
+    OG_RETURN_IFERR(para_log_backup_sync_internal(session, files, file_hwm));
+    for (uint32 id = 0; id < file_hwm; id++) {
+        if (files[id] == 0) {
+            log_file_ctrl_t *ctrl = (log_file_ctrl_t *)db_get_log_ctrl_item(session->kernel->db.ctrl.pages, id,
+                sizeof(log_file_ctrl_t), session->kernel->db.ctrl.log_segment, session->kernel->id);
+            if (ctrl == NULL || !LOG_IS_DROPPED(ctrl->flg)) {
+                return OG_ERROR; /* every live configured slot must have a writer mapping */
+            }
+        }
+        if (files[id] == OG_INVALID_ID64) {
+            files[id] = 0;
+        }
+    }
     return OG_SUCCESS;
 }
 
@@ -4649,7 +4718,7 @@ status_t para_log_commit_flush(knl_session_t *session)
         tx_scn_broadcast(session);
     }
     knl_end_session_wait(session, LOG_FILE_SYNC);
-    return OG_SUCCESS;
+    return para_log_dual_cluster_enabled(session) ? para_repl_wait_commit(session) : OG_SUCCESS;
 }
 
 static bool32 para_log_wrbuf_space_enough_at(uint64 curr_pos, uint64 last_flushed_pos, uint64 buffer_size,
@@ -5118,6 +5187,10 @@ static int64 para_log_rcy_file_scan_limit(const para_log_rcy_cursor_t *cur, cons
     wpos = (int64)file->head.write_pos;
     fsize = (int64)file->ctrl->size;
 
+    if (cur->published_limit) {
+        return MAX(hdr, MIN(wpos, fsize));
+    }
+
     if (file->ctrl->status != LOG_FILE_CURRENT) {
         if (wpos > hdr && (fsize <= 0 || wpos < fsize)) {
             return wpos;
@@ -5531,6 +5604,9 @@ static bool32 para_log_rcy_is_flush_padding(para_log_rcy_cursor_t *cur, const lo
  */
 static bool32 para_log_rcy_try_extend_stale_wpos(para_log_rcy_cursor_t *cur)
 {
+    if (cur->published_limit) {
+        return OG_FALSE;
+    }
     log_file_t *file = cur->read_file;
     int64 fsize;
     int64 old_limit;
@@ -5601,9 +5677,22 @@ static void para_log_rcy_note_ckpt_payload(para_log_rcy_cursor_t *cur, uint32 di
     }
 }
 
+static status_t para_log_rcy_publication_corrupt(para_log_rcy_cursor_t *cur)
+{
+    if (cur->publication_session != NULL && cur->published_limit) {
+        status_t status = para_repl_report_damage(cur->publication_session, cur->publication_source,
+            cur->group_id, PARA_REPL_REPAIR_REPLAY_CORRUPT, cur->publication_owner, cur->publication_build);
+        OG_LOG_RUN_ERR("[PARA RCY] corrupt published redo source=%u lane=%u asn=%u offset=%lld repair=%d",
+            cur->publication_source, cur->group_id, cur->file_asn, cur->offset, status);
+        (void)status;
+    }
+    return OG_ERROR;
+}
+
 static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
 {
     log_group_t *hdr;
+    log_group_t published_header;
     uint32 actual;
     uint32 disk_size;
     uint32 remain;
@@ -5614,6 +5703,20 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
     cur->has_group = OG_FALSE;
     while (!cur->eof) {
         if (cur->offset + (int64)sizeof(log_group_t) > cur->file_limit) {
+            if (cur->published_limit && cur->offset < cur->file_limit) {
+                uint32 padding = (uint32)(cur->file_limit - cur->offset);
+                if (cur->blk_size == 0 || cur->offset % cur->blk_size == 0 ||
+                    para_log_rcy_cursor_ensure(cur, padding) != OG_SUCCESS ||
+                    para_log_rcy_cursor_cached(cur) < padding) {
+                    return OG_ERROR;
+                }
+                char *tail = para_log_rcy_cursor_ptr(cur);
+                for (uint32 byte = 0; byte < padding; byte++) {
+                    if (tail[byte] != 0) {
+                        return para_log_rcy_publication_corrupt(cur);
+                    }
+                }
+            }
             if (para_log_rcy_try_extend_stale_wpos(cur)) {
                 continue;
             }
@@ -5627,6 +5730,9 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
 
         remain = para_log_rcy_cursor_cached(cur);
         if (remain < sizeof(log_group_t)) {
+            if (cur->published_limit) {
+                return OG_ERROR;
+            }
             if (para_log_rcy_try_extend_stale_wpos(cur)) {
                 continue;
             }
@@ -5634,9 +5740,35 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
             continue;
         }
 
-        hdr = (log_group_t *)para_log_rcy_cursor_ptr(cur);
+        if (cur->published_limit) {
+            knl_securec_check(memcpy_sp(&published_header, sizeof(published_header),
+                para_log_rcy_cursor_ptr(cur), sizeof(published_header)));
+            hdr = &published_header;
+        } else {
+            hdr = (log_group_t *)para_log_rcy_cursor_ptr(cur);
+        }
 
-        if (hdr->size == 0 || para_log_rcy_is_flush_padding(cur, hdr)) {
+        bool32 padding = para_log_rcy_is_flush_padding(cur, hdr);
+        if (cur->published_limit && padding && hdr->size != 0 &&
+            LOG_GROUP_ACTUAL_SIZE(hdr) >= sizeof(log_group_t) && LOG_GROUP_ACTUAL_SIZE(hdr) <= OG_MAX_LOG_GROUP_SIZE &&
+            hdr->asn == cur->file_asn && hdr->rst_id == cur->read_file->head.rst_id) {
+            padding = OG_FALSE; /* A valid header can straddle a block boundary. */
+        }
+        if (hdr->size == 0 || padding) {
+            if (cur->published_limit) {
+                uint32 in_block = (uint32)(cur->offset % cur->blk_size);
+                uint32 bytes = cur->blk_size - in_block;
+                if (in_block == 0 || para_log_rcy_cursor_ensure(cur, bytes) != OG_SUCCESS ||
+                    para_log_rcy_cursor_cached(cur) < bytes) {
+                    return OG_ERROR;
+                }
+                char *tail = para_log_rcy_cursor_ptr(cur);
+                for (uint32 byte = 0; byte < bytes; byte++) {
+                    if (tail[byte] != 0) {
+                        return para_log_rcy_publication_corrupt(cur);
+                    }
+                }
+            }
             if (hdr->size == 0 && cur->blk_size > 0 &&
                 (cur->offset % (int64)cur->blk_size) == 0 && !cur->garbage_skip) {
                 OG_LOG_RUN_INF("[PARA RCY] zero-tail eof group=%u file=%u off=%lld limit=%lld",
@@ -5653,6 +5785,9 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
 
         actual = LOG_GROUP_ACTUAL_SIZE(hdr);
         if (actual < sizeof(log_group_t) || actual > OG_MAX_LOG_GROUP_SIZE) {
+            if (cur->published_limit) {
+                return para_log_rcy_publication_corrupt(cur);
+            }
             /* Mid-file garbage must not skip the rest of this file. */
             if (para_log_rcy_skip_to_next_block(cur, "skip invalid size", actual, 0, 0, OG_TRUE) != OG_SUCCESS) {
                 return OG_ERROR;
@@ -5662,6 +5797,9 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
 
         disk_size = actual + PARA_LOG_GROUP_CKS_SIZE;
         if (cur->offset + (int64)disk_size > cur->file_limit) {
+            if (cur->published_limit) {
+                return para_log_rcy_publication_corrupt(cur);
+            }
             if (para_log_rcy_try_extend_stale_wpos(cur)) {
                 continue;
             }
@@ -5677,6 +5815,9 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
 
         remain = para_log_rcy_cursor_cached(cur);
         if (remain < disk_size) {
+            if (cur->published_limit) {
+                return OG_ERROR;
+            }
             if (para_log_rcy_try_extend_stale_wpos(cur)) {
                 continue;
             }
@@ -5684,12 +5825,21 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
             continue;
         }
 
-        hdr = (log_group_t *)para_log_rcy_cursor_ptr(cur);
-        ret = memcpy_sp(&expect_cks, sizeof(expect_cks), (char *)hdr + actual, sizeof(expect_cks));
+        if (cur->published_limit) {
+            knl_securec_check(memcpy_sp(&published_header, sizeof(published_header),
+                para_log_rcy_cursor_ptr(cur), sizeof(published_header)));
+            hdr = &published_header;
+        } else {
+            hdr = (log_group_t *)para_log_rcy_cursor_ptr(cur);
+        }
+        ret = memcpy_sp(&expect_cks, sizeof(expect_cks), para_log_rcy_cursor_ptr(cur) + actual, sizeof(expect_cks));
         knl_securec_check(ret);
-        got_cks = cm_get_checksum(hdr, actual);
+        got_cks = cm_get_checksum(para_log_rcy_cursor_ptr(cur), actual);
 
         if (got_cks != expect_cks) {
+            if (cur->published_limit) {
+                return para_log_rcy_publication_corrupt(cur);
+            }
             if ((cur->file_limit - cur->offset) <= (int64)cur->blk_size * 2) {
                 OG_LOG_RUN_INF("[PARA RCY] torn checksum mismatch group=%u file=%u off=%lld actual=%u "
                                "expect=%u got=%u limit=%lld",
@@ -5705,12 +5855,20 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
         }
 
         if (para_log_rcy_group_wrong_asn(hdr, cur->file_asn)) {
+            if (cur->published_limit) {
+                return para_log_rcy_publication_corrupt(cur);
+            }
             OG_LOG_RUN_INF("[PARA RCY] leftover asn eof group=%u file=%u off=%lld curr_lsn=%llu "
                            "hdr_asn=%u file_asn=%u rst_id=%u",
                            cur->group_id, cur->file_idx, cur->offset, hdr->lsn, hdr->asn, cur->file_asn,
                            hdr->rst_id);
             para_log_rcy_cursor_next_file(cur);
             continue;
+        }
+
+        if (cur->published_limit && (hdr->asn != cur->file_asn ||
+            hdr->rst_id != cur->read_file->head.rst_id || hdr->lsn == 0 || hdr->lsn == OG_INVALID_ID64)) {
+            return para_log_rcy_publication_corrupt(cur);
         }
 
         /*
@@ -5738,6 +5896,12 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
             continue;
         }
 
+        if (hdr->lsn > cur->replay_limit) {
+            /* Keep scanning: a later physical group can have a smaller LSN. */
+            cur->offset += (int64)disk_size;
+            cur->garbage_skip = OG_FALSE;
+            continue;
+        }
         para_log_rcy_note_tail(cur, hdr, disk_size);
 
         if (cur->garbage_skip && cur->last_group_lsn != 0 && hdr->lsn < cur->last_group_lsn) {
@@ -6033,6 +6197,9 @@ static status_t para_log_rcy_cursor_load_indexed(para_log_rcy_cursor_t *cur)
     cur->durable_wpos = wpos;
     cur->file_limit = para_log_rcy_file_scan_limit(cur, file);
     if (cur->offset + (int64)ent->disk_size > cur->file_limit) {
+        if (cur->published_limit) {
+            return OG_ERROR;
+        }
         cur->file_limit = cur->offset + (int64)ent->disk_size;
     }
 
@@ -6063,11 +6230,13 @@ static void para_log_rcy_cursor_close(para_log_rcy_cursor_t *cur)
     cur->idx_count = 0;
     cur->idx_cap = 0;
     cur->idx_pos = 0;
+    free(cur->bounded_files);
+    cur->bounded_files = NULL;
     cm_aligned_free(&cur->cache);
 }
 
 static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, uint32 group_id, const int32 *handles,
-                                         uint64 rcy_lsn, para_log_rcy_cursor_t *cur)
+    uint64 rcy_lsn, const redo_mb_snapshot_t *publication, para_log_rcy_cursor_t *cur)
 {
     logfile_set_t *set = LOGFILE_SET(session, node_id);
     dtc_node_ctrl_t *ctrl = dtc_get_ctrl(session, node_id);
@@ -6077,6 +6246,14 @@ static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, 
 
     MEMS_RETURN_IFERR(memset_sp(cur, sizeof(para_log_rcy_cursor_t), 0, sizeof(para_log_rcy_cursor_t)));
     cur->group_id = group_id;
+    if (publication != NULL) {
+        cur->publication_session = session;
+        cur->publication_source = node_id;
+        cur->publication_owner = publication->owner_epoch;
+        cur->publication_build = session->kernel->db.ctrl.core.redo_build_id;
+    }
+    cur->published_limit = para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
+    cur->replay_limit = OG_INVALID_ID64;
     cur->rcy_lsn = rcy_lsn;
     cur->tail_file = OG_INVALID_ID32;
     cur->cache_off = -1;
@@ -6116,6 +6293,31 @@ static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, 
         cur->compact_count++;
     }
 
+    if (publication != NULL && cur->compact_count != 0) {
+        cur->bounded_files = calloc(cur->compact_count, sizeof(log_file_t));
+        if (cur->bounded_files == NULL) {
+            return OG_ERROR;
+        }
+        redo_source_lock_files(session, node_id);
+        for (i = 0; i < cur->compact_count; i++) {
+            log_file_t *original = cur->files[i];
+            log_file_t *copy = &cur->bounded_files[i];
+            copy->ctrl = original->ctrl;
+            copy->handle = original->handle;
+            copy->head = original->head;
+            const redo_mb_file_t *range = &publication->files[original->ctrl->file_id];
+            copy->head.asn = (range->flags & REDO_MB_FILE_READY) ? range->asn : OG_INVALID_ASN;
+            copy->head.rst_id = range->rst_id;
+            copy->head.write_pos = (uint64)range->committed_end * copy->ctrl->block_size;
+            if (copy->head.last_lsn <= rcy_lsn) {
+                /* Fully checkpointed generations can be reused concurrently by
+                 * the receiver; this round has no group to read from them. */
+                copy->head.asn = OG_INVALID_ASN;
+            }
+            cur->files[i] = copy;
+        }
+        redo_source_unlock_files(session, node_id);
+    }
     if (para_arch_attach_recovery(session, node_id, cur) != OG_SUCCESS) {
         para_arch_detach_recovery(cur);
         return OG_ERROR;
@@ -6361,8 +6563,8 @@ static status_t para_log_rcy_stream_prime(para_log_rcy_stream_t *stream)
     return para_log_rcy_idx_build_parallel(stream, workers);
 }
 
-status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint64 rcy_lsn, const int32 *handles,
-                                    para_log_rcy_stream_t **stream_out)
+status_t para_log_rcy_stream_create_bounded(knl_session_t *session, uint8 node_id, uint64 rcy_lsn,
+    const int32 *handles, uint64 limit, const redo_mb_snapshot_t *publication, para_log_rcy_stream_t **stream_out)
 {
     para_log_rcy_stream_t *stream;
     uint32 i;
@@ -6370,6 +6572,14 @@ status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint6
     errno_t ret;
 
     *stream_out = NULL;
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+        (publication == NULL || !(publication->flags & REDO_MB_PARALLEL) ||
+        !(publication->flags & REDO_MB_CERTIFICATE) || publication->identity.node_id != node_id ||
+        limit == 0 || limit == OG_INVALID_ID64 ||
+        (!(publication->flags & REDO_MB_FINAL) && publication->frontier_lsn < limit))) {
+        OG_LOG_RUN_ERR("[PARA REPL] refuse standby replay without a bounded source publication node=%u", node_id);
+        return OG_ERROR;
+    }
     stream = (para_log_rcy_stream_t *)malloc(sizeof(para_log_rcy_stream_t));
     if (stream == NULL) {
         OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(para_log_rcy_stream_t), "para rcy stream");
@@ -6387,10 +6597,11 @@ status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint6
     stream->visit_gen = g_para_log_rcy_visit_gen;
 
     for (i = 0; i < writers; i++) {
-        if (para_log_rcy_cursor_open(session, node_id, i, handles, rcy_lsn, &stream->cursors[i]) != OG_SUCCESS) {
+        if (para_log_rcy_cursor_open(session, node_id, i, handles, rcy_lsn, publication, &stream->cursors[i]) != OG_SUCCESS) {
             para_log_rcy_stream_close(stream);
             return OG_ERROR;
         }
+        stream->cursors[i].replay_limit = limit;
     }
 
     if (para_log_rcy_stream_prime(stream) != OG_SUCCESS) {
@@ -6403,6 +6614,12 @@ status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint6
     OG_LOG_RUN_INF("[PARA RCY] stream open node=%u rcy_lsn=%llu writers=%u merge=curr_lsn write-zone",
                    node_id, rcy_lsn, writers);
     return OG_SUCCESS;
+}
+
+status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint64 rcy_lsn, const int32 *handles,
+    para_log_rcy_stream_t **stream_out)
+{
+    return para_log_rcy_stream_create_bounded(session, node_id, rcy_lsn, handles, OG_INVALID_ID64, NULL, stream_out);
 }
 
 void para_log_rcy_stream_close(para_log_rcy_stream_t *stream)
@@ -6923,7 +7140,7 @@ static status_t para_log_rcy_truncate_writer(knl_session_t *session, uint8 node_
     uint32 scan_file = OG_INVALID_ID32;
     uint64 keep_max_lsn = 0;
 
-    if (para_log_rcy_cursor_open(session, node_id, group_id, handles, ckpt_rcy, &cur) != OG_SUCCESS) {
+    if (para_log_rcy_cursor_open(session, node_id, group_id, handles, ckpt_rcy, NULL, &cur) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -7001,6 +7218,10 @@ status_t para_log_rcy_apply_reset(knl_session_t *session, uint8 node_id, uint64 
     for (i = 0; i < writers; i++) {
         bool32 use_tail = OG_FALSE;
 
+        if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+            continue; /* The receiver owns these files, including redo beyond this replay cut. */
+        }
+
         if (stream != NULL && i < stream->writer_count && stream->cursors[i].tail_ready &&
             stream->rcy_lsn == ctrl->rcy_point.lsn) {
             use_tail = OG_TRUE;
@@ -7017,6 +7238,18 @@ status_t para_log_rcy_apply_reset(knl_session_t *session, uint8 node_id, uint64 
     if (node_id == session->kernel->id) {
         log_context_t *ogx = &session->kernel->redo_ctx;
         uint64 ctl_lsn = (uint64)cm_atomic_get(&session->kernel->lsn);
+        if (para_log_dual_cluster_enabled(session)) {
+            /* A source can certify an idle Lamport interval with no redo group.
+             * Never allocate a post-restart LSN inside that durable interval. */
+            ctl_lsn = MAX(ctl_lsn, (uint64)ctrl->lsn);
+            if (DB_IS_PRIMARY(&session->kernel->db)) {
+                for (uint32 source = 0; source < session->kernel->db.ctrl.core.node_count; source++) {
+                    dtc_node_ctrl_t saved;
+                    OG_RETURN_IFERR(redo_mailbox_read_node(session, source, &saved));
+                    ctl_lsn = MAX(ctl_lsn, (uint64)saved.lsn);
+                }
+            }
+        }
 
         if (last_curr_lsn > ctl_lsn) {
             ctl_lsn = last_curr_lsn;

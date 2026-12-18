@@ -15,6 +15,41 @@
 #include "repl_para_layout.h"
 #define PARA_REPL_MAX_PAYLOAD SIZE_M(64)
 
+/* Diagnostic stages, not persistence or repair-state decisions. */
+typedef enum en_para_repl_error_stage {
+    PARA_REPL_ERROR_NONE = 0,
+    PARA_REPL_ERROR_CONNECT,
+    PARA_REPL_ERROR_TRANSFER,
+    PARA_REPL_ERROR_ACK,
+    PARA_REPL_ERROR_QUERY,
+    PARA_REPL_ERROR_PAYLOAD,
+    PARA_REPL_ERROR_CONTINUITY,
+    PARA_REPL_ERROR_IO,
+    PARA_REPL_ERROR_SWITCH,
+    PARA_REPL_ERROR_BARRIER
+} para_repl_error_stage_t;
+
+/* Only local durable-state evidence may produce these reasons. Wire CRC,
+ * transport, allocation and device I/O errors remain retryable. */
+typedef enum en_para_repl_repair_reason {
+    PARA_REPL_REPAIR_NONE = 0,
+    PARA_REPL_REPAIR_COMMITTED_LOST,
+    PARA_REPL_REPAIR_NO_BASELINE,
+    PARA_REPL_REPAIR_INVALID_BASELINE,
+    PARA_REPL_REPAIR_DUPLICATE_GENERATION,
+    PARA_REPL_REPAIR_ARCHIVE_LOST,
+    PARA_REPL_REPAIR_REPLAY_CORRUPT,
+    PARA_REPL_REPAIR_SOURCE_CORRUPT,
+    PARA_REPL_REPAIR_REASON_COUNT
+} para_repl_repair_reason_t;
+/* A required retired source generation has no online or archived copy. */
+#define PARA_REPL_SOURCE_LOST 1001
+#define PARA_REPL_SOURCE_CORRUPT 1002
+#define PARA_REPL_REPAIR_LANE_OFFSET 16u
+#define PARA_REPL_REPAIR_REASON_OFFSET 20u
+/* Parallel digest: signature[0:8], lanes[8:12], repair[16:24], reuse demand[24:32]. */
+#define PARA_REPL_REUSE_LSN_OFFSET 24u
+
 #ifdef __cplusplus
 extern "C" {
 #endif

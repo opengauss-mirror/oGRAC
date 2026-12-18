@@ -298,6 +298,35 @@ static inline bool32 lsnd_cluster_route_enabled(knl_session_t *session)
     return db_dual_cluster_primary(session) && DB_IS_CLUSTER(session);
 }
 
+bool32 lsnd_para_destination_valid(lsnd_t *sender)
+{
+    if (!para_log_dual_cluster_enabled(sender->session) || sender->para_group == NULL || sender->is_disable) {
+        return OG_FALSE;
+    }
+    knl_instance_t *kernel = sender->session->kernel;
+    cm_spin_lock(&sender->lock, NULL);
+    uint32 preferred = sender->dest_info.attr_idx;
+    uint32 active = sender->active_dest_idx;
+    bool32 valid = preferred < OG_MAX_ARCH_DEST && active < OG_MAX_ARCH_DEST;
+    if (valid) {
+        const arch_attr_t *owner = &kernel->attr.arch_attr[preferred];
+        const arch_attr_t *target = &kernel->attr.arch_attr[active];
+        uint32 state = kernel->arch_ctx.arch_proc[active].dest_status;
+        /* A routed group keeps its preferred configuration and commit policy.
+         * Its socket addresses belong to the active destination, as in serial. */
+        valid = owner->enable && owner->dest_mode == LOG_ARCH_DEST_SERVICE &&
+            owner->net_mode == sender->dest_info.sync_mode && owner->affirm_mode == sender->dest_info.affirm_mode &&
+            target->dest_mode == LOG_ARCH_DEST_SERVICE &&
+            (active == preferred || (target->used && (state == STATE_ALTERNATE || state == STATE_ENABLE))) &&
+            strcmp(target->service.host, sender->dest_info.peer_host) == 0 &&
+            target->service.port == sender->dest_info.peer_port &&
+            (target->local_host[0] == '\0' || strcmp(target->local_host, sender->dest_info.local_host) == 0) &&
+            target->net_mode == sender->dest_info.sync_mode && target->affirm_mode == sender->dest_info.affirm_mode;
+    }
+    cm_spin_unlock(&sender->lock);
+    return valid;
+}
+
 /*
  * A routed sender still belongs to its preferred slot. Its current slot must
  * also permit the connection, even when it is an ALTERNATE without enable set.
@@ -308,13 +337,8 @@ static bool32 lsnd_stream_is_unused(knl_session_t *session, lsnd_t *lsnd)
         return OG_FALSE;
     }
 
-    if (lsnd->para_group != NULL) {
-        arch_attr_t *attr = &session->kernel->attr.arch_attr[lsnd->dest_info.attr_idx];
-        return attr->dest_mode != LOG_ARCH_DEST_SERVICE || !attr->enable ||
-            strcmp(attr->service.host, lsnd->dest_info.peer_host) != 0 ||
-            attr->service.port != lsnd->dest_info.peer_port ||
-            strcmp(attr->local_host, lsnd->dest_info.local_host) != 0 ||
-            attr->net_mode != lsnd->dest_info.sync_mode || attr->affirm_mode != lsnd->dest_info.affirm_mode;
+    if (para_log_dual_cluster_enabled(session) && lsnd->para_group != NULL) {
+        return !lsnd_para_destination_valid(lsnd);
     }
 
     if (lsnd_connecting_primary(session, lsnd->dest_info.peer_host, lsnd->dest_info.peer_port) ||
@@ -3208,6 +3232,7 @@ static bool32 lsnd_probe_route_candidate(lsnd_t *lsnd, uint32 dest_idx, uint32 *
  * the ready standby with the fewest currently bound redo streams. */
 static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
 {
+    bool32 parallel_route = para_log_dual_cluster_enabled(lsnd->session) && lsnd->para_group != NULL;
     knl_instance_t *kernel = lsnd->session->kernel;
     lsnd_context_t *ogx = &kernel->lsnd_ctx;
     knl_attr_t *attr = &kernel->attr;
@@ -3258,10 +3283,13 @@ static bool32 lsnd_select_alternate_target(lsnd_t *lsnd)
         if ((alive_bitmap & node_bit) == 0) {
             continue;
         }
-        if ((lsnd->peer_node_id >= 64 && !full_restart) || (lsnd->peer_node_id < 64 &&
+        if ((lsnd->peer_node_id >= 64 && !full_restart && !parallel_route) || (lsnd->peer_node_id < 64 &&
             (alive_bitmap & ((uint64)1 << lsnd->peer_node_id)) != 0)) {
             continue; /* Do not move a stream away from a live owner without fencing it. */
         }
+        /* A restarted parallel sender may not know its former receiver. The
+         * new group still cannot ACK a QUERY/DATA until it owns the source's
+         * distributed writer reservation. Keep serial discovery unchanged. */
         if (!candidate_view_found) {
             candidate_view_bitmap = alive_bitmap;
             candidate_cluster_epoch = cluster_epoch;
@@ -3374,6 +3402,10 @@ static void lsnd_rebalance_restore_previous_destination(lsnd_t *lsnd)
 static bool32 lsnd_rebalance_disconnect_to_target(lsnd_t *lsnd, lsnd_rebalance_candidate_t *target,
                                                   uint32 epoch, uint64 bitmap, uint64 version)
 {
+    if (para_log_dual_cluster_enabled(lsnd->session) && lsnd->para_group != NULL) {
+        para_repl_route_t route = {target->dest_idx, target->standby_node_id, epoch, bitmap, version};
+        return para_repl_sender_route_to(lsnd, &route);
+    }
     /* Close the old connection. The new receiver acquires the writer reservation before it replies. */
     const log_point_t *retention_floor = log_point_is_invalid(&target->contflush_point) ?
         NULL : &target->contflush_point;
@@ -3639,6 +3671,107 @@ static bool32 lsnd_try_rebalance(lsnd_t *lsnd)
                                                peer_alive_bitmap, peer_view_version);
 }
 
+void lsnd_para_route_apply(lsnd_t *sender, const para_repl_route_t *route)
+{
+    cm_spin_lock(&sender->lock, NULL);
+    sender->rebalance_previous_dest = sender->active_dest_idx;
+    sender->rebalance_previous_node = sender->peer_node_id;
+    lsnd_set_rebalance_destination(sender, route->destination, route->node);
+    sender->route_target_cluster_epoch = route->epoch;
+    sender->route_target_alive_bitmap = route->bitmap;
+    sender->route_target_view_version = route->version;
+    cm_spin_unlock(&sender->lock);
+    sender->route_rebalance_count++;
+    OG_LOG_RUN_INF("[PARA REPL] migrate source=%u all channels to destination=%u node=%u count=%u",
+        sender->session->kernel->id, route->destination, route->node, sender->route_rebalance_count);
+}
+
+bool32 lsnd_para_primary_view(knl_session_t *session, uint64 *bitmap, uint64 *version)
+{
+    if (!DB_IS_PRIMARY(&session->kernel->db) || dtc_switch_in_progress() || dtc_failover_active()) {
+        *bitmap = *version = 0;
+        return OG_FALSE;
+    }
+    if (DB_CLUSTER_NO_CMS || !DB_IS_CLUSTER(session)) {
+        *bitmap = para_repl_all_lanes(session->kernel->db.ctrl.core.node_count);
+        *version = 1;
+        return OG_TRUE; /* With no membership authority, never declare a source dead. */
+    }
+    cluster_view_t view = {0};
+    rc_get_cluster_view(&view, OG_FALSE);
+    *bitmap = view.bitmap;
+    *version = view.version;
+    return DB_IS_OPEN(session) && view.is_stable && view.bitmap != 0 &&
+        (view.bitmap & (UINT64_C(1) << session->kernel->id)) && g_rc_ctx->status == REFORM_DONE;
+}
+
+void lsnd_para_route_retry(lsnd_t *sender)
+{
+    if (!para_log_dual_cluster_enabled(sender->session) || !lsnd_cluster_route_enabled(sender->session)) {
+        return;
+    }
+    /* The caller has joined every old connection before changing this endpoint.
+     * NEED_REPAIR fences data admission, not route discovery. An unavailable
+     * former receiver must not prevent reconnection after a verified BUILD. */
+    lsnd_mark_route_failed(sender);
+    lsnd_rebalance_restore_previous_destination(sender);
+    (void)lsnd_select_alternate_target(sender);
+}
+
+bool32 lsnd_para_rebalance(lsnd_t *sender)
+{
+    return para_log_dual_cluster_enabled(sender->session) && lsnd_cluster_route_enabled(sender->session) &&
+        lsnd_try_rebalance(sender);
+}
+
+status_t lsnd_para_peer_view(lsnd_t *sender, const para_repl_channel_resp_t *response)
+{
+    uint32 node = response->receiver_node_id;
+    if (node >= OG_MAX_INSTANCES || response->receiver_complete_frontier == OG_INVALID_ID64 ||
+        response->applied_lsn == OG_INVALID_ID64 || response->checkpoint_lsn == OG_INVALID_ID64 ||
+        response->receiver_epoch != sender->session->kernel->db.ctrl.core.cluster_epoch ||
+        response->receiver_view_stable > OG_TRUE ||
+        (response->receiver_view_stable && !(response->receiver_bitmap & (UINT64_C(1) << node)))) {
+        return OG_ERROR;
+    }
+    cm_spin_lock(&sender->lock, NULL);
+    if (sender->route_target_node_id != OG_INVALID_ID32 && sender->route_target_node_id != node) {
+        cm_spin_unlock(&sender->lock);
+        return OG_ERROR;
+    }
+    if (sender->peer_node_id == node && sender->peer_cluster_epoch == response->receiver_epoch &&
+        response->receiver_view_version < sender->peer_view_version) {
+        /* Channels are independent: an older valid ACK must not roll back the
+         * membership snapshot already received on another channel. */
+        cm_spin_unlock(&sender->lock);
+        return OG_SUCCESS;
+    }
+    bool32 changed = sender->peer_node_id != node || sender->peer_cluster_epoch != response->receiver_epoch ||
+        sender->peer_stable_bitmap != response->receiver_bitmap ||
+        sender->peer_view_version != response->receiver_view_version ||
+        sender->peer_view_stable != response->receiver_view_stable;
+    sender->peer_node_id = node;
+    sender->route_target_node_id = node;
+    sender->peer_cluster_epoch = response->receiver_epoch;
+    sender->peer_stable_bitmap = response->receiver_bitmap;
+    sender->peer_view_version = response->receiver_view_version;
+    sender->peer_view_stable = response->receiver_view_stable;
+    sender->route_target_cluster_epoch = response->receiver_epoch;
+    sender->route_target_alive_bitmap = response->receiver_bitmap;
+    sender->route_target_view_version = response->receiver_view_version;
+    sender->status = LSND_LOG_SHIFTING;
+    if (changed) {
+        sender->peer_view_generation++;
+        sender->rebalance_pending = OG_TRUE;
+        sender->last_rebalance_check_time = 0;
+    }
+    if (response->data_ready && response->request.operation == PARA_REPL_QUERY) {
+        sender->rebalance_previous_dest = OG_INVALID_ID32;
+    }
+    cm_spin_unlock(&sender->lock);
+    return OG_SUCCESS;
+}
+
 static void lsnd_proc(thread_t *thread)
 {
     lsnd_t *lsnd = (lsnd_t *)thread->argument;
@@ -3876,7 +4009,7 @@ static void lsnd_ack_recv_proc(thread_t *thread)
             bool32 pending;
 
             if (lsnd != NULL && !lsnd->is_disable && lsnd->para_group != NULL) {
-                para_repl_sender_poll(lsnd);
+                worked |= para_repl_sender_poll(lsnd);
                 continue;
             }
             if (lsnd == NULL || lsnd->is_disable || lsnd->status < LSND_LOG_SHIFTING) {
@@ -4803,6 +4936,11 @@ static inline bool32 lsnd_sys_session_no_wait(knl_session_t *session)
     return (bool32)(IS_SYS_SESSION(session) &&
         (session->kernel->switch_ctrl.request != SWITCH_REQ_NONE ||
         session->kernel->backup_ctx.bak.is_building));
+}
+
+bool32 lsnd_para_wait_should_exit(knl_session_t *session)
+{
+    return lsnd_flush_need_exit(session) || lsnd_sys_session_no_wait(session);
 }
 
 static inline uint16 lsnd_wait_count(knl_session_t *session)

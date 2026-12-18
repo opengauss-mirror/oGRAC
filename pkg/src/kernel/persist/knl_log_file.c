@@ -13,8 +13,171 @@
 #include "knl_log_file.h"
 #include "cm_file.h"
 #include "knl_context.h"
+#include "knl_database.h"
 #include "knl_ctrl_restore.h"
 #include "dtc_database.h"
+#include "knl_parallel_log.h"
+#include "srv_instance.h"
+
+extern raw_device_op_t g_raw_device_op;
+
+static status_t log_init_build_file(knl_session_t *session, log_file_ctrl_t *file, bool32 *created, char *buffer)
+{
+    int32 handle = OG_INVALID_HANDLE;
+    status_t status;
+    bool32 existing = cm_exist_device(file->type, file->name);
+    if (existing) {
+        status = cm_open_device(file->name, file->type, knl_io_flag(session), &handle);
+        if (status == OG_SUCCESS && cm_device_size(file->type, handle) != file->size) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "BUILD redo file size");
+            status = OG_ERROR;
+        }
+    } else if (file->type == DEV_TYPE_RAW) {
+        if (g_raw_device_op.raw_create == NULL || g_raw_device_op.raw_open == NULL) {
+            OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
+            return OG_ERROR;
+        }
+        uint32 flags = O_BINARY | O_SYNC | O_RDWR | O_EXCL | knl_io_flag(session);
+        status = g_raw_device_op.raw_create(file->name, flags);
+        if (status == OG_SUCCESS) {
+            /* Record ownership before open so a failed open cannot leave an untracked object. */
+            *created = OG_TRUE;
+            status = g_raw_device_op.raw_open(file->name, flags, &handle);
+        }
+    } else {
+        status = cm_create_device(file->name, file->type, knl_io_flag(session), &handle);
+        if (status == OG_SUCCESS) {
+            *created = OG_TRUE;
+        }
+    }
+    if (status != OG_SUCCESS) {
+        if (handle != OG_INVALID_HANDLE) {
+            cm_close_device(file->type, &handle);
+        }
+        return status;
+    }
+    /* Allocation must not replace zeroing: fallocate can advance written_size. */
+    if (!existing && (file->type == DEV_TYPE_FILE ||
+        (file->type == DEV_TYPE_RAW && g_raw_device_op.raw_fallocate != NULL))) {
+        status = cm_prealloc_device(file->type, handle, 0, file->size);
+    }
+    for (int64 offset = 0; status == OG_SUCCESS && offset < file->size;) {
+        if (session->canceled || session->killed) {
+            OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+            status = OG_ERROR;
+            break;
+        }
+        uint32 bytes = (uint32)MIN((int64)OG_XPURPOSE_BUFFER_SIZE, file->size - offset);
+        status = cm_write_device(file->type, handle, offset, buffer, bytes);
+        offset += bytes;
+    }
+    if (status == OG_SUCCESS) {
+        status = cm_fdatasync_device(file->type, handle);
+    }
+    cm_close_device(file->type, &handle);
+    return status;
+}
+
+status_t log_build_files_for_build(knl_session_t *session, log_file_ctrl_t **files, uint32 count, bool32 resume)
+{
+    if (!para_log_dual_cluster_enabled(session) || !BAK_IS_FULL_BUILDING(&session->kernel->backup_ctx.bak)) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "parallel dual-cluster full BUILD redo initialization");
+        return OG_ERROR;
+    }
+    if (count == 0) {
+        return OG_SUCCESS;
+    }
+    if (files == NULL || cm_dbs_is_enable_dbs()) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "parallel redo file initialization");
+        return OG_ERROR;
+    }
+    uint32 file_count = 0;
+    for (uint32 i = 0; i < count; i++) {
+        if (files[i] == NULL) {
+            continue;
+        }
+        if ((files[i]->type != DEV_TYPE_FILE && files[i]->type != DEV_TYPE_RAW) || files[i]->size <= 0) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "parallel redo build device");
+            return OG_ERROR;
+        }
+        if (cm_device_type(files[i]->name) != files[i]->type) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "BUILD redo device type");
+            return OG_ERROR;
+        }
+        for (uint32 j = 0; j < i; j++) {
+            if (files[j] != NULL && strcmp(files[j]->name, files[i]->name) == 0) {
+                OG_THROW_ERROR(ERR_INVALID_PARAMETER, "duplicate redo file path");
+                return OG_ERROR;
+            }
+        }
+        if (cm_exist_device(files[i]->type, files[i]->name)) {
+            int32 handle = OG_INVALID_HANDLE;
+            if (cm_open_device(files[i]->name, files[i]->type, knl_io_flag(session), &handle) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            int64 size = cm_device_size(files[i]->type, handle);
+            cm_close_device(files[i]->type, &handle);
+            if (size != files[i]->size) {
+                OG_LOG_RUN_ERR("[BUILD] redo file %s size %lld differs from required size %lld",
+                    files[i]->name, size, files[i]->size);
+                OG_THROW_ERROR(ERR_INVALID_PARAMETER, "BUILD redo file size");
+                return OG_ERROR;
+            }
+        } else if (resume) {
+            OG_THROW_ERROR(ERR_FILE_NOT_EXIST, "BUILD redo log", files[i]->name);
+            return OG_ERROR;
+        }
+        file_count++;
+    }
+    /* Validate every file before overwriting an existing redo file. */
+    if (resume) {
+        OG_LOG_RUN_INF("[BUILD] preserve %u initialized redo files for log-stage resume", file_count);
+        return OG_SUCCESS;
+    }
+    if (file_count == 0) {
+        return OG_SUCCESS;
+    }
+    bool32 *created = calloc(count, sizeof(bool32));
+    if (created == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY_REACH_LIMIT, (int64)(count * sizeof(bool32)));
+        return OG_ERROR;
+    }
+    aligned_buf_t buffer = {0};
+    status_t status = cm_aligned_malloc(OG_XPURPOSE_BUFFER_SIZE, "BUILD redo initialization", &buffer);
+    if (status == OG_SUCCESS) {
+        knl_securec_check(memset_sp(buffer.aligned_buf, OG_XPURPOSE_BUFFER_SIZE, 0, OG_XPURPOSE_BUFFER_SIZE));
+        for (uint32 i = 0; i < count && status == OG_SUCCESS; i++) {
+            if (files[i] != NULL) {
+                status = log_init_build_file(session, files[i], &created[i], buffer.aligned_buf);
+            }
+        }
+        cm_aligned_free(&buffer);
+    }
+    if (status != OG_SUCCESS) {
+        int32 code = 0;
+        const char *message = NULL;
+        source_location_t loc;
+        char saved[OG_MESSAGE_BUFFER_SIZE] = {0};
+        cm_get_error(&code, &message, &loc);
+        if (code != 0 && message != NULL) {
+            knl_securec_check(strncpy_s(saved, sizeof(saved), message, sizeof(saved) - 1));
+        }
+        /* Roll back only files created by this BUILD attempt. */
+        for (uint32 i = 0; i < count; i++) {
+            if (created[i] && cm_remove_device(files[i]->type, files[i]->name) != OG_SUCCESS) {
+                OG_LOG_RUN_WAR("[REDO FILE INIT] failed to remove incomplete file %s", files[i]->name);
+            }
+        }
+        cm_reset_error();
+        if (code != 0) {
+            (void)cm_revert_error(code, saved, &loc);
+        } else {
+            OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+        }
+    }
+    free(created);
+    return status;
+}
 
 static uint32 log_check_logfile_exist(knl_session_t *session, uint32 hwl, const text_t *log_name,
                                       bool32 *exist)

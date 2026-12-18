@@ -34,6 +34,8 @@ extern "C" {
 status_t db_alter_add_logfile(knl_session_t *session, knl_alterdb_def_t *def);
 status_t db_alter_drop_logfile(knl_session_t *session, knl_alterdb_def_t *def);
 status_t db_alter_archive_logfile(knl_session_t *session, knl_alterdb_def_t *def);
+/* Parallel dual-cluster full BUILD only: reset existing files, or preserve on log-stage resume. */
+status_t log_build_files_for_build(knl_session_t *session, log_file_ctrl_t **files, uint32 count, bool32 resume);
     
 void rd_alter_add_logfile(knl_session_t *session, log_entry_t *log);
 void rd_alter_drop_logfile(knl_session_t *session, log_entry_t *log);

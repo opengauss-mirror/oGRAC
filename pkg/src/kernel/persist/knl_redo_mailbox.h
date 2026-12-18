@@ -29,6 +29,8 @@ void redo_mailbox_identity(knl_session_t *session, uint32 node_id, redo_mb_ident
 status_t redo_mailbox_load(knl_session_t *session, uint32 node_id, redo_mb_snapshot_t *snapshot, bool32 *exists);
 status_t redo_mailbox_recover(knl_session_t *session, uint32 node_id, redo_mb_snapshot_t *snapshot, bool32 *exists);
 status_t redo_mailbox_save(knl_session_t *session, redo_mb_snapshot_t *snapshot);
+status_t redo_mailbox_save_repair(knl_session_t *session, redo_mb_snapshot_t *snapshot, uint64 build_id);
+status_t redo_mailbox_init_build(knl_session_t *session, redo_mb_snapshot_t *snapshot);
 status_t redo_mailbox_init_switchover(knl_session_t *session, uint64 generation, redo_mb_snapshot_t *snapshot);
 status_t redo_mailbox_writer_open(knl_session_t *session, void **writer);
 status_t redo_mailbox_writer_save(void *writer, redo_mb_snapshot_t *snapshot);
