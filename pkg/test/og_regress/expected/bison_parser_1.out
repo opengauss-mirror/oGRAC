@@ -571,6 +571,79 @@ BISON_NOT_IN_MIDDLE_ROW
 
 1 rows fetched.
 
+SQL> -- Quantified comparisons with a parenthesized left operand.
+SQL> select count(*) as gt_all from (select 9 id from sys_dummy) t where (id)>all(select 8 from sys_dummy);
+
+GT_ALL
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as eq_some from sys_dummy where (6 + 2) = some (6,8);
+
+EQ_SOME
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as lt_any from sys_dummy where (8) < any (6,8);
+
+LT_ANY
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as ge_all from sys_dummy where ((8)) >= all (6,8);
+
+GE_ALL
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as le_some from sys_dummy where (8) <= some (select 6 from sys_dummy);
+
+LE_SOME
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as ne_all from sys_dummy where (6) <> all (6,8);
+
+NE_ALL
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as ne_any from sys_dummy where (8) != any (6,8);
+
+NE_ANY
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as empty_all from sys_dummy where (8) > all (select 8 from sys_dummy where 1=0);
+
+EMPTY_ALL
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as null_some from sys_dummy where (8) = some (6,null);
+
+NULL_SOME
+--------------------
+0
+
+1 rows fetched.
+
 SQL> -- A parenthesized arithmetic expression accepts an IN value list as well as a subquery.
 SQL> select count(*) as paren_not_in_list from sys_dummy where (4.14 + 1 * ceil(1)) not in (25 / 10010.222 * sign(3), floor(10) / floor(14) + 100);
 
