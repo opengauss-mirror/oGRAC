@@ -293,6 +293,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     column_value_pair_t *pair;
     del_object_t        *del_obj;
     cond_node_t         *cond_node;
+    cmp_type_t          cmp_type;
     cond_tree_t         *cond_tree;
     type_word_t         *type_word;
     timezone_type_t     timezone_type;
@@ -394,6 +395,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <boolean> snapshot_partition_for
 %type <case_pair> when_expr_clause when_cond_clause
 %type <column> insert_column_item
+%type <cmp_type> quantified_compare_op
 %type <table_attr> table_attr
 %type <column_attr> column_attr_cons column_attr
 %type <parse_col> columnDef
@@ -3077,6 +3079,20 @@ cond_node:
                 }
                 $$ = node;
             }
+            | parenthesized_oper_expr quantified_compare_op select_with_parens
+            {
+                $$ = bison_make_in_select_cond(yyscanner, $1, $3, $2, @3.loc);
+                if ($$ == NULL) {
+                    parser_abort_or_yyerror("init quantified comparison failed");
+                }
+            }
+            | parenthesized_oper_expr quantified_compare_op '(' expr_list_with_select ')'
+            {
+                $$ = bison_make_in_list_cond(yyscanner, $1, $4, $2);
+                if ($$ == NULL) {
+                    parser_abort_or_yyerror("init quantified comparison failed");
+                }
+            }
             | expr_with_select '=' sub_type select_with_parens
             {
                 cond_node_t *node = NULL;
@@ -3649,6 +3665,25 @@ cond_node:
                 }
                 fix_type_for_select_node(node->cmp->right, SELECT_AS_LIST);
                 $$ = node;
+            }
+        ;
+
+quantified_compare_op:
+            '=' sub_type    { $$ = $2 ? CMP_TYPE_EQUAL_ANY : CMP_TYPE_EQUAL_ALL; }
+            | '>' sub_type  { $$ = $2 ? CMP_TYPE_GREAT_ANY : CMP_TYPE_GREAT_ALL; }
+            | '<' sub_type  { $$ = $2 ? CMP_TYPE_LESS_ANY : CMP_TYPE_LESS_ALL; }
+            | CmpOp sub_type
+            {
+                if (strcmp($1, "<>") == 0) {
+                    $$ = $2 ? CMP_TYPE_NOT_EQUAL_ANY : CMP_TYPE_NOT_EQUAL_ALL;
+                } else if (strcmp($1, ">=") == 0) {
+                    $$ = $2 ? CMP_TYPE_GREAT_EQUAL_ANY : CMP_TYPE_GREAT_EQUAL_ALL;
+                } else if (strcmp($1, "<=") == 0) {
+                    $$ = $2 ? CMP_TYPE_LESS_EQUAL_ANY : CMP_TYPE_LESS_EQUAL_ALL;
+                } else {
+                    OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "invalid quantified comparison operator");
+                    YYABORT;
+                }
             }
         ;
 
