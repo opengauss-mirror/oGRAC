@@ -1,0 +1,152 @@
+
+
+SQL> -- Equal stored NUMBER2 keys can have different declared scales.
+SQL> drop table if exists fk_n2_child purge;
+
+Succeed.
+
+SQL> drop table if exists fk_n2_parent purge;
+
+Succeed.
+
+SQL> create table fk_n2_parent (k number2(10,-1) primary key);
+
+Succeed.
+
+SQL> create table fk_n2_child (k number2(10,-2) references fk_n2_parent(k));
+
+Succeed.
+
+SQL> insert into fk_n2_parent values (97.02);
+
+1 rows affected.
+
+SQL> insert into fk_n2_child values (100);
+
+1 rows affected.
+
+SQL> insert into fk_n2_child values (null);
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL> select count(*) as matched from fk_n2_child where k=100;
+
+MATCHED
+--------------------
+1
+
+1 rows fetched.
+
+SQL> -- A missing parent must still fail on both insert and update.
+SQL> insert into fk_n2_child values (200);
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> update fk_n2_child set k=200 where k is null;
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> update fk_n2_child set k=100 where k is null;
+
+1 rows affected.
+
+SQL> select count(*) as matched from fk_n2_child where k=100;
+
+MATCHED
+--------------------
+2
+
+1 rows fetched.
+
+SQL> -- Both parent operations must detect the child rows.
+SQL> update fk_n2_parent set k=200 where k=100;
+
+OG-01123, The row is referenced by child record
+SQL> delete from fk_n2_parent where k=100;
+
+OG-01123, The row is referenced by child record
+SQL> select count(*) as orphan_rows from fk_n2_child c
+  2 where c.k is not null and not exists (select 1 from fk_n2_parent p where p.k=c.k);
+
+ORPHAN_ROWS
+--------------------
+0
+
+1 rows fetched.
+
+SQL> rollback;
+
+Succeed.
+
+SQL> drop table fk_n2_child purge;
+
+Succeed.
+
+SQL> drop table fk_n2_parent purge;
+
+Succeed.
+
+SQL>
+SQL> -- Exercise indexed child lookups and cascading deletes for NUMBER.
+SQL> drop table if exists fk_num_child purge;
+
+Succeed.
+
+SQL> drop table if exists fk_num_parent purge;
+
+Succeed.
+
+SQL> create table fk_num_parent (k number(8,2) primary key);
+
+Succeed.
+
+SQL> create table fk_num_child (k number(10,3) references fk_num_parent(k) on delete cascade);
+
+Succeed.
+
+SQL> create index fk_num_child_ix on fk_num_child(k);
+
+Succeed.
+
+SQL> insert into fk_num_parent values (12.34);
+
+1 rows affected.
+
+SQL> insert into fk_num_child values (12.340);
+
+1 rows affected.
+
+SQL> insert into fk_num_child values (12.341);
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> select count(*) as before_delete from fk_num_child;
+
+BEFORE_DELETE
+--------------------
+1
+
+1 rows fetched.
+
+SQL> delete from fk_num_parent where k=12.34;
+
+1 rows affected.
+
+SQL> select count(*) as after_delete from fk_num_child;
+
+AFTER_DELETE
+--------------------
+0
+
+1 rows fetched.
+
+SQL> drop table fk_num_child purge;
+
+Succeed.
+
+SQL> drop table fk_num_parent purge;
+
+Succeed.
+
+SQL>

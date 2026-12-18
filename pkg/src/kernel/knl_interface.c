@@ -2514,7 +2514,8 @@ static void knl_check_precision_and_scale_match(knl_column_t *child_column, knl_
         return;
     }
 
-    if (child_column->datatype == OG_TYPE_REAL) {
+    // Decimal precision and scale constrain assignment. Compare the stored keys even when the declarations differ.
+    if (child_column->datatype == OG_TYPE_REAL || OG_IS_NUMBER_TYPE(child_column->datatype)) {
         return;
     }
 
@@ -3567,7 +3568,7 @@ void knl_set_cursor_when_verify_ref_dep(knl_session_t *session, knl_cursor_t *ch
     child_cursor->cc_cache_time = KNL_NOW(session);
 }
 
-// if the precision or the scale of parent column and child column do not match, do not cascade child
+// Check whether the parent and child key columns can be compared before looking for dependent rows.
 status_t knl_check_precision_and_scale(cons_dep_t *dep, dc_entity_t *parent_entity, index_t *ref_dc_index,
                                        dc_entity_t *child_entity, bool32 *is_precision_scale_match)
 {
