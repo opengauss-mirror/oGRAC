@@ -17,6 +17,7 @@ from (select 1 n from sys_dummy union all select 2 n from sys_dummy) t
 order by leading desc, trailing, both;
 select t.leading, trailing, t.both from (select 1 leading, 2 trailing, 3 both from sys_dummy) t;
 select count(*) over from sys_dummy order by over;
+select percent from (select 12 percent from sys_dummy) where percent > 10;
 
 -- TRIM direction keywords also work as ordinary column names.
 create table bison_kw_columns (leading int, trailing int, both int);
