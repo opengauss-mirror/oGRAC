@@ -421,7 +421,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                   ConstDatetime ConstInterval JsonType SignedInteger func_type
 %type <type_word> opt_column_type
 %type <timezone_type> opt_timezone
-%type <trim_list> trim_list
+%type <trim_list> trim_list trim_args
 %type <extract_list> extract_list
 %type <expr> expr_with_select expr_list_with_select expr_list_with_select_row implicit_row parenthesized_bare_expr
              parenthesized_oper_expr opt_escape expr_list_with_paren hierarchical_unary_expr
@@ -725,6 +725,9 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 /* Continue a datatype suffix before considering the same keyword as an alias. */
 %precedence  TYPE_NAME_END
 %precedence  RAW
+/* Prefer a TRIM direction before FROM or a signed expression, but allow TRIM(leading) as a column. */
+%precedence  BOTH LEADING TRAILING
+%precedence  FROM
 %nonassoc    IDENT PARTITION RANGE ROWS GROUPS PRECEDING FOLLOWING CUBE ROLLUP
              SET KEYS OBJECT_P SCALAR VALUE_P WITH WITHOUT PATH FORMAT REGEXP
              SEPARATOR_P AUTO_INCREMENT COMMENT APPENDONLY CACHE CHARSET COMPRESS
@@ -4244,10 +4247,17 @@ target_el:  a_expr AS ColLabel
 
 target_alias_keyword:
             BLOB_P        { $$ = "BLOB"; }
+            | BOOLEAN_P   { $$ = "BOOLEAN"; }
+            | BOTH        { $$ = "BOTH"; }
             | CLOB        { $$ = "CLOB"; }
             | COLUMNS     { $$ = "COLUMNS"; }
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
+            | ESCAPE      { $$ = "ESCAPE"; }
+            | FOLLOWING   { $$ = "FOLLOWING"; }
+            | FORMAT      { $$ = "FORMAT"; }
+            | INT_P       { $$ = "INT"; }
+            | INTERVAL    { $$ = "INTERVAL"; }
             | IP          { $$ = "IP"; }
             | JOIN        { $$ = "JOIN"; }
             | JOIN_KEY    { $$ = "JOIN"; }
@@ -4259,9 +4269,22 @@ target_alias_keyword:
             | VALUE_P     { $$ = "VALUE"; }
             | JSON        { $$ = "JSON"; }
             | JSONB       { $$ = "JSONB"; }
+            | KEY         { $$ = "KEY"; }
+            | LEADING     { $$ = "LEADING"; }
+            | OVER_ALIAS  { $$ = "OVER"; }
             | OWNER       { $$ = "OWNER"; }
+            | PARTITION   { $$ = "PARTITION"; }
+            | PATH        { $$ = "PATH"; }
+            | POSITION    { $$ = "POSITION"; }
+            | PRECEDING   { $$ = "PRECEDING"; }
+            | PRECISION   { $$ = "PRECISION"; }
+            | RANGE       { $$ = "RANGE"; }
             | RESULT      { $$ = "RESULT"; }
+            | TEXT_P      { $$ = "TEXT"; }
             | TIME        { $$ = "TIME"; }
+            | TIMESTAMP   { $$ = "TIMESTAMP"; }
+            | TRAILING    { $$ = "TRAILING"; }
+            | TYPE_P      { $$ = "TYPE"; }
             | YEAR_P      { $$ = "YEAR"; }
         ;
 
@@ -6515,29 +6538,29 @@ func_expr_common_subexpr:
                     }
                     $$ = expr;
                 }
-            | TRIM '(' BOTH opt_from trim_list ')'
+            | TRIM '(' BOTH trim_args ')'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_trim_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $5, FUNC_BOTH, @1.loc) != OG_SUCCESS) {
+                        &expr, $4, FUNC_BOTH, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create trim func expr failed");
                     }
                     $$ = expr;
                 }
-            | TRIM '(' LEADING opt_from trim_list ')'
+            | TRIM '(' LEADING trim_args ')'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_trim_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $5, FUNC_LTRIM, @1.loc) != OG_SUCCESS) {
+                        &expr, $4, FUNC_LTRIM, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create trim func expr failed");
                     }
                     $$ = expr;
                 }
-            | TRIM '(' TRAILING opt_from trim_list ')'
+            | TRIM '(' TRAILING trim_args ')'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_trim_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $5, FUNC_RTRIM, @1.loc) != OG_SUCCESS) {
+                        &expr, $4, FUNC_RTRIM, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create trim func expr failed");
                     }
                     $$ = expr;
@@ -6941,8 +6964,9 @@ substr_list:    a_expr FROM a_expr FOR a_expr
                 }
         ;
 
-opt_from:   FROM        {}
-            | /*EMPTY*/ {}
+/* Keep the lookahead until we can distinguish a direction from a column reference. */
+trim_args:  FROM trim_list      { $$ = $2; }
+            | trim_list         { $$ = $1; }
         ;
 
 trim_list:  a_expr FROM a_expr
@@ -18549,6 +18573,7 @@ col_name_keyword:
             | BINARY_FLOAT
             | BINARY_INTEGER
             | BOOLEAN_P
+            | BOTH
             | BPCHAR
             | BUCKETS
             | CAST
@@ -18572,6 +18597,7 @@ col_name_keyword:
             | JSONB_QUERY
             | JSONB_SET
             | JSONB_VALUE
+            | LEADING
             | LONG_P
             | NCHAR
             | NUMERIC
@@ -18582,6 +18608,7 @@ col_name_keyword:
             | SUBSTRING
             | TIMESTAMP
             | TINYINT
+            | TRAILING
             | TRIM
             | LNNVL
             | GROUP_CONCAT
@@ -18612,7 +18639,6 @@ reserved_keyword:
             | ASC
             | ASYMMETRIC
             | AUTHID
-            | BOTH
             | CASE
             | CHECK
             | COLLATE
@@ -18650,7 +18676,6 @@ reserved_keyword:
             | INTERSECT_P
             | INTO
             | IS
-            | LEADING
             | LESS
             | LEVEL
             | LIMIT
@@ -18688,7 +18713,6 @@ reserved_keyword:
             | TABLE_P
             | THEN
             | TO
-            | TRAILING
             | TRUE_P
             | UNIMCSTORED
             | UNION
