@@ -1191,8 +1191,61 @@ void bak_check_node_status(knl_session_t *session, bool32 *running)
     return;
 }
 
+/* Serialize admission on all primary nodes, including BUILD's backup service. */
+static status_t bak_set_cluster_backup_running(knl_session_t *session, bool32 building)
+{
+    bak_context_t *ctx = &session->kernel->backup_ctx;
+    cluster_view_t view;
+    bool32 running = OG_FALSE;
+    status_t status = OG_ERROR;
+
+    if (!dls_spin_timed_lock(session, &ctx->lock, BAK_WAIT_TIMEOUT, DLS_REQ_LOCK)) {
+        OG_LOG_RUN_ERR("[BACKUP] timed out acquiring primary cluster backup admission lock");
+        OG_THROW_ERROR(ERR_LOCK_TIMEOUT);
+        return OG_ERROR;
+    }
+
+    do {
+        /* A fresh BUILD may replace its own stale breakpoint, but never an active backup. */
+        if (!BAK_NOT_WORK(ctx) && !(building && BAK_IS_KEEP_ALIVE(ctx))) {
+            OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "primary cluster backup or BUILD");
+            break;
+        }
+        rc_get_cluster_view(&view, OG_FALSE);
+        status = OG_SUCCESS;
+        for (uint32 i = 0; i < g_dtc->profile.node_count; i++) {
+            if (i == g_dtc->profile.inst_id || !rc_bitmap64_exist(&view.bitmap, i)) {
+                continue;
+            }
+            if (dtc_bak_running(session, i, &running) != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[BACKUP] cannot determine backup status on node %u", i);
+                status = OG_ERROR;
+                break;
+            }
+            if (running) {
+                OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "primary cluster backup or BUILD");
+                status = OG_ERROR;
+                break;
+            }
+        }
+        if (status == OG_SUCCESS) {
+            if (building && BAK_IS_KEEP_ALIVE(ctx)) {
+                OG_LOG_RUN_INF("[BUILD] fresh build overrides stale break-point context");
+                ctx->bak.need_retry = OG_FALSE;
+            }
+            ctx->bak_condition = RUNNING;
+        }
+    } while (0);
+
+    dls_spin_unlock(session, &ctx->lock);
+    return status;
+}
+
 status_t bak_set_process_running(knl_session_t *session)
 {
+    if (db_dual_cluster_enabled(session)) {
+        return bak_set_cluster_backup_running(session, OG_FALSE);
+    }
     status_t status = OG_ERROR;
     bool32 running = OG_FALSE;
     bak_context_t *ogx = &session->kernel->backup_ctx;
@@ -1228,20 +1281,12 @@ status_t bak_set_build_running(knl_session_t *session, bak_context_t *ogx, build
     status_t status = OG_ERROR;
 
     if (build_progress->start_time == 0) {
+        if (db_dual_cluster_enabled(session)) {
+            return bak_set_cluster_backup_running(session, OG_TRUE);
+        }
         if (!BAK_NOT_WORK(ogx)) {
-            if (db_dual_cluster_enabled(session) && DB_IS_CLUSTER(session) && ogx->bak_condition == KEEP_ALIVE) {
-                // the standby restarted a full build from scratch (start_time == 0);
-                // override the stale break-point context left by the previously
-                // failed build instead of waiting for the keep-alive timeout
-                OG_LOG_RUN_INF("[BUILD] fresh build overrides stale break-point context");
-                dls_spin_lock(session, &ogx->lock, NULL);
-                ogx->bak.need_retry = OG_FALSE;
-                ogx->bak_condition = NOT_RUNNING;
-                dls_spin_unlock(session, &ogx->lock);
-            } else {
-                OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup");
-                return OG_ERROR;
-            }
+            OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup");
+            return OG_ERROR;
         }
         if (dls_spin_try_lock(session, &ogx->lock) == OG_FALSE) {
             return OG_ERROR;

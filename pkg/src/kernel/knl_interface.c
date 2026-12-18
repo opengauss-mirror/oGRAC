@@ -9054,7 +9054,9 @@ status_t knl_backup(knl_handle_t session, knl_backup_t *param)
     OG_LOG_RUN_INF("[BACKUP] backup task start!");
     if (bak_set_process_running(se) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[BACKUP] set backup process running failed");
-        OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup or delete backupset process");
+        if (!db_dual_cluster_enabled(se) || cm_get_error_code() == 0) {
+            OG_THROW_ERROR(ERR_BACKUP_IN_PROGRESS, "backup or delete backupset process");
+        }
         return OG_ERROR;
     }
 

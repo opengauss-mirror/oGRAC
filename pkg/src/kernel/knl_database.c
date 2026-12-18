@@ -1636,6 +1636,11 @@ static bool32 db_build_need_retry(knl_session_t *session, status_t status)
         return OG_FALSE;
     }
     if (err_code == ERR_BACKUP_IN_PROGRESS) {
+        /* A busy primary rejects this BUILD; do not silently run it after the backup finishes. */
+        if (db_dual_cluster_enabled(session)) {
+            bak->need_retry = OG_FALSE;
+            return OG_FALSE;
+        }
         bak->build_retry_time = 0;
         return OG_TRUE;
     }
