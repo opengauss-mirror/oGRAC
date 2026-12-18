@@ -513,6 +513,13 @@ static status_t srv_get_ha_params(knl_attr_t *attr)
     (void)cm_atomic_set(&attr->repl_pkg_size, (int64)pkg_size);
 
     OG_RETURN_IFERR(srv_get_param_bool32("ENABLE_DUAL_CLUSTER", &attr->enable_dual_cluster));
+    /* Preserve 0 (all lanes). Validate even when the parallel dual-cluster path is disabled. */
+    OG_RETURN_IFERR(srv_get_param_uint32("PARA_LOG_DUAL_CLUSTER_CHANNELS", &attr->para_log_dual_cluster_channels));
+    if (attr->para_log_dual_cluster_channels > PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "PARA_LOG_DUAL_CLUSTER_CHANNELS",
+            (int64)PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS);
+        return OG_ERROR;
+    }
     attr->repl_port = g_instance->lsnr.tcp_replica.port;
     OG_RETURN_IFERR(srv_get_param_bool32("REPL_AUTH", &attr->repl_auth));
     OG_RETURN_IFERR(srv_get_param_bool32("REPL_SCRAM_AUTH", &attr->repl_scram_auth));

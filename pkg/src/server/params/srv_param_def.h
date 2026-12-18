@@ -486,6 +486,7 @@ typedef enum en_param_global {
     PARAM_ENABLE_DUAL_CLUSTER,
     PARAM_REMOTE_LISTENER,
     PARAM_SCAN_LOAD_MODE,
+    PARAM_PARA_LOG_DUAL_CLUSTER_CHANNELS,
     PARAM_CEIL,
 } param_global_t;
 

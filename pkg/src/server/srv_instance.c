@@ -2413,7 +2413,7 @@ status_t srv_stop_all_session(shutdown_context_t *ogx)
             }
 
             // If log receiver thread has been created, need to first stop it.
-            if (lrcv_has_active_session(session)) {
+            if (para_log_dual_cluster_enabled(session) || lrcv_has_active_session(session)) {
                 lrcv_close(session);
             }
 

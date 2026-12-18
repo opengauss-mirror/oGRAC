@@ -25,6 +25,7 @@
 
 #define REDO_MB_MAGIC UINT64_C(0x3142584f424d4452)
 #define REDO_MB_FORMAT 2U
+#define REDO_MB_PARA_FORMAT 3U
 #define REDO_MB_CRC_OFFSET 124U
 #define REDO_MB_RECEIVE_OFFSET 128U
 #define REDO_MB_CONTINUOUS_OFFSET 184U
@@ -165,8 +166,26 @@ int redo_mb_validate(const redo_mb_snapshot_t *snapshot)
         snapshot->identity.history == 0 || snapshot->owner_epoch == 0 || snapshot->sequence == 0 ||
         snapshot->file_hwm == 0 || snapshot->file_hwm > REDO_MB_FILE_COUNT ||
         snapshot->current_file >= snapshot->file_hwm || snapshot->active_file >= snapshot->file_hwm ||
-        !(snapshot->flags & REDO_MB_INITIALIZED) || (snapshot->flags & ~63U)) {
+        !(snapshot->flags & REDO_MB_INITIALIZED) ||
+        (snapshot->flags & ((snapshot->flags & REDO_MB_PARALLEL) ? ~127U : ~63U))) {
         return REDO_MB_INVALID;
+    }
+    if (snapshot->flags & REDO_MB_PARALLEL) {
+        if (snapshot->reuse.prepared || (snapshot->flags & (REDO_MB_FINAL | REDO_MB_REBUILD | REDO_MB_WAIT_REUSE))) {
+            return REDO_MB_INVALID;
+        }
+        for (uint32_t id = 0; id < snapshot->file_hwm; id++) {
+            const redo_mb_file_t *file = &snapshot->files[id];
+            if (!redo_mb_valid_file(file) || (file->last_lfn &
+                ~(REDO_MB_PARA_CURRENT | REDO_MB_PARA_COVERED | REDO_MB_PARA_BLOCK_MASK)) ||
+                ((file->last_lfn & REDO_MB_PARA_COVERED) &&
+                (!(file->flags & REDO_MB_FILE_READY) ||
+                 (file->last_lfn & REDO_MB_PARA_BLOCK_MASK) > file->committed_end ||
+                 (file->last_lfn & REDO_MB_PARA_BLOCK_MASK) < file->valid_begin))) {
+                return REDO_MB_INVALID;
+            }
+        }
+        return REDO_MB_OK;
     }
     if ((snapshot->flags & REDO_MB_CONTINUOUS) &&
         (redo_mb_point_compare(&snapshot->continuous_end, &snapshot->receive_end) > 0 ||
@@ -212,7 +231,7 @@ int redo_mb_encode(const redo_mb_snapshot_t *snapshot, unsigned char bank[REDO_M
     }
     memset(bank, 0, REDO_MB_BANK_SIZE);
     redo_mb_put64(bank, REDO_MB_MAGIC);
-    redo_mb_put32(bank + 8, REDO_MB_FORMAT);
+    redo_mb_put32(bank + 8, (snapshot->flags & REDO_MB_PARALLEL) ? REDO_MB_PARA_FORMAT : REDO_MB_FORMAT);
     redo_mb_put32(bank + 12, REDO_MB_PAYLOAD_SIZE);
     redo_mb_put64(bank + 16, snapshot->sequence);
     redo_mb_put64(bank + 24, snapshot->owner_epoch);
@@ -250,7 +269,8 @@ int redo_mb_encode(const redo_mb_snapshot_t *snapshot, unsigned char bank[REDO_M
 int redo_mb_decode(const unsigned char bank[REDO_MB_BANK_SIZE], redo_mb_snapshot_t *snapshot)
 {
     if (bank == NULL || snapshot == NULL || redo_mb_get64(bank) != REDO_MB_MAGIC ||
-        (redo_mb_get32(bank + 8) != 1U && redo_mb_get32(bank + 8) != REDO_MB_FORMAT) ||
+        (redo_mb_get32(bank + 8) != 1U && redo_mb_get32(bank + 8) != REDO_MB_FORMAT &&
+         redo_mb_get32(bank + 8) != REDO_MB_PARA_FORMAT) ||
         redo_mb_get32(bank + 12) != REDO_MB_PAYLOAD_SIZE ||
         redo_mb_get32(bank + REDO_MB_CRC_OFFSET) != redo_mb_crc(bank)) {
         return REDO_MB_CORRUPT;
@@ -267,6 +287,9 @@ int redo_mb_decode(const unsigned char bank[REDO_MB_BANK_SIZE], redo_mb_snapshot
     snapshot->current_file = redo_mb_get32(bank + 60);
     snapshot->active_file = redo_mb_get32(bank + 64);
     snapshot->flags = redo_mb_get32(bank + 68);
+    if ((format == REDO_MB_PARA_FORMAT) != ((snapshot->flags & REDO_MB_PARALLEL) != 0)) {
+        return REDO_MB_CORRUPT;
+    }
     redo_mb_get_point(bank + REDO_MB_RECEIVE_OFFSET, &snapshot->receive_end);
     memcpy(snapshot->last_batch_digest, bank + REDO_MB_RECEIVE_OFFSET + 24, 32);
     redo_mb_get_point(bank + REDO_MB_CONTINUOUS_OFFSET, &snapshot->continuous_end);

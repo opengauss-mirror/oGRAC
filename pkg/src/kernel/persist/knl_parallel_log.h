@@ -62,6 +62,8 @@ extern "C" {
 #define PARA_LOG_SPACE_WAKE_COUNT ((uint32)1024)
 
 #define PARA_LOG_FLUSH_BATCH_SIZE SIZE_K(512)
+/* The positive configuration limit; 0 selects every source lane. */
+#define PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS 24
 /*
  * Lgwr republishes the redo-file head after this much new payload. Recovery may
  * read this far past the published write_pos, plus one staging buffer (stored
@@ -318,8 +320,17 @@ typedef struct __attribute__((aligned(128))) st_para_log_context {
     char *logwr_head_buf;
     char *flush_buf;
     uint64 flush_buf_size;
-    uint16 reserved;
+    uint16 memory_numa_id; /* physical node used for runtime allocations; reuses the reserved word */
     volatile uint64 file_write_pos;
+    /* Replication publication only; never read mutable heads as a durable tail. */
+    spinlock_t repl_tail_lock;
+    struct {
+        uint32 rst_id;
+        uint32 asn;
+        uint32 file_id;
+        int32 lrc;
+        uint64 end_offset;
+    } repl_tail;
 
     atomic32_t session_bind_cpu;
 
@@ -507,6 +518,10 @@ typedef struct st_para_log_rcy_stream {
 
 uint32 para_log_bind_group(const knl_session_t *session);
 uint32 para_log_file_lgwr_count(void);
+/* Configuration gate only; does not mean that replication is implemented or ready. */
+bool32 para_log_dual_cluster_enabled(knl_session_t *session);
+/* Returns 0 when disabled or before the source lane count is known. Does not create channels. */
+uint32 para_log_dual_cluster_channel_count(knl_session_t *session, uint32 source_lane_count);
 uint32 para_log_group_to_numa(uint32 group_id);
 uint32 para_log_numa_home_group(uint32 numa_id);
 uint32 para_log_numa_group_end(uint32 numa_id);
@@ -526,6 +541,9 @@ status_t para_log_backup_sync(knl_session_t *session);
 status_t para_log_file_load(knl_session_t *session);
 void para_log_close(knl_session_t *session);
 status_t para_log_self_flush(knl_session_t *session, log_point_t *point, knl_scn_t *scn, uint64 *lsn);
+/* Fixed per-lane barrier targets from the authoritative reservation counters.
+ * Callers must bound groups by CPU_SEG_MAX_NUM. */
+void para_log_snap_flush_lrc(knl_session_t *session, int32 *targets, uint32 groups);
 status_t para_log_flush_by_numa(knl_session_t *session, uint32 numa_id);
 void para_log_proc(thread_t *thread);
 void para_log_write(knl_session_t *session, uint32 total_size, log_group_t *group, uint32 ori_group_size);

@@ -1504,6 +1504,19 @@ status_t sql_verify_als_peer_flush_lsn_timeout_ms(void *se, void *lex, void *def
     return OG_SUCCESS;
 }
 
+status_t sql_verify_als_para_log_dual_cluster_channels(void *se, void *lex, void *def)
+{
+    uint32 num;
+    (void)se;
+    OG_RETURN_IFERR(sql_verify_uint32(lex, def, &num));
+    if (num > PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "PARA_LOG_DUAL_CLUSTER_CHANNELS",
+            (int64)PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t sql_verify_als_max_remote_params(void *se, void *lex, void *def)
 {
     uint32 num;

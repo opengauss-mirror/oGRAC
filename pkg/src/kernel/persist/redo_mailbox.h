@@ -45,6 +45,13 @@ extern "C" {
 #define REDO_MB_WAIT_REUSE 8U
 #define REDO_MB_CONTINUOUS 16U
 #define REDO_MB_REBUILD 32U
+#define REDO_MB_PARALLEL 64U
+
+/* Format 3 only: file.last_lfn contains a covered block and lane-current tags.
+ * Serial formats retain the original LFN field and on-disk representation. */
+#define REDO_MB_PARA_CURRENT (UINT64_C(1) << 32)
+#define REDO_MB_PARA_COVERED (UINT64_C(1) << 33)
+#define REDO_MB_PARA_BLOCK_MASK UINT64_C(0xffffffff)
 
 #define REDO_MB_FILE_READY 1U
 #define REDO_MB_FILE_SEALED 2U

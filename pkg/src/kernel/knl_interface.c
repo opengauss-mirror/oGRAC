@@ -558,7 +558,8 @@ void knl_set_replica(knl_handle_t session, uint16 replica_port, bool32 is_start)
         return;
     }
 
-    if (!lrcv_has_active_session(se)) {
+    /* Parallel receivers follow the listener lifetime, including rollback to the old port. */
+    if (para_log_dual_cluster_enabled(se) || !lrcv_has_active_session(se)) {
         return;
     }
 
@@ -624,7 +625,12 @@ void knl_set_repl_timeout(knl_handle_t handle, uint32 val)
 
     for (uint32 i = 0; i < OG_MAX_PHYSICAL_STANDBY; i++) {
         if (session->kernel->lsnd_ctx.lsnd[i] != NULL) {
-            session->kernel->lsnd_ctx.lsnd[i]->timeout = val;
+            lsnd_t *sender = session->kernel->lsnd_ctx.lsnd[i];
+            if (sender->para_group != NULL) {
+                __atomic_store_n(&sender->timeout, val, __ATOMIC_RELEASE);
+            } else {
+                sender->timeout = val;
+            }
         }
     }
 }

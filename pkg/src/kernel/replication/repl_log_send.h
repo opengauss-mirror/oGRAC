@@ -106,6 +106,8 @@ typedef struct st_lsnd_abr_task_t {
 } lsnd_abr_task_t;
 
 typedef struct st_lsnd {
+    struct st_para_repl_send_group *para_group; /* NULL on the unchanged serial path */
+    bool32 para_channels_ready; /* atomic diagnostic snapshot; never a durable ACK */
     spinlock_t lock;
     uint32 id;
     thread_t thread;

@@ -1318,6 +1318,10 @@ config_item_t g_parameters[] = {
     { "SCAN_LOAD_MODE", OG_TRUE, ATTR_NONE, "LONG", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
       PARAM_SCAN_LOAD_MODE, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
     /* SCAN_REG_INTERVAL_MS removed: REG heartbeat fixed at 1000ms in srv_scan_register.c */
+    { "PARA_LOG_DUAL_CLUSTER_CHANNELS", OG_TRUE, ATTR_NONE, "0", NULL, NULL, "-",
+      "[0," OG_STR(PARA_LOG_DUAL_CLUSTER_MAX_CHANNELS) "]", "OG_TYPE_INTEGER", NULL,
+      PARAM_PARA_LOG_DUAL_CLUSTER_CHANNELS, EFFECT_REBOOT, CFG_INS,
+      sql_verify_als_para_log_dual_cluster_channels, NULL, NULL, NULL },
 };
 
 void srv_get_config_info(config_item_t **params, uint32 *count)
