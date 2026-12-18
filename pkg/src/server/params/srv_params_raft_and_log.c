@@ -549,7 +549,30 @@ status_t sql_notify_als_sql_stage_threshold(void *se, void *item, char *value)
 
 status_t sql_verify_als_size(void *se, void *lex, void *def)
 {
-    return sql_verify_pool_size(lex, def, 0, OG_MAX_ARCH_FILES_SIZE);
+    knl_alter_sys_def_t *sys_def = (knl_alter_sys_def_t *)def;
+    knl_session_t *session = (knl_session_t *)se;
+    int64 size = 0;
+
+    OG_RETURN_IFERR(sql_verify_pool_size(lex, def, 0, OG_MAX_ARCH_FILES_SIZE));
+    if (cm_str2size(sys_def->value, &size) != OG_SUCCESS) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "MAX_ARCH_FILES_SIZE");
+        return OG_ERROR;
+    }
+    return arch_check_max_files_size(session->kernel, (uint64)size);
+}
+
+status_t sql_bison_verify_als_max_arch_files_size(SQL_BISON_VERIFY_ARGS)
+{
+    knl_alter_sys_def_t *sys_def = (knl_alter_sys_def_t *)def;
+    knl_session_t *session = (knl_session_t *)se;
+    int64 size = 0;
+
+    OG_RETURN_IFERR(sql_bison_verify_pool_size(se, source, def, 0, OG_MAX_ARCH_FILES_SIZE));
+    if (cm_str2size(sys_def->value, &size) != OG_SUCCESS) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "MAX_ARCH_FILES_SIZE");
+        return OG_ERROR;
+    }
+    return arch_check_max_files_size(session->kernel, (uint64)size);
 }
 
 status_t sql_verify_als_arch_size(void *se, void *lex, void *def)
@@ -569,11 +592,13 @@ status_t sql_verify_als_time(void *se, void *lex, void *def)
 
 status_t sql_notify_als_arch_size(void *se, void *item, char *value)
 {
+    knl_session_t *session = (knl_session_t *)se;
     int64 val_int64;
 
     if (cm_str2size(value, &val_int64) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(arch_check_max_files_size(session->kernel, (uint64)val_int64));
 
     g_instance->kernel.attr.max_arch_files_size = (uint64)val_int64;
     return OG_SUCCESS;

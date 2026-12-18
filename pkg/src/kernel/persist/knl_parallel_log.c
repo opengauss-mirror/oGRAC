@@ -3058,12 +3058,125 @@ status_t para_log_request_archive_switch(knl_session_t *session, para_log_contex
     return OG_ERROR;
 }
 
+static status_t para_log_publish_file_heads(knl_session_t *session, para_log_context_t *ogx)
+{
+    uint32 n;
+    uint32 i;
+
+    n = para_log_file_slot_count(ogx);
+    for (i = 0; i < n; i++) {
+        log_file_t *file = ogx->files[i];
+
+        if (file == NULL || file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg) ||
+            file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
+            continue;
+        }
+        if (log_flush_head_ex(session, file, OG_TRUE) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[PARA LOG] backup sync head flush failed group=%u slot=%u", ogx->thread_idx, i);
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t para_log_publish_file_heads_direct(knl_session_t *session, para_log_context_t *ogx)
+{
+    para_log_context_t *home;
+    status_t status;
+
+    home = para_log_file_ogx_of(session, ogx);
+    if (home == NULL) {
+        home = ogx;
+    }
+    cm_spin_lock(&home->b_flush_lock.lock, NULL);
+    status = para_log_publish_file_heads(session, ogx);
+    cm_spin_unlock(&home->b_flush_lock.lock);
+    return status;
+}
+
+static status_t para_log_request_head_publish(para_log_context_t *ogx)
+{
+    int64 mine;
+    date_t begin;
+
+    mine = cm_atomic_inc(&ogx->head_pub_req);
+    cm_futex_wake(&ogx->kick_futex, 1);
+    begin = cm_now();
+    while ((uint64)cm_atomic_get(&ogx->head_pub_ack) < (uint64)mine) {
+        if (para_log_wait_timed_out(begin) || ogx->thread.closed) {
+            OG_LOG_RUN_ERR("[PARA LOG] backup sync head publish timeout group=%u req=%lld ack=%lld",
+                           ogx->thread_idx, (long long)mine, (long long)cm_atomic_get(&ogx->head_pub_ack));
+            return OG_ERROR;
+        }
+        (void)cm_futex_wait(&ogx->head_pub_futex, PARA_LOG_COMMIT_WAIT_SLICE_MS);
+    }
+    if (cm_atomic32_get(&ogx->head_pub_status) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[PARA LOG] backup sync head publish failed group=%u", ogx->thread_idx);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+/* Heads are already published. Sample BUILD endpoints under the same flush lock. */
+static status_t para_log_capture_backup_ends(knl_session_t *session, para_log_context_t *ogx, uint32 group_id,
+    uint64 *ends, uint32 file_hwm)
+{
+    para_log_context_t *home;
+    uint32 n;
+    uint32 i;
+
+    home = para_log_file_ogx_of(session, ogx);
+    if (home == NULL) {
+        home = ogx;
+    }
+    n = para_log_file_slot_count(ogx);
+    cm_spin_lock(&home->b_flush_lock.lock, NULL);
+    for (i = 0; i < n; i++) {
+        log_file_t *file = ogx->files[i];
+        uint32 id;
+        uint32 block;
+
+        if (file == NULL || file->ctrl == NULL) {
+            cm_spin_unlock(&home->b_flush_lock.lock);
+            return OG_ERROR;
+        }
+        if (LOG_IS_DROPPED(file->ctrl->flg)) {
+            continue;
+        }
+        id = (uint32)file->ctrl->file_id;
+        if (id >= file_hwm || ends[id] != 0 || file->ctrl->group_id != group_id) {
+            cm_spin_unlock(&home->b_flush_lock.lock);
+            return OG_ERROR;
+        }
+        if (file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
+            ends[id] = OG_INVALID_ID64; /* visited slot, no initialized generation */
+            continue;
+        }
+        block = file->ctrl->block_size;
+        /* The head can advance before the normal round's sync. Hold
+         * its flush lock and sync before freezing any BUILD endpoint. */
+        if (block == 0 ||
+            file->head.write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), block) ||
+            file->head.write_pos > (uint64)file->ctrl->size || file->head.write_pos % block != 0 ||
+            file->head.write_pos / block > OG_INVALID_ID32 ||
+            cm_fdatasync_device(file->ctrl->type, file->handle) != OG_SUCCESS) {
+            cm_spin_unlock(&home->b_flush_lock.lock);
+            return OG_ERROR;
+        }
+        ends[id] = ((uint64)file->head.asn << 32) | (file->head.write_pos / block);
+    }
+    cm_spin_unlock(&home->b_flush_lock.lock);
+    return OG_SUCCESS;
+}
+
 /*
  * Switch returns while a copied batch may still be in the WAL buffer, and the
  * file head is published only every 32MB. Backup then samples last_lsn. Drain
  * what is already copied and write the heads under the lgwr lock so the disk
  * head matches that flush. kernel->lsn can stay ahead: a Lamport update from
- * the peer does not write a redo record on this node.
+ * the peer does not write a redo record on this node. The lgwr thread writes
+ * the heads: its DSS connection already exists. A caller thread that writes
+ * them attaches a connection libdssapi never closes.
  */
 static status_t para_log_backup_sync_internal(knl_session_t *session, uint64 *ends, uint32 file_hwm)
 {
@@ -3085,9 +3198,6 @@ static status_t para_log_backup_sync_internal(knl_session_t *session, uint64 *en
     }
     for (g = 0; g < groups; g++) {
         para_log_context_t *ogx = session->kernel->para_log_ctx[g];
-        para_log_context_t *home;
-        uint32 n;
-        uint32 i;
 
         if (ogx == NULL) {
             if (ends != NULL) {
@@ -3095,57 +3205,16 @@ static status_t para_log_backup_sync_internal(knl_session_t *session, uint64 *en
             }
             continue;
         }
-        home = para_log_file_ogx_of(session, ogx);
-        if (home == NULL) {
-            home = ogx;
-        }
-        n = para_log_file_slot_count(ogx);
-        cm_spin_lock(&home->b_flush_lock.lock, NULL);
-        for (i = 0; i < n; i++) {
-            log_file_t *file = ogx->files[i];
-
-            if (file == NULL || file->ctrl == NULL) {
-                if (ends != NULL) {
-                    cm_spin_unlock(&home->b_flush_lock.lock);
-                    return OG_ERROR;
-                }
-                continue;
-            }
-            if (LOG_IS_DROPPED(file->ctrl->flg)) {
-                continue;
-            }
-            uint32 id = (uint32)file->ctrl->file_id;
-            if (ends != NULL && (id >= file_hwm || ends[id] != 0 || file->ctrl->group_id != g)) {
-                cm_spin_unlock(&home->b_flush_lock.lock);
+        if (para_log_writer_alive(ogx)) {
+            if (para_log_request_head_publish(ogx) != OG_SUCCESS) {
                 return OG_ERROR;
             }
-            if (file->head.asn == 0 || file->head.asn == OG_INVALID_ASN) {
-                if (ends != NULL) {
-                    ends[id] = OG_INVALID_ID64; /* visited slot, no initialized generation */
-                }
-                continue;
-            }
-            if (log_flush_head_ex(session, file, OG_TRUE) != OG_SUCCESS) {
-                cm_spin_unlock(&home->b_flush_lock.lock);
-                OG_LOG_RUN_ERR("[PARA LOG] backup sync head flush failed group=%u slot=%u", g, i);
-                return OG_ERROR;
-            }
-            if (ends != NULL) {
-                uint32 block = file->ctrl->block_size;
-                /* The head can advance before the normal round's sync. Hold
-                 * its flush lock and sync before freezing any BUILD endpoint. */
-                if (block == 0 ||
-                    file->head.write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), block) ||
-                    file->head.write_pos > (uint64)file->ctrl->size || file->head.write_pos % block != 0 ||
-                    file->head.write_pos / block > OG_INVALID_ID32 ||
-                    cm_fdatasync_device(file->ctrl->type, file->handle) != OG_SUCCESS) {
-                    cm_spin_unlock(&home->b_flush_lock.lock);
-                    return OG_ERROR;
-                }
-                ends[id] = ((uint64)file->head.asn << 32) | (file->head.write_pos / block);
-            }
+        } else if (para_log_publish_file_heads_direct(session, ogx) != OG_SUCCESS) {
+            return OG_ERROR;
         }
-        cm_spin_unlock(&home->b_flush_lock.lock);
+        if (ends != NULL && para_log_capture_backup_ends(session, ogx, g, ends, file_hwm) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
     }
     OG_LOG_RUN_INF("[PARA LOG] backup sync published redo heads");
     return OG_SUCCESS;
@@ -3364,6 +3433,50 @@ bool32 para_log_page_redo_covered(uint64 pub, const int32 *flushed_lrc, uint32 g
     return para_log_lrc_reached(flushed_lrc[lane], para_redo_lrc(pub));
 }
 
+static uint32 para_log_changed_dep_count(const knl_session_t *session)
+{
+    uint32 n = session->changed_count;
+
+    if (n > KNL_MAX_ATOMIC_PAGES) {
+        n = KNL_MAX_ATOMIC_PAGES;
+    }
+    return n;
+}
+
+/*
+ * curr_lrc is the next LRC to assign and starts at 0, so the first group is lrc 0.
+ * reserved==0 && flushed<0 means this lane has never assigned a group. After wrap,
+ * reserved is 0 again but flushed is no longer -1.
+ */
+static bool32 para_log_redo_lrc_assigned(knl_session_t *session, uint32 lane, int32 lrc)
+{
+    para_log_context_t *peer;
+    int32 reserved;
+    int32 flushed;
+
+    if (session == NULL || session->kernel == NULL || lrc < 0 || lane >= CPU_SEG_MAX_NUM) {
+        return OG_FALSE;
+    }
+
+    peer = session->kernel->para_log_ctx[lane];
+    if (peer == NULL) {
+        return OG_FALSE;
+    }
+
+    reserved = (int32)cm_atomic32_get((atomic32_t *)&peer->log_buf_ctx.ctl.struct128.curr_lrc);
+    flushed = para_log_lrc_load_acquire(&peer->last_flushed_lrc);
+    if (reserved == 0 && flushed < 0) {
+        return OG_FALSE;
+    }
+    if (flushed >= 0 && para_log_lrc_reached(flushed, lrc)) {
+        return OG_TRUE;
+    }
+    if (reserved == 0) {
+        return OG_TRUE;
+    }
+    return (bool32)((uint32)lrc < (uint32)reserved);
+}
+
 static void para_log_collect_flushed_lrc(knl_session_t *session, int32 *flushed, uint32 groups)
 {
     uint32 g;
@@ -3445,9 +3558,20 @@ bool32 para_log_ctrl_image_durable(knl_session_t *session, buf_ctrl_t *ctrl)
     if (groups > KNL_PARA_LOG_MAX_GROUPS) {
         groups = KNL_PARA_LOG_MAX_GROUPS;
     }
+    /*
+     * The page body can already hold a new image while para_redo_pub still names the
+     * previous READY or 0. That window lasts until bind and log_set_page_lsn clear
+     * is_readonly.
+     */
+    if (ctrl->is_readonly) {
+        return OG_FALSE;
+    }
     pub = cm_atomic_barrier_read(&ctrl->para_redo_pub);
     para_log_collect_flushed_lrc(session, flushed, groups);
     para_log_load_dep_need(session, pub, dep_need, groups);
+    if (ctrl->is_readonly) {
+        return OG_FALSE;
+    }
     return para_log_page_image_durable(pub, flushed, groups, dep_need);
 }
 
@@ -3766,6 +3890,10 @@ static bool32 para_log_owner_reclaimable(knl_session_t *session, knl_session_t *
 {
     uint8 phase;
 
+    /*
+     * dep_n == 0 is not a snapshot this wait can restore. Reclaim would zero the
+     * live PENDING before the copy, and the following bind would leave that word.
+     */
     if (owner == NULL || owner == session || owner->para_page_dep_n == 0) {
         return OG_FALSE;
     }
@@ -3782,6 +3910,20 @@ static bool32 para_log_owner_reclaimable(knl_session_t *session, knl_session_t *
     return OG_FALSE;
 }
 
+void para_log_reset_page_dep(knl_session_t *session)
+{
+    errno_t ret;
+
+    if (session == NULL) {
+        return;
+    }
+
+    session->para_page_dep_n = 0;
+    ret = memset_sp(session->para_page_dep_valid, sizeof(session->para_page_dep_valid), 0,
+                    sizeof(session->para_page_dep_valid));
+    knl_securec_check(ret);
+}
+
 static void para_log_restore_page_redo_pub(knl_session_t *session)
 {
     uint32 n;
@@ -3791,13 +3933,13 @@ static void para_log_restore_page_redo_pub(knl_session_t *session)
         return;
     }
 
-    n = session->para_page_dep_n;
-    for (i = 0; i < n && i < KNL_MAX_ATOMIC_PAGES; i++) {
+    n = para_log_changed_dep_count(session);
+    for (i = 0; i < n; i++) {
         buf_ctrl_t *ctrl = session->changed_pages[i];
         uint64 prev;
         uint64 expect;
 
-        if (ctrl == NULL) {
+        if (ctrl == NULL || session->para_page_dep_valid[i] == 0) {
             continue;
         }
         /*
@@ -3807,6 +3949,43 @@ static void para_log_restore_page_redo_pub(knl_session_t *session)
         prev = session->para_page_dep_prev[i];
         expect = para_redo_pack(PARA_REDO_ST_PENDING, para_redo_lane(prev), session->id, para_redo_lrc(prev));
         (void)__atomic_compare_exchange_n(&ctrl->para_redo_pub, &expect, prev, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+}
+
+/*
+ * Abort copies no WAL group. Restore cannot rebuild a page whose note() returned
+ * early, so drop this session's leftover PENDING on every changed page.
+ */
+static void para_log_drop_own_pending_pages(knl_session_t *session)
+{
+    uint32 n;
+    uint32 i;
+
+    if (session == NULL) {
+        return;
+    }
+
+    n = session->changed_count;
+    if (n > KNL_MAX_ATOMIC_PAGES) {
+        n = KNL_MAX_ATOMIC_PAGES;
+    }
+    for (i = 0; i < n; i++) {
+        buf_ctrl_t *ctrl = session->changed_pages[i];
+        uint64 cur;
+
+        if (ctrl == NULL) {
+            continue;
+        }
+        for (;;) {
+            cur = __atomic_load_n(&ctrl->para_redo_pub, __ATOMIC_ACQUIRE);
+            if (para_redo_state(cur) != PARA_REDO_ST_PENDING || para_redo_owner(cur) != session->id) {
+                break;
+            }
+            if (__atomic_compare_exchange_n(&ctrl->para_redo_pub, &cur, (uint64)0, 0, __ATOMIC_RELEASE,
+                                            __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
     }
 }
 
@@ -3826,7 +4005,7 @@ static bool32 para_log_reclaim_pending(knl_session_t *session, buf_ctrl_t *ctrl,
         para_log_page_redo_phase(owner) == PARA_PAGE_REDO_COPY) {
         return OG_FALSE;
     }
-    /* DROP stops a later bind of this same op from publishing READY again. */
+    /* DROP stays until this copy finishes. Bind then publishes this group's READY. */
     if (owner->atomic_op &&
         !para_log_cas_page_redo_phase(owner, PARA_PAGE_REDO_IDLE, PARA_PAGE_REDO_DROP) &&
         para_log_page_redo_phase(owner) != PARA_PAGE_REDO_DROP) {
@@ -3875,8 +4054,13 @@ static bool32 para_log_reclaim_pending(knl_session_t *session, buf_ctrl_t *ctrl,
         return OG_TRUE;
     }
     if (para_log_owner_already_bound(now, owner_id)) {
-        /* The copy won. Clear DROP so the owner's next op can publish READY. */
-        para_log_set_page_redo_phase(owner, PARA_PAGE_REDO_IDLE);
+        /*
+         * READY with this owner may be the previous op's word after restore.
+         * Keep DROP while atomic_op is set; para_log_write clears it after bind.
+         */
+        if (!owner->atomic_op) {
+            para_log_set_page_redo_phase(owner, PARA_PAGE_REDO_IDLE);
+        }
         return OG_FALSE;
     }
     if (!owner->atomic_op) {
@@ -3889,7 +4073,9 @@ static bool32 para_log_reclaim_pending(knl_session_t *session, buf_ctrl_t *ctrl,
 /*
  * The op that published PENDING has left log_atomic_op_end and is not inside the copy.
  * bind will not publish READY (dep_n is already 0, or the session is gone). Point the
- * word at the copied LRC so flush waits for disk; a session with no copy settles to 0.
+ * word at the copied LRC so flush waits for disk. A session with no copy settles to 0.
+ * An open atomic op is not settled here: curr_lrc still names the previous group, and
+ * the page may already hold this op's image.
  */
 static bool32 para_log_settle_finished_pending(knl_session_t *session, buf_ctrl_t *ctrl, uint64 cur)
 {
@@ -4021,16 +4207,45 @@ status_t para_log_flush_page_redo(knl_session_t *session, buf_ctrl_t *ctrl)
         para_log_context_t *ogx;
         bool32 alive;
 
+        /*
+         * is_readonly stays set from page leave until bind and log_set_page_lsn finish.
+         * During that window reclaim may restore para_redo_pub to the previous READY or 0
+         * while the page body already holds the new image. State 0 and a flushed old READY
+         * both look covered, so dtc_flush_log must not return until readonly is clear.
+         * DCS transfer already refuses a readonly page. RBP waits readonly before this call.
+         * CR construct and txn-info ack use MES sessions, not the modifier.
+         */
+        if (ctrl->is_readonly) {
+            bool32 timed_out = para_log_wait_timed_out(begin);
+
+            if (timed_out && (para_log_reform_in_progress(session) || DB_NOT_READY(session))) {
+                OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
+                                     "[PARA LOG] flush wait readonly page redo, page %u-%u",
+                                     (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page);
+                begin = cm_now();
+                cm_sleep(10);
+                continue;
+            }
+            if (timed_out) {
+                CM_ABORT(0, "[PARA LOG] ABORT INFO: page redo flush wait readonly timeout, page %u-%u",
+                         (uint32)ctrl->page_id.file, (uint32)ctrl->page_id.page);
+            }
+            cm_spin_sleep();
+            continue;
+        }
+
         pub = cm_atomic_barrier_read(&ctrl->para_redo_pub);
         para_log_collect_flushed_lrc(session, flushed, groups);
-        if (para_log_page_redo_covered(pub, flushed, groups)) {
+        if (para_log_page_redo_covered(pub, flushed, groups) && !ctrl->is_readonly) {
             return OG_SUCCESS;
+        }
+        if (ctrl->is_readonly) {
+            continue;
         }
 
         /*
-         * PENDING is not an lgwr wait. Page transfer, txn flush and RBP all enter here
-         * after is_readonly is clear, so note()'s reclaim does not run. Reclaim or settle
-         * a finished owner. A copy still in progress is left alone; during reform that
+         * PENDING is not an lgwr wait. After is_readonly is clear, reclaim or settle a
+         * finished owner. A copy still in progress is left alone; during reform that
          * wait must not abort the survivor.
          */
         if (para_redo_state(pub) == PARA_REDO_ST_PENDING) {
@@ -4088,7 +4303,7 @@ status_t para_log_flush_page_redo(knl_session_t *session, buf_ctrl_t *ctrl)
             seq = (uint32)cm_atomic32_get(&ogx->lrc_wake_seq);
             pub = cm_atomic_barrier_read(&ctrl->para_redo_pub);
             para_log_collect_flushed_lrc(session, flushed, groups);
-            if (para_log_page_redo_covered(pub, flushed, groups)) {
+            if (para_log_page_redo_covered(pub, flushed, groups) && !ctrl->is_readonly) {
                 return OG_SUCCESS;
             }
             (void)cm_futex_wait_value(&ogx->lrc_wake_seq, seq, PARA_LOG_COMMIT_WAIT_SLICE_MS);
@@ -4166,15 +4381,33 @@ void para_log_note_page_redo(knl_session_t *session, buf_ctrl_t *ctrl)
     }
 
     idx = session->changed_count - 1;
+    session->para_page_dep_valid[idx] = 0;
     if (!para_log_wait_prev_page_redo(session, ctrl, &cur)) {
         return;
     }
 
     if (para_redo_state(cur) == PARA_REDO_ST_PENDING && para_redo_owner(cur) == session->id) {
+        uint32 lane = para_redo_lane(cur);
+        int32 lrc = para_redo_lrc(cur);
+
+        /*
+         * This PENDING was left by an earlier publication of the same session. It still
+         * carries the previous lane and LRC. Save that as a READY snapshot so bind and
+         * wait_foreign keep the cross-lane dependency. A zero previous word packs as
+         * lane 0 lrc 0; record READY only when that LRC was actually assigned.
+         */
+        if (para_log_redo_lrc_assigned(session, lane, lrc)) {
+            session->para_page_dep_prev[idx] = para_redo_pack(PARA_REDO_ST_READY, lane, session->id, lrc);
+        } else {
+            session->para_page_dep_prev[idx] = 0;
+        }
+        session->para_page_dep_valid[idx] = 1;
+        session->para_page_dep_n = session->changed_count;
         return;
     }
 
     session->para_page_dep_prev[idx] = cur;
+    session->para_page_dep_valid[idx] = 1;
     session->para_page_dep_n = session->changed_count;
     __atomic_store_n(&ctrl->para_redo_pub,
                      para_redo_pack(PARA_REDO_ST_PENDING, para_redo_lane(cur), session->id, para_redo_lrc(cur)),
@@ -4213,8 +4446,35 @@ void para_log_retire_page_redo(knl_session_t *session, buf_ctrl_t *ctrl)
 void para_log_abort_page_redo(knl_session_t *session)
 {
     para_log_restore_page_redo_pub(session);
-    if (session != NULL) {
-        session->para_page_dep_n = 0;
+    para_log_drop_own_pending_pages(session);
+    para_log_reset_page_dep(session);
+}
+
+static void para_log_bind_one_page_redo(buf_ctrl_t *ctrl, uint64 ready, uint32 owner_id)
+{
+    uint64 now;
+
+    if (ctrl == NULL) {
+        return;
+    }
+
+    for (;;) {
+        now = __atomic_load_n(&ctrl->para_redo_pub, __ATOMIC_ACQUIRE);
+        /*
+         * Another session's copy is still in flight. Leave that PENDING.
+         * A restored READY, a retired 0, or this session's PENDING all belong
+         * to this copy: the page body already holds this op's image, so the
+         * word must name this group's LRC before is_readonly is cleared.
+         */
+        if (para_redo_state(now) == PARA_REDO_ST_PENDING && para_redo_owner(now) != owner_id) {
+            return;
+        }
+        if (now == ready) {
+            return;
+        }
+        if (__atomic_compare_exchange_n(&ctrl->para_redo_pub, &now, ready, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return;
+        }
     }
 }
 
@@ -4222,11 +4482,13 @@ static void para_log_bind_page_deps(knl_session_t *session, para_log_context_t *
 {
     para_log_buf_ctx_t *buf_ctx = &ogx->log_buf_ctx;
     uint32 groups = buf_ctx->page_dep_groups;
-    uint32 n = session->para_page_dep_n;
+    uint32 changed = para_log_changed_dep_count(session);
     uint32 i;
+    uint64 ready;
     int32 *row;
 
     session->para_page_dep_n = 0;
+    ready = para_redo_pack(PARA_REDO_ST_READY, ogx->thread_idx, session->id, session->curr_lrc);
     row = NULL;
     if (buf_ctx->page_dep_lrc != NULL && groups > 0) {
         row = buf_ctx->page_dep_lrc + (size_t)entry_idx * groups;
@@ -4235,13 +4497,17 @@ static void para_log_bind_page_deps(knl_session_t *session, para_log_context_t *
         }
     }
 
-    for (i = 0; i < n && i < KNL_MAX_ATOMIC_PAGES; i++) {
+    /*
+     * Cover every changed page. note() may have returned early on a leftover own PENDING
+     * and still left a valid snapshot of the lane/LRC carried in that word.
+     */
+    for (i = 0; i < changed; i++) {
         uint64 prev = session->para_page_dep_prev[i];
         buf_ctrl_t *ctrl = session->changed_pages[i];
         uint32 lane;
         int32 lrc;
 
-        if (row != NULL && para_redo_state(prev) == PARA_REDO_ST_READY) {
+        if (session->para_page_dep_valid[i] != 0 && row != NULL && para_redo_state(prev) == PARA_REDO_ST_READY) {
             lane = para_redo_lane(prev);
             lrc = para_redo_lrc(prev);
             if (lane != ogx->thread_idx && lane < groups && lrc >= 0) {
@@ -4251,15 +4517,13 @@ static void para_log_bind_page_deps(knl_session_t *session, para_log_context_t *
             }
         }
         /*
-         * Failover already restored this PENDING. Still record the lane deps, but do not
-         * publish READY: that would cover the reclaimed word and the page body together.
+         * A waiter may already have restored this PENDING to the previous READY or 0.
+         * The redo is in this group, so publish READY(current_lrc) unless another
+         * session's PENDING is on the page. Record the lane deps either way.
          */
-        if (ctrl != NULL && para_log_page_redo_phase(session) != PARA_PAGE_REDO_DROP) {
-            __atomic_store_n(&ctrl->para_redo_pub,
-                             para_redo_pack(PARA_REDO_ST_READY, ogx->thread_idx, session->id, session->curr_lrc),
-                             __ATOMIC_RELEASE);
-        }
+        para_log_bind_one_page_redo(ctrl, ready, session->id);
     }
+    para_log_reset_page_dep(session);
 }
 
 static void para_log_recycle_entry_range(para_log_context_t *ogx, int32 start_idx, int32 last_idx, bool32 clear_curr_lsn)
@@ -4627,9 +4891,12 @@ void para_log_proc(thread_t *thread)
     while (!thread->closed) {
         uint64 req = (uint64)cm_atomic_get(&ogx->flush_req);
         uint64 ack = (uint64)cm_atomic_get(&ogx->flush_ack);
+        uint64 head_req = (uint64)cm_atomic_get(&ogx->head_pub_req);
+        uint64 head_ack = (uint64)cm_atomic_get(&ogx->head_pub_ack);
         bool32 kicked = (bool32)(req != ack);
+        bool32 publish = (bool32)(head_req != head_ack);
 
-        if (!kicked && (DB_NOT_READY(session) || DB_IS_READONLY(session))) {
+        if (!kicked && !publish && (DB_NOT_READY(session) || DB_IS_READONLY(session))) {
             para_log_dfx_dump_due(session, ogx);
             (void)cm_futex_wait(&ogx->kick_futex, 200);
             continue;
@@ -4637,7 +4904,18 @@ void para_log_proc(thread_t *thread)
 
         cm_spin_lock(&ogx->b_flush_lock.lock, NULL);
         (void)para_log_flush_by_numa_ex(session, ogx->thread_idx);
+        head_req = (uint64)cm_atomic_get(&ogx->head_pub_req);
+        if (head_req != head_ack) {
+            status_t head_status = para_log_publish_file_heads(session, ogx);
+
+            (void)cm_atomic32_set(&ogx->head_pub_status, (int32)head_status);
+            (void)cm_atomic_set(&ogx->head_pub_ack, (int64)head_req);
+            publish = OG_TRUE;
+        }
         cm_spin_unlock(&ogx->b_flush_lock.lock);
+        if (publish) {
+            cm_futex_wake(&ogx->head_pub_futex, 1);
+        }
         para_log_wait_if_switch_blocked(session, ogx);
 
         if (kicked) {
@@ -4968,7 +5246,7 @@ static void para_log_wait_foreign_page_deps(knl_session_t *session, para_log_con
     uint32 i;
     date_t begin;
 
-    n = session->para_page_dep_n;
+    n = para_log_changed_dep_count(session);
     if (n == 0) {
         return;
     }
@@ -4982,12 +5260,12 @@ static void para_log_wait_foreign_page_deps(knl_session_t *session, para_log_con
         need[i] = -1;
     }
 
-    for (i = 0; i < n && i < KNL_MAX_ATOMIC_PAGES; i++) {
+    for (i = 0; i < n; i++) {
         uint64 prev = session->para_page_dep_prev[i];
         uint32 lane;
         int32 lrc;
 
-        if (para_redo_state(prev) != PARA_REDO_ST_READY) {
+        if (session->para_page_dep_valid[i] == 0 || para_redo_state(prev) != PARA_REDO_ST_READY) {
             continue;
         }
 

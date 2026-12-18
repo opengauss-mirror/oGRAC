@@ -212,16 +212,41 @@ EOF
         exit 1
     fi
     
-    if [ "$LOGIN_TYPE" = "Auth" ]; then
-        ogsql "${DB_USER}"/"${DB_PVALUE}"@"${HOST}":"${PORT}" -q -c "shutdown $MODE" > ~/ograc_shutdown.log
-    else
-        ogsql / as sysdba "${HOST}":"${PORT}" -q -D "${DB_DATA}" -c "shutdown $MODE" > ~/ograc_shutdown.log
-    fi
+    # ogsql exits non-zero for every SQL error. Lock conflict is OG-00676:
+    # the other node holds the cluster shutdown latch. Wait and retry until it leaves.
+    lock_retry_sec=5
+    count=0
+    shutdown_rc=1
+    pid_info_b="${pid_info_a}"
+    while [ "${count}" -le "${TMOUT}" ]; do
+        if [ "$LOGIN_TYPE" = "Auth" ]; then
+            ogsql "${DB_USER}"/"${DB_PVALUE}"@"${HOST}":"${PORT}" -q -e -c "shutdown $MODE" > ~/ograc_shutdown.log
+        else
+            ogsql / as sysdba "${HOST}":"${PORT}" -q -e -D "${DB_DATA}" -c "shutdown $MODE" > ~/ograc_shutdown.log
+        fi
+        shutdown_rc=$?
+        pid_info_b=$(ps -eo pid,lstart,cmd | grep -w ${proc_id} |grep ogracd | grep -v grep)
+        if [ "${pid_info_a}" != "${pid_info_b}" ] || [ "${shutdown_rc}" -eq 0 ]; then
+            break
+        fi
+        if ! grep -q "OG-00676" ~/ograc_shutdown.log; then
+            echo "shutdown command failed, please check ~/ograc_shutdown.log to find fail reason"
+            unset DB_PVALUE
+            exit 1
+        fi
+        if [ $((count + lock_retry_sec)) -gt "${TMOUT}" ]; then
+            break
+        fi
+        echo "shutdown lock is held by the other node, retry after ${lock_retry_sec}s"
+        sleep "${lock_retry_sec}"
+        count=$((count + lock_retry_sec))
+    done
 
     unset DB_PVALUE
 
-    pid_info_b=$(ps -eo pid,lstart,cmd | grep -w ${proc_id} |grep ogracd | grep -v grep)
-    count=0
+    if [ "${shutdown_rc}" -eq 0 ]; then
+        count=0
+    fi
     while ([ "${pid_info_a}" == "${pid_info_b}" -a "${count}" -le ${TMOUT} ]); do
     sleep 1
         count=$((count + 1))

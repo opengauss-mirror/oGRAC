@@ -810,6 +810,9 @@ status_t dbc_create_database(knl_handle_t session, knl_database_def_t *def, bool
     if (db_load_logfiles(knl_session) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    if (arch_check_max_files_size(knl_session->kernel, knl_session->kernel->attr.max_arch_files_size) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
 
     if (dbc_init_space(knl_session, def) != OG_SUCCESS) {
         return OG_ERROR;

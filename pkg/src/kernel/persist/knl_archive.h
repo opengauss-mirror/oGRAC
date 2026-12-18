@@ -321,6 +321,8 @@ status_t arch_try_record_archinfo(knl_session_t *session, uint32 dest_pos, const
 /* Caller retains ownership of the temporary buffer throughout synchronous promotion archiving. */
 status_t arch_try_record_promote_archinfo(knl_session_t *session, uint32 dest_pos, const char *file_name,
     log_file_head_t *head, aligned_buf_t *head_buf);
+struct st_knl_instance;
+status_t arch_check_max_files_size(struct st_knl_instance *kernel, uint64 size);
 status_t arch_set_dest(arch_context_t *arch_ctx, char *value, uint32 pos);
 status_t arch_set_dest_state(knl_session_t *session, const char *value, uint32 cur_pos, bool32 notify);
 status_t arch_set_format(arch_context_t *arch_ctx, char *value);

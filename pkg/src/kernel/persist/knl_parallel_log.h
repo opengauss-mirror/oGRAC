@@ -376,6 +376,15 @@ typedef struct __attribute__((aligned(128))) st_para_log_context {
     atomic32_t archive_force_switch;
     /* Epoch of the force-archive round that already switched this group once. */
     uint32 archive_force_epoch;
+    /*
+     * backup_sync asks this group's lgwr to write redo heads. The lgwr thread
+     * already holds the DSS connection; doing the write on the caller attaches
+     * a new connection that is never closed.
+     */
+    atomic_t head_pub_req;
+    atomic_t head_pub_ack;
+    atomic32_t head_pub_futex;
+    atomic32_t head_pub_status;
 } para_log_context_t;
 
 typedef char para_log_files_slot_assert
@@ -582,6 +591,8 @@ static inline bool32 para_log_cas_page_redo_phase(knl_session_t *session, uint8 
 void para_log_note_page_redo(knl_session_t *session, struct st_buf_ctrl *ctrl);
 /* Restore snapped page redo when this atomic op copies no WAL group. */
 void para_log_abort_page_redo(knl_session_t *session);
+/* Clear dep_n and the per-page snapshot valid flags for the next atomic op. */
+void para_log_reset_page_dep(knl_session_t *session);
 /* Drop a copied page-redo mark once that LRC is already on disk. */
 void para_log_retire_page_redo(knl_session_t *session, struct st_buf_ctrl *ctrl);
 /* True when this page's published lane LRC is durable. Zero is retired. PENDING is not. */

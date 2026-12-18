@@ -194,7 +194,7 @@ static bool32 ogbak_log_error_line(const char *body)
     static const char *keys[] = { "failed",    "Failed",      "error",    "Error",      "invalid",  "illegal",
                                   "warning",   "Warning",     "mismatch", "missing",    "refuses",  "insufficient",
                                   "cannot",    "unsupported", "conflict", "incomplete", "too long", "not exist",
-                                  "not found", "unavailable", "rejected", NULL };
+                                  "not found", "unavailable", "rejected", "not supported", NULL };
 
     for (uint32 i = 0; keys[i] != NULL; i++) {
         if (strstr(body, keys[i]) != NULL) {

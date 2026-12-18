@@ -150,6 +150,7 @@ EXTER_ATTACK status_t ogbak_process_args(int32 argc, char** argv)
         return OG_ERROR;
     }
     if (topic == OGBAK_INVALID) {
+        (void)ogbak_route_printf("invalid ogbackup command\n");
         return OG_ERROR;
     }
     ogbak_cmd_t* ogbak_cmd = ogbak_factory_generate_cmd(topic);

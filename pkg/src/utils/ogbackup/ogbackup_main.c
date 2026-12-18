@@ -20,7 +20,6 @@ int32 main(int32 argc, char *argv[])
 
     if (argc > 1) {
         if (ogbak_process_args(argc, argv) != OG_SUCCESS) {
-            ogbackup_show_help();
             exit(EXIT_FAILURE);
         }
     }
