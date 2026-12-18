@@ -713,6 +713,7 @@ int32 cms_scan_listener_status_cmd(int32 argc, char *argv[])
     char cmd[CMS_FILE_NAME_BUFFER_SIZE];
     bool32 paused;
     FILE *fp;
+    int rc;
 
     (void)argc;
     (void)argv;
@@ -739,7 +740,8 @@ int32 cms_scan_listener_status_cmd(int32 argc, char *argv[])
     (void)sprintf_s(cmd, sizeof(cmd),
         "ss -ltn 2>/dev/null | grep -E ':%s\\s' || true", port);
     printf("Listening sockets:\n");
-    (void)system(cmd);
+    rc = system(cmd);
+    (void)rc;
     (void)sprintf_s(reg_path, sizeof(reg_path), "%s/log/scan_registry.stat", g_cms_param->cms_home);
     printf("Registry file             : %s\n", reg_path);
     fp = fopen(reg_path, "r");
@@ -761,7 +763,8 @@ int32 cms_scan_listener_status_cmd(int32 argc, char *argv[])
         "print(s.recv(8192).decode());s.close()\" 2>/dev/null || true; fi",
         g_cms_param->cms_home, port);
     printf("Live LIST probe:\n");
-    (void)system(cmd);
+    rc = system(cmd);
+    (void)rc;
     if (paused) {
         printf("State: PAUSED (remove disable file or cms scan -listener -start)\n");
     } else {
