@@ -96,7 +96,7 @@ SQL> select case when to_binary_float('1') < to_binary_float('Inf')
 
 BF_FINITE_LT_INF
 ----------------
-FALSE
+TRUE
 
 1 rows fetched.
 
@@ -105,7 +105,7 @@ SQL> select case when to_binary_float('Inf') = to_binary_float('Inf')
 
 BF_INF_EQUAL
 ------------
-FALSE
+TRUE
 
 1 rows fetched.
 
@@ -133,7 +133,7 @@ SQL> select case when to_binary_double('1') < to_binary_double('Inf')
 
 BD_FINITE_LT_INF
 ----------------
-FALSE
+TRUE
 
 1 rows fetched.
 
@@ -142,7 +142,7 @@ SQL> select case when to_binary_double('Inf') = to_binary_double('Inf')
 
 BD_INF_EQUAL
 ------------
-FALSE
+TRUE
 
 1 rows fetched.
 
