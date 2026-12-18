@@ -283,6 +283,116 @@ status_t cm_regexp_substr(text_t *substr, regexp_substr_assist_t *assist)
     return OG_SUCCESS;
 }
 
+static status_t cm_regexp_append(text_t *result, const char *str, uint32 len)
+{
+    if (len > OG_MAX_COLUMN_SIZE - result->len) {
+        OG_THROW_ERROR(ERR_VALUE_ERROR, "result string length is too long, beyond the max");
+        return OG_ERROR;
+    }
+    return cm_concat_n_string(result, OG_MAX_COLUMN_SIZE, str, len);
+}
+
+static status_t cm_regexp_expand(text_t *result, const text_t *replace, const regexp_substr_assist_t *assist,
+    pcre2_match_data *md)
+{
+    const text_t *src = &assist->subject;
+    PCRE2_SIZE *offsets = pcre2_get_ovector_pointer(md);
+    uint32 count = pcre2_get_ovector_count(md);
+    uint32 start = 0;
+    uint32 bytes;
+
+    if (replace == NULL || replace->len == 0) {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i + 1 < replace->len; i += bytes) {
+        /* A GBK trail byte can be 0x5c. Only recognize escapes at character boundaries. */
+        if (!CM_IS_ASCII((int8)replace->str[i])) {
+            OG_RETURN_IFERR(CM_CHARSET_FUNC(assist->charset).str_bytes(replace->str + i, replace->len - i, &bytes));
+            continue;
+        }
+        bytes = 1;
+        if (replace->str[i] != '\\') {
+            continue;
+        }
+        char next = replace->str[i + 1];
+        /* Without capturing parentheses, numeric escapes remain literal. */
+        if (next != '\\' && (count == 1 || next < '1' || next > '9')) {
+            continue;
+        }
+        OG_RETURN_IFERR(cm_regexp_append(result, replace->str + start, i - start));
+        if (next == '\\') {
+            OG_RETURN_IFERR(cm_regexp_append(result, replace->str + i, 1));
+        } else {
+            uint32 group = (uint32)(next - '0');
+            if (group < count && offsets[2 * group] != PCRE2_UNSET) {
+                PCRE2_SIZE begin = offsets[2 * group];
+                OG_RETURN_IFERR(cm_regexp_append(result, src->str + begin, (uint32)(offsets[2 * group + 1] - begin)));
+            }
+        }
+        bytes = 2;
+        start = i + bytes;
+    }
+    return cm_regexp_append(result, replace->str + start, replace->len - start);
+}
+
+static status_t cm_regexp_replace_core(text_t *result, const regexp_substr_assist_t *assist, const text_t *replace,
+    pcre2_match_data *md)
+{
+    const text_t *src = &assist->subject;
+    uint32 offset;
+    uint32 copied = 0;
+    uint32 occurrence = 0;
+
+    if (CM_CHARSET_FUNC(assist->charset).get_start_byte_pos(src, (uint32)assist->offset, &offset) != OG_SUCCESS) {
+        cm_reset_error();
+        return cm_regexp_append(result, src->str, src->len);
+    }
+    /* Keep the original subject for anchors, lookbehind and all capture offsets. */
+    while (offset <= src->len) {
+        int ret = pcre2_match((const pcre2_code *)assist->code, (PCRE2_SPTR)src->str, src->len, offset, 0, md, NULL);
+        if (ret == PCRE2_ERROR_NOMATCH) {
+            break;
+        }
+        if (ret <= 0) {
+            OG_THROW_ERROR_EX(ERR_REGEXP_EXEC, "Regular expression matching failed: %d", ret);
+            return OG_ERROR;
+        }
+        PCRE2_SIZE *match = pcre2_get_ovector_pointer(md);
+        if (match[0] < copied || match[0] > match[1] || match[1] > src->len) {
+            OG_THROW_ERROR_EX(ERR_REGEXP_EXEC, "Invalid regular expression match range");
+            return OG_ERROR;
+        }
+        occurrence++;
+        if (assist->occur == 0 || occurrence == (uint32)assist->occur) {
+            OG_RETURN_IFERR(cm_regexp_append(result, src->str + copied, (uint32)match[0] - copied));
+            OG_RETURN_IFERR(cm_regexp_expand(result, replace, assist, md));
+            copied = (uint32)match[1];
+            OG_BREAK_IF_TRUE(assist->occur > 0);
+        }
+        offset = (uint32)match[1];
+        if (match[0] == match[1]) {
+            /* Advance the search by one character without discarding it from the result. */
+            uint32 bytes;
+            OG_BREAK_IF_TRUE(offset == src->len);
+            OG_RETURN_IFERR(CM_CHARSET_FUNC(assist->charset).str_bytes(src->str + offset, src->len - offset, &bytes));
+            offset += bytes;
+        }
+    }
+    return cm_regexp_append(result, src->str + copied, src->len - copied);
+}
+
+status_t cm_regexp_replace(text_t *result, const regexp_substr_assist_t *assist, const text_t *replace)
+{
+    pcre2_match_data *md = pcre2_match_data_create_from_pattern((const pcre2_code *)assist->code, NULL);
+    if (md == NULL) {
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, 0, "alloc pcre2 match data");
+        return OG_ERROR;
+    }
+    status_t ret = cm_regexp_replace_core(result, assist, replace, md);
+    pcre2_match_data_free(md);
+    return ret;
+}
+
 void cm_regexp_free(void *code)
 {
     pcre2_code_free((pcre2_code *)code);

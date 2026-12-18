@@ -12,7 +12,6 @@
 #include "func_regexp.h"
 #include "cm_regexp.h"
 #include "srv_instance.h"
-#include "func_string.h"
 
 static status_t sql_verify_regexp_args(sql_verifier_t *verf, expr_node_t *func, regexp_arg_type_t *arg_types,
     const char *name)
@@ -425,70 +424,10 @@ status_t sql_verify_regexp_replace(sql_verifier_t *verf, expr_node_t *func)
     return OG_SUCCESS;
 }
 
-static status_t sql_func_regexp_replace_core(sql_stmt_t *stmt, text_t *res, const void *code,
-                                             regexp_args_t *regexp_args)
-{
-    uint32 pos_start;
-    uint32 pos_end;
-    text_t sub_str;
-    text_t replace;
-    bool32 is_first = OG_TRUE;
-    regexp_substr_assist_t assist;
-
-    if (regexp_args->var_replace_str.is_null) {
-        replace.str = NULL;
-        replace.len = 0;
-    } else {
-        replace = *regexp_args->replace_str;
-    }
-    if (regexp_args->var_occur.is_null) {
-        regexp_args->occur = 0;
-    }
-
-    do {
-        assist.code = code;
-        assist.subject = *(regexp_args->src);
-        assist.offset = regexp_args->offset - 1;
-        assist.occur = regexp_args->occur;
-        assist.subexpr = 0;
-        assist.charset = GET_CHARSET_ID;
-        OG_BREAK_IF_TRUE((uint32)regexp_args->offset > regexp_args->src->len);
-        OG_RETURN_IFERR(cm_regexp_substr(&sub_str, &assist));
-        OG_BREAK_IF_TRUE(sub_str.str == NULL);
-
-        pos_start = (uint32)(sub_str.str - regexp_args->src->str);
-        if (sub_str.len == 0) {
-            if (is_first) {
-                is_first = OG_FALSE;
-            } else {
-                pos_start++;
-            }
-        }
-        pos_end = pos_start + sub_str.len;
-
-        // copy pos characters which not matched
-        OG_RETURN_IFERR(sql_func_concat_string(stmt, res, regexp_args->src, pos_start));
-        // copy replaced characters
-        OG_RETURN_IFERR(sql_func_concat_string(stmt, res, &replace, replace.len));
-        // remove pos+replaced characters
-        if (regexp_args->src->len < pos_end) {
-            OG_THROW_ERROR_EX(ERR_ASSERT_ERROR, "source text len(%u) >= pos(%u) + replaced text len(%u)",
-                regexp_args->src->len, pos_start, sub_str.len);
-            return OG_ERROR;
-        }
-        CM_REMOVE_FIRST_N(regexp_args->src, pos_end);
-        // if occur > 0, replace only once, if occur = 0, replace all
-        OG_BREAK_IF_TRUE(regexp_args->occur > 0);
-        regexp_args->offset = 1;
-    } while (regexp_args->src->len > 0);
-
-    OG_RETURN_IFERR(sql_func_concat_string(stmt, res, regexp_args->src, regexp_args->src->len));
-    return OG_SUCCESS;
-}
-
 status_t sql_func_regexp_replace(sql_stmt_t *stmt, expr_node_t *func, variant_t *res)
 {
     regexp_args_t args;
+    regexp_substr_assist_t assist;
     void *code = NULL;
     char *psz = NULL;
     bool32 args_error_found;
@@ -538,7 +477,11 @@ status_t sql_func_regexp_replace(sql_stmt_t *stmt, expr_node_t *func, variant_t 
     OG_LOG_DEBUG_INF("regular expression is: %s", psz);
     OG_RETURN_IFERR(cm_regexp_compile(&code, psz, args.match_param, GET_CHARSET_ID));
 
-    ret = sql_func_regexp_replace_core(stmt, result, code, &args);
+    sql_construct_rsa(&assist, code, &args);
+    if (args.var_occur.is_null) {
+        assist.occur = 0;
+    }
+    ret = cm_regexp_replace(result, &assist, args.var_replace_str.is_null ? NULL : args.replace_str);
     res->is_null = (result->len == 0 && g_instance->sql.enable_empty_string_null);
     cm_regexp_free(code);
     code = NULL;

@@ -96,6 +96,7 @@ typedef struct st_regexp_substr_assist {
 } regexp_substr_assist_t;
 status_t cm_regexp_instr(int32 *pos, regexp_substr_assist_t *assist, bool32 end);
 status_t cm_regexp_substr(text_t *substr, regexp_substr_assist_t *assist);
+status_t cm_regexp_replace(text_t *result, const regexp_substr_assist_t *assist, const text_t *replace);
 void cm_regexp_free(void *code);
 
 #ifdef __cplusplus

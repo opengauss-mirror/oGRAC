@@ -2,7 +2,8 @@ message(STATUS "build common_ut...")
 
 include_directories(${CMAKE_SOURCE_DIR}/pkg/src/common)
 set(COMMON_UT_SOURCE ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/common/common_test_main.cpp
-                ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/common/common_device_test.cpp)
+                ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/common/common_device_test.cpp
+                ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/common/common_regexp_test.cpp)
 
 #add_compile_options(-fno-common)
 add_compile_options(-Wall -fpermissive)
