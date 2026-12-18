@@ -212,6 +212,30 @@ int cm_dl_dealloc(unsigned int lock_id)
     return OG_SUCCESS;
 }
 
+/*
+ * Both cm_dl_getlockstat() and cm_dl_check_lock() read the peer slots.  Keep
+ * the lease heartbeat observation in one place so a peer that has already
+ * been watched for a full lease through cm_dl_getowner() is not given a
+ * second full lease window when cm_dl_lock() later calls cm_dl_check_lock().
+ */
+static void cm_dl_track_peer_hb(unsigned int lock_id, cm_dl_t *lock_info, unsigned long long inst_id,
+    date_t lock_time)
+{
+    dl_hb_t *hb;
+
+    if (lock_info->type != LT_LEASE || lock_info->hb == NULL || inst_id >= CM_MAX_INST_COUNT) {
+        return;
+    }
+    hb = &lock_info->hb[inst_id];
+    if (lock_time == hb->peer_lock_time) {
+        return;
+    }
+    hb->peer_lock_time = lock_time;
+    hb->lock_hb_time = cm_monotonic_now();
+    LOG("DL:update hb:peer_lock_time=%lld,lock_hb_time=%lld,lock_id:%u.",
+        hb->peer_lock_time, hb->lock_hb_time, lock_id);
+}
+
 static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
 {
     cm_dl_t *lock_info = &g_dl_ctx.lock_info[lock_id];
@@ -227,7 +251,7 @@ static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
         if (inst_id == lock_info->inst_id) {
             continue;
         }
-        
+
         lock_stat = &lock_info->lock_stat[inst_id + 1];
         if (lock_stat->magic != CM_DL_MAGIC) {
             continue;
@@ -248,12 +272,7 @@ static int cm_dl_check_lock(unsigned int lock_id, checkperiod_t checkperiod)
 
             dl_hb_t *hb = &lock_info->hb[inst_id];
             LOG("DL:lock_time=%lld,peer_lock_time=%lld,lock_id:%u.", lock_stat->lock_time, hb->peer_lock_time, lock_id);
-            if (lock_stat->lock_time != hb->peer_lock_time) {
-                hb->peer_lock_time = lock_stat->lock_time;
-                hb->lock_hb_time = cm_monotonic_now();
-                LOG("DL:update hb:peer_lock_time=%lld,lock_hb_time=%lld,lock_id:%u.",
-                    hb->peer_lock_time, hb->lock_hb_time, lock_id);
-            }
+            cm_dl_track_peer_hb(lock_id, lock_info, inst_id, lock_stat->lock_time);
 
             LOG("DL:now=%lld,lock_hb_time=%lld,lease_ns=%lld.",
                 cm_monotonic_now(),
@@ -440,7 +459,20 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
 
     *lock_stat = NULL;
     for (unsigned long long x_inst_id = 0; x_inst_id < CM_MAX_INST_COUNT; x_inst_id++) {
-        if (lock_stat_x[x_inst_id + 1].locked == LS_LOCKED) {
+        dl_stat_t *peer = &lock_stat_x[x_inst_id + 1];
+
+        /*
+         * The standby polls cm_dl_getowner() every 500ms while a peer owns
+         * the lock.  Track the peer lock_time here too, so when the peer
+         * stops refreshing the observation window already covers the lease
+         * period and cm_dl_check_lock() does not start a second full lease
+         * wait before reclaiming the expired slot.
+         */
+        if (x_inst_id != lock_info->inst_id && peer->magic == CM_DL_MAGIC &&
+            peer->locked != LS_NO_LOCK) {
+            cm_dl_track_peer_hb(lock_id, lock_info, x_inst_id, peer->lock_time);
+        }
+        if (peer->locked == LS_LOCKED) {
             /*
              * An expired lease belongs to a dead owner.  Reporting it as the
              * owner would keep the surviving standby from ever trying to take
@@ -449,14 +481,14 @@ static int cm_dl_getlockstat(unsigned int lock_id, dl_stat_t **lock_stat)
              */
             if (lock_info->type == LT_LEASE) {
                 unsigned long long now = cm_dl_shared_now();
-                unsigned long long lock_time = lock_stat_x[x_inst_id + 1].lock_time;
+                unsigned long long lock_time = peer->lock_time;
                 if (now > lock_time &&
                     now - lock_time > (unsigned long long)lock_info->lease_sec * MICROSECS_PER_SECOND) {
                     continue;
                 }
             }
             if (*lock_stat == NULL) {
-                *lock_stat = &lock_stat_x[x_inst_id + 1];
+                *lock_stat = peer;
             } else {
                 LOG("DL:This lock hash more than one owner:inst1=%lld,inst2=%lld.", (*lock_stat)->inst_id, x_inst_id);
                 return CM_DL_ERR_INVALID_LOCKSTAT;
