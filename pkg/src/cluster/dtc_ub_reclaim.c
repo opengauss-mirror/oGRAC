@@ -305,20 +305,32 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
         return;
     }
     int ret = ubsmem_shmem_deallocate(task->name);
-    if (ret != UBSM_OK) {
+    /*
+     * The local mapping is already gone.  If the object no longer exists, the
+     * old pool is already released: retrying cannot produce UBSM_OK, and
+     * treating this as a failure would leave the retired epoch quarantined
+     * forever.  Treat NOT_FOUND as an idempotent delete success.
+     */
+    bool32 already_absent = (ret == UBSM_ERR_NOT_FOUND && task->sdk_unmapped);
+    if (ret != UBSM_OK && !already_absent) {
         if (ret != UBSM_ERR_IN_USING) {
             task->sdk_blocked = OG_TRUE;
             task->retain_object = OG_TRUE;
             task->retention_reason = "SDK delete result requires inspection";
         }
-        /* IN_USING, NOT_FOUND and permission errors are not deletion certificates. */
+        /* IN_USING and unexpected errors are not deletion certificates. */
         OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
             "[UB-RECLAIM] delete pending name=%s generation=%llu ret=%d", task->name, task->generation, ret);
         return;
     }
     task->sdk_deleted = OG_TRUE;
     dtc_ub_local_deleted(node);
-    OG_LOG_RUN_INF("[UB-RECLAIM] deallocated node=%u name=%s generation=%llu", node, task->name, task->generation);
+    if (already_absent) {
+        OG_LOG_RUN_INF("[UB-RECLAIM] object already absent node=%u name=%s generation=%llu; treating as deleted",
+            node, task->name, task->generation);
+    } else {
+        OG_LOG_RUN_INF("[UB-RECLAIM] deallocated node=%u name=%s generation=%llu", node, task->name, task->generation);
+    }
     /* The old epoch's pool object is gone.  Release the recovery quarantine so
      * a later reform (node rejoin / view update) can initialize a fresh epoch;
      * dtc_gbp_recovery_reset() re-checks handoff, retire and teardown itself. */
