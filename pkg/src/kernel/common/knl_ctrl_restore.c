@@ -866,8 +866,13 @@ static void ctrl_init_ctrl_page(knl_session_t *session)
     knl_instance_t *kernel = session->kernel;
     database_t *db = &kernel->db;
 
-    /* init page for every ctrl buf page */
+    /* Rebuilt mailbox pages must be empty, without ordinary control page headers. */
     for (uint32 i = 0; i < CTRL_MAX_PAGES(session); i++) {
+        if (DB_ATTR_CLUSTER(session) && i >= CTRL_REDO_MAILBOX_BEGIN) {
+            errno_t ret = memset_sp(db->ctrl.pages + i, sizeof(ctrl_page_t), 0, sizeof(ctrl_page_t));
+            knl_securec_check(ret);
+            continue;
+        }
         page_id.file = 0;
         page_id.page = 1;
 

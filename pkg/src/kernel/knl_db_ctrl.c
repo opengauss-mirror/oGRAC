@@ -12,6 +12,7 @@
 #include "cm_common_module.h"
 #include "knl_db_ctrl.h"
 #include "cm_file.h"
+#include "cm_dbs_pgpool.h"
 #include "knl_context.h"
 #include "knl_ctrl_restore.h"
 #include "dtc_database.h"
@@ -256,7 +257,8 @@ static status_t db_read_ctrlfile(knl_session_t *session, ctrlfile_t *ctrlfile, b
 
 static status_t db_extend_ctrl_mailboxes(knl_session_t *session)
 {
-    if (!db_dual_cluster_enabled(session)) {
+    /* Reserve the mailbox pages for every clustered database, even when replication is disabled. */
+    if (!DB_ATTR_CLUSTER(session)) {
         return OG_SUCCESS;
     }
     database_t *db = &session->kernel->db;
@@ -275,13 +277,17 @@ static status_t db_extend_ctrl_mailboxes(knl_session_t *session)
         } else if (filesize < full_size) {
             /* Fixed-range preallocation preserves existing bytes and is
              * idempotent when another instance expands this shared file. */
-            status = cm_prealloc_device(file->type, file->handle, legacy_size, full_size - legacy_size);
+            if (file->type == DEV_TYPE_PGPOOL) {
+                status = cm_dbs_pg_extend(file->handle, filesize, full_size - filesize);
+            } else {
+                status = cm_prealloc_device(file->type, file->handle, legacy_size, full_size - legacy_size);
+            }
             if (status == OG_SUCCESS && cm_device_size(file->type, file->handle) != full_size) {
                 OG_THROW_ERROR(ERR_LOAD_CONTROL_FILE, file->name);
                 status = OG_ERROR;
             }
         }
-        if (status == OG_SUCCESS) {
+        if (status == OG_SUCCESS && file->type != DEV_TYPE_PGPOOL) {
             /* Also sync a prior attempt that expanded successfully but failed fsync. */
             status = cm_fdatasync_device(file->type, file->handle);
         }
