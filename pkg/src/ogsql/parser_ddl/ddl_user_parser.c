@@ -1321,6 +1321,7 @@ status_t og_parse_create_user(sql_stmt_t *stmt, knl_user_def_t **user_def, char 
     def->is_readonly = OG_TRUE;
     MEMS_RETURN_IFERR(memcpy_sp(def->name, OG_NAME_BUFFER_SIZE - 1, user_name, strlen(user_name)));
     def->name[OG_NAME_BUFFER_SIZE - 1] = '\0';
+    cm_str_upper(def->name);
     OG_RETURN_IFERR(og_parse_user_name(stmt, def->name, OG_TRUE));
     status = og_parse_user_passwd(stmt, def, &pwd_text, pwd_loc);
     if (status == OG_ERROR) {

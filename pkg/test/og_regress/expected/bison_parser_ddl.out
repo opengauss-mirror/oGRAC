@@ -1368,6 +1368,22 @@ SQL> drop profile bison_ddl_profile;
 
 Succeed.
 
+SQL> SQL CONTAINS:CREATE USER OR ROLE;
+
+Succeed.
+
+SQL> drop user "bison@Quoted";
+
+Succeed.
+
+SQL> SQL CONTAINS:CREATE USER OR ROLE;
+
+Succeed.
+
+SQL> drop user `bison_bt_user`;
+
+Succeed.
+
 SQL> SQL CONTAINS:CREATE USER OR ROLE
   2     password expire account unlock profile default permanent;
 
