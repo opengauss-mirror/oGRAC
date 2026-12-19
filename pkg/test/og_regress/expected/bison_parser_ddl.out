@@ -1368,7 +1368,7 @@ SQL> drop profile bison_ddl_profile;
 
 Succeed.
 
-SQL> create user bison_ddl_user identified by 'Bison_ddl_123'
+SQL> SQL CONTAINS:CREATE USER OR ROLE
   2     password expire account unlock profile default permanent;
 
 Succeed.

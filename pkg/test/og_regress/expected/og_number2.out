@@ -4,7 +4,7 @@ SQL> drop user if exists number2_tester cascade;
 
 Succeed.
 
-SQL> create user number2_tester identified by 'Changeme_123';
+SQL> SQL CONTAINS:CREATE USER OR ROLE;
 
 Succeed.
 

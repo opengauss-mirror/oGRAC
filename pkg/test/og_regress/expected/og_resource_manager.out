@@ -4,7 +4,7 @@ SQL> drop user if exists resmgr_user_1;
 
 Succeed.
 
-SQL> create user resmgr_user_1 identified by oGRAC_234;
+SQL> SQL CONTAINS:CREATE USER OR ROLE;
 
 Succeed.
 
