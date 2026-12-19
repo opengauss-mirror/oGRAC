@@ -60,6 +60,7 @@ test: og_or2union
 test: og_winsort
 test: og_connect_by
 test: og_create_view_with_read_only
+test: native_force_view
 test: og_distinct_eli
 test: og_pl
 test: og_join_elimination

@@ -1,0 +1,52 @@
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> CREATE FORCE VIEW fv_force_ok AS SELECT 1 AS n FROM sys_dummy;
+
+Succeed.
+
+SQL> CREATE FORCE VIEW fv_force_ok AS SELECT 2 AS n FROM sys_dummy;
+
+OG-01301, SYS.FV_FORCE_OK already exists
+SQL> SELECT n FROM fv_force_ok;
+
+N
+------------
+1
+
+1 rows fetched.
+
+SQL> CREATE FORCE VIEW fv_force_invalid(c) AS SELECT id FROM fv_force_missing;
+
+Succeed.
+
+SQL> CREATE OR REPLACE FORCE VIEW fv_force_ok(c) AS SELECT id FROM fv_force_missing;
+
+Succeed.
+
+SQL> SELECT object_name, status FROM my_objects WHERE object_name IN ('FV_FORCE_OK', 'FV_FORCE_INVALID') ORDER BY object_name;
+
+OBJECT_NAME                                                      STATUS
+---------------------------------------------------------------- -------
+FV_FORCE_INVALID                                                 INVALID
+FV_FORCE_OK                                                      INVALID
+
+2 rows fetched.
+
+SQL> CREATE OR REPLACE FORCE SYNONYM fv_force_syn FOR sys_dummy;
+
+OG-00601, [1:25]Sql syntax error: VIEW expected
+SQL> DROP SYNONYM IF EXISTS fv_force_syn;
+
+Succeed.
+
+SQL> DROP VIEW fv_force_invalid;
+
+Succeed.
+
+SQL> DROP VIEW fv_force_ok;
+
+Succeed.
+
+SQL>

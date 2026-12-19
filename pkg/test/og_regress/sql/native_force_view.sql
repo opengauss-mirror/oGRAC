@@ -1,0 +1,11 @@
+ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+CREATE FORCE VIEW fv_force_ok AS SELECT 1 AS n FROM sys_dummy;
+CREATE FORCE VIEW fv_force_ok AS SELECT 2 AS n FROM sys_dummy;
+SELECT n FROM fv_force_ok;
+CREATE FORCE VIEW fv_force_invalid(c) AS SELECT id FROM fv_force_missing;
+CREATE OR REPLACE FORCE VIEW fv_force_ok(c) AS SELECT id FROM fv_force_missing;
+SELECT object_name, status FROM my_objects WHERE object_name IN ('FV_FORCE_OK', 'FV_FORCE_INVALID') ORDER BY object_name;
+CREATE OR REPLACE FORCE SYNONYM fv_force_syn FOR sys_dummy;
+DROP SYNONYM IF EXISTS fv_force_syn;
+DROP VIEW fv_force_invalid;
+DROP VIEW fv_force_ok;
