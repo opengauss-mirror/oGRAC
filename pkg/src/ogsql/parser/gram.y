@@ -8678,7 +8678,7 @@ DropStmt:   DROP opt_temporary TABLE_P opt_if_exists any_name opt_drop_behavior 
                 }
             | DROP PROFILE DEFAULT opt_cascade
                 {
-                    parser_yyerror("cannot drop PUBLIC_DEFAULT profile");
+                    parser_yyerror("cannot drop " DEFAULT_PROFILE_NAME " profile");
                 }
             | DROP PROFILE ColId opt_cascade
                 {
