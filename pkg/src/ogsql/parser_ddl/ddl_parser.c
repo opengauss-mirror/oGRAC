@@ -1505,6 +1505,10 @@ status_t og_parse_purge(sql_stmt_t *stmt, knl_purge_def_t **purge_def, purge_typ
             OG_RETURN_IFERR(sql_copy_object_name(stmt->context, WORD_TYPE_STRING, &single_text, &def->name));
             break;
         case PURGE_PART_OBJECT:
+            cm_str2text(stmt->session->curr_schema, &def->owner);
+            cm_str2text(single_name, &single_text);
+            OG_RETURN_IFERR(sql_copy_object_name(stmt->context, WORD_TYPE_STRING, &single_text, &def->name));
+            break;
         case PURGE_TABLESPACE:
             cm_str2text(single_name, &single_text);
             OG_RETURN_IFERR(sql_copy_object_name(stmt->context, WORD_TYPE_STRING, &single_text, &def->name));
