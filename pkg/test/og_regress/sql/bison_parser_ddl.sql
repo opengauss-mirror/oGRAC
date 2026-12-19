@@ -595,6 +595,16 @@ create table bison_ddl_user.purge_local_tab(a int);
 alter session set current_schema = bison_ddl_user;
 drop table purge_local_tab;
 purge table purge_local_tab;
+create table bison_ddl_user.purge_quoted_tab(a int);
+drop table bison_ddl_user.purge_quoted_tab;
+declare
+    v_name varchar(128);
+begin
+    select lower(name) into v_name from sys.sys_recyclebin where org_name = 'PURGE_QUOTED_TAB' limit 1;
+    execute immediate 'purge table ''' || v_name || '''';
+end;
+/
+select count(*) as purge_quoted_left from sys.sys_recyclebin where org_name = 'PURGE_QUOTED_TAB';
 alter session set current_schema = sys;
 -- ALTER TENANT requires environment-specific tablespaces, keep its bison syntax samples non-executed here.
 create tenant bison_ddl_tenant tablespaces (bison_ddl_ts1) default tablespace bison_ddl_ts1;

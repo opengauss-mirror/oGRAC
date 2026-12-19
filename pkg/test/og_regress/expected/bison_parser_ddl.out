@@ -1425,6 +1425,32 @@ SQL> purge table purge_local_tab;
 
 Succeed.
 
+SQL> create table bison_ddl_user.purge_quoted_tab(a int);
+
+Succeed.
+
+SQL> drop table bison_ddl_user.purge_quoted_tab;
+
+Succeed.
+
+SQL> declare
+  2     v_name varchar(128);
+  3 begin
+  4     select lower(name) into v_name from sys.sys_recyclebin where org_name = 'PURGE_QUOTED_TAB' limit 1;
+  5     execute immediate 'purge table ''' || v_name || '''';
+  6 end;
+  7 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select count(*) as purge_quoted_left from sys.sys_recyclebin where org_name = 'PURGE_QUOTED_TAB';
+
+PURGE_QUOTED_LEFT
+--------------------
+0
+
+1 rows fetched.
+
 SQL> alter session set current_schema = sys;
 
 Succeed.
