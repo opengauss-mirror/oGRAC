@@ -533,11 +533,42 @@ static status_t mes_ssl_parse_url(const char *url, char *path, uint16 *port)
     return OG_SUCCESS;
 }
 
+/*
+ * MES outbound handshake must not hold channel->lock: cs_connect() can block
+ * for OG_CONNECT_TIMEOUT waiting for the peer listener's ack, while the peer
+ * listener's mes_accept() installs recv_pipe under the same channel->lock.
+ * Two nodes connecting to each other at the same time can otherwise block
+ * both single-threaded listeners on channel->lock until the 60s timeout.
+ * Build the new connection locally and publish it only after the handshake.
+ */
+static void mes_init_send_pipe(cs_pipe_t *pipe)
+{
+    errno_t rc_memzero = memset_s(pipe, sizeof(*pipe), 0, sizeof(*pipe));
+    MEMS_RETVOID_IFERR(rc_memzero);
+    pipe->connect_timeout = OG_CONNECT_TIMEOUT;
+    pipe->l_onoff = 1;
+    pipe->l_linger = 1;
+}
+
+static bool32 mes_install_send_pipe(mes_channel_t *channel, const cs_pipe_t *pipe)
+{
+    cm_thread_lock(&channel->lock);
+    if (channel->send_pipe_active || channel->thread.closed || channel->is_disconnct) {
+        cm_thread_unlock(&channel->lock);
+        return OG_FALSE;
+    }
+    channel->send_pipe = *pipe;
+    channel->send_pipe_active = OG_TRUE;
+    cm_thread_unlock(&channel->lock);
+    return OG_TRUE;
+}
+
 static void mes_ssl_try_connect(mes_channel_t *channel)
 {
     char peer_url[MES_URL_BUFFER_SIZE];
     char *remote_host = MES_HOST_NAME(MES_INSTANCE_ID(channel->id));
     mes_message_head_t head = { 0 };
+    cs_pipe_t conn_pipe;
 
     int32 ret = snprintf_s(peer_url, MES_URL_BUFFER_SIZE, MES_URL_BUFFER_SIZE, "%s:%u", remote_host,
         g_mes.profile.inst_arr[MES_INSTANCE_ID(channel->id)].port);
@@ -546,30 +577,25 @@ static void mes_ssl_try_connect(mes_channel_t *channel)
         return;
     }
 
-    channel->send_pipe.connect_timeout = OG_CONNECT_TIMEOUT;
-    channel->send_pipe.l_onoff = 1;
-    channel->send_pipe.l_linger = 1;
-    ssl_link_t *link = &channel->send_pipe.link.ssl;
-
     char url_path[OG_FILE_NAME_BUFFER_SIZE];
     uint16 url_port;
     OG_RETVOID_IFERR(mes_ssl_parse_url((const char *)&peer_url[0], url_path, &url_port));
 
-    socket_attr_t sock_attr = {.connect_timeout = channel->send_pipe.connect_timeout,
-        .l_onoff = channel->send_pipe.l_onoff, .l_linger = channel->send_pipe.l_linger };
+    mes_init_send_pipe(&conn_pipe);
+    ssl_link_t *link = &conn_pipe.link.ssl;
+    socket_attr_t sock_attr = {.connect_timeout = conn_pipe.connect_timeout,
+        .l_onoff = conn_pipe.l_onoff, .l_linger = conn_pipe.l_linger };
 
-    cm_thread_lock(&channel->lock);
     /* create socket */
     if (cs_tcp_connect(url_path, url_port, &link->tcp, NULL, &sock_attr) != OG_SUCCESS) {
         MES_LOGGING(MES_LOGGING_CONNECT, "can't establish an connection to %s, channel id %u", peer_url, channel->id);
-        cm_thread_unlock(&channel->lock);
         return;
     }
 
-    status_t err = cs_ssl_connect(channel->send_ctx, &channel->send_pipe);
+    status_t err = cs_ssl_connect(channel->send_ctx, &conn_pipe);
     if (err == OG_ERROR) {
         OG_LOG_RUN_ERR("[mes] ssl connect failed, channel id %u", channel->id);
-        cm_thread_unlock(&channel->lock);
+        cs_tcp_disconnect(&link->tcp);
         return;
     }
 
@@ -579,17 +605,18 @@ static void mes_ssl_try_connect(mes_channel_t *channel)
     head.src_sid = MES_CHANNEL_ID(channel->id);  // use sid represent channel id.
     head.size = sizeof(mes_message_head_t);
 
-    if (cs_send_bytes(&channel->send_pipe, (char *)&head, sizeof(mes_message_head_t)) != OG_SUCCESS) {
+    if (cs_send_bytes(&conn_pipe, (char *)&head, sizeof(mes_message_head_t)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[mes] cs_send_bytes failed. peer %s channel id %u, send pipe socket %d closed %d, recv pipe socket %d closed %d",
-            peer_url, channel->id, channel->send_pipe.link.ssl.tcp.sock, channel->send_pipe.link.ssl.tcp.closed,
+            peer_url, channel->id, conn_pipe.link.ssl.tcp.sock, conn_pipe.link.ssl.tcp.closed,
             channel->recv_pipe.link.ssl.tcp.sock, channel->recv_pipe.link.ssl.tcp.closed);
-        cs_disconnect(&channel->send_pipe);
-        cm_thread_unlock(&channel->lock);
+        cs_disconnect(&conn_pipe);
         return;
     }
 
-    channel->send_pipe_active = OG_TRUE;
-    cm_thread_unlock(&channel->lock);
+    if (!mes_install_send_pipe(channel, &conn_pipe)) {
+        cs_disconnect(&conn_pipe);
+        return;
+    }
 
     printf("mes connect to channel peer %s, success\n", peer_url);
     OG_LOG_RUN_INF("[mes] connect to channel peer %s, success. channel id %u, send pipe socket %d closed %d, recv pipe socket %d closed %d",
@@ -604,6 +631,7 @@ static void mes_tcp_try_connect(mes_channel_t *channel)
     char peer_url[MES_URL_BUFFER_SIZE];
     char *remote_host = MES_HOST_NAME(MES_INSTANCE_ID(channel->id));
     mes_message_head_t head = { 0 };
+    cs_pipe_t conn_pipe;
 
     ret = snprintf_s(peer_url, MES_URL_BUFFER_SIZE, MES_URL_BUFFER_SIZE, "%s:%u", remote_host,
                      g_mes.profile.inst_arr[MES_INSTANCE_ID(channel->id)].port);
@@ -612,13 +640,8 @@ static void mes_tcp_try_connect(mes_channel_t *channel)
         return;
     }
 
-    channel->send_pipe.connect_timeout = OG_CONNECT_TIMEOUT;
-    channel->send_pipe.l_onoff = 1;
-    channel->send_pipe.l_linger = 1;
-
-    cm_thread_lock(&channel->lock);
-    if (cs_connect((const char *)&peer_url[0], &channel->send_pipe, NULL, NULL, NULL) != OG_SUCCESS) {
-        cm_thread_unlock(&channel->lock);
+    mes_init_send_pipe(&conn_pipe);
+    if (cs_connect((const char *)&peer_url[0], &conn_pipe, NULL, NULL, NULL) != OG_SUCCESS) {
         MES_LOGGING(MES_LOGGING_CONNECT, "can't establish an connection to %s, channel id %u", peer_url, channel->id);
         return;
     }
@@ -628,18 +651,19 @@ static void mes_tcp_try_connect(mes_channel_t *channel)
     head.src_sid = MES_CHANNEL_ID(channel->id);  // use sid represent channel id.
     head.size = sizeof(mes_message_head_t);
 
-    if (cs_send_bytes(&channel->send_pipe, (char *)&head, sizeof(mes_message_head_t)) != OG_SUCCESS) {
+    if (cs_send_bytes(&conn_pipe, (char *)&head, sizeof(mes_message_head_t)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("cs_send_bytes failed. peer %s channel id %u,"
             "send pipe socket %d closed %d, recv pipe socket %d closed %d",
-            peer_url, channel->id, channel->send_pipe.link.tcp.sock, channel->send_pipe.link.tcp.closed,
+            peer_url, channel->id, conn_pipe.link.tcp.sock, conn_pipe.link.tcp.closed,
             channel->recv_pipe.link.tcp.sock, channel->recv_pipe.link.tcp.closed);
-        cs_disconnect(&channel->send_pipe);
-        cm_thread_unlock(&channel->lock);
+        cs_disconnect(&conn_pipe);
         return;
     }
 
-    channel->send_pipe_active = OG_TRUE;
-    cm_thread_unlock(&channel->lock);
+    if (!mes_install_send_pipe(channel, &conn_pipe)) {
+        cs_disconnect(&conn_pipe);
+        return;
+    }
 
     printf("mes connect to channel peer %s, success\n", peer_url);
     OG_LOG_RUN_INF("[mes] connect to channel peer %s, success. channel id %u,"
