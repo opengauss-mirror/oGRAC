@@ -408,6 +408,38 @@ bool32 srv_is_session_capacity_param(uint32 id)
     }
 }
 
+/*
+ * Redo layout is fixed at CREATE DATABASE. para_log_check_db_mode rejects a mismatch only after
+ * the next start has already loaded ogracd.ini, so an ALTER that reaches cm_alter_config leaves a
+ * config the instance cannot open. Refuse it here, before the file is rewritten.
+ */
+static status_t srv_check_para_log_flush_change(const knl_alter_sys_def_t *def)
+{
+    uint8 mode;
+    bool32 enable;
+
+    if (def->param_id != PARAM_ENABLE_PARA_LOG_FLUSH) {
+        return OG_SUCCESS;
+    }
+
+    enable = cm_str_equal_ins(def->value, "TRUE");
+    mode = g_instance->kernel.db.ctrl.core.para_log_mode;
+    if (mode == PARA_LOG_DB_MODE_UNKNOWN) {
+        return OG_SUCCESS;
+    }
+    if (enable && mode != PARA_LOG_DB_MODE_PARA) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, "enable parallel log flush on a serially created database");
+        OG_LOG_RUN_ERR("[PARA LOG] refuse ALTER ENABLE_PARA_LOG_FLUSH=TRUE on a serially created database");
+        return OG_ERROR;
+    }
+    if (!enable && mode == PARA_LOG_DB_MODE_PARA) {
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, "disable parallel log flush on a database created with it");
+        OG_LOG_RUN_ERR("[PARA LOG] refuse ALTER ENABLE_PARA_LOG_FLUSH=FALSE on a parallel log database");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t srv_apply_session_parameter(knl_alter_sys_def_t *def)
 {
     uint32 value = 0;
@@ -431,6 +463,7 @@ static status_t srv_apply_session_parameter(knl_alter_sys_def_t *def)
             (int64)RCY_PP_PARSERS_MAX);
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(srv_check_para_log_flush_change(def));
     if (def->scope != CONFIG_SCOPE_MEMORY) {
         OG_RETURN_IFERR(srv_check_pfile_session_capacity(def));
     }

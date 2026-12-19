@@ -2480,6 +2480,16 @@ static status_t ogbak_restore_precheck_target(ogbak_param_t *param)
     return bak_offline_check_target_dir(param->target_dir.str, param->is_force, param->is_dry_run);
 }
 
+/* In-place restore compares the backup control image with the control files it is about to overwrite. */
+static status_t ogbak_restore_apply_redo_layout_guard(ogbak_param_t *param, bak_offline_ctrl_restore_opts_t *opts)
+{
+    if (param == NULL || opts == NULL || param->is_in_place != OG_TRUE) {
+        return OG_SUCCESS;
+    }
+    opts->reject_redo_layout_mismatch = OG_TRUE;
+    return OG_SUCCESS;
+}
+
 static status_t ogbak_restore_validate_control_files(ogbak_param_t *param, ogbak_offline_plan_t *plan)
 {
     if (param->is_dry_run != OG_TRUE) {
@@ -2509,6 +2519,9 @@ static status_t ogbak_restore_validate_control_files(ogbak_param_t *param, ogbak
             BAK_OFFLINE_RESTORE_STORAGE_LOCAL;
         ogbak_offline_backup_t *ctrl_bak = ogbak_restore_find_plan_backup(plan, plan->files[i]->backup_id);
         opts.control_files = ctrl_bak == NULL ? NULL : ctrl_bak->control_files;
+        if (ogbak_restore_apply_redo_layout_guard(param, &opts) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
         bak_offline_ctrl_path_map_t path_map;
         if (ogbak_restore_path_map_auto(param) == OG_TRUE || ogbak_restore_storage_dss(param) == OG_TRUE) {
             if (ogbak_restore_build_ctrl_path_map(param, plan, &path_map) != OG_SUCCESS) {
@@ -2608,6 +2621,11 @@ static status_t ogbak_restore_probe_dss_inplace_preflight(ogbak_param_t *param, 
         opts.storage_mode = BAK_OFFLINE_RESTORE_STORAGE_DSS;
         ogbak_offline_backup_t *ctrl_bak = ogbak_restore_find_plan_backup(plan, plan->files[i]->backup_id);
         opts.control_files = ctrl_bak == NULL ? NULL : ctrl_bak->control_files;
+        if (ogbak_restore_apply_redo_layout_guard(param, &opts) != OG_SUCCESS) {
+            ogbak_restore_set_failure(failure_reason, failure_reason_size,
+                "cannot verify the current instance redo layout before restore\n");
+            return OG_ERROR;
+        }
         bak_offline_ctrl_path_map_t path_map;
         if (ogbak_restore_build_ctrl_path_map(param, plan, &path_map) != OG_SUCCESS) {
             ogbak_restore_set_failure(failure_reason, failure_reason_size,
@@ -3669,6 +3687,11 @@ static status_t ogbak_restore_stage_deferred_ctrl(ogbak_param_t *param, ogbak_of
         ogbak_restore_validate_original_control_targets(param, ctrl->opts.control_files) != OG_SUCCESS) {
         ogbak_restore_set_failure(failure_reason, failure_reason_size,
             "final control image has invalid original CONTROL_FILES targets\n");
+        return OG_ERROR;
+    }
+    if (ogbak_restore_apply_redo_layout_guard(param, &ctrl->opts) != OG_SUCCESS) {
+        ogbak_restore_set_failure(failure_reason, failure_reason_size,
+            "cannot verify the current instance redo layout before restore\n");
         return OG_ERROR;
     }
     if (ogbak_restore_path_map_auto(param) == OG_TRUE || ogbak_restore_storage_dss(param) == OG_TRUE ||

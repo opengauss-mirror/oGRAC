@@ -644,6 +644,10 @@ void log_decrease_freesize(knl_session_t *session, log_file_t *logfile);
 bool32 log_file_can_drop(log_context_t *ogx, uint32 file);
 void log_set_flush_head_return_error(bool32 enable);
 status_t log_flush_head(knl_session_t *session, log_file_t *file);
+/* skip_invalid_asn: recycled head is asn 0 in memory only. Leave the on-disk head. */
+status_t log_flush_head_ex(knl_session_t *session, log_file_t *file, bool32 skip_invalid_asn);
+bool32 log_seal_head_for_flush(knl_session_t *session, log_file_t *file, log_file_head_t *snap,
+    bool32 skip_invalid_asn, bool32 *release_latch);
 uint32 log_get_id_by_asn(knl_session_t *session, uint32 rst_id, uint32 asn, bool32 *is_curr_file);
 status_t log_check_blocksize(knl_session_t *session);
 status_t log_check_minsize(knl_session_t *session);

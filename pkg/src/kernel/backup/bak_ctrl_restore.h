@@ -130,6 +130,8 @@ typedef struct st_bak_offline_ctrl_restore_opts {
     const char *control_files;
     bak_offline_ctrl_path_map_t *path_map;
     bool32 control_commit_only;
+    /* In-place restore: backup para_log_mode must match the control files about to be overwritten. */
+    bool32 reject_redo_layout_mismatch;
 } bak_offline_ctrl_restore_opts_t;
 
 typedef struct st_bak_offline_ctrl_restore_result {
@@ -155,6 +157,7 @@ typedef struct st_bak_offline_ctrl_restore_result {
     uint32 created_logfiles;
     bool32 checksum_recalculated;
     bool32 checksum_kept_invalid;
+    uint8 para_log_mode;
 } bak_offline_ctrl_restore_result_t;
 
 /*

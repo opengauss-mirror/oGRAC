@@ -435,8 +435,70 @@ void log_set_flush_head_return_error(bool32 enable)
     g_log_flush_return_error = enable;
 }
 
+static bool32 log_file_latch_held_by(log_file_t *file, uint32 sid)
+{
+    bool32 owned = OG_FALSE;
+
+    cm_spin_lock(&file->latch.lock, NULL);
+    if (file->latch.stat == LATCH_STATUS_X && file->latch.sid == (uint16)sid) {
+        owned = OG_TRUE;
+    }
+    cm_spin_unlock(&file->latch.lock);
+    return owned;
+}
+
+static void log_release_flush_latch(log_file_t *file, bool32 release_latch)
+{
+    if (release_latch) {
+        cm_unlatch(&file->latch, NULL);
+    }
+}
+
+/*
+ * Recycle sets the live head asn to 0 and does not write the file. Checksum the
+ * live head and copy it only after that store, and the disk head is asn 0 with
+ * the previous checksum. log_load then fails. Copy under the recycle latch and
+ * keep that latch until the copy is written. Releasing it before the write lets
+ * a later flush land first and this older copy overwrite it. Callers that
+ * already hold the latch must not take it again; release_latch is false then.
+ */
+bool32 log_seal_head_for_flush(knl_session_t *session, log_file_t *file, log_file_head_t *snap,
+    bool32 skip_invalid_asn, bool32 *release_latch)
+{
+    bool32 owned;
+
+    *release_latch = OG_FALSE;
+    owned = log_file_latch_held_by(file, session->id);
+    if (!owned) {
+        cm_latch_x(&file->latch, session->id, NULL);
+    }
+    if (skip_invalid_asn && file->head.asn == OG_INVALID_ASN) {
+        if (!owned) {
+            cm_unlatch(&file->latch, NULL);
+        }
+        return OG_FALSE;
+    }
+    if (ENABLE_PARA_LOG_FLUSH(session)) {
+        para_log_stamp_wpos_bound(session, file);
+    }
+    if (file->ctrl != NULL) {
+        log_head_set_file_id(&file->head, file->ctrl->file_id);
+    }
+    log_calc_head_checksum(session, &file->head);
+    *snap = file->head;
+    *release_latch = (bool32)(!owned);
+    return OG_TRUE;
+}
+
 status_t log_flush_head(knl_session_t *session, log_file_t *file)
 {
+    return log_flush_head_ex(session, file, OG_FALSE);
+}
+
+status_t log_flush_head_ex(knl_session_t *session, log_file_t *file, bool32 skip_invalid_asn)
+{
+    log_file_head_t snap;
+    bool32 release_latch = OG_FALSE;
     char *log_head_buf = session->kernel->attr.lgwr_head_buf;
 
     if (ENABLE_PARA_LOG_FLUSH(session) && file->ctrl != NULL) {
@@ -468,14 +530,17 @@ status_t log_flush_head(knl_session_t *session, log_file_t *file)
         OG_LOG_RUN_INF("NO need flush head for ulog %s.", file->ctrl->name);
         return OG_SUCCESS;
     }
-    if (ENABLE_PARA_LOG_FLUSH(session)) {
-        para_log_stamp_wpos_bound(session, file);
-    }
-    /* File identity is persistent metadata, independent of transport mode. */
-    log_head_set_file_id(&file->head, file->ctrl->file_id);
-    log_calc_head_checksum(session, &file->head);
     if (DB_IS_RAFT_ENABLED(session->kernel)) {
+        if (ENABLE_PARA_LOG_FLUSH(session)) {
+            para_log_stamp_wpos_bound(session, file);
+        }
+        /* File identity is persistent metadata, independent of transport mode. */
+        log_head_set_file_id(&file->head, file->ctrl->file_id);
+        log_calc_head_checksum(session, &file->head);
         raft_log_flush_async_head(&session->kernel->raft_ctx, file);
+        return OG_SUCCESS;
+    }
+    if (!log_seal_head_for_flush(session, file, &snap, skip_invalid_asn, &release_latch)) {
         return OG_SUCCESS;
     }
 
@@ -491,10 +556,12 @@ status_t log_flush_head(knl_session_t *session, log_file_t *file)
     if (cm_read_device(file->ctrl->type, file->handle, 0, log_head_buf, size) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[LOG] failed to read %s", file->ctrl->name);
         if (g_log_flush_return_error) {
+            log_release_flush_latch(file, release_latch);
             return OG_ERROR;
         }
         if (!db_dual_cluster_enabled(session) || !DB_IS_CLUSTER(session) || DB_IS_PRIMARY(&session->kernel->db) ||
             cm_dbs_is_enable_dbs() || ENABLE_PARA_LOG_FLUSH(session)) {
+            log_release_flush_latch(file, release_latch);
             CM_ABORT(0, "[LOG] ABORT INFO: read redo head:%s failed.", file->ctrl->name);
             return OG_ERROR;
         }
@@ -502,14 +569,17 @@ status_t log_flush_head(knl_session_t *session, log_file_t *file)
         head_size = (int32)sizeof(log_file_head_t);
     }
     /* A failed read may leave arbitrary bytes in the buffer. Both paths must
-     * overwrite the head; a successful read additionally preserves the tail. */
-    *(log_file_head_t *)log_head_buf = file->head;
+     * overwrite the head; a successful read additionally preserves the tail.
+     * snap is sealed; file->head may already have been recycled. */
+    *(log_file_head_t *)log_head_buf = snap;
 
     if (cm_write_device(file->ctrl->type, file->handle, 0, log_head_buf, head_size) != OG_SUCCESS) {
         OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
         if (g_log_flush_return_error) {
+            log_release_flush_latch(file, release_latch);
             return OG_ERROR;
         }
+        log_release_flush_latch(file, release_latch);
         CM_ABORT(0, "[LOG] ABORT INFO: flush redo file:%s, offset:%u, size:%lu failed.", file->ctrl->name, 0,
                  (unsigned long)head_size);
     }
@@ -519,14 +589,17 @@ status_t log_flush_head(knl_session_t *session, log_file_t *file)
         if (para_log_fredosync(file->ctrl->type, file->handle) != OG_SUCCESS) {
             OG_LOG_ALARM(WARN_FLUSHREDO, "'file-name':'%s'}", file->ctrl->name);
             if (g_log_flush_return_error) {
+                log_release_flush_latch(file, release_latch);
                 return OG_ERROR;
             }
+            log_release_flush_latch(file, release_latch);
             CM_ABORT(0, "[LOG] ABORT INFO: fdatasync redo file head %s failed.", file->ctrl->name);
         }
     }
 
-    OG_LOG_DEBUG_INF("Flush log[%u] head with asn %u status %d", file->ctrl->file_id, file->head.asn,
+    OG_LOG_DEBUG_INF("Flush log[%u] head with asn %u status %d", file->ctrl->file_id, snap.asn,
                      file->ctrl->status);
+    log_release_flush_latch(file, release_latch);
     return OG_SUCCESS;
 }
 
