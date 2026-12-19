@@ -11521,7 +11521,8 @@ CreateIndexClusterStmt:
 
                     for (uint32 i = 0; i < index_list->count; i++) {
                         if (def->index_count >= OG_MAX_INDEX_COUNT_PERSQL) {
-                            parser_yyerror("create more than eight indexes in one SQL statement");
+                            OG_THROW_ERROR(ERR_OPERATIONS_NOT_ALLOW, "create more than eight indexes in one SQL statement");
+                            YYABORT;
                         }
                         index_def = (knl_index_def_t*)cm_galist_get(index_list, i);
                         def->indexes_def[def->index_count] = *index_def;
