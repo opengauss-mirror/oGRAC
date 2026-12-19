@@ -3001,6 +3001,14 @@ end;
 /
 
 drop function bison_pl_fetch_field_f;
+declare
+    v_date date := to_date('2018-7-27 20:02:59', 'YYYY-MM-DD HH:MI:SS');
+begin
+    null;
+end;
+/
+select to_timestamp(
+    '2018-7-27 20:02:59', 'YYYY-MM-DD HH12:MI:SS') from sys_dummy;
 set serveroutput off;
 alter system set local_temporary_table_enabled = false scope = memory;
 

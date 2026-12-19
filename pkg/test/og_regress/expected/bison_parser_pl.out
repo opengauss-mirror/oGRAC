@@ -5238,6 +5238,21 @@ SQL> drop function bison_pl_fetch_field_f;
 
 Succeed.
 
+SQL> declare
+  2     v_date date := to_date('2018-7-27 20:02:59', 'YYYY-MM-DD HH:MI:SS');
+  3 begin
+  4     null;
+  5 end;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+PLC-00146 HOUR should be from 1 to 12
+[2:28] PLC-00105 Invalid format of datetime
+
+SQL> select to_timestamp(
+  2     '2018-7-27 20:02:59', 'YYYY-MM-DD HH12:MI:SS') from sys_dummy;
+
+OG-00146, [2:1]HOUR should be from 1 to 12
 SQL> set serveroutput off;
 
 OFF
