@@ -517,6 +517,10 @@ status_t srv_set_session_parameter(knl_session_t *session, knl_alter_sys_def_t *
 status_t srv_get_param_bool32(char *param_name, bool32 *param_value)
 {
     char *value = srv_get_param(param_name);
+    if (value == NULL || strlen(value) == 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, param_name);
+        return OG_ERROR;
+    }
     if (cm_str_equal_ins(value, "TRUE")) {
         *param_value = OG_TRUE;
     } else if (cm_str_equal_ins(value, "FALSE")) {

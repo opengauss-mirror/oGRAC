@@ -989,7 +989,7 @@ status_t sql_verify_als_remote_access_limit(void *se, void *lex, void *def)
 
 status_t sql_verify_als_remote_sga_size(void *se, void *lex, void *def)
 {
-    return sql_verify_pool_size(lex, def, (int64)SIZE_M(512), OG_MAX_SGA_BUF_SIZE);
+    return sql_verify_pool_size(lex, def, OG_MIN_DTC_REMOTE_SGA_SIZE, OG_MAX_DTC_REMOTE_SGA_SIZE);
 }
 
 status_t sql_notify_als_mes_elapsed_switch(void *se, void *item, char *value)

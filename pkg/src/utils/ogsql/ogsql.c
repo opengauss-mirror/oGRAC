@@ -2661,11 +2661,20 @@ static void ogsql_no_print_result()
 
 static void ogsql_print_backup_result(uint32 stmt_type, char *message)
 {
-    if (stmt_type == OGCONN_STMT_DCL && message != NULL && message[0] != '\0' &&
-        ((strncmp(message, "[BACKUP]", strlen("[BACKUP]")) == 0) ||
-        (strncmp(message, "[RESTORE]", strlen("[RESTORE]")) == 0))) {
-            ogsql_printf("Warning:\n");
-            ogsql_printf("%s\n", message);
+    if (stmt_type != OGCONN_STMT_DCL || message == NULL || message[0] == '\0') {
+        return;
+    }
+
+    if (strncmp(message, "[NOTICE]", strlen("[NOTICE]")) == 0) {
+        ogsql_printf("Notice:\n");
+        ogsql_printf("%s\n", message);
+        return;
+    }
+
+    if ((strncmp(message, "[BACKUP]", strlen("[BACKUP]")) == 0) ||
+        (strncmp(message, "[RESTORE]", strlen("[RESTORE]")) == 0)) {
+        ogsql_printf("Warning:\n");
+        ogsql_printf("%s\n", message);
     }
 }
 

@@ -43,6 +43,7 @@ status_t sql_verify_als_active_undo_segments(void *se, void *lex, void *def);
 status_t sql_verify_als_auton_trans_segments(void *se, void *lex, void *def);
 status_t sql_verify_als_rollback_proc_num(void *se, void *lex, void *def);
 status_t sql_verify_als_data_buffer_size(void *se, void *lex, void *def);
+status_t sql_verify_als_remote_data_buf_size(void *se, void *lex, void *def);
 status_t sql_verify_als_page_clean_period(void *se, void *lex, void *def);
 status_t sql_verify_als_page_clean_ratio(void *se, void *lex, void *def);
 status_t sql_verify_als_lru_search_threshold(void *se, void *lex, void *def);

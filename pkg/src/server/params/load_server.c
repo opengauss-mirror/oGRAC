@@ -979,11 +979,32 @@ static status_t srv_get_dbs_cfg(void)
         value, partition_num, enable_batch_flush, deploy_mode);
 }
 
+static status_t srv_load_dtc_remote_gbp_params(void)
+{
+    // remote data buffer
+    OG_RETURN_IFERR(srv_get_param_size_uint64("DTC_REMOTE_DATA_BUF_SIZE", &g_dtc->profile.remote_data_buf_size));
+    OG_RETURN_IFERR(srv_verf_param_uint64("DTC_REMOTE_DATA_BUF_SIZE", g_dtc->profile.remote_data_buf_size,
+        (uint64)OG_MIN_DTC_REMOTE_DATA_BUF_SIZE, (uint64)OG_MAX_DTC_REMOTE_DATA_BUF_SIZE));
+
+    OG_RETURN_IFERR(srv_get_param_uint32("DTC_REMOTE_BUF_POOL_NUM", &g_dtc->profile.remote_buf_pool_num));
+    if (g_dtc->profile.remote_buf_pool_num > OG_MAX_BUF_POOL_NUM || g_dtc->profile.remote_buf_pool_num < 1) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "DTC_REMOTE_BUF_POOL_NUM", (int64)1, (int64)OG_MAX_BUF_POOL_NUM);
+        return OG_ERROR;
+    }
+
+    // remote sga / shm total pool size
+    OG_RETURN_IFERR(srv_get_param_size_uint64("DTC_REMOTE_SGA_SIZE", &g_dtc->profile.remote_sga_size));
+    return srv_verf_param_uint64("DTC_REMOTE_SGA_SIZE", g_dtc->profile.remote_sga_size,
+        (uint64)OG_MIN_DTC_REMOTE_SGA_SIZE, (uint64)OG_MAX_DTC_REMOTE_SGA_SIZE);
+}
+
 status_t srv_load_cluster_params(void)
 {
     knl_attr_t *attr = &g_instance->kernel.attr;
     dtc_attr_t *dtc_attr = &g_instance->kernel.dtc_attr;
     const char *value = NULL;
+
+    OG_RETURN_IFERR(srv_load_dtc_remote_gbp_params());
 
     OG_RETURN_IFERR(srv_get_param_bool32("CLUSTER_DATABASE", &attr->clustered));
 
@@ -1146,34 +1167,6 @@ status_t srv_load_cluster_params(void)
     if ((g_dtc->profile.txn_info_task_ratio < OG_MES_MIN_TASK_RATIO) ||
         (g_dtc->profile.txn_info_task_ratio > OG_MES_MAX_TASK_RATIO)) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "DTC_TXN_INFO_TASK_RATIO");
-        return OG_ERROR;
-    }
-
-    // remote data buffer
-    OG_RETURN_IFERR(srv_get_param_size_uint64("DTC_REMOTE_DATA_BUF_SIZE", &g_dtc->profile.remote_data_buf_size));
-    if (g_dtc->profile.remote_data_buf_size < OG_MIN_DATA_BUFFER_SIZE) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "DTC_REMOTE_DATA_BUF_SIZE", OG_MIN_DATA_BUFFER_SIZE);
-        return OG_ERROR;
-    }
-
-    OG_RETURN_IFERR(srv_get_param_uint32("DTC_REMOTE_BUF_POOL_NUM", &g_dtc->profile.remote_buf_pool_num));
-    if (g_dtc->profile.remote_buf_pool_num > OG_MAX_BUF_POOL_NUM || g_dtc->profile.remote_buf_pool_num <= 0) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "DTC_REMOTE_BUF_POOL_NUM", (int64)1, (int64)OG_MAX_BUF_POOL_NUM);
-        return OG_ERROR;
-    }
-
-    // remote sga / shm total pool size
-    OG_RETURN_IFERR(srv_get_param_size_uint64("DTC_REMOTE_SGA_SIZE", &g_dtc->profile.remote_sga_size));
-    if (g_dtc->profile.remote_sga_size < SIZE_M(512)) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "DTC_REMOTE_SGA_SIZE", (int64)SIZE_M(512));
-        return OG_ERROR;
-    }
-    if (g_dtc->profile.remote_sga_size > OG_MAX_SGA_BUF_SIZE) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "DTC_REMOTE_SGA_SIZE", (int64)OG_MAX_SGA_BUF_SIZE);
-        return OG_ERROR;
-    }
-    if (g_dtc->profile.remote_sga_size < g_dtc->profile.remote_data_buf_size) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "DTC_REMOTE_SGA_SIZE", (int64)g_dtc->profile.remote_data_buf_size);
         return OG_ERROR;
     }
 
