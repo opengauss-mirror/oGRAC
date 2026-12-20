@@ -5508,7 +5508,11 @@ static status_t dtc_init_node_logset(knl_session_t *session, uint8 idx)
             if (file->head.rst_id != range->rst_id || file->head.asn != range->asn) {
                 return (snapshot.flags & REDO_MB_PARALLEL) ? OG_EAGAIN : OG_ERROR;
             }
-            file->head.write_pos = (uint64)range->committed_end * file->ctrl->block_size;
+            /* Parallel cursors apply the published bound to their own copy.
+             * Keep the disk length paired with last_lsn until then. */
+            if ((snapshot.flags & REDO_MB_PARALLEL) == 0) {
+                file->head.write_pos = (uint64)range->committed_end * file->ctrl->block_size;
+            }
         }
         OG_LOG_RUN_INF("[DTC RCY] Init logfile=%s, handle=%d, point=[%u-%u] write_pos=%llu for instance=%u",
                        file->ctrl->name, rcy_node->handle[i], file->head.rst_id, file->head.asn, file->head.write_pos,
@@ -6818,6 +6822,19 @@ static status_t dtc_read_all_logs(knl_session_t *session)
                 return OG_ERROR;
             }
 
+            if (live_parallel && session->kernel->ckpt_ctx.per_source_rcy_enabled &&
+                rcy_node->read_buf_identity != NULL) {
+                /* Parallel replay bypasses the source reader. Every wrapped group uses
+                 * slot zero and belongs to the publication that bounded this index.
+                 * Register it after releasing read_latch, never under the file latch. */
+                const redo_mb_snapshot_t *publication = &rcy_node->para_publication;
+                dtc_rcy_note_source_identity(session, rcy_node->node_id, publication->owner_epoch,
+                    publication->identity.configuration);
+                rcy_node->read_buf_identity[0] = (redo_replay_identity_t){
+                    .owner_epoch = publication->owner_epoch,
+                    .configuration = publication->identity.configuration,
+                };
+            }
             rcy_node->para_stream = stream;
             rcy_node->para_peek_ready = OG_FALSE;
             rcy_node->recover_done = OG_FALSE;

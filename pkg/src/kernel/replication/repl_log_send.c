@@ -4077,6 +4077,8 @@ static void lsnd_ack_recv_proc(thread_t *thread)
 
     while (!thread->closed) {
         bool32 worked = OG_FALSE;
+        para_repl_ack_wait_t ack_wait;
+        ack_wait.count = 0;
 
         cm_latch_s(&ogx->latch, SESSION_ID_LSND, OG_FALSE, NULL);
         for (uint16 i = 0; i < ogx->standby_num; i++) {
@@ -4087,7 +4089,9 @@ static void lsnd_ack_recv_proc(thread_t *thread)
             bool32 pending;
 
             if (lsnd != NULL && !lsnd->is_disable && lsnd->para_group != NULL) {
-                worked |= para_repl_sender_poll(lsnd);
+                if (para_log_dual_cluster_enabled(lsnd->session)) {
+                    worked |= para_repl_sender_poll(lsnd, &ack_wait);
+                }
                 continue;
             }
             if (lsnd == NULL || lsnd->is_disable || lsnd->status < LSND_LOG_SHIFTING) {
@@ -4148,7 +4152,11 @@ static void lsnd_ack_recv_proc(thread_t *thread)
         cm_unlatch(&ogx->latch, NULL);
 
         if (!worked && !thread->closed) {
-            cm_sleep(1);
+            if (ack_wait.count != 0) {
+                para_repl_wait_readable(&ack_wait);
+            } else {
+                cm_sleep(1);
+            }
         }
     }
 
@@ -4560,7 +4568,10 @@ status_t lsnd_init(knl_session_t *session)
     ogx->quorum_any = attr->quorum_any;
     cm_unlatch(&ogx->latch, NULL);
 
-    if (DB_IS_PRIMARY(&session->kernel->db) && MODE_MAX_PROTECTION(&session->kernel->db)) {
+    /* A parallel database can reopen with dual-cluster replication disabled.
+     * Retain its stored mode for reactivation without requiring a sender here. */
+    if (DB_IS_PRIMARY(&session->kernel->db) && MODE_MAX_PROTECTION(&session->kernel->db) &&
+        (!ENABLE_PARA_LOG_FLUSH(session) || para_log_dual_cluster_enabled(session))) {
         if (ogx->quorum_any == 0 && lsnd_get_sync_count(ogx) == 0) {
             OG_LOG_RUN_ERR("[Log Sender] at least one standby should be set sync when "
                            "primary runs in max protection mode");
@@ -5714,6 +5725,20 @@ status_t lsnd_check_protection_standby_num(knl_session_t *session)
     cm_latch_x(&ogx->latch, session->id, NULL);
 
     quorum_any = kernel->attr.quorum_any;
+    if (para_log_dual_cluster_enabled(session)) {
+        uint32 affirm;
+        standby_num = para_repl_protection_destinations(session, quorum_any, &affirm);
+        cm_unlatch(&ogx->latch, NULL);
+        if (quorum_any > standby_num) {
+            OG_THROW_ERROR(ERR_STANDBY_LESS_QUORUM, standby_num, quorum_any);
+            return OG_ERROR;
+        }
+        if (standby_num == 0) {
+            OG_THROW_ERROR(ERR_NO_SYNC_STANDBY);
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
+    }
     standby_num = lsnd_standby_config_num(session);
 
     for (uint32 i = 1; i <= OG_MAX_PHYSICAL_STANDBY; i++) {

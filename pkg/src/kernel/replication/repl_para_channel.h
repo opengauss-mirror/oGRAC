@@ -15,13 +15,16 @@
 #include "repl_log_send.h"
 #include "repl_log_recv.h"
 #include "repl_para_stream.h"
+#ifndef WIN32
+#include <poll.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Connection readiness is deliberately separate from durable redo readiness. */
-#define PARA_REPL_CHANNEL_VERSION 10
+#define PARA_REPL_CHANNEL_VERSION 11 /* SWITCH may return WAIT_REUSE with a checkpoint target */
 #define PARA_REPL_MAPPING_VERSION 2
 
 typedef struct st_para_repl_identity {
@@ -68,6 +71,7 @@ typedef struct st_para_repl_channel_req {
 #define PARA_REPL_REPAIR 6u
 #define PARA_REPL_RETRY 1u
 #define PARA_REPL_NEED_REPAIR 2u
+#define PARA_REPL_WAIT_REUSE 3u
 
 typedef struct st_para_repl_channel_resp {
     para_repl_channel_req_t request;
@@ -78,7 +82,10 @@ typedef struct st_para_repl_channel_resp {
     para_repl_pos_t durable;
     uint32 result;
     uint32 padding;
-    uint64 build_id; /* verified BUILD whose physical baseline answered QUERY */
+    union {
+        uint64 build_id; /* verified BUILD whose physical baseline answered QUERY */
+        uint64 reuse_lsn; /* WAIT_REUSE only, never a durable acknowledgement */
+    };
     uint32 receiver_node_id;
     uint32 receiver_epoch;
     uint64 receiver_bitmap;
@@ -122,7 +129,15 @@ uint64 para_repl_receiver_sources(knl_session_t *session);
 
 status_t para_repl_sender_start(knl_session_t *session, uint32 dest_idx, lsnd_t **sender);
 void para_repl_sender_stop(lsnd_t *sender);
-bool32 para_repl_sender_poll(lsnd_t *sender);
+typedef struct st_para_repl_ack_wait {
+    uint32 count;
+#ifndef WIN32
+    struct pollfd sockets[CPU_SEG_MAX_NUM];
+#endif
+} para_repl_ack_wait_t;
+
+bool32 para_repl_sender_poll(lsnd_t *sender, para_repl_ack_wait_t *wait);
+void para_repl_wait_readable(para_repl_ack_wait_t *wait);
 void para_repl_sender_reconnect(lsnd_t *sender);
 const char *para_repl_sender_status(lsnd_t *sender);
 /* Sender caller pins the lsnd registry; receiver copies under its manager lock. */
@@ -154,6 +169,8 @@ typedef struct st_para_repl_lane_stat {
     para_repl_pos_t primary_tail;
     uint64 source_lsn, sample_age_ms;
     int64 total_backlog_bytes, flush_lag_ms, replay_lag_ms;
+    uint64 reuse_lsn, reuse_wait_ms;
+    uint32 reuse_file;
 } para_repl_lane_stat_t;
 const char *para_repl_error_stage_name(uint32 stage);
 const char *para_repl_repair_reason_name(uint32 reason);
@@ -161,6 +178,7 @@ bool32 para_repl_lane_stat(knl_session_t *session, uint32 index, para_repl_lane_
 /* Cap primary archive cleanup by every enabled peer's durable all-lane certificate. */
 uint64 para_repl_archive_limit(knl_session_t *session, uint64 checkpoint);
 bool32 para_repl_archive_empty_consumed(knl_session_t *session, uint32 lane, uint32 rst_id, uint32 asn);
+uint32 para_repl_protection_destinations(knl_session_t *session, uint32 quorum, uint32 *affirm);
 status_t para_repl_wait_commit(knl_session_t *session);
 bool32 para_repl_sender_replay_covers(lsnd_t *sender, uint64 lsn);
 void para_repl_sender_lag(lsnd_t *sender, int64 *flush, int64 *replay);

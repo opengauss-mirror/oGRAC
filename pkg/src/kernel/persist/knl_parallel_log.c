@@ -421,6 +421,8 @@ static void para_log_free_flush_buf(para_log_context_t *ogx)
         buf_ctx->page_dep_bytes = 0;
     }
 
+    free(ogx->repl_cache);
+    ogx->repl_cache = NULL;
     if (ogx->flush_buf != NULL) {
         numa_free(ogx->flush_buf, (size_t)ogx->flush_buf_size);
         ogx->flush_buf = NULL;
@@ -489,6 +491,8 @@ status_t para_log_init(knl_session_t *session)
         ogx->file_numa_id = file_numa;
         if (para_log_dual_cluster_enabled(session)) {
             ogx->memory_numa_id = (uint16)phys_numa;
+            /* Optional. An allocation miss leaves the normal device reader available. */
+            ogx->repl_cache = calloc(1, sizeof(para_log_repl_cache_t));
         }
         ogx->session = lgwr_se;
         ogx->tx_queue.atomic_first = (int64)NULL;
@@ -2697,16 +2701,40 @@ static void para_log_stamp_linear_groups(char *buf, uint32 data_size, const log_
     }
 }
 
+/* The input is still owned by LGWR until the status entries are recycled.
+ * Never stall the local flush on a reader. A missed append breaks continuity
+ * and the next append starts a new suffix. */
+static void para_log_cache_synced(para_log_repl_cache_t *cache, log_file_t *file,
+    uint64 pos, const char *data, uint32 bytes)
+{
+    if (cache == NULL || bytes > PARA_LOG_REPL_CACHE_BYTES || !cm_spin_try_lock(&cache->lock)) {
+        return;
+    }
+    uint32 id = (uint32)file->ctrl->file_id;
+    if (cache->file_id != id || cache->rst_id != file->head.rst_id || cache->asn != file->head.asn ||
+        cache->begin + cache->used != pos || bytes > PARA_LOG_REPL_CACHE_BYTES - cache->used) {
+        cache->file_id = id;
+        cache->rst_id = file->head.rst_id;
+        cache->asn = file->head.asn;
+        cache->begin = pos;
+        cache->used = 0;
+    }
+    knl_securec_check(memcpy_sp(cache->data + cache->used, PARA_LOG_REPL_CACHE_BYTES - cache->used, data, bytes));
+    cache->used += bytes;
+    cm_spin_unlock(&cache->lock);
+}
+
 static status_t para_log_flush_to_disk(para_log_context_t *ogx, log_file_t *file, para_log_buf_ctx_t *buf_ctx,
     uint64 batch_lsn, uint64 file_pos, uint64 start_flush_pos, uint64 end_log_pos, uint32 data_size,
-    uint32 aligned_size)
+    uint32 aligned_size, const char **written)
 {
     uint64 direct_buf_addr = (uint64)(uintptr_t)(buf_ctx->buffer + start_flush_pos);
     if (end_log_pos > start_flush_pos && aligned_size == data_size &&
         ((file_pos & (file->ctrl->block_size - 1)) == 0) &&
         ((direct_buf_addr & (file->ctrl->block_size - 1)) == 0)) {
         para_log_stamp_linear_groups(buf_ctx->buffer + start_flush_pos, data_size, file);
-        return para_log_flush_write_aligned(ogx, file, buf_ctx->buffer + start_flush_pos, batch_lsn, file_pos,
+        *written = buf_ctx->buffer + start_flush_pos;
+        return para_log_flush_write_aligned(ogx, file, *written, batch_lsn, file_pos,
             data_size, aligned_size);
     }
 
@@ -2716,7 +2744,8 @@ static status_t para_log_flush_to_disk(para_log_context_t *ogx, log_file_t *file
     }
 
     para_log_stamp_linear_groups(ogx->flush_buf, data_size, file);
-    return para_log_flush_write_aligned(ogx, file, ogx->flush_buf, batch_lsn, file_pos, data_size,
+    *written = ogx->flush_buf;
+    return para_log_flush_write_aligned(ogx, file, *written, batch_lsn, file_pos, data_size,
         aligned_size);
 }
 
@@ -4715,6 +4744,13 @@ static status_t para_log_flush_by_numa_ex(knl_session_t *session, uint32 group_i
         return OG_SUCCESS;
     }
 
+    /* A flush ends on a block boundary, but intermediate groups need not.
+     * Guarantee a complete frame even when the lane WAL exceeds the wire limit. */
+    uint64 batch_limit = ogx->flush_buf_size - SIZE_K(8);
+    if (batch_limit > PARA_REPL_MAX_PAYLOAD && para_log_dual_cluster_enabled(session) &&
+        DB_IS_PRIMARY(&session->kernel->db)) {
+        batch_limit = PARA_REPL_MAX_PAYLOAD;
+    }
     next_entry_idx = start_entry_idx;
     next_entry_ptr = start_entry_ptr;
     batch_min_curr = cm_atomic_barrier_read(&start_entry_ptr->curr_lsn);
@@ -4744,7 +4780,7 @@ static status_t para_log_flush_by_numa_ex(knl_session_t *session, uint32 group_i
         end_log_pos = cm_atomic_barrier_read(&next_entry_ptr->end_log_pos);
         start_flush_pos = cm_atomic_barrier_read(&ogx->last_flushed_pos);
         next_size = para_log_wal_span(buf_ctx, start_flush_pos, end_log_pos);
-        if ((uint64)next_size + SIZE_K(8) > ogx->flush_buf_size) {
+        if (next_size > batch_limit) {
             break;
         }
 
@@ -4794,8 +4830,9 @@ static status_t para_log_flush_by_numa_ex(knl_session_t *session, uint32 group_i
 
     scn = db_next_scn(session);
     para_log_ensure_wpos_bound(ogx, file);
+    const char *written = NULL;
     if (para_log_flush_to_disk(ogx, file, buf_ctx, batch_max_curr, current_file_pos, start_flush_pos, end_log_pos,
-        data_size, aligned_size) != OG_SUCCESS) {
+        data_size, aligned_size, &written) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[PARA LOG] flush write failed group=%u file=%s pos=%llu size=%u aligned=%u batch_lsn=%llu",
                        ogx->thread_idx, file->ctrl->name, current_file_pos, data_size, aligned_size, batch_max_curr);
         CM_ABORT(0, "[PARA LOG] ABORT INFO: log_flush_by_numa write failed.");
@@ -4825,6 +4862,7 @@ static status_t para_log_flush_by_numa_ex(knl_session_t *session, uint32 group_i
         int32 flushed_lrc = (int32)cm_atomic32_get((atomic32_t *)&curr_entry_ptr->lrc);
 
         if (para_log_dual_cluster_enabled(session)) {
+            para_log_cache_synced(ogx->repl_cache, file, current_file_pos, written, aligned_size);
             /* Publish one coherent post-sync cut before entries can be reused. */
             cm_spin_lock(&ogx->repl_tail_lock, NULL);
             ogx->repl_tail.rst_id = file->head.rst_id;
@@ -5524,6 +5562,50 @@ static int64 para_log_rcy_file_scan_limit(const para_log_rcy_cursor_t *cur, cons
     return (fsize > hdr) ? fsize : hdr;
 }
 
+/* A hint is valid only for the same append-only standby generation. It is
+ * never a durable point or permission to reuse a file. */
+typedef struct st_para_replay_prefix {
+    uint64 build;
+    uint64 owner;
+    uint64 first_lsn;
+    uint64 covered;
+    int64 end;
+    uint32 rst;
+    uint32 asn;
+} para_replay_prefix_t;
+
+static spinlock_t g_para_prefix_lock;
+static para_replay_prefix_t g_para_prefix[OG_MAX_INSTANCES][OG_MAX_LOG_FILES];
+
+static void para_log_rcy_prefix(para_log_rcy_cursor_t *cur, const log_file_t *file, int64 end, uint64 covered)
+{
+    uint32 id = file->ctrl->file_id;
+    if (cur->publication_source >= OG_MAX_INSTANCES || id >= OG_MAX_LOG_FILES ||
+        cur->publication_build == 0 || cur->publication_owner == 0 || file->head.rcy_off != 0 ||
+        cur->rcy_lsn == OG_INVALID_ID64 || file->head.asn == OG_INVALID_ASN || file->head.asn == 0) {
+        return;
+    }
+    para_replay_prefix_t *hint = &g_para_prefix[cur->publication_source][id];
+    cm_spin_lock(&g_para_prefix_lock, NULL);
+    if (end > 0) {
+        *hint = (para_replay_prefix_t){cur->publication_build, cur->publication_owner, file->head.first_lsn,
+            covered, end, file->head.rst_id, file->head.asn};
+    } else if (hint->build == cur->publication_build && hint->owner == cur->publication_owner &&
+        hint->rst == file->head.rst_id && hint->asn == file->head.asn && hint->first_lsn == file->head.first_lsn &&
+        hint->covered <= cur->rcy_lsn && hint->end > cur->offset && hint->end <= cur->file_limit) {
+        cur->offset = hint->end;
+    }
+    cm_spin_unlock(&g_para_prefix_lock);
+}
+
+static inline void para_log_rcy_save_prefix(para_log_rcy_cursor_t *cur)
+{
+    /* Keep the first excluded group, even if lower LSNs follow it. */
+    if (cur->bounded_files != NULL && !cur->arch_phase && cur->file_limit == (int64)cur->read_file->head.write_pos) {
+        para_log_rcy_prefix(cur, cur->read_file, cur->first_future_offset, MAX(cur->rcy_lsn, cur->replay_limit));
+    }
+}
+
 static void para_log_rcy_cursor_bind(para_log_rcy_cursor_t *cur, log_file_t *file, int32 handle, uint32 file_idx)
 {
     int64 wpos;
@@ -5581,6 +5663,10 @@ static void para_log_rcy_cursor_bind(para_log_rcy_cursor_t *cur, log_file_t *fil
         }
     }
 
+    if (cur->published_limit && cur->bounded_files != NULL && !cur->arch_phase) {
+        cur->first_future_offset = cur->file_limit;
+        para_log_rcy_prefix(cur, file, 0, 0);
+    }
     OG_LOG_RUN_INF("[PARA RCY] cursor file group=%u idx=%u %s asn=%u status=%d write_pos=%lld size=%lld "
                    "limit=%lld offset=%lld rcy_off=%llu first_lsn=%llu",
                    cur->group_id, file_idx, file->ctrl->name, file->head.asn, file->ctrl->status, wpos, fsize,
@@ -5933,6 +6019,9 @@ static status_t para_log_rcy_skip_to_next_block(para_log_rcy_cursor_t *cur, cons
      * lsn=12011970 was applied and PCN jumped 1→66). Leftover is ASN mismatch.
      */
     if (blk_end >= cur->file_limit) {
+        if (cur->published_limit && blk_end == cur->file_limit) {
+            para_log_rcy_save_prefix(cur);
+        }
         para_log_rcy_cursor_next_file(cur);
         return OG_SUCCESS;
     }
@@ -6100,6 +6189,9 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
             }
             if (para_log_rcy_try_extend_stale_wpos(cur)) {
                 continue;
+            }
+            if (cur->published_limit && cur->offset <= cur->file_limit) {
+                para_log_rcy_save_prefix(cur);
             }
             para_log_rcy_cursor_next_file(cur);
             continue;
@@ -6333,6 +6425,10 @@ static status_t para_log_rcy_cursor_load_group(para_log_rcy_cursor_t *cur)
                            cur->group_id, cur->file_idx, cur->offset, hdr->lsn);
             OG_THROW_ERROR(ERR_INVALID_BATCH, "parallel replication source prefix");
             return OG_ERROR;
+        }
+        if (cur->published_limit && !cur->arch_phase && hdr->lsn > cur->replay_limit &&
+            cur->offset < cur->first_future_offset) {
+            cur->first_future_offset = cur->offset;
         }
         if (para_log_rcy_group_before_ckpt(hdr, cur->rcy_lsn) ||
             para_log_rcy_group_foreign_gen(hdr, cur->file_first_lsn)) {
@@ -6765,9 +6861,16 @@ static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, 
             copy->head.asn = (range->flags & REDO_MB_FILE_READY) ? range->asn : OG_INVALID_ASN;
             copy->head.rst_id = range->rst_id;
             copy->head.write_pos = (uint64)range->committed_end * copy->ctrl->block_size;
-            if (copy->head.last_lsn <= rcy_lsn) {
+            /* A deferred header cannot certify the newly published suffix. */
+            if (copy->head.last_lsn <= rcy_lsn && copy->head.asn == original->head.asn &&
+                copy->head.rst_id == original->head.rst_id && copy->head.write_pos == original->head.write_pos) {
                 /* Fully checkpointed generations can be reused concurrently by
                  * the receiver; this round has no group to read from them. */
+                if (cur->published_limit && copy->head.last_lsn != 0 && copy->head.first_lsn != 0 &&
+                    copy->head.write_pos <= copy->ctrl->size &&
+                    copy->head.write_pos > copy->ctrl->block_size) {
+                    para_log_rcy_prefix(cur, copy, (int64)copy->head.write_pos, rcy_lsn);
+                }
                 copy->head.asn = OG_INVALID_ASN;
             }
             cur->files[i] = copy;
@@ -7035,6 +7138,46 @@ static status_t para_log_rcy_stream_prime(para_log_rcy_stream_t *stream)
     return para_log_rcy_idx_build_parallel(stream, workers);
 }
 
+latch_t *para_log_replay_file_latch(uint32 source, uint32 file_id)
+{
+    static latch_t files[OG_MAX_INSTANCES][OG_MAX_LOG_FILES];
+    return &files[source][file_id];
+}
+
+/* The snapshot has private heads and already excludes checkpointed slots.
+ * Pin its online generations before dropping source S. SWITCH takes source X
+ * then target X. Never reacquire source S with a file latch still held. */
+static status_t para_log_rcy_prime_standby(para_log_rcy_stream_t *stream)
+{
+    knl_session_t *session = stream->session;
+    latch_t *reader = &session->kernel->redo_source_ctx.read_latch[stream->node_id];
+    latch_t *held[OG_MAX_LOG_FILES];
+    uint32 count = 0;
+    for (uint32 i = 0; i < stream->writer_count; i++) {
+        para_log_rcy_cursor_t *cur = &stream->cursors[i];
+        for (uint32 j = 0; j < cur->compact_count; j++) {
+            if (!para_log_rcy_file_usable(cur, j)) {
+                continue;
+            }
+            uint32 id = cur->files[j]->ctrl->file_id;
+            if (id >= OG_MAX_LOG_FILES || count >= OG_MAX_LOG_FILES) {
+                return OG_ERROR;
+            }
+            held[count++] = para_log_replay_file_latch(stream->node_id, id);
+        }
+    }
+    for (uint32 i = 0; i < count; i++) {
+        cm_latch_s(held[i], session->id, OG_FALSE, NULL);
+    }
+    cm_unlatch(reader, NULL);
+    status_t status = para_log_rcy_stream_prime(stream);
+    for (uint32 i = 0; i < count; i++) {
+        cm_unlatch(held[i], NULL);
+    }
+    cm_latch_s(reader, session->id, OG_FALSE, NULL);
+    return status;
+}
+
 status_t para_log_rcy_stream_create_bounded(knl_session_t *session, uint8 node_id, uint64 rcy_lsn,
     const int32 *handles, uint64 limit, const redo_mb_snapshot_t *publication, para_log_rcy_stream_t **stream_out)
 {
@@ -7076,7 +7219,9 @@ status_t para_log_rcy_stream_create_bounded(knl_session_t *session, uint8 node_i
         stream->cursors[i].replay_limit = limit;
     }
 
-    if (para_log_rcy_stream_prime(stream) != OG_SUCCESS) {
+    bool32 standby = publication != NULL && para_log_dual_cluster_enabled(session) &&
+        DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
+    if ((standby ? para_log_rcy_prime_standby(stream) : para_log_rcy_stream_prime(stream)) != OG_SUCCESS) {
         para_log_rcy_stream_close(stream);
         return OG_ERROR;
     }

@@ -287,6 +287,18 @@ typedef struct st_para_log_dfx {
     date_t last_dump;
 } para_log_dfx_t;
 
+/* Optional per-writer copy of a contiguous suffix of synced redo. */
+#define PARA_LOG_REPL_CACHE_BYTES SIZE_K(256)
+typedef struct st_para_log_repl_cache {
+    spinlock_t lock;
+    uint32 rst_id;
+    uint32 asn;
+    uint32 file_id;
+    uint64 begin;
+    uint32 used;
+    char data[PARA_LOG_REPL_CACHE_BYTES];
+} para_log_repl_cache_t;
+
 typedef struct __attribute__((aligned(128))) st_para_log_context {
     thread_t thread;
     knl_session_t *session;
@@ -333,6 +345,7 @@ typedef struct __attribute__((aligned(128))) st_para_log_context {
         uint64 lsn; /* telemetry only; coherent with the post-sync cut */
         date_t flush_time;
     } repl_tail;
+    para_log_repl_cache_t *repl_cache;
 
     atomic32_t session_bind_cpu;
 
@@ -481,6 +494,7 @@ typedef struct st_para_log_rcy_cursor {
     log_file_t *files[CPU_SEG_MAX_NUM];
     int32 handles[CPU_SEG_MAX_NUM];
     log_file_t *bounded_files; /* private heads for an immutable standby publication */
+    int64 first_future_offset; /* first group above the bounded replay cut in this online file */
     aligned_buf_t cache;
     int64 cache_off;
     uint32 cache_valid;
@@ -677,6 +691,9 @@ bool32 para_log_rcy_stream_visit_matches(const para_log_rcy_stream_t *stream, ui
 status_t para_log_rcy_stream_create(knl_session_t *session, uint8 node_id, uint64 rcy_lsn, const int32 *handles,
                                     para_log_rcy_stream_t **stream);
 struct redo_mb_snapshot;
+latch_t *para_log_replay_file_latch(uint32 source, uint32 file_id);
+/* For a live publication the caller holds read_latch S. The index scan
+ * temporarily hands protection to the selected online files. */
 status_t para_log_rcy_stream_create_bounded(knl_session_t *session, uint8 node_id, uint64 rcy_lsn,
     const int32 *handles, uint64 limit, const struct redo_mb_snapshot *publication, para_log_rcy_stream_t **stream);
 void para_log_rcy_stream_close(para_log_rcy_stream_t *stream);

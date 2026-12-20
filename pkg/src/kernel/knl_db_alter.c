@@ -495,10 +495,6 @@ status_t db_alter_protection_mode(knl_session_t *session, knl_alterdb_def_t *def
 
     switch (def->standby.alter_standby_mode) {
         case ALTER_SET_PROTECTION:
-            if (para_log_dual_cluster_enabled(session)) {
-                OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "maximum protection with parallel dual-cluster replication");
-                return OG_ERROR;
-            }
             if (lsnd_check_protection_standby_num(session) != OG_SUCCESS) {
                 return OG_ERROR;
             }
@@ -517,6 +513,9 @@ status_t db_alter_protection_mode(knl_session_t *session, knl_alterdb_def_t *def
             cm_assert(OG_FALSE);
     }
 
+    if (ENABLE_PARA_LOG_FLUSH(session) && DB_ATTR_CLUSTER(session)) {
+        db->ctrl.core.para_protection_pending = 0;
+    }
     if (db_save_core_ctrl(session) != OG_SUCCESS) {
         CM_ABORT(0, "[DB] ABORT INFO: failed to save core control file when alter protection mode");
     }

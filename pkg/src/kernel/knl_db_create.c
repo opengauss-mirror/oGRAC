@@ -13,6 +13,8 @@
 #include "knl_db_create.h"
 #include "knl_database.h"
 #include "knl_para_archive.h"
+#include "knl_parallel_log.h"
+#include "repl_log_send.h"
 #include "knl_context.h"
 #include "knl_user.h"
 #include "knl_ctlg.h"
@@ -69,6 +71,7 @@ static void dbc_init_para_log_mode(knl_session_t *session)
     if (ENABLE_PARA_LOG_FLUSH(session)) {
         db->ctrl.core.para_log_mode = PARA_LOG_DB_MODE_PARA;
         db->ctrl.core.para_log_groups = (uint8)SYS_NUMA_GROUP_COUNT;
+        db->ctrl.core.para_protection_pending = DB_ATTR_CLUSTER(session) ? 1 : 0;
     } else {
         db->ctrl.core.para_log_mode = PARA_LOG_DB_MODE_SERIAL;
         db->ctrl.core.para_log_groups = 0;
@@ -710,7 +713,10 @@ static status_t db_record_install_info(knl_session_t *session)
         return OG_ERROR;
     }
     CM_RESTORE_STACK(session->stack);
+    /* The install record is written after OPEN but before a standby can be built. */
+    session->para_install_commit = para_log_dual_cluster_enabled(session);
     knl_commit(session);
+    session->para_install_commit = OG_FALSE;
 
     return OG_SUCCESS;
 }
@@ -762,6 +768,10 @@ status_t dbc_create_database(knl_handle_t session, knl_database_def_t *def, bool
         return OG_ERROR;
     }
 
+    /* Reject an unusable default before creating control and data files. */
+    if (para_log_dual_cluster_enabled(knl_session)) {
+        OG_RETURN_IFERR(lsnd_check_protection_standby_num(knl_session));
+    }
     kernel->db.status = DB_STATUS_CREATING;
     DB_CORE_CTRL(knl_session)->resetlogs.rst_id = 0;
     dbc_init_scn(knl_session);
