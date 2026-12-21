@@ -22,8 +22,14 @@ static bool32 para_repl_zeroes(const char *data, uint32 size)
     return OG_TRUE;
 }
 
+typedef enum en_para_repl_payload_mode {
+    PARA_REPL_PAYLOAD_VALIDATE,
+    PARA_REPL_PAYLOAD_FRAME,
+    PARA_REPL_PAYLOAD_RECOVER
+} para_repl_payload_mode_t;
+
 static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const para_repl_range_t *range,
-    const char *payload, uint32 size, uint32 mode, uint32 *complete, uint64 *max_lsn, uint64 *min_lsn)
+    const char *payload, uint32 size, para_repl_payload_mode_t mode, uint32 *complete, uint64 *max_lsn, uint64 *min_lsn)
 {
     if (range == NULL || payload == NULL || max_lsn == NULL || range->reserved != 0 ||
         !para_repl_range_follows(layout, range->lane, &range->start, &range->start, size)) {
@@ -42,7 +48,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
         if (remain < sizeof(header)) {
             /* Only a partial block's zero tail can lack a group header. */
             if (in_block == 0 || remain != block - in_block || !para_repl_zeroes(payload + offset, remain)) {
-                if (mode != 0 && (*complete != 0 || mode == 2)) {
+                if (mode != PARA_REPL_PAYLOAD_VALIDATE && (*complete != 0 || mode == PARA_REPL_PAYLOAD_RECOVER)) {
                     break;
                 }
                 return OG_ERROR;
@@ -66,7 +72,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
         if (header.size == 0) {
             uint32 padding = block - in_block;
             if (in_block == 0 || padding > remain || !para_repl_zeroes(payload + offset, padding)) {
-                if (mode == 2) {
+                if (mode == PARA_REPL_PAYLOAD_RECOVER) {
                     break;
                 }
                 return OG_ERROR;
@@ -79,13 +85,13 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
         if (actual < sizeof(header) || actual > OG_MAX_LOG_GROUP_SIZE ||
             header.asn != range->start.asn || header.rst_id != range->start.rst_id ||
             header.lsn == 0 || header.lsn == OG_INVALID_ID64) {
-            if (mode == 2) {
+            if (mode == PARA_REPL_PAYLOAD_RECOVER) {
                 break;
             }
             return OG_ERROR;
         }
         if (actual > remain || remain - actual < PARA_LOG_GROUP_CKS_SIZE) {
-            if (mode != 0 && (*complete != 0 || mode == 2)) {
+            if (mode != PARA_REPL_PAYLOAD_VALIDATE && (*complete != 0 || mode == PARA_REPL_PAYLOAD_RECOVER)) {
                 break;
             }
             return OG_ERROR;
@@ -93,7 +99,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
         uint32 checksum;
         knl_securec_check(memcpy_sp(&checksum, sizeof(checksum), payload + offset + actual, sizeof(checksum)));
         if (cm_get_checksum((void *)(payload + offset), actual) != checksum) {
-            if (mode == 2) {
+            if (mode == PARA_REPL_PAYLOAD_RECOVER) {
                 break;
             }
             return OG_ERROR;
@@ -106,7 +112,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
             *complete = offset;
         }
     }
-    if (!have_group && mode != 2) {
+    if (!have_group && mode != PARA_REPL_PAYLOAD_RECOVER) {
         return OG_ERROR;
     }
     *max_lsn = highest;
@@ -123,7 +129,8 @@ status_t para_repl_recovery_prefix(const para_repl_layout_t *layout, para_repl_r
     if (range == NULL || bytes == NULL) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, available, 2, bytes, &highest, NULL));
+    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, available,
+        PARA_REPL_PAYLOAD_RECOVER, bytes, &highest, NULL));
     range->bytes = *bytes;
     range->checksum = cm_get_checksum((void *)payload, *bytes);
     return OG_SUCCESS;
@@ -132,13 +139,8 @@ status_t para_repl_recovery_prefix(const para_repl_layout_t *layout, para_repl_r
 status_t para_repl_validate_payload(const para_repl_layout_t *layout, const para_repl_range_t *range,
     const char *payload, uint32 size, uint64 *max_lsn)
 {
-    if (range == NULL || payload == NULL || size != range->bytes ||
-        cm_get_checksum((void *)payload, size) != range->checksum) {
-        return OG_ERROR;
-    }
-    uint32 complete = 0;
-    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, size, OG_FALSE, &complete, max_lsn, NULL));
-    return complete == size ? OG_SUCCESS : OG_ERROR;
+    uint64 lowest;
+    return para_repl_payload_bounds(layout, range, payload, size, &lowest, max_lsn);
 }
 
 status_t para_repl_frame_prefix(const para_repl_layout_t *layout, para_repl_range_t *range,
@@ -148,7 +150,8 @@ status_t para_repl_frame_prefix(const para_repl_layout_t *layout, para_repl_rang
     if (range == NULL || bytes == NULL) {
         return OG_ERROR;
     }
-    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, available, OG_TRUE, bytes, &highest, NULL));
+    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, available,
+        PARA_REPL_PAYLOAD_FRAME, bytes, &highest, NULL));
     if (*bytes == 0) {
         return OG_ERROR;
     }
@@ -165,7 +168,8 @@ status_t para_repl_payload_bounds(const para_repl_layout_t *layout, const para_r
         return OG_ERROR;
     }
     uint32 complete;
-    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, size, OG_FALSE, &complete, highest, lowest));
+    OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, size,
+        PARA_REPL_PAYLOAD_VALIDATE, &complete, highest, lowest));
     return complete == size ? OG_SUCCESS : OG_ERROR;
 }
 

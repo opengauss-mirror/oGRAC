@@ -350,6 +350,8 @@ status_t arch_check_dest_service(void *attr, arch_attr_t *arch_attr, uint32 slot
 bool32 arch_has_valid_arch_dest(knl_session_t *session);
 status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_id, log_point_t point);
 bool32 arch_build_handoff(knl_session_t *session, uint64 build_id);
+/* Conservatively keep parallel archives through the BUILD/online handoff. */
+bool32 arch_build_pending_parallel(knl_session_t *session);
 void arch_reset_archfile(knl_session_t *session, uint32 replay_asn);
 bool32 arch_log_not_archived(knl_session_t *session, uint32 req_rstid, uint32 req_asn);
 void arch_get_bind_host(knl_session_t *session, const char *srv_host, char *bind_host, uint32 buf_size);

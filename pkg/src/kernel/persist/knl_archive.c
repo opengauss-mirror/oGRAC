@@ -14,6 +14,7 @@
 #include "knl_redo_mailbox.h"
 #include "knl_archive.h"
 #include "knl_para_archive.h"
+#include "repl_para_channel.h"
 #include "cm_file.h"
 #include "knl_context.h"
 #include "knl_ctrl_restore.h"
@@ -1558,7 +1559,9 @@ status_t arch_archive_file(knl_session_t *session, aligned_buf_t buf, log_file_t
             return OG_SUCCESS;
         }
     } else {
-        knl_panic(left_size > CM_CALC_ALIGN(sizeof(log_file_head_t), logfile->ctrl->block_size));
+        uint64 header_size = CM_CALC_ALIGN(sizeof(log_file_head_t), logfile->ctrl->block_size);
+        knl_panic(left_size > header_size ||
+            (para_log_dual_cluster_enabled(session) && left_size == header_size));
     }
 
     ret = sprintf_s(tmp_arch_file_name, OG_FILE_NAME_BUFFER_SIZE + 4, "%s.tmp", arch_file_name);
@@ -2400,7 +2403,9 @@ status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_
     if (!db_dual_cluster_primary(session)) {
         return OG_SUCCESS;
     }
-    if (point.asn == OG_INVALID_ASN || build_id == 0) {
+    bool32 parallel = para_log_dual_cluster_enabled(session);
+    /* Parallel checkpoint points carry a global LSN, not one lane's ASN. */
+    if (build_id == 0 || (parallel ? point.lsn == OG_INVALID_ID64 : point.asn == OG_INVALID_ASN)) {
         OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "invalid redo point for archive retention");
         return OG_ERROR;
     }
@@ -2412,7 +2417,7 @@ status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_
             OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "another standby has a pending BUILD archive handoff");
             return OG_ERROR;
         }
-        if (LOG_POINT_FILE_LT(previous.point, point)) {
+        if (parallel ? previous.point.lsn < point.lsn : LOG_POINT_FILE_LT(previous.point, point)) {
             /* Until the replacement build attaches, preserve the older range. */
             point = previous.point;
         }
@@ -2423,8 +2428,8 @@ status_t arch_build_retain(knl_session_t *session, uint32 node_id, uint64 build_
     errno_t ret = strcpy_s(hold.peer_host, sizeof(hold.peer_host), peer_host);
     knl_securec_check(ret);
     OG_RETURN_IFERR(arch_build_hold_io(session, node_id, "hold", &hold, OG_TRUE));
-    OG_LOG_RUN_INF("[ARCH] retain BUILD %llu node %u from resetlog %u ASN %u",
-        (unsigned long long)build_id, node_id, point.rst_id, point.asn);
+    OG_LOG_RUN_INF("[ARCH] retain BUILD %llu node %u from resetlog %u ASN %u LSN %llu",
+        (unsigned long long)build_id, node_id, point.rst_id, point.asn, (unsigned long long)point.lsn);
     return OG_SUCCESS;
 }
 
@@ -2445,6 +2450,22 @@ bool32 arch_build_handoff(knl_session_t *session, uint64 build_id)
     }
     OG_LOG_RUN_INF("[ARCH] hand off BUILD %llu node %u to redo sender", (unsigned long long)build_id, node_id);
     return OG_TRUE;
+}
+
+bool32 arch_build_pending_parallel(knl_session_t *session)
+{
+    arch_build_hold_t hold = {0};
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PRIMARY(&session->kernel->db)) {
+        return OG_FALSE;
+    }
+    if (BAK_IS_FULL_BUILDING(&session->kernel->backup_ctx.bak)) {
+        return OG_TRUE;
+    }
+    if (arch_build_pending(session, session->kernel->id, &hold) != OG_SUCCESS) {
+        cm_reset_error();
+        return OG_TRUE;
+    }
+    return hold.build_id != 0;
 }
 
 static bool32 arch_needed_by_backup(knl_session_t *session, uint32 asn)
@@ -2487,6 +2508,12 @@ status_t clean_arch_file(arch_ctrl_t *arch_ctrl, uint32 archived_start, uint32 a
 status_t arch_do_real_clean(knl_session_t *session, arch_proc_context_t *proc_ctx, log_point_t *rcy_point,
     log_point_t *backup_rcy, uint64 target_size, knl_alterdb_archivelog_t *def)
 {
+    log_point_t parallel_point;
+    if (proc_ctx->data_type == ARCH_DATA_TYPE_PARA && para_log_dual_cluster_enabled(session)) {
+        parallel_point = *rcy_point;
+        parallel_point.lsn = para_repl_archive_limit(session, parallel_point.lsn);
+        rcy_point = &parallel_point;
+    }
     status_t status = OG_SUCCESS;
     uint32 archived_start = arch_get_arch_start(session, session->kernel->id);
     uint32 archived_end = arch_get_arch_end(session, session->kernel->id);
@@ -2533,8 +2560,13 @@ status_t arch_do_real_clean(knl_session_t *session, arch_proc_context_t *proc_ct
             continue;
         }
 
-        if (!arch_can_be_cleaned(g_arch_func[proc_ctx->data_type].check_log_point_func,
-                                 arch_ctrl, rcy_point, backup_rcy, def)) {
+        bool32 deletable = arch_can_be_cleaned(g_arch_func[proc_ctx->data_type].check_log_point_func,
+            arch_ctrl, rcy_point, backup_rcy, def);
+        if (!deletable && proc_ctx->data_type == ARCH_DATA_TYPE_PARA && para_log_dual_cluster_enabled(session) &&
+            arch_ctrl->end_lsn == 0 && (def->all_delete || arch_ctrl->stamp <= def->until_time)) {
+            deletable = para_arch_entry_deletable(session, arch_ctrl, rcy_point->lsn);
+        }
+        if (!deletable) {
             clean_skip = OG_TRUE;
             continue;
         }
@@ -2597,6 +2629,10 @@ status_t arch_check_bak_proc_status(knl_session_t *session)
 status_t arch_clean_arch_files(knl_session_t *session, arch_proc_context_t *proc_ctx,
     knl_alterdb_archivelog_t *def, arch_clean_attr_t clean_attr)
 {
+    if (para_log_dual_cluster_enabled(session) && arch_build_pending_parallel(session)) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, ",parallel dual-cluster BUILD archives have not been handed off");
+        return OG_ERROR;
+    }
     log_point_t local_rcy_point = dtc_my_ctrl(session)->rcy_point;
     bool32 ignore_standby = session->kernel->attr.arch_ignore_standby;
     log_point_t backup_rcy_point = clean_attr.backup_rcy_point;
@@ -2855,6 +2891,25 @@ static bool32 arch_check_archfile_with_archctrl(knl_session_t *session, char *ar
     uint32 node_id;
     char tmp_name[OG_FILE_NAME_BUFFER_SIZE];
     arch_set_file_name(tmp_name, arch_path, file_name);
+    if (para_log_dual_cluster_enabled(session)) {
+        /* Parallel names include lane identity, and BUILD adds a build ID.
+         * They cannot be parsed as a serial node/rst filename. The registered
+         * absolute path is authoritative, including archives of other sources. */
+        for (uint32 source = 0; source < session->kernel->db.ctrl.core.node_count; source++) {
+            uint32 start = arch_get_arch_start(session, source);
+            uint32 end = arch_get_arch_end(session, source);
+            if (start >= OG_MAX_ARCH_NUM || end >= OG_MAX_ARCH_NUM) {
+                return OG_FALSE; /* unknown catalog is not evidence of an orphan */
+            }
+            for (uint32 slot = start; slot != end; slot = (slot + 1) % OG_MAX_ARCH_NUM) {
+                arch_ctrl_t *entry = db_get_arch_ctrl(session, slot, source);
+                if (entry != NULL && entry->recid != 0 && strcmp(tmp_name, entry->name) == 0) {
+                    return OG_FALSE;
+                }
+            }
+        }
+        return OG_TRUE;
+    }
     char *pos;
     while (*file_name != '_' && *file_name != '\0') {
         file_name++;
@@ -2966,6 +3021,12 @@ static status_t arch_clean_abnormal_file(knl_session_t *session)
 
 status_t arch_force_clean(knl_session_t *session, knl_alterdb_archivelog_t *def)
 {
+    /* Include DELETE ABNORMAL: it otherwise bypasses the normal backup check. */
+    if (para_log_dual_cluster_enabled(session) &&
+        (arch_build_pending_parallel(session) || arch_check_bak_proc_status(session) != OG_SUCCESS)) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, ",cannot clean archives during parallel dual-cluster BUILD/handoff");
+        return OG_ERROR;
+    }
     if (def->delete_abnormal) {
         return arch_clean_abnormal_file(session);
     }

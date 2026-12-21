@@ -36,12 +36,17 @@ status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_l
 void para_arch_detach_recovery(para_log_rcy_cursor_t *cur);
 status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
     int32 *handle, device_type_t *type, log_file_head_t *head);
+status_t para_arch_open_replica_checked(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
+    int32 *handle, device_type_t *type, log_file_head_t *head);
+bool32 para_arch_file_missing(device_type_t type, const char *name);
+uint32 para_arch_entry_lane(const arch_ctrl_t *entry);
 
 bool32 arch_need_archive_para(arch_proc_context_t *proc_ctx, log_context_t *redo_ctx);
 void arch_para_archive(knl_session_t *session, arch_proc_context_t *proc_ctx);
 bool32 arch_log_point_para(log_point_t curr_rcy_point, log_point_t *rcy_point, log_point_t *backup_rcy,
                            bool32 force_delete);
 void arch_auto_clean_para(arch_proc_context_t *proc_ctx);
+bool32 para_arch_entry_deletable(knl_session_t *session, const arch_ctrl_t *entry, uint64 rcy_lsn);
 
 #ifdef __cplusplus
 }

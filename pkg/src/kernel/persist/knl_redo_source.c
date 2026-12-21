@@ -48,6 +48,8 @@ void redo_source_init(knl_session_t *session)
     for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
         dls_init_spinlock(&ctx->writer_lock[i], DR_TYPE_DATABASE, DR_ID_DATABASE_CTRL, i + 2);
         dls_init_latch(&ctx->recovery_lrp_latch[i], DR_TYPE_DATABASE, DR_ID_DATABASE_CTRL, OG_MAX_INSTANCES + i + 2);
+        dls_init_latch(&ctx->para_publication_latch[i], DR_TYPE_DATABASE, DR_ID_DATABASE_CTRL,
+            2 * OG_MAX_INSTANCES + i + 2);
     }
 }
 
@@ -142,7 +144,9 @@ static status_t redo_source_begin_write_internal(knl_session_t *session, uint32 
         } else {
             bool32 exists = OG_FALSE;
             status = redo_mailbox_recover(session, node_id, snapshot, &exists);
-            if (status == OG_SUCCESS && exists && (snapshot->flags & REDO_MB_FINAL) && !switchover) {
+            if (status == OG_SUCCESS && exists && (snapshot->flags & REDO_MB_FINAL) && !switchover &&
+                !(para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+                  (snapshot->flags & REDO_MB_PARALLEL))) {
                 status = OG_ERROR;
             }
             free(snapshot);

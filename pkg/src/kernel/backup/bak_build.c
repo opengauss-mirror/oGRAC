@@ -29,6 +29,11 @@ static status_t bak_set_build_params(knl_session_t *session, bak_t *bak, cs_pipe
     char ipstr[CM_MAX_IP_LEN];
     errno_t ret;
 
+    if (para_log_dual_cluster_enabled(session) && (ctrl->is_increment || ctrl->is_repair)) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "incremental/repair BUILD with parallel dual-cluster redo");
+        return OG_ERROR;
+    }
+
     bak->record.start_time = (uint64)cm_now();
     bak->is_building = OG_TRUE;
     bak->record.log_only = OG_FALSE;
@@ -594,6 +599,11 @@ static status_t bak_build_connect(knl_session_t *session)
     char server_host[OG_HOST_NAME_BUFFER_SIZE];
     char bind_host[OG_HOST_NAME_BUFFER_SIZE];
     int32 ret;
+
+    if (para_log_dual_cluster_enabled(session) && session->kernel->attr.primary_repl_addr[0] == '\0') {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "PRIMARY_REPL_ADDR is required for parallel dual-cluster BUILD");
+        return OG_ERROR;
+    }
 
     if (db_dual_cluster_enabled(session) && session->kernel->attr.primary_repl_addr[0] != '\0') {
         // cluster standby build is decoupled from redo transport, connect to the primary
@@ -1340,8 +1350,14 @@ static status_t rst_load_ctrlfile(knl_session_t *session)
         return OG_ERROR;
     }
 
-    node->archived_start = 0;
-    node->archived_end = 0;
+    /* Parallel resume still needs the local source's catalog to reclaim its files. */
+    if (!para_log_dual_cluster_enabled(session) || BAK_IS_DBSOTR(bak)) {
+        node->archived_start = 0;
+        node->archived_end = 0;
+    } else if (db->ctrl.core.build_completed) {
+        OG_LOG_RUN_ERR("[BUILD PARA] refusing to resume over a completed database");
+        return OG_ERROR;
+    }
     db->ctrl.core.build_completed = OG_FALSE;
     db->ctrl.core.db_role = bak->is_building ? REPL_ROLE_PHYSICAL_STANDBY : REPL_ROLE_PRIMARY;
 
@@ -1389,6 +1405,9 @@ static status_t rst_check_ctrl_file(knl_session_t *session)
         return OG_ERROR;
     }
     OG_LOG_RUN_INF("[BUILD] check file amount/name successfully");
+    if (para_log_dual_cluster_enabled(session) && !BAK_IS_DBSOTR(bak)) {
+        OG_RETURN_IFERR(rst_reset_para_build_archives(session));
+    }
     bak->ctrlfile_completed = OG_TRUE;
 
     return OG_SUCCESS;
@@ -1409,6 +1428,14 @@ static status_t rst_build_restore(knl_session_t *session, bool32 *file_start_ack
     }
 
     if (rst_build_head(session) != OG_SUCCESS) {
+        /* The writer waits for head_is_built here. Roll back this trailer even
+         * if the transport failed after VERIFIED but before FILE_END. */
+        bak_t *bak = &session->kernel->backup_ctx.bak;
+        if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak) &&
+            __atomic_load_n(&bak->redo_layout_restore_ready, __ATOMIC_ACQUIRE) &&
+            session->kernel->db.ctrl.core.redo_build_id != 0 && rst_reset_para_build_archives(session) != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[BUILD PARA] failed to reclaim archives after HEAD failure");
+        }
         return OG_ERROR;
     }
 

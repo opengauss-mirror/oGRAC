@@ -32,6 +32,7 @@ typedef struct st_para_repl_file_map {
     const log_file_ctrl_t *ctrl;
     uint32 lane;
     uint32 slot;
+    int32 source_status; /* private frozen-source diagnostic; zero for ordinary layouts, never persisted */
 } para_repl_file_map_t;
 
 typedef struct st_para_repl_layout {

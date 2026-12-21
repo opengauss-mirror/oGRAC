@@ -15,6 +15,7 @@
 #include "srv_instance.h"
 #include "knl_redo_source.h"
 #include "knl_redo_mailbox.h"
+#include "repl_para_publish.h"
 #include "cm_cpu.h"
 #include "load_others.h"
 #include "load_kernel.h"
@@ -1673,6 +1674,10 @@ status_t srv_instance_loop(void)
 
         srv_process_record_backup_task();
         knl_session_t *mailbox_session = g_instance->kernel.sessions[SESSION_ID_KERNEL];
+        if (para_log_dual_cluster_enabled(mailbox_session) &&
+            para_repl_refresh_peer_state(mailbox_session) != OG_SUCCESS) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[PARA REPL] peer publication cache refresh pending");
+        }
         if (db_dual_cluster_standby(mailbox_session) && DB_IS_CLUSTER(mailbox_session) &&
             mailbox_session->kernel->db.status >= DB_STATUS_MOUNT && rc_is_master() &&
             redo_mailbox_poll(mailbox_session) != OG_SUCCESS) {

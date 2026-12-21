@@ -20,6 +20,8 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_para_archive.h"
+#include "repl_para_channel.h"
+#include "repl_para_publish.h"
 #include "knl_context.h"
 #include "knl_db_ctrl.h"
 #include "dtc_database.h"
@@ -31,6 +33,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+extern raw_device_op_t g_raw_device_op;
 
 uint32 arch_get_arch_start(knl_session_t *session, uint32 node_id);
 uint32 arch_get_arch_end(knl_session_t *session, uint32 node_id);
@@ -138,6 +143,15 @@ static uint32 para_arch_ctrl_identity(arch_ctrl_t *ctrl, bool32 update, uint32 g
     }
     (void)memcpy_sp(&stored, sizeof(stored), ctrl->reserve, sizeof(uint32));
     return stored;
+}
+
+uint32 para_arch_entry_lane(const arch_ctrl_t *entry)
+{
+    uint32 lane = OG_INVALID_ID32;
+    if (entry != NULL) {
+        knl_securec_check(memcpy_sp(&lane, sizeof(lane), entry->reserve, sizeof(lane)));
+    }
+    return lane;
 }
 
 static status_t para_arch_build_name(char *buf, uint32 buf_size, const char *dest, const char *format, uint32 node_id,
@@ -675,6 +689,9 @@ void arch_para_archive(knl_session_t *session, arch_proc_context_t *proc_ctx)
         return;
     }
     header_only = para_arch_header_only(file->head.write_pos, file->ctrl->block_size);
+    if (para_log_dual_cluster_enabled(session)) {
+        header_only = OG_FALSE; /* keep the file-ID/ASN bridge for reconnect */
+    }
     incoming = header_only ? 0 : file->head.write_pos;
     curr = (proc_ctx->curr_arch_size < 0) ? 0 : (uint64)proc_ctx->curr_arch_size;
     slot_full = para_arch_ring_full(session, node_id);
@@ -745,6 +762,9 @@ void arch_para_archive(knl_session_t *session, arch_proc_context_t *proc_ctx)
 
 static bool32 para_arch_backup_blocks(knl_session_t *session)
 {
+    if (arch_build_pending_parallel(session)) {
+        return OG_TRUE;
+    }
     if (para_arch_local_backup_running(session)) {
         return OG_TRUE;
     }
@@ -769,6 +789,17 @@ static bool32 para_arch_clean_goal(uint64 max_size, uint64 curr, uint64 incoming
         return OG_FALSE;
     }
     return OG_TRUE;
+}
+
+bool32 para_arch_entry_deletable(knl_session_t *session, const arch_ctrl_t *entry, uint64 rcy_lsn)
+{
+    if (entry->end_lsn == 0 && entry->blocks == 1 && entry->block_size >= sizeof(log_file_head_t) &&
+        (entry->real_size == 0 || entry->real_size == entry->block_size)) {
+        uint32 lane;
+        knl_securec_check(memcpy_sp(&lane, sizeof(lane), entry->reserve, sizeof(lane)));
+        return para_repl_archive_empty_consumed(session, lane, entry->rst_id, entry->asn);
+    }
+    return para_arch_end_lsn_deletable(entry->end_lsn, rcy_lsn);
 }
 
 void arch_auto_clean_para(arch_proc_context_t *proc_ctx)
@@ -800,6 +831,7 @@ void arch_auto_clean_para(arch_proc_context_t *proc_ctx)
         para_arch_log_stop("backup", node_id, curr, max_size, OG_FALSE);
         return;
     }
+    rcy_lsn = para_repl_archive_limit(session, rcy_lsn);
     if (noslot) {
         reason = "noslot";
     } else if (nospace) {
@@ -830,7 +862,7 @@ void arch_auto_clean_para(arch_proc_context_t *proc_ctx)
             (void)db_save_arch_ctrl(session, start, node_id, start, end);
             continue;
         }
-        if (!para_arch_end_lsn_deletable(arch_ctrl->end_lsn, rcy_lsn)) {
+        if (!para_arch_entry_deletable(session, arch_ctrl, rcy_lsn)) {
             OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_10,
                                  "[PARA ARCH] clean keep reason=end_lsn node=%u group=%u asn=%u end_lsn=%llu "
                                  "rcy_lsn=%llu",
@@ -849,7 +881,7 @@ void arch_auto_clean_para(arch_proc_context_t *proc_ctx)
                 if (para_arch_clean_goal(max_size, curr, incoming, lower, threshold, OG_FALSE)) {
                     break;
                 }
-                if (later != NULL && later->recid != 0 && para_arch_end_lsn_deletable(later->end_lsn, rcy_lsn)) {
+                if (later != NULL && later->recid != 0 && para_arch_entry_deletable(session, later, rcy_lsn)) {
                     if (clean_arch_file(later, start, end, &dummy_rcy, &dummy_bak) != OG_SUCCESS) {
                         loc = (loc + 1) % OG_MAX_ARCH_NUM;
                         steps++;
@@ -919,8 +951,57 @@ static bool32 para_arch_asn_online(const para_log_rcy_cursor_t *cur, uint32 rst_
     return OG_FALSE;
 }
 
-status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
-    int32 *handle, device_type_t *type, log_file_head_t *head)
+/* A false existence Boolean also means storage failure. Only a successful
+ * directory enumeration, or ENOENT under an accessible local parent, proves
+ * absence. This helper is used exclusively by the gated replication reader. */
+bool32 para_arch_file_missing(device_type_t type, const char *name)
+{
+    const char *base = strrchr(name, '/');
+    if (base == NULL || base == name || base[1] == '\0') {
+        return OG_FALSE;
+    }
+    char parent[OG_FILE_NAME_BUFFER_SIZE];
+    size_t length = (size_t)(base - name);
+    if (length >= sizeof(parent)) {
+        return OG_FALSE;
+    }
+    knl_securec_check(memcpy_sp(parent, sizeof(parent), name, length));
+    parent[length] = '\0';
+    if (type == DEV_TYPE_FILE) {
+        struct stat info;
+        if (stat(name, &info) == 0 || errno != ENOENT) {
+            return OG_FALSE;
+        }
+        return stat(parent, &info) == 0 && S_ISDIR(info.st_mode);
+    }
+    if (type != DEV_TYPE_RAW || g_raw_device_op.raw_open_dir == NULL ||
+        g_raw_device_op.raw_read_dir == NULL || g_raw_device_op.raw_close_dir == NULL) {
+        return OG_FALSE;
+    }
+    raw_dir_handle dir = g_raw_device_op.raw_open_dir(parent);
+    if (dir == NULL) {
+        return OG_FALSE;
+    }
+    bool32 missing = OG_FALSE;
+    for (uint32 count = 0; count < OG_MAX_ARCH_NUM + OG_MAX_LOG_FILES; count++) {
+        raw_dirent_t entry;
+        raw_dir_item_t result = NULL;
+        if (g_raw_device_op.raw_read_dir(dir, &entry, &result) != OG_SUCCESS) {
+            break;
+        }
+        if (result == NULL) {
+            missing = OG_TRUE;
+            break;
+        }
+        if (strcmp(result->d_name, base + 1) == 0) {
+            break;
+        }
+    }
+    return g_raw_device_op.raw_close_dir(dir) == OG_SUCCESS && missing;
+}
+
+static status_t para_arch_open_replica_internal(knl_session_t *session, uint32 node, uint32 lane,
+    uint32 rst_id, uint32 asn, int32 *handle, device_type_t *type, log_file_head_t *head, bool32 diagnose)
 {
     if (!para_log_dual_cluster_enabled(session) || node >= OG_MAX_INSTANCES || lane >= CPU_SEG_MAX_NUM) {
         return OG_ERROR;
@@ -939,14 +1020,21 @@ status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane
             continue;
         }
         *type = arch_get_device_type(candidate.name);
-        OG_RETURN_IFERR(cm_open_device(candidate.name, *type, knl_redo_io_flag(session), handle));
+        if (cm_open_device(candidate.name, *type, knl_redo_io_flag(session), handle) != OG_SUCCESS) {
+            return diagnose && para_arch_file_missing(*type, candidate.name) ? PARA_REPL_SOURCE_LOST : OG_ERROR;
+        }
         aligned_buf_t buffer;
         uint32 block = candidate.block_size;
-        if (block < sizeof(*head) || cm_aligned_malloc(block, "parallel replica archive", &buffer) != OG_SUCCESS) {
+        if (block < sizeof(*head)) {
+            cm_close_device(*type, handle);
+            return diagnose ? PARA_REPL_SOURCE_CORRUPT : OG_ERROR;
+        }
+        if (cm_aligned_malloc(block, "parallel replica archive", &buffer) != OG_SUCCESS) {
             cm_close_device(*type, handle);
             return OG_ERROR;
         }
         status_t status = cm_read_device(*type, *handle, 0, buffer.aligned_buf, block);
+        bool32 read = status == OG_SUCCESS;
         if (status == OG_SUCCESS) {
             knl_securec_check(memcpy_sp(head, sizeof(*head), buffer.aligned_buf, sizeof(*head)));
             status = log_verify_head_checksum(session, head, candidate.name);
@@ -957,9 +1045,39 @@ status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane
             return OG_SUCCESS;
         }
         cm_close_device(*type, handle);
-        return OG_ERROR;
+        return diagnose && read ? PARA_REPL_SOURCE_CORRUPT : OG_ERROR;
     }
     return OG_EAGAIN;
+}
+
+status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
+    int32 *handle, device_type_t *type, log_file_head_t *head)
+{
+    return para_arch_open_replica_internal(session, node, lane, rst_id, asn, handle, type, head, OG_FALSE);
+}
+
+status_t para_arch_open_replica_checked(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
+    int32 *handle, device_type_t *type, log_file_head_t *head)
+{
+    if (!para_log_dual_cluster_enabled(session)) {
+        return OG_ERROR;
+    }
+    return para_arch_open_replica_internal(session, node, lane, rst_id, asn, handle, type, head, OG_TRUE);
+}
+
+static void para_arch_report_recovery_damage(knl_session_t *session, uint32 node, para_log_rcy_cursor_t *cur,
+    const arch_ctrl_t *entry, uint32 reason)
+{
+    if (!para_log_dual_cluster_enabled(session) || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db) ||
+        !cur->published_limit || cur->publication_session == NULL || entry == NULL ||
+        entry->end_lsn == 0 || entry->end_lsn == OG_INVALID_ID64) return;
+    dtc_node_ctrl_t control;
+    /* A cursor racing a newer checkpoint may have selected a now-unneeded
+     * archive. Restart that window rather than quarantining the current source. */
+    if (redo_mailbox_read_node(session, node, &control) == OG_SUCCESS && entry->end_lsn > control.rcy_point.lsn) {
+        (void)para_repl_report_damage(session, node, cur->group_id, reason,
+            cur->publication_owner, cur->publication_build);
+    }
 }
 
 status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *cur)
@@ -1056,6 +1174,9 @@ status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_l
         slot->ctrl.type = type;
         if (cm_open_device(arch_ctrl->name, type, knl_redo_io_flag(session), &slot->handle) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[PARA RCY] failed to open archive %s", arch_ctrl->name);
+            if (para_log_dual_cluster_enabled(session) && para_arch_file_missing(type, arch_ctrl->name)) {
+                para_arch_report_recovery_damage(session, node_id, cur, arch_ctrl, PARA_REPL_REPAIR_ARCHIVE_LOST);
+            }
             cur->arch_count = i;
             para_arch_detach_recovery(cur);
             free(picked);
@@ -1064,6 +1185,19 @@ status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_l
         }
         if (cm_read_device(type, slot->handle, 0, &slot->file.head, (int32)sizeof(log_file_head_t)) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[PARA RCY] failed to read archive head %s", arch_ctrl->name);
+            cur->arch_count = i + 1;
+            para_arch_detach_recovery(cur);
+            free(picked);
+            free(items);
+            return OG_ERROR;
+        }
+        if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db) &&
+            cur->published_limit && (log_verify_head_checksum(session, &slot->file.head, arch_ctrl->name) != OG_SUCCESS ||
+            slot->file.head.rst_id != arch_ctrl->rst_id || slot->file.head.asn != arch_ctrl->asn ||
+            slot->file.head.block_size != arch_ctrl->block_size || slot->file.head.block_size < sizeof(log_file_head_t) ||
+            slot->file.head.write_pos < (uint64)slot->file.head.block_size ||
+            slot->file.head.write_pos % slot->file.head.block_size != 0 || slot->file.head.cmp_algorithm != COMPRESS_NONE)) {
+            para_arch_report_recovery_damage(session, node_id, cur, arch_ctrl, PARA_REPL_REPAIR_REPLAY_CORRUPT);
             cur->arch_count = i + 1;
             para_arch_detach_recovery(cur);
             free(picked);

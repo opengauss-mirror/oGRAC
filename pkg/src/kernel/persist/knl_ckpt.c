@@ -1648,8 +1648,11 @@ static void ckpt_stage_flushed_source_rcy(knl_session_t *session, ckpt_group_t *
     cm_unlatch(&ckpt->source_rcy_latch, NULL);
 }
 
-static bool32 ckpt_reuse_covered(const log_point_t *rcy, const log_point_t *target)
+static bool32 ckpt_reuse_covered(knl_session_t *session, const log_point_t *rcy, const log_point_t *target)
 {
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return rcy->lsn >= target->lsn;
+    }
     return rcy->lfn >= target->lfn && rcy->rst_id >= target->rst_id &&
         (rcy->rst_id > target->rst_id || rcy->asn > target->asn ||
         (rcy->asn == target->asn && rcy->block_id > target->block_id));
@@ -1729,7 +1732,7 @@ static void ckpt_publish_source_rcy(knl_session_t *session)
         }
         const log_point_t *point = &ready->source_rcy_points[i];
         cm_spin_lock(&ckpt->lock, NULL);
-        if (ckpt->reuse_pending[i] && ckpt_reuse_covered(point, &ckpt->reuse_targets[i])) {
+        if (ckpt->reuse_pending[i] && ckpt_reuse_covered(session, point, &ckpt->reuse_targets[i])) {
             ckpt->reuse_pending[i] = OG_FALSE;
         }
         cm_spin_unlock(&ckpt->lock);
@@ -2448,7 +2451,7 @@ status_t ckpt_request_reuse(knl_session_t *session, uint32 node_id, const log_po
     if (target != NULL) {
         OG_RETURN_IFERR(redo_mailbox_read_node(session, node_id, &saved));
     }
-    bool32 pending = target != NULL && !ckpt_reuse_covered(&saved.rcy_point, target);
+    bool32 pending = target != NULL && !ckpt_reuse_covered(session, &saved.rcy_point, target);
     cm_spin_lock(&ckpt->lock, NULL);
     ckpt->reuse_pending[node_id] = pending;
     if (pending) {

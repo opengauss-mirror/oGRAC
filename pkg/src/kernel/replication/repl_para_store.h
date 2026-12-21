@@ -22,6 +22,8 @@ typedef struct st_para_repl_store {
     log_file_head_t heads[CPU_SEG_MAX_NUM];
     para_repl_lane_progress_t lanes[CPU_SEG_MAX_NUM];
     bool32 initialized[CPU_SEG_MAX_NUM];
+    uint32 failure_stage[CPU_SEG_MAX_NUM]; /* written only by the lane's IO worker */
+    uint32 repair_reason[CPU_SEG_MAX_NUM]; /* local durable-state validation only */
     spinlock_t metadata_lock;
     latch_t publication_latch;
     redo_mb_snapshot_t *mailbox;
@@ -40,6 +42,7 @@ status_t para_repl_store_open(knl_session_t *session, const para_repl_layout_t *
 void para_repl_store_close(knl_session_t *session, para_repl_store_t **store);
 status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store, uint32 lane,
     para_repl_pos_t *position);
+status_t para_repl_store_repair(knl_session_t *session, para_repl_store_t *store, uint32 lane);
 status_t para_repl_store_append(knl_session_t *session, para_repl_store_t *store,
     const para_repl_range_t *range, const char *payload, uint32 size, para_repl_pos_t *durable);
 status_t para_repl_store_switch(knl_session_t *session, para_repl_store_t *store, uint32 lane,
@@ -56,6 +59,9 @@ status_t para_repl_source_certify(knl_session_t *session, uint64 lsn);
 status_t para_repl_source_prefix(knl_session_t *session, const para_repl_layout_t *layout,
     const para_repl_pos_t *received, const para_repl_pos_t *ends, uint64 ceiling, uint64 *safe,
     status_t (*poll)(void *), void *argument);
+status_t para_repl_source_prefix_checked(knl_session_t *session, const para_repl_layout_t *layout,
+    const para_repl_pos_t *received, const para_repl_pos_t *ends, uint64 ceiling, uint64 *safe,
+    status_t (*poll)(void *), void *argument, uint32 *failed_lane);
 status_t para_repl_restore_head(knl_session_t *session, uint32 source, uint32 file_id,
     const redo_mb_snapshot_t *snapshot, int32 handle, log_file_head_t *head);
 #endif

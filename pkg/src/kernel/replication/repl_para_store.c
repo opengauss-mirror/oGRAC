@@ -18,6 +18,9 @@
 #include "dtc_database.h"
 #include "knl_para_archive.h"
 
+static status_t para_repl_restore_head_internal(knl_session_t *session, uint32 source, uint32 file_id,
+    const redo_mb_snapshot_t *snapshot, int32 handle, log_file_head_t *head, uint32 *repair_reason);
+
 static status_t para_repl_store_handle(knl_session_t *session, para_repl_store_t *store, uint32 file_id)
 {
     if (store->handles[file_id] != OG_INVALID_HANDLE) {
@@ -27,11 +30,15 @@ static status_t para_repl_store_handle(knl_session_t *session, para_repl_store_t
     return cm_open_device(ctrl->name, ctrl->type, knl_redo_io_flag(session), &store->handles[file_id]);
 }
 
-static bool32 para_repl_store_ready(para_repl_store_t *store)
+static bool32 para_repl_store_ready(knl_session_t *session, para_repl_store_t *store)
 {
+    if (__atomic_load_n(&session->kernel->redo_source_ctx.para_repair_sources, __ATOMIC_ACQUIRE) &
+        (UINT64_C(1) << store->layout->source)) {
+        return OG_FALSE;
+    }
     cm_spin_lock(&store->metadata_lock, NULL);
     bool32 ready = store->initialized_mask == para_repl_all_lanes(store->layout->lane_count) &&
-        store->published_revision != 0;
+        store->published_revision != 0 && !(store->mailbox->flags & REDO_MB_REBUILD);
     cm_spin_unlock(&store->metadata_lock);
     return ready;
 }
@@ -89,7 +96,7 @@ status_t para_repl_store_open(knl_session_t *session, const para_repl_layout_t *
         /* Fence older publishers by advancing the epoch. Reconnection alone
          * does not invalidate the already durable certificate; SWITCH revokes
          * it before reusing any covered file. */
-        if (redo_mailbox_save(session, store->mailbox) != OG_SUCCESS) {
+        if (!(store->mailbox->flags & REDO_MB_FINAL) && redo_mailbox_save(session, store->mailbox) != OG_SUCCESS) {
             para_repl_store_close(session, &store);
             return OG_ERROR;
         }
@@ -170,10 +177,50 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
     if (lane >= store->layout->lane_count) {
         return OG_ERROR;
     }
+    /* Other lane workers can quarantine the shared source while this QUERY is
+     * running. Read the runtime flag and its reason as one metadata snapshot. */
+    uint32 reason = PARA_REPL_REPAIR_NONE;
+    cm_spin_lock(&store->metadata_lock, NULL);
+    bool32 quarantined = (store->mailbox->flags & REDO_MB_REBUILD) != 0;
+    if (quarantined) {
+        knl_securec_check(memcpy_sp(&reason, sizeof(reason),
+            store->mailbox->last_batch_digest + PARA_REPL_REPAIR_REASON_OFFSET, sizeof(reason)));
+    }
+    cm_spin_unlock(&store->metadata_lock);
+    if (!quarantined && (__atomic_load_n(&session->kernel->redo_source_ctx.para_repair_sources, __ATOMIC_ACQUIRE) &
+        (UINT64_C(1) << store->layout->source))) {
+        redo_mb_snapshot_t *copy = malloc(sizeof(*copy));
+        if (copy == NULL) {
+            return OG_ERROR;
+        }
+        bool32 exists;
+        status_t status = redo_mailbox_load(session, store->layout->source, copy, &exists);
+        if (status == OG_SUCCESS && exists && copy->owner_epoch == store->mailbox->owner_epoch &&
+            (copy->flags & REDO_MB_REBUILD) && para_repl_mailbox_check(session, copy) == OG_SUCCESS) {
+            quarantined = OG_TRUE;
+            knl_securec_check(memcpy_sp(&reason, sizeof(reason),
+                copy->last_batch_digest + PARA_REPL_REPAIR_REASON_OFFSET, sizeof(reason)));
+        }
+        free(copy);
+        if (!quarantined) {
+            return status == OG_SUCCESS ? OG_EAGAIN : status;
+        }
+    }
+    if (!quarantined && store->recovery != NULL && (store->recovery->flags & REDO_MB_REBUILD)) {
+        quarantined = OG_TRUE;
+        knl_securec_check(memcpy_sp(&reason, sizeof(reason),
+            store->recovery->last_batch_digest + PARA_REPL_REPAIR_REASON_OFFSET, sizeof(reason)));
+    }
+    if (quarantined) {
+        store->repair_reason[lane] = reason > PARA_REPL_REPAIR_NONE && reason < PARA_REPL_REPAIR_REASON_COUNT ?
+            reason : PARA_REPL_REPAIR_COMMITTED_LOST;
+        return OG_ERROR;
+    }
     if (store->initialized[lane]) {
         *position = store->lanes[lane].durable;
         return OG_SUCCESS;
     }
+    store->repair_reason[lane] = PARA_REPL_REPAIR_NONE;
     bool32 found = OG_FALSE;
     const para_repl_lane_layout_t *map = &store->layout->lanes[lane];
     for (uint32 slot = 0; slot < map->file_count; slot++) {
@@ -189,12 +236,19 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
         aligned_buf_t buffer;
         OG_RETURN_IFERR(cm_aligned_malloc(ctrl->block_size, "parallel replica baseline", &buffer));
         status_t status = cm_read_device(ctrl->type, store->handles[id], 0, buffer.aligned_buf, ctrl->block_size);
+        bool32 readable_head = status == OG_SUCCESS;
         log_file_head_t head;
         if (status == OG_SUCCESS) {
             knl_securec_check(memcpy_sp(&head, sizeof(head), buffer.aligned_buf, sizeof(head)));
             status = log_verify_head_checksum(session, &head, (char *)ctrl->name);
         }
         cm_aligned_free(&buffer);
+        if (status == OG_SUCCESS && head.asn != 0 && head.asn != OG_INVALID_ASN && log_head_file_id(&head) != id) {
+            /* A checksum-valid head from another physical slot is not a torn
+             * header. Reconstructing it could silently adopt another lane. */
+            store->repair_reason[lane] = PARA_REPL_REPAIR_INVALID_BASELINE;
+            return OG_ERROR;
+        }
         const redo_mb_file_t *intent = store->recovery == NULL ? NULL : &store->recovery->files[id];
         if (store->recovery != NULL && (status != OG_SUCCESS || head.block_size != ctrl->block_size ||
             head.write_pos < CM_CALC_ALIGN(sizeof(head), ctrl->block_size) ||
@@ -203,8 +257,11 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
              head.write_pos < (uint64)intent->committed_end * ctrl->block_size) ||
             (intent->asn != 0 && intent->asn != OG_INVALID_ASN &&
              (head.rst_id != intent->rst_id || head.asn != intent->asn)))) {
-            status = para_repl_restore_head(session, store->layout->source, id, store->recovery,
-                store->handles[id], &head);
+            status = para_repl_restore_head_internal(session, store->layout->source, id, store->recovery,
+                store->handles[id], &head, &store->repair_reason[lane]);
+        }
+        if (status != OG_SUCCESS && store->recovery == NULL && readable_head) {
+            store->repair_reason[lane] = PARA_REPL_REPAIR_INVALID_BASELINE;
         }
         OG_RETURN_IFERR(status);
         if (head.asn == 0 || head.asn == OG_INVALID_ASN) {
@@ -212,7 +269,18 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
         }
         para_repl_pos_t candidate = {head.rst_id, head.asn, id, 0, head.write_pos};
         if (!para_repl_position_valid(store->layout, lane, &candidate) || head.block_size != ctrl->block_size) {
+            store->repair_reason[lane] = PARA_REPL_REPAIR_INVALID_BASELINE;
             return OG_ERROR;
+        }
+        for (uint32 prev = 0; prev < slot; prev++) {
+            /* This worker exclusively owns every file in the lane. Check old
+             * generations too, not just whichever slot currently has max ASN. */
+            const redo_mb_file_t *seen = &store->mailbox->files[map->file_ids[prev]];
+            if ((seen->flags & REDO_MB_FILE_READY) && seen->rst_id == candidate.rst_id &&
+                seen->asn == candidate.asn) {
+                store->repair_reason[lane] = PARA_REPL_REPAIR_DUPLICATE_GENERATION;
+                return OG_ERROR;
+            }
         }
         uint64 covered = 0;
         if (store->recovery != NULL && (store->recovery->flags & REDO_MB_CERTIFICATE) &&
@@ -220,6 +288,7 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
             uint64 floor = intent->last_lfn & REDO_MB_PARA_BLOCK_MASK;
             if (!(intent->flags & REDO_MB_FILE_READY) || intent->rst_id != head.rst_id || intent->asn != head.asn ||
                 floor > head.write_pos / ctrl->block_size) {
+                store->repair_reason[lane] = PARA_REPL_REPAIR_COMMITTED_LOST;
                 return OG_ERROR;
             }
             covered = REDO_MB_PARA_COVERED | floor;
@@ -234,12 +303,10 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
             found = OG_TRUE;
             *position = candidate;
             store->heads[lane] = head;
-        } else if (candidate.rst_id == position->rst_id && candidate.asn == position->asn) {
-            /* Two physical slots cannot own the same generation within a lane. */
-            return OG_ERROR;
         }
     }
     if (!found) {
+        store->repair_reason[lane] = PARA_REPL_REPAIR_NO_BASELINE;
         OG_LOG_RUN_ERR("[PARA REPL] source %u lane %u has no trusted file baseline", store->layout->source, lane);
         return OG_ERROR;
     }
@@ -262,20 +329,57 @@ status_t para_repl_store_query(knl_session_t *session, para_repl_store_t *store,
     return OG_SUCCESS;
 }
 
+status_t para_repl_store_repair(knl_session_t *session, para_repl_store_t *store, uint32 lane)
+{
+    /* An uninitialized store has no authoritative snapshot to quarantine.
+     * Its missing baseline already prevents every replay admission. */
+    cm_spin_lock(&store->metadata_lock, NULL);
+    bool32 baseline = store->recovery != NULL || store->published_revision != 0;
+    cm_spin_unlock(&store->metadata_lock);
+    if (!baseline || (store->recovery != NULL && (store->recovery->flags & REDO_MB_REBUILD))) {
+        return OG_SUCCESS;
+    }
+    cm_latch_x(&store->publication_latch, session->id, NULL);
+    cm_spin_lock(&store->metadata_lock, NULL);
+    uint64 owner = store->mailbox->owner_epoch;
+    uint32 reason = store->repair_reason[lane];
+    store->mailbox->flags |= REDO_MB_REBUILD;
+    knl_securec_check(memcpy_sp(store->mailbox->last_batch_digest + PARA_REPL_REPAIR_REASON_OFFSET,
+        sizeof(store->mailbox->last_batch_digest) - PARA_REPL_REPAIR_REASON_OFFSET, &reason, sizeof(reason)));
+    cm_spin_unlock(&store->metadata_lock);
+    __atomic_fetch_or(&session->kernel->redo_source_ctx.para_repair_sources,
+        UINT64_C(1) << store->layout->source, __ATOMIC_RELEASE);
+    /* Receiver and replay failures share the same BUILD/owner fencing and
+     * background retry path. Load the latest persistent baseline there; an
+     * incomplete runtime lane vector is never used as repair evidence. */
+    status_t status = para_repl_report_damage(session, store->layout->source, lane, reason,
+        owner, session->kernel->db.ctrl.core.redo_build_id);
+    cm_unlatch(&store->publication_latch, NULL);
+    return status;
+}
+
 status_t para_repl_store_append(knl_session_t *session, para_repl_store_t *store,
     const para_repl_range_t *range, const char *payload, uint32 size, para_repl_pos_t *durable)
 {
     uint64 highest;
     uint64 lowest;
-    if (range == NULL || range->lane >= store->layout->lane_count || !store->initialized[range->lane] ||
+    if (range == NULL || range->lane >= store->layout->lane_count) {
+        return OG_ERROR;
+    }
+    uint32 *stage = &store->failure_stage[range->lane];
+    *stage = PARA_REPL_ERROR_PAYLOAD;
+    if (!store->initialized[range->lane] ||
         para_repl_payload_bounds(store->layout, range, payload, size, &lowest, &highest) != OG_SUCCESS) {
         return OG_ERROR;
     }
     para_repl_lane_progress_t progress = store->lanes[range->lane];
-    if (!para_repl_store_ready(store)) {
+    if (!para_repl_store_ready(session, store)) {
+        *stage = PARA_REPL_ERROR_NONE;
         return OG_EAGAIN;
     }
+    *stage = PARA_REPL_ERROR_CONTINUITY;
     OG_RETURN_IFERR(para_repl_accept_range(store->layout, range->lane, &progress, range));
+    *stage = PARA_REPL_ERROR_IO;
     const log_file_ctrl_t *ctrl = store->layout->files[range->start.file_id].ctrl;
     OG_RETURN_IFERR(para_repl_store_handle(session, store, range->start.file_id));
     OG_RETURN_IFERR(cm_write_device(ctrl->type, store->handles[range->start.file_id],
@@ -286,6 +390,7 @@ status_t para_repl_store_append(knl_session_t *session, para_repl_store_t *store
     head.first_lsn = head.first_lsn == 0 ? lowest : MIN(head.first_lsn, lowest);
     /* The durable head is the restart floor: body sync must precede its publication. */
     OG_RETURN_IFERR(para_repl_store_head(session, store, &progress.received, &head));
+    *stage = PARA_REPL_ERROR_CONTINUITY;
     OG_RETURN_IFERR(para_repl_commit_range(store->layout, range->lane, &progress, &progress.received));
     store->heads[range->lane] = head;
     cm_spin_lock(&store->metadata_lock, NULL);
@@ -295,6 +400,7 @@ status_t para_repl_store_append(knl_session_t *session, para_repl_store_t *store
     store->revision++;
     cm_spin_unlock(&store->metadata_lock);
     *durable = progress.durable;
+    *stage = PARA_REPL_ERROR_NONE;
     return OG_SUCCESS;
 }
 
@@ -304,7 +410,7 @@ status_t para_repl_store_switch(knl_session_t *session, para_repl_store_t *store
     if (lane >= store->layout->lane_count || !store->initialized[lane]) {
         return OG_ERROR;
     }
-    if (!para_repl_store_ready(store)) {
+    if (!para_repl_store_ready(session, store)) {
         return OG_EAGAIN;
     }
     para_repl_lane_progress_t progress = store->lanes[lane];
@@ -313,7 +419,27 @@ status_t para_repl_store_switch(knl_session_t *session, para_repl_store_t *store
     dtc_node_ctrl_t saved;
     OG_RETURN_IFERR(redo_mailbox_read_node(session, store->layout->source, &saved));
     uint64 checkpoint = saved.rcy_point.lsn;
+    if (checkpoint == OG_INVALID_ID64) {
+        return OG_ERROR;
+    }
     if (target->head.asn != OG_INVALID_ASN && target->head.last_lsn > checkpoint) {
+        /* Demand is not a reuse permission. The replay owner observes it via
+         * shared mailbox polling even when this receiver runs on another node. */
+        if (target->head.last_lsn == OG_INVALID_ID64) {
+            return OG_ERROR;
+        }
+        cm_spin_lock(&store->metadata_lock, NULL);
+        uint64 demand;
+        knl_securec_check(memcpy_sp(&demand, sizeof(demand),
+            store->mailbox->last_batch_digest + PARA_REPL_REUSE_LSN_OFFSET, sizeof(demand)));
+        if (target->head.last_lsn > demand) {
+            demand = target->head.last_lsn;
+            knl_securec_check(memcpy_sp(store->mailbox->last_batch_digest + PARA_REPL_REUSE_LSN_OFFSET,
+                sizeof(demand), &demand, sizeof(demand)));
+            store->revision++;
+        }
+        cm_spin_unlock(&store->metadata_lock);
+        OG_RETURN_IFERR(para_repl_store_publish(session, store));
         return OG_EAGAIN; /* Caller retries without advancing or overwriting this slot. */
     }
     cm_spin_lock(&store->metadata_lock, NULL);
@@ -400,7 +526,7 @@ status_t para_repl_store_publish(knl_session_t *session, para_repl_store_t *stor
     cm_latch_x(&store->publication_latch, session->id, NULL);
     cm_spin_lock(&store->metadata_lock, NULL);
     uint64 revision = store->revision;
-    bool32 dirty = revision != store->published_revision &&
+    bool32 dirty = !(store->mailbox->flags & REDO_MB_REBUILD) && revision != store->published_revision &&
         store->initialized_mask == para_repl_all_lanes(store->layout->lane_count);
     *copy = *store->mailbox;
     cm_spin_unlock(&store->metadata_lock);
@@ -435,7 +561,8 @@ status_t para_repl_store_barrier(knl_session_t *session, para_repl_store_t *stor
     }
     cm_spin_lock(&store->metadata_lock, NULL);
     uint64 all = para_repl_all_lanes(store->layout->lane_count);
-    if (!store->initialized[lane] || !para_repl_cut_covered(store->layout, lane, &store->lanes[lane].durable, cut) ||
+    if ((store->mailbox->flags & REDO_MB_REBUILD) || !store->initialized[lane] ||
+        !para_repl_cut_covered(store->layout, lane, &store->lanes[lane].durable, cut) ||
         id < store->barrier_id || lsn < store->mailbox->frontier_lsn ||
         (id == store->barrier_id && lsn != store->barrier_lsn) ||
         (id > store->barrier_id && store->barrier_mask != 0 && store->barrier_mask != all)) {
@@ -478,6 +605,42 @@ status_t para_repl_store_barrier(knl_session_t *session, para_repl_store_t *stor
     return complete ? para_repl_store_publish(session, store) : OG_SUCCESS;
 }
 
+static status_t para_repl_missing_generation(knl_session_t *session, const para_repl_layout_t *layout,
+    uint32 lane, uint32 rst, uint32 asn)
+{
+    bool32 passed = OG_FALSE;
+    status_t unavailable = OG_SUCCESS;
+    para_log_context_t *writer = layout->lanes[lane].writer;
+    cm_spin_lock(&writer->b_flush_lock.lock, NULL);
+    for (uint32 slot = 0; slot < writer->log_file_idx; slot++) {
+        log_file_t *file = writer->files[slot];
+        if (LOG_IS_DROPPED(file->ctrl->flg)) continue;
+        int32 problem = layout->files[(uint32)file->ctrl->file_id].source_status;
+        if (problem == OG_SUCCESS && file->head.rst_id == rst && file->head.asn == asn) {
+            cm_spin_unlock(&writer->b_flush_lock.lock);
+            return OG_EAGAIN; /* appeared after the first lookup */
+        }
+        if (problem == OG_ERROR) unavailable = OG_ERROR;
+        else if (problem == PARA_REPL_SOURCE_CORRUPT && unavailable == OG_SUCCESS) unavailable = problem;
+        if (file->head.rst_id == rst && file->head.asn != OG_INVALID_ASN && file->head.asn > asn) passed = OG_TRUE;
+    }
+    cm_spin_unlock(&writer->b_flush_lock.lock);
+    uint32 first = arch_get_arch_start(session, layout->source), end = arch_get_arch_end(session, layout->source);
+    for (uint32 slot = first; slot != end; slot = (slot + 1) % OG_MAX_ARCH_NUM) {
+        arch_ctrl_t *entry = db_get_arch_ctrl(session, slot, layout->source);
+        if (entry == NULL) continue;
+        arch_ctrl_t copy = *entry;
+        if (copy.recid != entry->recid) return OG_EAGAIN;
+        if (copy.recid == 0 || copy.rst_id != rst || para_arch_entry_lane(&copy) != lane) continue;
+        if (copy.asn == asn) return OG_EAGAIN; /* publication won the race; retry the exact generation */
+        if (copy.asn != OG_INVALID_ASN && copy.asn > asn) passed = OG_TRUE;
+    }
+    if (first != arch_get_arch_start(session, layout->source) || end != arch_get_arch_end(session, layout->source))
+        return OG_EAGAIN;
+    if (unavailable == OG_ERROR) return OG_ERROR; /* unreadable online storage may still contain this ASN */
+    return passed ? (unavailable == PARA_REPL_SOURCE_CORRUPT ? unavailable : PARA_REPL_SOURCE_LOST) : OG_EAGAIN;
+}
+
 static status_t para_repl_source_next(knl_session_t *session, const para_repl_layout_t *layout,
     const para_repl_range_t *range, para_repl_pos_t *next)
 {
@@ -505,15 +668,38 @@ static status_t para_repl_source_next(knl_session_t *session, const para_repl_la
     int32 handle;
     device_type_t type;
     log_file_head_t head;
-    status_t status = para_arch_open_replica(session, layout->source, range->lane, range->start.rst_id,
+    if (layout->source != session->kernel->id) {
+        OG_RETURN_IFERR(arch_update_arch_ctrl(layout->source));
+    }
+    status_t status = para_arch_open_replica_checked(session, layout->source, range->lane, range->start.rst_id,
         range->start.asn + 1, &handle, &type, &head);
     if (status != OG_SUCCESS) {
-        return OG_ERROR;
+        return status == OG_EAGAIN ? para_repl_missing_generation(session, layout, range->lane,
+            range->start.rst_id, range->start.asn + 1) : status;
     }
     *next = (para_repl_pos_t){head.rst_id, head.asn, log_head_file_id(&head), 0,
         CM_CALC_ALIGN(sizeof(head), head.block_size)};
     cm_close_device(type, &handle);
     return para_repl_position_valid(layout, range->lane, next) ? OG_SUCCESS : OG_ERROR;
+}
+
+static status_t para_repl_source_frame(const para_repl_layout_t *layout, para_repl_range_t *range,
+    const char *payload, uint32 bytes, bool32 more)
+{
+    uint32 complete;
+    status_t status = para_repl_frame_prefix(layout, range, payload, bytes, &complete);
+    if (status == OG_SUCCESS) return status;
+    /* A bounded caller may need a larger buffer for the first complete group.
+     * Insufficient capacity is not evidence that immutable redo is corrupt. */
+    if (more && bytes >= sizeof(log_group_t)) {
+        log_group_t header;
+        knl_securec_check(memcpy_sp(&header, sizeof(header), payload, sizeof(header)));
+        uint32 size = LOG_GROUP_ACTUAL_SIZE(&header);
+        if (header.asn == range->start.asn && header.rst_id == range->start.rst_id &&
+            size >= sizeof(header) && size <= OG_MAX_LOG_GROUP_SIZE && size + PARA_LOG_GROUP_CKS_SIZE > bytes)
+            return OG_EAGAIN;
+    }
+    return PARA_REPL_SOURCE_CORRUPT;
 }
 
 static status_t para_repl_source_archive(knl_session_t *session, const para_repl_layout_t *layout,
@@ -522,25 +708,35 @@ static status_t para_repl_source_archive(knl_session_t *session, const para_repl
     int32 handle;
     device_type_t type;
     log_file_head_t head;
-    status_t status = para_arch_open_replica(session, layout->source, range->lane, range->start.rst_id,
+    status_t status = para_arch_open_replica_checked(session, layout->source, range->lane, range->start.rst_id,
         range->start.asn, &handle, &type, &head);
+    if (status == OG_EAGAIN && layout->source != session->kernel->id) {
+        /* A relay may have a stale in-memory catalog for another instance. */
+        OG_RETURN_IFERR(arch_update_arch_ctrl(layout->source));
+        status = para_arch_open_replica_checked(session, layout->source, range->lane, range->start.rst_id,
+            range->start.asn, &handle, &type, &head);
+    }
     if (status != OG_SUCCESS) {
-        return OG_ERROR;
+        return status == OG_EAGAIN ? para_repl_missing_generation(session, layout, range->lane,
+            range->start.rst_id, range->start.asn) : status;
     }
     const log_file_ctrl_t *ctrl = layout->files[range->start.file_id].ctrl;
+    if (capacity < ctrl->block_size || capacity % ctrl->block_size != 0) {
+        cm_close_device(type, &handle);
+        return OG_ERROR;
+    }
     if (log_head_file_id(&head) != range->start.file_id || head.block_size != ctrl->block_size ||
         head.write_pos > (uint64)ctrl->size || head.write_pos < range->start.end_offset ||
-        capacity < ctrl->block_size || capacity % ctrl->block_size != 0 ||
         head.write_pos % ctrl->block_size != 0) {
-        status = OG_ERROR;
+        status = PARA_REPL_SOURCE_CORRUPT;
     } else {
         *sealed = OG_TRUE;
         uint32 bytes = (uint32)MIN((uint64)capacity, head.write_pos - range->start.end_offset);
         if (bytes != 0) {
             status = cm_read_device(type, handle, (int64)range->start.end_offset, payload, bytes);
             if (status == OG_SUCCESS) {
-                uint32 complete;
-                status = para_repl_frame_prefix(layout, range, payload, bytes, &complete);
+                status = para_repl_source_frame(layout, range, payload, bytes,
+                    range->start.end_offset + bytes < head.write_pos);
             }
         }
     }
@@ -574,8 +770,15 @@ status_t para_repl_source_read(knl_session_t *session, const para_repl_layout_t 
     status_t status = OG_SUCCESS;
     bool32 retired = OG_FALSE;
     if (head.rst_id != range->start.rst_id || head.asn != range->start.asn) {
-        status = OG_ERROR;
-        retired = OG_TRUE;
+        /* Only a newer generation proves reuse. A lagging disk head or a
+         * source still opening its files must not quarantine the standby. */
+        retired = head.asn != 0 && head.asn != OG_INVALID_ASN &&
+            (head.rst_id > range->start.rst_id ||
+             (head.rst_id == range->start.rst_id && head.asn > range->start.asn));
+        /* A frozen source may have an unavailable older online slot. Its
+         * exact archive can still satisfy the range, without trusting that head. */
+        retired |= layout->files[range->start.file_id].source_status != OG_SUCCESS;
+        status = OG_EAGAIN;
     } else if (slot == writer->curr_file) {
         para_repl_pos_t cut;
         int32 lrc;
@@ -597,8 +800,7 @@ status_t para_repl_source_read(knl_session_t *session, const para_repl_layout_t 
         uint32 bytes = (uint32)MIN((uint64)capacity, end - range->start.end_offset);
         status = cm_read_device(file->ctrl->type, file->handle, (int64)range->start.end_offset, payload, bytes);
         if (status == OG_SUCCESS) {
-            uint32 complete;
-            status = para_repl_frame_prefix(layout, range, payload, bytes, &complete);
+            status = para_repl_source_frame(layout, range, payload, bytes, range->start.end_offset + bytes < end);
         }
     }
     cm_unlatch(&file->latch, NULL);
@@ -615,10 +817,11 @@ status_t para_repl_source_read(knl_session_t *session, const para_repl_layout_t 
     return status;
 }
 
-status_t para_repl_source_prefix(knl_session_t *session, const para_repl_layout_t *layout,
+status_t para_repl_source_prefix_checked(knl_session_t *session, const para_repl_layout_t *layout,
     const para_repl_pos_t *received, const para_repl_pos_t *ends, uint64 ceiling, uint64 *safe,
-    status_t (*poll)(void *), void *argument)
+    status_t (*poll)(void *), void *argument, uint32 *failed_lane)
 {
+    if (!para_log_dual_cluster_enabled(session)) return OG_ERROR;
     aligned_buf_t buffer;
     OG_RETURN_IFERR(cm_aligned_malloc(SIZE_M(2), "parallel prefix proof", &buffer));
     *safe = ceiling;
@@ -642,6 +845,7 @@ status_t para_repl_source_prefix(knl_session_t *session, const para_repl_layout_
             para_repl_pos_t next;
             status = para_repl_source_read(session, layout, &range, buffer.aligned_buf, capacity, &sealed, &next);
             if (status != OG_SUCCESS) {
+                if (failed_lane != NULL) *failed_lane = lane;
                 break;
             }
             if (range.bytes != 0) {
@@ -662,6 +866,13 @@ status_t para_repl_source_prefix(knl_session_t *session, const para_repl_layout_
     }
     cm_aligned_free(&buffer);
     return status;
+}
+
+status_t para_repl_source_prefix(knl_session_t *session, const para_repl_layout_t *layout,
+    const para_repl_pos_t *received, const para_repl_pos_t *ends, uint64 ceiling, uint64 *safe,
+    status_t (*poll)(void *), void *argument)
+{
+    return para_repl_source_prefix_checked(session, layout, received, ends, ceiling, safe, poll, argument, NULL);
 }
 
 status_t para_repl_source_seed(knl_session_t *session, const para_repl_layout_t *layout)
@@ -721,8 +932,8 @@ status_t para_repl_source_certify(knl_session_t *session, uint64 lsn)
     return dtc_save_ctrl(session, session->kernel->id);
 }
 
-status_t para_repl_restore_head(knl_session_t *session, uint32 source, uint32 file_id,
-    const redo_mb_snapshot_t *snapshot, int32 handle, log_file_head_t *head)
+static status_t para_repl_restore_head_internal(knl_session_t *session, uint32 source, uint32 file_id,
+    const redo_mb_snapshot_t *snapshot, int32 handle, log_file_head_t *head, uint32 *repair_reason)
 {
     if (!para_log_dual_cluster_enabled(session) || !DB_IS_PHYSICAL_STANDBY(&session->kernel->db) ||
         snapshot == NULL || !(snapshot->flags & REDO_MB_PARALLEL) || file_id >= snapshot->file_hwm ||
@@ -782,6 +993,11 @@ status_t para_repl_restore_head(knl_session_t *session, uint32 source, uint32 fi
         range.start.end_offset += complete;
     }
     if (range.start.end_offset < (uint64)file->committed_end * ctrl->block_size) {
+        if (status == OG_SUCCESS && repair_reason != NULL) {
+            /* A successfully read/validated prefix ended before the persisted
+             * commitment. A transient read failure is not corruption evidence. */
+            *repair_reason = PARA_REPL_REPAIR_COMMITTED_LOST;
+        }
         status = OG_ERROR; /* Never repair by discarding an already published committed range. */
     }
     if (status == OG_SUCCESS) {
@@ -811,4 +1027,10 @@ status_t para_repl_restore_head(knl_session_t *session, uint32 source, uint32 fi
     cm_aligned_free(&buffer);
     free(layout);
     return status;
+}
+
+status_t para_repl_restore_head(knl_session_t *session, uint32 source, uint32 file_id,
+    const redo_mb_snapshot_t *snapshot, int32 handle, log_file_head_t *head)
+{
+    return para_repl_restore_head_internal(session, source, file_id, snapshot, handle, head, NULL);
 }

@@ -217,7 +217,12 @@ static status_t rst_restore_ctrlfile_items(knl_session_t *session)
         return OG_ERROR;
     }
 
-    if (bak->record.attr.level == 0) {
+    /* Parallel full BUILD writes and syncs the complete restored control image
+     * in rst_build_ctrl_file. Its open-or-create path also handles old targets;
+     * do not fail an earlier, redundant exclusive create on those same files. */
+    bool32 parallel_full = para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) &&
+        !BAK_IS_DBSOTR(bak);
+    if (bak->record.attr.level == 0 && !parallel_full) {
         if (db_create_ctrl_file(session) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -256,6 +261,36 @@ status_t rst_process_existed_datafile(bak_process_t *ogx, datafile_ctrl_t *df, u
     return OG_SUCCESS;
 }
 
+static status_t rst_prepare_build_datafile(knl_session_t *session, const char *name, device_type_t type,
+    uint32 flags, int32 *handle)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    if (!para_log_dual_cluster_enabled(session) || !BAK_IS_FULL_BUILDING(bak) ||
+        !bak->is_first_link || type != DEV_TYPE_RAW) {
+        return cm_create_device(name, type, flags, handle);
+    }
+    /* Called only after the verified source control image has been installed
+     * and synced as RESTORING. A crash cannot mount the previous VERIFIED
+     * baseline after any datafile has been reset. Resumed links skip creation. */
+    core_ctrl_t *core = &session->kernel->db.ctrl.core;
+    if (DB_STATUS(session) != DB_STATUS_CREATING || core->build_completed ||
+        core->redo_build_phase != REDO_BUILD_RESTORING ||
+        __atomic_load_n(&session->kernel->redo_source_ctx.files_ready, __ATOMIC_ACQUIRE)) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, ", parallel BUILD target is not fenced for initialization");
+        return OG_ERROR;
+    }
+    if (!cm_exist_device(type, name)) {
+        return cm_create_device(name, type, flags, handle);
+    }
+    OG_RETURN_IFERR(cm_open_device(name, type, flags, handle));
+    if (cm_truncate_device(type, *handle, 0) != OG_SUCCESS) {
+        cm_close_device(type, handle);
+        return OG_ERROR;
+    }
+    OG_LOG_RUN_INF("[BUILD] reset existing datafile %s for parallel full BUILD", name);
+    return OG_SUCCESS;
+}
+
 static status_t rst_create_datafile_device(knl_session_t *session, datafile_t *df, bak_process_t *ogx, uint32
     file_index)
 {
@@ -276,8 +311,15 @@ static status_t rst_create_datafile_device(knl_session_t *session, datafile_t *d
             return OG_ERROR;
         }
     } else {
-        if (cm_create_device(df->ctrl->name, df->ctrl->type, knl_io_flag(session),
-            &ogx->datafiles[file_index]) != OG_SUCCESS) {
+        status_t created;
+        if (para_log_dual_cluster_enabled(session)) {
+            created = rst_prepare_build_datafile(session, df->ctrl->name, df->ctrl->type,
+                knl_io_flag(session), &ogx->datafiles[file_index]);
+        } else {
+            created = cm_create_device(df->ctrl->name, df->ctrl->type, knl_io_flag(session),
+                &ogx->datafiles[file_index]);
+        }
+        if (created != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[RESTORE] failed to create %s ", df->ctrl->name);
             return OG_ERROR;
         }
@@ -856,6 +898,12 @@ static status_t rst_restore_ctrlfiles(knl_session_t *session)
         return OG_SUCCESS;
     }
 
+    if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) &&
+        DB_STATUS(session) != DB_STATUS_CREATING) {
+        OG_THROW_ERROR(ERR_INVALID_OPERATION, ", parallel full BUILD requires active creation before replacing targets");
+        return OG_ERROR;
+    }
+
     while (bak->progress.stage != BACKUP_CTRL_STAGE) {
         if (bak->failed) {
             return OG_ERROR;
@@ -891,6 +939,9 @@ static status_t rst_restore_ctrlfiles(knl_session_t *session)
     if (db_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
         kernel->db.ctrl.core.redo_build_phase = REDO_BUILD_RESTORING;
         kernel->db.ctrl.core.redo_build_id = 0;
+        if (para_log_dual_cluster_enabled(session)) {
+            __atomic_store_n(&kernel->redo_source_ctx.files_ready, OG_FALSE, __ATOMIC_RELEASE);
+        }
     }
     kernel->db.ctrl.core.db_role = bak->is_building ? REPL_ROLE_PHYSICAL_STANDBY : REPL_ROLE_PRIMARY;
     if (rst_build_ctrl_file(session) != OG_SUCCESS) {

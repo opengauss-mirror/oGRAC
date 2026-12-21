@@ -138,6 +138,8 @@ int redo_mb_recover(const redo_mb_io_t *io, const redo_mb_identity_t *identity, 
 int redo_mb_publish(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot);
 /* Exclusive primary demotion only: clear all banks and publish a freshly scanned baseline. */
 int redo_mb_initialize(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot);
+/* Exclusive parallel BUILD; the serial entry point rejects parallel snapshots. */
+int redo_mb_initialize_parallel(const redo_mb_io_t *io, redo_mb_snapshot_t *snapshot);
 int redo_mb_prepare_reuse(redo_mb_snapshot_t *snapshot, uint32_t target, const redo_mb_file_t *replacement,
     const unsigned char head[REDO_MB_HEAD_SIZE], const log_point_t *persistent_rcy, uint64_t operation_id);
 

@@ -51,6 +51,8 @@ ARCHIVE_PARAMETERS = [name for pair in zip(ARCHIVE_DEST_PARAMETERS, ARCHIVE_STAT
 
 PARAMETER_ORDER = [
     "ENABLE_DUAL_CLUSTER",
+    "ENABLE_PARA_LOG_FLUSH",
+    "PARA_LOG_DUAL_CLUSTER_CHANNELS",
     "REPL_ADDR",
     "REPL_PORT",
     "REPL_TRUST_HOST",
@@ -61,6 +63,8 @@ PARAMETER_ORDER = [
 ] + ARCHIVE_PARAMETERS
 SETTABLE_PARAMETERS = [
     "ENABLE_DUAL_CLUSTER",
+    "ENABLE_PARA_LOG_FLUSH",
+    "PARA_LOG_DUAL_CLUSTER_CHANNELS",
     "REPL_ADDR",
     "REPL_PORT",
     "REPL_TRUST_HOST",
@@ -72,6 +76,8 @@ SETTABLE_PARAMETERS = [
 # 参数生效方式，与数据库中 srv_param.c 的 EFFECT_REBOOT / EFFECT_IMMEDIATELY 定义一致。
 RESTART_PARAMETERS = [
     "ENABLE_DUAL_CLUSTER",
+    "ENABLE_PARA_LOG_FLUSH",
+    "PARA_LOG_DUAL_CLUSTER_CHANNELS",
     "REPL_ADDR",
     "REPL_PORT",
     "PRIMARY_REPL_ADDR",
@@ -82,8 +88,10 @@ IMMEDIATE_PARAMETERS = [
     "REPL_TRUST_HOST",
     "REPL_WAIT_TIMEOUT",
 ] + ARCHIVE_PARAMETERS
-BUILD_CHECK_PARAMETERS = ["ENABLE_DUAL_CLUSTER", "REPL_ADDR", "REPL_PORT", "REPL_TRUST_HOST", "PRIMARY_REPL_ADDR"]
+BUILD_CHECK_PARAMETERS = ["ENABLE_DUAL_CLUSTER", "ENABLE_PARA_LOG_FLUSH", "PARA_LOG_DUAL_CLUSTER_CHANNELS",
+                          "REPL_ADDR", "REPL_PORT", "REPL_TRUST_HOST", "PRIMARY_REPL_ADDR"]
 NUMERIC_PARAMETERS = {
+    "PARA_LOG_DUAL_CLUSTER_CHANNELS",
     "REPL_PORT",
     "RCY_NODE_READ_BUF_SIZE",
     "DTC_RCY_PARAL_BUF_LIST_SIZE",
@@ -708,11 +716,13 @@ def validate_integer(value, name, minimum, maximum, power_of_two=False):
 
 
 def validate_set_value(name, value):
-    if name == "ENABLE_DUAL_CLUSTER":
+    if name in ("ENABLE_DUAL_CLUSTER", "ENABLE_PARA_LOG_FLUSH"):
         value = value.strip().upper()
         if value not in ("TRUE", "FALSE"):
-            raise UsageError("ENABLE_DUAL_CLUSTER 只能是 TRUE 或 FALSE：{}".format(value))
+            raise UsageError("{} 只能是 TRUE 或 FALSE：{}".format(name, value))
         return value
+    if name == "PARA_LOG_DUAL_CLUSTER_CHANNELS":
+        return validate_integer(value, name, 0, 24)
     if name == "REPL_ADDR":
         return validate_repl_addr(value)
     if name == "REPL_PORT":
@@ -918,6 +928,17 @@ def check_build_conditions(data, instance):
         ok = False
     else:
         report(True, "ENABLE_DUAL_CLUSTER", "TRUE（运行值）")
+
+    if runtime("ENABLE_PARA_LOG_FLUSH").upper() == "TRUE":
+        report(True, "BUILD 模式", "并行刷盘双集群；主集群所有源节点也须开启 ENABLE_PARA_LOG_FLUSH")
+        channels = runtime("PARA_LOG_DUAL_CLUSTER_CHANNELS")
+        try:
+            validate_set_value("PARA_LOG_DUAL_CLUSTER_CHANNELS", channels)
+        except UsageError as error:
+            report(False, "PARA_LOG_DUAL_CLUSTER_CHANNELS", str(error))
+            ok = False
+        else:
+            report(True, "PARA_LOG_DUAL_CLUSTER_CHANNELS", "0（每 lane 一个通道）" if channels == "0" else channels)
 
     validations = [
         ("REPL_ADDR", validate_repl_addr, "复制监听地址"),
@@ -1592,6 +1613,9 @@ def run_build(data, args, parameters, log_path, logger):
     logger.say("[BUILD] 目标节点：{}（INSTANCE_ID=0，STATUS=NOMOUNT）".format(socket.gethostname()))
     logger.say("[BUILD] 数据目录：{}".format(data))
     logger.say("[BUILD] 并行度：{}".format(args.parallelism))
+    if parameters.get("ENABLE_PARA_LOG_FLUSH", {}).get("runtime", "").strip().upper() == "TRUE":
+        logger.say("[BUILD] 并行刷盘：PARALLELISM 控制备份任务数；redo 通道由主节点的 "
+                   "PARA_LOG_DUAL_CLUSTER_CHANNELS 控制，复用同一个复制监听端口。")
     logger.say("[BUILD] 输出日志：{}".format(log_path))
     run_log = resolve_run_log(data, parameters)
     if run_log is not None:

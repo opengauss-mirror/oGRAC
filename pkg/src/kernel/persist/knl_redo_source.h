@@ -76,6 +76,17 @@ typedef struct st_redo_source_context {
     latch_t read_latch[OG_MAX_INSTANCES];
     log_point_t read_floor[OG_MAX_INSTANCES];
     uint64 consumer_sequence[OG_MAX_INSTANCES];
+    uint64 para_live_sources; /* atomic cache of validated persistent parallel mailboxes */
+    uint64 para_final_version[OG_MAX_INSTANCES];
+    uint64 para_cache_sequence[OG_MAX_INSTANCES];
+    date_t para_cache_time;
+    uint64 para_complete_frontier;
+    uint64 para_primary_view;
+    uint64 para_repair_sources;
+    struct {
+        uint64 owner, build;
+        uint32 lane, reason;
+    } para_damage[OG_MAX_INSTANCES]; /* ctx->lock; retry a repair publication after transient control-file I/O */
     uint64 consumer_file_generation[OG_MAX_INSTANCES][OG_MAX_LOG_FILES];
     bool32 consumer_layout_dirty[OG_MAX_INSTANCES];
     latch_t consumer_latch;
@@ -86,6 +97,7 @@ typedef struct st_redo_source_context {
     date_t reuse_checkpoint_time;
     drlock_t writer_lock[OG_MAX_INSTANCES];
     drlatch_t recovery_lrp_latch[OG_MAX_INSTANCES];
+    drlatch_t para_publication_latch[OG_MAX_INSTANCES];
     spinlock_t replay_lock;
     redo_replay_identity_t replay_identity[OG_MAX_INSTANCES];
     log_point_t replay_valid_end[OG_MAX_INSTANCES];

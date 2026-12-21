@@ -3736,6 +3736,12 @@ static status_t bak_read_logfiles(knl_session_t *session)
     uint32 block_size;
     bool32 arch_compressed = OG_FALSE;
 
+    if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
+        /* The HEAD trailer copies and verifies every source/lane. Serial ASN
+         * enumeration cannot represent a parallel recovery point (ASN zero). */
+        return OG_SUCCESS;
+    }
+
     bak->inst_id = g_dtc->profile.inst_id;
     knl_panic(bak->inst_id < OG_MAX_INSTANCES);
     if (bak_para_log_backup(session) == OG_TRUE) {

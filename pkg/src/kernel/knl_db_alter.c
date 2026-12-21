@@ -22,6 +22,7 @@
 #include "dtc_switchover.h"
 #include "cms_client.h"
 #include "knl_db_alter.h"
+#include "knl_parallel_log.h"
 
 typedef enum st_failover_fail_type {
     FAILOVER_INVALID_STATUS = 1,
@@ -494,6 +495,10 @@ status_t db_alter_protection_mode(knl_session_t *session, knl_alterdb_def_t *def
 
     switch (def->standby.alter_standby_mode) {
         case ALTER_SET_PROTECTION:
+            if (para_log_dual_cluster_enabled(session)) {
+                OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "maximum protection with parallel dual-cluster replication");
+                return OG_ERROR;
+            }
             if (lsnd_check_protection_standby_num(session) != OG_SUCCESS) {
                 return OG_ERROR;
             }
@@ -633,6 +638,10 @@ static status_t db_alter_failover_check(knl_session_t *session, knl_alterdb_def_
 
 status_t db_alter_failover(knl_session_t *session, knl_alterdb_def_t *def)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "failover with parallel dual-cluster replication");
+        return OG_ERROR;
+    }
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     log_context_t *redo_ctx = &kernel->redo_ctx;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
@@ -800,6 +809,10 @@ static status_t db_alter_switchover_check(knl_session_t *session)
 
 status_t db_alter_switchover(knl_session_t *session, knl_alterdb_def_t *def)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "switchover with parallel dual-cluster replication");
+        return OG_ERROR;
+    }
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     switch_ctrl_t *ctrl = &kernel->switch_ctrl;
     lrcv_context_t *lrcv = lrcv_get_local_stream(session);
