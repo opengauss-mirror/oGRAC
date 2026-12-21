@@ -385,6 +385,8 @@ typedef struct st_knl_attr {
     bool32 enable_quick_ckpt;
     bool32 enable_para_log_flush;
     bool32 enable_para_log_dfx;
+    /* Configured channels: 0 means one per source lane; use para_log_dual_cluster_channel_count for activation. */
+    uint32 para_log_dual_cluster_channels;
     uint32 peer_flush_lsn_timeout_ms;
 } knl_attr_t;
 

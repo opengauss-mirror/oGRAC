@@ -12,6 +12,7 @@
 #include "knl_replication_module.h"
 #include "knl_database.h"
 #include "repl_log_recv.h"
+#include "repl_para_channel.h"
 #include "cm_file.h"
 #include "knl_context.h"
 #include "knl_abr.h"
@@ -724,6 +725,9 @@ lrcv_context_t *lrcv_get_local_stream(knl_session_t *session)
 
 bool32 lrcv_has_active_session(knl_session_t *session)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        return para_repl_receiver_active(session);
+    }
     if (!db_dual_cluster_enabled(session)) {
         return session->kernel->lrcv_mgr.streams[0].session != NULL;
     }
@@ -859,6 +863,10 @@ void lrcv_set_reconnected(knl_session_t *session, bool32 reconnected)
 
 void lrcv_set_timeout(knl_session_t *session, uint32 timeout)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        para_repl_receiver_set_timeout(session, timeout);
+        return;
+    }
     lrcv_mgr_t *mgr = &session->kernel->lrcv_mgr;
 
     for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
@@ -6532,6 +6540,9 @@ static status_t lrcv_process_query_status(lrcv_context_t **lrcv_ptr, rep_query_s
 
 status_t lrcv_buf_alloc(knl_session_t *session, lrcv_context_t *lrcv)
 {
+    if (lrcv->para_channel != NULL) {
+        return OG_SUCCESS; /* channel control frames are fixed-size; no serial batch/compression buffers */
+    }
     uint32 log_size = (uint32)LOG_LGWR_BUF_SIZE(session); /* LOG_LGWR_BUF_SIZE(session) <= 64M, cannot overflow */
     uint32 buf_size;
 
@@ -7512,6 +7523,10 @@ status_t lrcv_proc(lrcv_context_t *lrcv)
 
 void lrcv_close(knl_session_t *session)
 {
+    if (para_log_dual_cluster_enabled(session)) {
+        para_repl_receiver_close(session);
+        return;
+    }
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     lrcv_mgr_t *mgr = &kernel->lrcv_mgr;
 

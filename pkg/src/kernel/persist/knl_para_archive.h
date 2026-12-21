@@ -34,6 +34,8 @@ status_t para_log_check_archive_allowed(knl_session_t *session, bool32 archive_o
 bool32 para_arch_recycle_needs_archive(bool32 archive_on, uint32 asn, bool32 archived);
 status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *cur);
 void para_arch_detach_recovery(para_log_rcy_cursor_t *cur);
+status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
+    int32 *handle, device_type_t *type, log_file_head_t *head);
 
 bool32 arch_need_archive_para(arch_proc_context_t *proc_ctx, log_context_t *redo_ctx);
 void arch_para_archive(knl_session_t *session, arch_proc_context_t *proc_ctx);

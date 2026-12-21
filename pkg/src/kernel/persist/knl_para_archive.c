@@ -89,6 +89,9 @@ status_t para_log_check_archive_allowed(knl_session_t *session, bool32 archive_o
         device_type_t type;
 
         if (attr->dest_mode == LOG_ARCH_DEST_SERVICE && attr->enable) {
+            if (para_log_dual_cluster_enabled(session)) {
+                continue; /* network channels do not change local archive destination validation */
+            }
             OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "physical standby (lsnd) with parallel log flush");
             OG_LOG_RUN_ERR("[PARA LOG] parallel log flush does not support lsnd archive dest");
             return OG_ERROR;
@@ -914,6 +917,49 @@ static bool32 para_arch_asn_online(const para_log_rcy_cursor_t *cur, uint32 rst_
         }
     }
     return OG_FALSE;
+}
+
+status_t para_arch_open_replica(knl_session_t *session, uint32 node, uint32 lane, uint32 rst_id, uint32 asn,
+    int32 *handle, device_type_t *type, log_file_head_t *head)
+{
+    if (!para_log_dual_cluster_enabled(session) || node >= OG_MAX_INSTANCES || lane >= CPU_SEG_MAX_NUM) {
+        return OG_ERROR;
+    }
+    *handle = OG_INVALID_HANDLE;
+    uint32 start = arch_get_arch_start(session, node);
+    uint32 end = arch_get_arch_end(session, node);
+    for (uint32 slot = start; slot != end; slot = (slot + 1) % OG_MAX_ARCH_NUM) {
+        arch_ctrl_t *entry = db_get_arch_ctrl(session, slot, node);
+        if (entry == NULL) {
+            continue;
+        }
+        arch_ctrl_t candidate = *entry;
+        if (candidate.recid == 0 || candidate.rst_id != rst_id || candidate.asn != asn ||
+            para_arch_ctrl_identity(&candidate, OG_FALSE, 0, 0) != lane || candidate.name[0] == '\0') {
+            continue;
+        }
+        *type = arch_get_device_type(candidate.name);
+        OG_RETURN_IFERR(cm_open_device(candidate.name, *type, knl_redo_io_flag(session), handle));
+        aligned_buf_t buffer;
+        uint32 block = candidate.block_size;
+        if (block < sizeof(*head) || cm_aligned_malloc(block, "parallel replica archive", &buffer) != OG_SUCCESS) {
+            cm_close_device(*type, handle);
+            return OG_ERROR;
+        }
+        status_t status = cm_read_device(*type, *handle, 0, buffer.aligned_buf, block);
+        if (status == OG_SUCCESS) {
+            knl_securec_check(memcpy_sp(head, sizeof(*head), buffer.aligned_buf, sizeof(*head)));
+            status = log_verify_head_checksum(session, head, candidate.name);
+        }
+        cm_aligned_free(&buffer);
+        if (status == OG_SUCCESS && head->rst_id == rst_id && head->asn == asn &&
+            head->block_size == block && head->cmp_algorithm == COMPRESS_NONE) {
+            return OG_SUCCESS;
+        }
+        cm_close_device(*type, handle);
+        return OG_ERROR;
+    }
+    return OG_EAGAIN;
 }
 
 status_t para_arch_attach_recovery(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *cur)

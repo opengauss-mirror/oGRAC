@@ -12,6 +12,7 @@
 #include "knl_replication_module.h"
 #include "knl_database.h"
 #include "repl_log_send.h"
+#include "repl_para_channel.h"
 #include "cs_protocol.h"
 #include "knl_context.h"
 #include "knl_abr.h"
@@ -190,6 +191,10 @@ static void lsnd_free_send_bufs(lsnd_t *lsnd)
 
 static void lsnd_close_single_thread(lsnd_t *lsnd)
 {
+    if (lsnd->para_group != NULL) {
+        para_repl_sender_stop(lsnd);
+        return;
+    }
     knl_instance_t *kernel = lsnd->session->kernel;
     lsnd_context_t *ogx = &kernel->lsnd_ctx;
     log_file_t *logfile = NULL;
@@ -303,6 +308,15 @@ static bool32 lsnd_stream_is_unused(knl_session_t *session, lsnd_t *lsnd)
         return OG_FALSE;
     }
 
+    if (lsnd->para_group != NULL) {
+        arch_attr_t *attr = &session->kernel->attr.arch_attr[lsnd->dest_info.attr_idx];
+        return attr->dest_mode != LOG_ARCH_DEST_SERVICE || !attr->enable ||
+            strcmp(attr->service.host, lsnd->dest_info.peer_host) != 0 ||
+            attr->service.port != lsnd->dest_info.peer_port ||
+            strcmp(attr->local_host, lsnd->dest_info.local_host) != 0 ||
+            attr->net_mode != lsnd->dest_info.sync_mode || attr->affirm_mode != lsnd->dest_info.affirm_mode;
+    }
+
     if (lsnd_connecting_primary(session, lsnd->dest_info.peer_host, lsnd->dest_info.peer_port) ||
         arch_dest_state_disabled(session, lsnd->dest_info.attr_idx) ||
         DB_IS_CASCADED_PHYSICAL_STANDBY(&session->kernel->db)) {
@@ -403,6 +417,10 @@ void lsnd_mark_reconnect(knl_session_t *session, bool32 resetid_changed, bool32 
     cm_latch_s(&ogx->latch, session->id, OG_FALSE, NULL);
 
     for (uint16 i = 0; i < ogx->standby_num; i++) {
+        if (ogx->lsnd[i] != NULL && ogx->lsnd[i]->para_group != NULL) {
+            para_repl_sender_reconnect(ogx->lsnd[i]);
+            continue;
+        }
         if (ogx->lsnd[i] != NULL && !ogx->lsnd[i]->is_disable && ogx->lsnd[i]->status > LSND_DISCONNECTED) {
             ogx->lsnd[i]->resetid_changed_reconnect = resetid_changed;
             ogx->lsnd[i]->host_changed_reconnect = host_changed;
@@ -3857,6 +3875,10 @@ static void lsnd_ack_recv_proc(thread_t *thread)
             bool32 paused;
             bool32 pending;
 
+            if (lsnd != NULL && !lsnd->is_disable && lsnd->para_group != NULL) {
+                para_repl_sender_poll(lsnd);
+                continue;
+            }
             if (lsnd == NULL || lsnd->is_disable || lsnd->status < LSND_LOG_SHIFTING) {
                 continue;
             }
@@ -4205,6 +4227,19 @@ static status_t lsnd_init_each_proc(knl_session_t *session, uint32 idx)
         return OG_SUCCESS;
     }
 
+    if (para_log_dual_cluster_enabled(session)) {
+        free_slot = lsnd_get_free_slot(ogx);
+        if (free_slot >= OG_MAX_PHYSICAL_STANDBY) {
+            OG_LOG_RUN_ERR("[PARA REPL] no free replication destination slot");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(para_repl_sender_start(session, idx + 1, &ogx->lsnd[free_slot]));
+        ogx->lsnd[free_slot]->id = free_slot;
+        ogx->standby_num = MAX(ogx->standby_num, free_slot + 1);
+        /* Channels are not replicas and a bound channel is not a synchronous durable replica. */
+        return OG_SUCCESS;
+    }
+
     if (ENABLE_PARA_LOG_FLUSH(session)) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "physical standby (lsnd) with parallel log flush");
         OG_LOG_RUN_ERR("[Log Sender] parallel log flush does not support lsnd");
@@ -4273,6 +4308,10 @@ status_t lsnd_init(knl_session_t *session)
         return OG_ERROR;
     }
 
+    if (para_log_dual_cluster_enabled(session) && !DB_IS_PRIMARY(&session->kernel->db)) {
+        return OG_SUCCESS; /* no cascading or role switching in this implementation */
+    }
+
     // For physical standby, waits for primary's connection in switchover
     if (DB_IS_PHYSICAL_STANDBY(&session->kernel->db) && session->kernel->switch_ctrl.request == SWITCH_REQ_DEMOTE) {
         uint32 begin_time = attr->timer->systime;
@@ -4335,6 +4374,10 @@ status_t lsnd_init(knl_session_t *session)
         OG_LOG_RUN_INF("no valid standby configuration");
     } else {
         lsnd_start_recv_thread(session);
+        if (para_log_dual_cluster_enabled(session) && !ogx->recv_thread_started) {
+            lsnd_close_all_thread(session);
+            return OG_ERROR;
+        }
     }
 
     return OG_SUCCESS;
@@ -4963,7 +5006,7 @@ status_t lsnd_open_specified_logfile(knl_session_t *session, uint32 slot)
 
     for (uint16 i = 0; i < ogx->standby_num; i++) {
         lsnd = ogx->lsnd[i];
-        if (lsnd == NULL || lsnd->is_disable) {
+        if (lsnd == NULL || lsnd->is_disable || lsnd->para_group != NULL) {
             continue;
         }
 
@@ -5010,7 +5053,7 @@ void lsnd_get_min_contflush_point(lsnd_context_t *ogx, log_point_t *cont_point)
     for (uint32 i = 0; i < ogx->standby_num; i++) {
         lsnd = ogx->lsnd[i];
 
-        if (lsnd == NULL || lsnd->is_disable) {
+        if (lsnd == NULL || lsnd->is_disable || lsnd->para_group != NULL) {
             continue;
         }
 
@@ -5045,7 +5088,7 @@ void lsnd_get_max_flush_point(knl_session_t *session, log_point_t *max_flush_poi
     }
     for (uint32 i = 0; i < ogx->standby_num; i++) {
         lsnd = ogx->lsnd[i];
-        if (lsnd == NULL || lsnd->is_disable) {
+        if (lsnd == NULL || lsnd->is_disable || lsnd->para_group != NULL) {
             continue;
         }
         peer_flush_point = lsnd->peer_flush_point;
@@ -5200,6 +5243,9 @@ static void lsnd_set_sync_info(knl_session_t *session, lsnd_t *lsnd, sync_info_t
 
     if (lsnd == NULL || lsnd->is_disable) {
         err = strcpy_sp(sync_info->status, sizeof(sync_info->status), "NOT RUNNING");
+        knl_securec_check(err);
+    } else if (lsnd->para_group != NULL) {
+        err = strcpy_sp(sync_info->status, sizeof(sync_info->status), para_repl_sender_status(lsnd));
         knl_securec_check(err);
     } else if (lsnd->status == LSND_DISCONNECTED) {
         err = strcpy_sp(sync_info->status, sizeof(sync_info->status), "DISCONNECTED");

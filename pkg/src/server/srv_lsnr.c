@@ -15,6 +15,7 @@
 #include "srv_instance.h"
 #include "srv_replica.h"
 #include "srv_emerg.h"
+#include "repl_para_channel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -99,8 +100,16 @@ status_t srv_start_replica_lsnr(void)
 
     g_instance->lsnr.tcp_replica.type = LSNR_TYPE_REPLICA;
     if (g_instance->lsnr.tcp_replica.port != 0) {
+        knl_session_t *session = g_instance->kernel.sessions[SESSION_ID_KERNEL];
+        bool32 parallel = session != NULL && para_log_dual_cluster_enabled(session);
+        if (parallel) {
+            OG_RETURN_IFERR(para_repl_receiver_open(session));
+        }
         status = cs_start_tcp_lsnr(&g_instance->lsnr.tcp_replica, srv_tcp_replica_connect_action, OG_TRUE);
         if (status != OG_SUCCESS) {
+            if (parallel) {
+                para_repl_receiver_close(session);
+            }
             OG_LOG_RUN_ERR("failed to start lsnr for REPL_ADDR");
         }
     }

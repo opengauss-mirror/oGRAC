@@ -71,6 +71,8 @@ typedef enum e_rep_msg_type {
     REP_ROUTE_PROBE_RESP = 26, // standby reports readiness and local redo receiver load
     REP_ROUTE_REBALANCE_PROBE_REQ = 27, // primary requests a read-only stream ownership snapshot
     REP_ROUTE_REBALANCE_PROBE_RESP = 28, // standby returns the stream ownership bitmap
+    REP_PARA_CHANNEL_REQ = 29,  // parallel dual-cluster channel bind/heartbeat; never a serial batch
+    REP_PARA_CHANNEL_RESP = 30,
 } rep_msg_type_t;
 
 typedef enum e_rep_state {

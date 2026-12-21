@@ -19,6 +19,7 @@
 #include "srv_instance.h"
 #include "dtc_switchover.h"
 #include "knl_redo_source.h"
+#include "repl_para_channel.h"
 
 typedef enum en_replica_type {
     REPLICA_LRCV = 0,
@@ -29,6 +30,10 @@ typedef enum en_replica_type {
 
 static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
 {
+    if (lrcv->para_channel != NULL) {
+        para_repl_receiver_release(lrcv);
+        return;
+    }
     knl_instance_t *kernel = lrcv->session->kernel;
     if (db_dual_cluster_enabled(lrcv->session)) {
         dtc_switch_handshake_lost(lrcv);
@@ -131,6 +136,9 @@ static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
 
 static lrcv_context_t *srv_find_lrcv_by_session(knl_instance_t *kernel, knl_session_t *knl_session)
 {
+    if (para_log_dual_cluster_enabled(knl_session)) {
+        return para_repl_receiver_find(knl_session);
+    }
     lrcv_mgr_t *mgr = &kernel->lrcv_mgr;
 
     cm_spin_lock(&mgr->lock, NULL);
@@ -231,8 +239,16 @@ static status_t srv_init_lrcv_ctx(session_t *session, text_t *host_text, lrcv_co
 
     srv_process_lrcv_host(ogx, host_text);
 
+    bool32 channel_canceled = OG_FALSE;
+    if (ogx->para_channel != NULL) {
+        cm_spin_lock(&knl_session->kernel->lrcv_mgr.lock, NULL);
+        channel_canceled = ogx->thread.closed;
+    }
     ogx->sid = knl_session->id;
     ogx->thread = agent->thread;
+    if (channel_canceled) {
+        ogx->thread.closed = OG_TRUE;
+    }
     ogx->session = knl_session;
     ogx->pipe = session->pipe;
     ogx->send_pack = session->send_pack;
@@ -274,6 +290,9 @@ static status_t srv_init_lrcv_ctx(session_t *session, text_t *host_text, lrcv_co
     ogx->unpublished_bytes = 0;
     ogx->wsub_idx = 2;
 
+    if (ogx->para_channel != NULL) {
+        cm_spin_unlock(&knl_session->kernel->lrcv_mgr.lock);
+    }
     return OG_SUCCESS;
 }
 
@@ -281,6 +300,15 @@ static status_t srv_replica_prepare_lrcv(session_t *session, text_t *host_text)
 {
     knl_instance_t *kernel = (knl_instance_t *)session->knl_session.kernel;
     lrcv_context_t *ogx = NULL;
+
+    if (para_log_dual_cluster_enabled(&session->knl_session)) {
+        ogx = para_repl_receiver_alloc(&session->knl_session);
+        if (ogx == NULL) {
+            OG_THROW_ERROR(ERR_DB_TOO_MANY_PRIMARY, "no free parallel log receiver channel");
+            return OG_ERROR;
+        }
+        return srv_init_lrcv_ctx(session, host_text, ogx);
+    }
 
     /* Before MOUNT, cluster_ready is not set yet; use the configured topology. */
     if (!db_dual_cluster_enabled(&session->knl_session)) {
@@ -738,7 +766,8 @@ static void srv_replica_proc(agent_t *agent, replica_type_t replica_type)
                 OG_LOG_RUN_ERR("Log receiver server error, stream context not found, thread exit");
                 break;
             }
-            if (lrcv_proc(lrcv) != OG_SUCCESS) {
+            status_t status = lrcv->para_channel != NULL ? para_repl_receiver_proc(lrcv) : lrcv_proc(lrcv);
+            if (status != OG_SUCCESS) {
                 OG_LOG_RUN_ERR("Log receiver server error, thread exit");
             }
             srv_clear_lrcv_ctx(lrcv);
@@ -855,8 +884,7 @@ status_t srv_modify_replica(handle_t session, text_t *host, uint16 replica_port,
     }
 
     if (!old_repl_off) {
-        srv_stop_lsnr(LSNR_TYPE_REPLICA);
-        lsnd_close_all_thread(se);
+        srv_stop_replica(session);
         for (int32 i = 0; i < OG_MAX_LSNR_HOST_COUNT; i++) {
             MEMS_RETURN_IFERR(strncpy_s(old_host[i], CM_MAX_IP_LEN, repl->host[i], strlen(repl->host[i])));
         }
@@ -895,6 +923,9 @@ void srv_stop_replica(handle_t session)
 
     srv_stop_lsnr(LSNR_TYPE_REPLICA);
     lsnd_close_all_thread(se);
+    if (para_log_dual_cluster_enabled(se) && !DB_IS_PRIMARY(&se->kernel->db)) {
+        para_repl_receiver_close(se);
+    }
 }
 
 status_t srv_create_replica_session(cs_pipe_t *cs_pipe)

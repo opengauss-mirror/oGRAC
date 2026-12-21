@@ -85,6 +85,7 @@ typedef struct st_log_switch_wait_info {
 } log_switch_wait_info_t;
 
 typedef struct st_lrcv_context {
+    struct st_para_repl_receiver *para_channel; /* connection state, not a serial redo stream */
     spinlock_t lock;
     uint32 sid;
     thread_t thread;
@@ -210,6 +211,8 @@ typedef struct st_lrcv_context {
  * iteration for cluster-wide state.
  */
 typedef struct st_lrcv_mgr {
+    struct st_para_repl_recv_mgr *para_channels;
+    bool32 para_closed; /* admission stays closed after pool teardown, until explicit listener restart */
     spinlock_t lock;
     latch_t bind_latch[OG_MAX_INSTANCES]; // serialize each source's bind transaction
     uint32 stream_count; // number of slots ever claimed (diagnostics)

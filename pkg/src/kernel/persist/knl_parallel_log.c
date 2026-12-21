@@ -30,6 +30,9 @@
 #include "cm_date.h"
 #include "cm_log.h"
 #include "cm_checksum.h"
+#include "repl_para_channel.h"
+#include "knl_redo_source.h"
+#include "knl_redo_mailbox.h"
 #include <numa.h>
 
 typedef char knl_log_file_head_size_check[(sizeof(log_file_head_t) == OG_LOG_FILE_HEAD_SIZE) ? 1 : -1];
@@ -39,6 +42,21 @@ static void para_log_persist_ctrl_if_dirty(knl_session_t *session, para_log_cont
 static void para_log_fix_curr_by_asn(knl_session_t *session, para_log_context_t *ogx);
 static void para_log_demote_extra_current(knl_session_t *session, para_log_context_t *ogx);
 static void para_log_rebuild_free_size(para_log_context_t *ogx);
+
+bool32 para_log_dual_cluster_enabled(knl_session_t *session)
+{
+    return ENABLE_PARA_LOG_FLUSH(session) && db_dual_cluster_enabled(session);
+}
+
+uint32 para_log_dual_cluster_channel_count(knl_session_t *session, uint32 source_lane_count)
+{
+    if (!para_log_dual_cluster_enabled(session) || source_lane_count == 0) {
+        return 0;
+    }
+
+    uint32 configured = session->kernel->attr.para_log_dual_cluster_channels;
+    return (configured == 0) ? source_lane_count : MIN(configured, source_lane_count);
+}
 
 static inline bool32 para_log_lsn_in_page_space(uint64 lsn, uint64 curr_hi)
 {
@@ -467,6 +485,9 @@ status_t para_log_init(knl_session_t *session)
         ogx->log_file_idx = 0;
         ogx->thread_idx = i;
         ogx->file_numa_id = file_numa;
+        if (para_log_dual_cluster_enabled(session)) {
+            ogx->memory_numa_id = (uint16)phys_numa;
+        }
         ogx->session = lgwr_se;
         ogx->tx_queue.atomic_first = (int64)NULL;
         ogx->leader_wait_cond.futex = 0;
@@ -689,7 +710,7 @@ status_t para_log_check_unsupported(knl_session_t *session)
         return OG_ERROR;
     }
 
-    if (kernel->lsnd_ctx.standby_num > 0) {
+    if (kernel->lsnd_ctx.standby_num > 0 && !para_log_dual_cluster_enabled(session)) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "physical standby (lsnd) with parallel log flush");
         OG_LOG_RUN_ERR("[PARA LOG] parallel log flush does not support lsnd/physical standby");
         return OG_ERROR;
@@ -697,7 +718,8 @@ status_t para_log_check_unsupported(knl_session_t *session)
 
     for (i = 0; i < OG_MAX_ARCH_DEST; i++) {
         arch_attr_t *arch_attr = &kernel->attr.arch_attr[i];
-        if (arch_attr->dest_mode == LOG_ARCH_DEST_SERVICE && arch_attr->enable) {
+        if (arch_attr->dest_mode == LOG_ARCH_DEST_SERVICE && arch_attr->enable &&
+            !para_log_dual_cluster_enabled(session)) {
             OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "physical standby (lsnd) with parallel log flush");
             OG_LOG_RUN_ERR("[PARA LOG] parallel log flush does not support lsnd archive dest");
             return OG_ERROR;
@@ -2058,7 +2080,7 @@ bool32 para_log_need_flush(knl_session_t *session)
  * backwards and understate the barrier. The commit path avoids touching the ctl cache line on
  * purpose, but self_flush runs per checkpoint, not per commit, so one load per lane is free.
  */
-static void para_log_snap_flush_lrc(knl_session_t *session, int32 *targets, uint32 groups)
+void para_log_snap_flush_lrc(knl_session_t *session, int32 *targets, uint32 groups)
 {
     uint32 g;
 
@@ -2942,13 +2964,19 @@ static status_t para_log_switch_file(knl_session_t *session, para_log_context_t 
     old_slot = ogx->curr_file;
     old_pos = curr_file->head.write_pos;
     /* Publish ACTIVE only after the head is durable, so archive cannot copy a stale write_pos. */
-    log_flush_head(session, curr_file);
+    status_t flushed = log_flush_head(session, curr_file);
+    if (para_log_dual_cluster_enabled(session) && flushed != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     curr_file->ctrl->status = LOG_FILE_ACTIVE;
     uint32 asn = curr_file->head.asn;
     uint32 rst_id = (curr_file->head.asn == resetlog.last_asn) ? (resetlog.rst_id) : curr_file->head.rst_id;
     ogx->curr_file = next;
 
     log_file_t *next_file = para_log_checked_file(ogx, next);
+    if (para_log_dual_cluster_enabled(session)) {
+        cm_latch_x(&next_file->latch, session->id, NULL);
+    }
     next_file->arch_pos = 0;
     next_file->head.write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), next_file->ctrl->block_size);
     next_file->head.block_size = next_file->ctrl->block_size;
@@ -2966,7 +2994,23 @@ static status_t para_log_switch_file(knl_session_t *session, para_log_context_t 
     ogx->file_write_pos = next_file->head.write_pos;
     next_file->ctrl->status = LOG_FILE_CURRENT;
     next_file->ctrl->archived = OG_FALSE;
-    log_flush_head(session, next_file);
+    flushed = log_flush_head(session, next_file);
+    if (para_log_dual_cluster_enabled(session)) {
+        if (flushed != OG_SUCCESS) {
+            cm_unlatch(&next_file->latch, NULL);
+            return OG_ERROR;
+        }
+        /* Empty switches also advance the physical cut, with no new LRC.
+         * Otherwise idle lanes retain a cut in a generation that can be recycled. */
+        cm_spin_lock(&ogx->repl_tail_lock, NULL);
+        ogx->repl_tail.rst_id = next_file->head.rst_id;
+        ogx->repl_tail.asn = next_file->head.asn;
+        ogx->repl_tail.file_id = (uint32)next_file->ctrl->file_id;
+        ogx->repl_tail.end_offset = next_file->head.write_pos;
+        ogx->repl_tail.lrc = para_log_lrc_load_acquire(&ogx->last_flushed_lrc);
+        cm_spin_unlock(&ogx->repl_tail_lock);
+        cm_unlatch(&next_file->latch, NULL);
+    }
 
     dtc_my_ctrl(session)->para_log_last[ogx->thread_idx] = ogx->curr_file;
     (void)cm_atomic32_set(&ogx->ctrl_dirty, 1);
@@ -4442,6 +4486,16 @@ static status_t para_log_flush_by_numa_ex(knl_session_t *session, uint32 group_i
     {
         int32 flushed_lrc = (int32)cm_atomic32_get((atomic32_t *)&curr_entry_ptr->lrc);
 
+        if (para_log_dual_cluster_enabled(session)) {
+            /* Publish one coherent post-sync cut before entries can be reused. */
+            cm_spin_lock(&ogx->repl_tail_lock, NULL);
+            ogx->repl_tail.rst_id = file->head.rst_id;
+            ogx->repl_tail.asn = file->head.asn;
+            ogx->repl_tail.file_id = (uint32)file->ctrl->file_id;
+            ogx->repl_tail.lrc = flushed_lrc;
+            ogx->repl_tail.end_offset = current_file_pos + aligned_size;
+            cm_spin_unlock(&ogx->repl_tail_lock);
+        }
         para_log_recycle_entry_range(ogx, start_entry_idx, curr_entry_idx, KNL_RBP_ENABLE(session->kernel));
         (void)cm_atomic_set_u64(&ogx->last_flushed_pos, end_log_pos);
         ogx->last_flushed_entry = curr_entry_idx;

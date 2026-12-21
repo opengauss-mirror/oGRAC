@@ -21,6 +21,7 @@
 #include "repl_log_send.h"
 #include "knl_ctrl_restore.h"
 #include "knl_redo_mailbox.h"
+#include "repl_para_store.h"
 #include "knl_page.h"
 #include "dtc_dcs.h"
 #include "dtc_remote_buffer.h"
@@ -238,10 +239,19 @@ static status_t log_file_init(knl_session_t *session)
 
     redo_mb_snapshot_t published;
     bool32 has_published_snapshot = OG_FALSE;
+    bool32 has_parallel_snapshot = OG_FALSE;
     if (db_dual_cluster_standby(session) && DB_IS_CLUSTER(session)) {
         status_t loaded = redo_mailbox_load(session, kernel->id, &published, &has_published_snapshot);
         if (loaded != OG_SUCCESS && loaded != OG_TIMEDOUT) {
             return OG_ERROR;
+        }
+        if (has_published_snapshot && (published.flags & REDO_MB_PARALLEL)) {
+            if (!para_log_dual_cluster_enabled(session)) {
+                OG_LOG_RUN_ERR("[LOG] parallel redo mailbox cannot be used for serial startup");
+                return OG_ERROR;
+            }
+            has_parallel_snapshot = OG_TRUE;
+            has_published_snapshot = OG_FALSE; /* Parallel startup reconciles raw heads, not a scalar current_head. */
         }
         if (has_published_snapshot) {
             if (published.file_hwm != ogx->logfile_hwm) {
@@ -316,7 +326,19 @@ static status_t log_file_init(knl_session_t *session)
             return OG_ERROR;
         }
 
-        if (log_verify_head_checksum(session, (log_file_head_t *)head_buf, file->ctrl->name) != OG_SUCCESS) {
+        status_t checked = log_verify_head_checksum(session, (log_file_head_t *)head_buf, file->ctrl->name);
+        if (has_parallel_snapshot && (checked != OG_SUCCESS ||
+            ((log_file_head_t *)head_buf)->block_size != file->ctrl->block_size ||
+            ((log_file_head_t *)head_buf)->write_pos < CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size) ||
+            ((log_file_head_t *)head_buf)->write_pos > (uint64)file->ctrl->size ||
+            ((log_file_head_t *)head_buf)->write_pos % file->ctrl->block_size != 0 ||
+            (published.files[i].asn != 0 && published.files[i].asn != OG_INVALID_ASN &&
+             (((log_file_head_t *)head_buf)->asn != published.files[i].asn ||
+              ((log_file_head_t *)head_buf)->rst_id != published.files[i].rst_id)))) {
+            checked = para_repl_restore_head(session, kernel->id, i, &published, file->handle,
+                (log_file_head_t *)head_buf);
+        }
+        if (checked != OG_SUCCESS) {
             cm_close_device(file->ctrl->type, &file->handle);
             return OG_ERROR;
         }
