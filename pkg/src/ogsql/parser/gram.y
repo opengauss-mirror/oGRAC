@@ -453,7 +453,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <list> files logfiles instance_node_opts instance_nodes createdb_opts opt_createdb_opts datafiles opt_user_options user_option_list alter_user_options
              tablespace_name_list createts_opts opt_createts_opts index_column_list createidx_opts opt_partition_index_def
              partition_index_list opt_part_options part_options subpartition_index_list opt_subpartition_index_def opt_createidx_opts
-             opt_view_column_list view_column_list table_column_list opt_constraint_states constraint_states
+             opt_view_column_list view_column_list table_column_list opt_ref_columns
+             opt_constraint_states constraint_states
              opt_lob_store_params lob_store_params range_partition_list range_partition_boundary_list range_subpartition_list
              list_subpartition_list hash_subpartition_list list_partition_list listValueList hash_partition_list
              opt_partition_store_in_clause tablespaceList opt_interval_tablespaceList func_args_with_defaults_list
@@ -13237,7 +13238,7 @@ column_attr_cons:
                     attr->type = COL_ATTR_UNIQUE;
                     $$ = attr;
                 }
-            | REFERENCES any_name '(' table_column_list ')' opt_foreign_action
+            | REFERENCES any_name opt_ref_columns opt_foreign_action
                 {
                     column_attr_t *attr = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -13246,8 +13247,8 @@ column_attr_cons:
                     }
                     attr->type = COL_ATTR_REFERENCES;
                     attr->ref = $2;
-                    attr->ref_cols = $4;
-                    attr->refactor = $6;
+                    attr->ref_cols = $3;
+                    attr->refactor = $4;
                     $$ = attr;
                 }
             | CHECK '(' cond_tree_expr ')'
@@ -13525,7 +13526,7 @@ ConstraintElem:
                     cons->state_opts = $5;
                     $$ = cons;
                 }
-            | FOREIGN_KEY '(' table_column_list ')' REFERENCES any_name '(' table_column_list ')' opt_foreign_action
+            | FOREIGN_KEY '(' table_column_list ')' REFERENCES any_name opt_ref_columns opt_foreign_action
                 {
                     parse_constraint_t *cons = NULL;
                     if (sql_stack_alloc(og_yyget_extra(yyscanner)->core_yy_extra.stmt, sizeof(parse_constraint_t),
@@ -13536,8 +13537,8 @@ ConstraintElem:
                     cons->name = NULL;
                     cons->cols = $3;
                     cons->ref = $6;
-                    cons->ref_cols = $8;
-                    cons->refactor = $10;
+                    cons->ref_cols = $7;
+                    cons->refactor = $8;
                     $$ = cons;
                 }
             | CHECK '(' cond_tree_expr ')'
@@ -13558,6 +13559,15 @@ ConstraintElem:
                     }
                     cons->cond = $3;
                     $$ = cons;
+                }
+        ;
+
+opt_ref_columns:
+            '(' table_column_list ')'                  { $$ = $2; }
+            | /* EMPTY */
+                {
+                    /* An empty list lets both foreign key paths use the parent primary key. */
+                    BISON_ABORT_IFERR(sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &$$));
                 }
         ;
 

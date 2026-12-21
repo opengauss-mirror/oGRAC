@@ -1478,7 +1478,11 @@ static status_t og_parse_column_ref(sql_stmt_t *stmt, knl_column_def_t *column, 
         column->inl_ref_cons_name.len = strlen(attr->cons_name);
     }
 
-    return sql_append_primary_key_cols(stmt, &column->ref_user, &column->ref_table, &column->ref_columns);
+    if (column->ref_columns.count > 1) {
+        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "number of referencing columns must match referenced columns.");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
 }
 
 static status_t og_parse_column_check(sql_stmt_t *stmt, knl_column_def_t *column, column_attr_t *attr,

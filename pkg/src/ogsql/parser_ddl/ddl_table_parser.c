@@ -1567,6 +1567,41 @@ status_t sql_verify_alter_table(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+/* Resolve omitted REFERENCES columns after both inline and table constraints are available. */
+static status_t og_resolve_implicit_ref_columns(sql_stmt_t *stmt, knl_table_def_t *def)
+{
+    galist_t *primary_cols = NULL;
+    for (uint32 i = 0; i < def->constraints.count; i++) {
+        knl_constraint_def_t *cons = cm_galist_get(&def->constraints, i);
+        if (cons->type == CONS_TYPE_PRIMARY) {
+            primary_cols = &cons->columns;
+            break;
+        }
+    }
+
+    for (uint32 i = 0; i < def->constraints.count; i++) {
+        knl_constraint_def_t *cons = cm_galist_get(&def->constraints, i);
+        if (cons->type != CONS_TYPE_REFERENCE || cons->ref.ref_columns.count != 0) {
+            continue;
+        }
+        knl_reference_def_t *ref = &cons->ref;
+        if (cm_text_equal(&ref->ref_user, &def->schema) && cm_text_equal(&ref->ref_table, &def->name)) {
+            if (primary_cols == NULL) {
+                OG_THROW_ERROR(ERR_REFERENCED_NO_PRIMARY_KEY);
+                return OG_ERROR;
+            }
+            ref->ref_columns = *primary_cols;
+        } else {
+            OG_RETURN_IFERR(sql_append_primary_key_cols(stmt, &ref->ref_user, &ref->ref_table, &ref->ref_columns));
+        }
+        if (cons->columns.count != ref->ref_columns.count) {
+            OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "number of referencing columns must match referenced columns.");
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
 status_t og_parse_create_table(sql_stmt_t *stmt, knl_table_def_t **table_def, bool32 is_temp, bool32 has_global,
     bool32 if_not_exists, name_with_owner *table_name, galist_t *table_elements, galist_t *table_attrs,
     sql_select_t *select_ctx, knl_ext_def_t *extern_def, source_location_t end_loc)
@@ -1665,6 +1700,7 @@ status_t og_parse_create_table(sql_stmt_t *stmt, knl_table_def_t **table_def, bo
     OG_RETURN_IFERR(sql_delay_verify_default(stmt, def));
     OG_RETURN_IFERR(sql_verify_check_constraint(stmt, def));
     OG_RETURN_IFERR(sql_create_inline_cons(stmt, def));
+    OG_RETURN_IFERR(og_resolve_implicit_ref_columns(stmt, def));
 
     OG_RETURN_IFERR(sql_verify_cons_def(def));
     OG_RETURN_IFERR(sql_verify_auto_increment(stmt, def));

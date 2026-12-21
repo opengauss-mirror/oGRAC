@@ -3,6 +3,7 @@ alter system set use_bison_parser = true scope = memory;
 drop table if exists bison_idxerr_fk_dup;
 drop table if exists bison_idxerr_fk_src;
 drop table if exists bison_idxerr_fk_col;
+drop table if exists bison_idxerr_fk_default;
 drop table if exists bison_idxerr_child;
 drop table if exists bison_idxerr_pair;
 drop table if exists bison_idxerr_pk_dup;
@@ -126,6 +127,28 @@ insert into bison_idxerr_child values(1, 2);
 insert into bison_idxerr_child values(1, 3);
 commit;
 select count(*) as child_count from bison_idxerr_child;
+
+-- Omitted reference columns require a primary key and follow its column order.
+create table bison_idxerr_fk_default(pid int references bison_idxerr_tab);
+create table bison_idxerr_fk_default(pid int references bison_idxerr_pair);
+create table bison_idxerr_fk_default(pid int references bison_idxerr_parent on delete cascade, x int, y int,
+    foreign key(x, y) references bison_idxerr_pair);
+insert into bison_idxerr_parent values(1);
+insert into bison_idxerr_fk_default values(1, 1, 2);
+insert into bison_idxerr_fk_default values(2, 1, 2);
+insert into bison_idxerr_fk_default values(1, 1, 4);
+drop table bison_idxerr_fk_default purge;
+
+-- Self-references can precede the primary key and must follow its declared order.
+create table bison_idxerr_fk_default(pid int references bison_idxerr_fk_default);
+create table bison_idxerr_fk_default(pid int references bison_idxerr_fk_default, id int primary key);
+drop table bison_idxerr_fk_default purge;
+create table bison_idxerr_fk_default(a int, b int, x int, y int,
+    foreign key(x, y) references bison_idxerr_fk_default, primary key(b, a));
+insert into bison_idxerr_fk_default values(1, 2, null, null);
+insert into bison_idxerr_fk_default values(3, 4, 2, 1);
+insert into bison_idxerr_fk_default values(5, 6, 1, 2);
+drop table bison_idxerr_fk_default purge;
 
 -- Valid scalar expressions still build an index, including on populated tables.
 insert into bison_idxerr_tab(id, c_char, c_varchar) values(1, 'a', 'a');
