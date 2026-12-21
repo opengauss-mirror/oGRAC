@@ -16,6 +16,7 @@
 #include "knl_context.h"
 #include "knl_buffer.h"
 #include "repl_log_send.h"
+#include "repl_para_channel.h"
 #include "dtc_database.h"
 #include "cm_dbs_pgpool.h"
 
@@ -30,7 +31,7 @@ static inline void abr_set_task(lsnd_abr_task_t *task, uint16 file, uint32 page,
     task->timestamp = cm_current_time();
 }
 
-static bool32 abr_create_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr_task_t *task)
+static bool32 abr_create_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr_task_t *task, uint64 required_lsn)
 {
     uint16 file = ctrl->page_id.file;
     uint32 page = ctrl->page_id.page;
@@ -39,6 +40,7 @@ static bool32 abr_create_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr
     cm_spin_lock(&task->lock, NULL);
     if (!task->running && !task->succeeded) {
         abr_set_task(task, file, page, buf, DEFAULT_PAGE_SIZE(session));
+        task->required_lsn = required_lsn;
 
         OG_LOG_RUN_INF("[ABR] create ABR task for file %u page %u with lsnd id %u", file, page, task->lsnd_id);
         cm_spin_unlock(&task->lock);
@@ -88,7 +90,9 @@ bool32 abr_notify_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr_task_t
         return OG_FALSE;
     }
 
-    if (lsnd_ctx->est_standby_num == 0) {
+    bool32 parallel = para_log_dual_cluster_enabled(session);
+    uint64 curr_lsn = parallel ? session->kernel->lsn : 0;
+    if (!parallel && lsnd_ctx->est_standby_num == 0) {
         OG_LOG_RUN_INF("[ABR] failed to create ABR task for file %u page %u due to no valid standby", file, page);
         return OG_FALSE;
     }
@@ -96,26 +100,35 @@ bool32 abr_notify_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr_task_t
     while (cm_current_time() - now < abr_timeout) {
         cm_latch_s(&lsnd_ctx->latch, SESSION_ID_LSND, OG_FALSE, NULL);
 
-        if (lsnd_ctx->est_standby_num == 0) {
+        if (!parallel && lsnd_ctx->est_standby_num == 0) {
             cm_unlatch(&lsnd_ctx->latch, NULL);
             return OG_FALSE;
         }
 
+        bool32 has_sender = OG_FALSE;
         for (uint32 i = 0; i < lsnd_ctx->standby_num; i++) {
             lsnd = lsnd_ctx->lsnd[i];
-            if (lsnd == NULL || lsnd->is_disable || lsnd->status < LSND_STATUS_QUERYING) {
+            if (lsnd == NULL || lsnd->is_disable ||
+                (parallel ? lsnd->para_group == NULL : lsnd->status < LSND_STATUS_QUERYING)) {
                 continue;
             }
 
-            if (lsnd->peer_rcy_point.lfn >= curr_lfn) {
+            has_sender = OG_TRUE;
+            bool32 covered = parallel ?
+                para_repl_sender_replay_covers(lsnd, curr_lsn) : lsnd->peer_rcy_point.lfn >= curr_lfn;
+            if (covered) {
                 *task_handle = &lsnd->abr_task;
-                notified = abr_create_task(session, ctrl, *task_handle);
+                notified = abr_create_task(session, ctrl, *task_handle, curr_lsn);
                 break;
             }
         }
 
         cm_unlatch(&lsnd_ctx->latch, NULL);
 
+        if (parallel && !has_sender) {
+            OG_LOG_RUN_INF("[ABR] no parallel sender for file %u page %u", file, page);
+            return OG_FALSE;
+        }
         if (notified) {
             break;
         }
@@ -134,6 +147,25 @@ bool32 abr_notify_task(knl_session_t *session, buf_ctrl_t *ctrl, lsnd_abr_task_t
     }
 
     return notified;
+}
+
+static bool32 abr_end_wait(knl_session_t *session, lsnd_abr_task_t *task)
+{
+    if (!para_log_dual_cluster_enabled(session)) {
+        abr_finish_task(task, OG_FALSE, NULL, OG_INVALID_ID32);
+        return OG_FALSE;
+    }
+
+    /* A pending resend can be running without executing. Consume a reply
+     * that won the race with timeout, or retire the task before releasing its buffer. */
+    cm_spin_lock(&task->lock, NULL);
+    bool32 succeeded = task->succeeded;
+    task->running = OG_FALSE;
+    task->executing = OG_FALSE;
+    task->succeeded = OG_FALSE;
+    task->buf = NULL;
+    cm_spin_unlock(&task->lock);
+    return succeeded;
 }
 
 bool32 abr_wait_task_done(knl_session_t *session, lsnd_abr_task_t *task_handle)
@@ -160,14 +192,12 @@ bool32 abr_wait_task_done(knl_session_t *session, lsnd_abr_task_t *task_handle)
         if (session->killed || session->canceled || session->force_kill || !session->kernel->attr.enable_abr) {
             OG_LOG_RUN_INF("[ABR] failed to wait ABR task done due to session killed %d or abr disabled %d",
                            (session->killed || session->canceled), !session->kernel->attr.enable_abr);
-            abr_finish_task(task, OG_FALSE, NULL, OG_INVALID_ID32);
-            return OG_FALSE;
+            return abr_end_wait(session, task);
         }
         cm_sleep(10);
     }
     OG_LOG_RUN_INF("[ABR] failed to wait ABR task done due to timeout");
-    abr_finish_task(task, OG_FALSE, NULL, OG_INVALID_ID32);
-    return OG_FALSE;
+    return abr_end_wait(session, task);
 }
 
 void abr_try_save_page(knl_session_t *session, page_head_t *page)
@@ -196,7 +226,7 @@ void abr_try_save_page(knl_session_t *session, page_head_t *page)
     }
 }
 
-status_t abr_send_page_fetch_req(lsnd_t *lsnd, lsnd_abr_task_t *task)
+status_t abr_send_page_fetch_req_to(lsnd_t *lsnd, lsnd_abr_task_t *task, cs_pipe_t *pipe)
 {
     rep_msg_header_t rep_msg_header;
     rep_abr_req_t abr_req;
@@ -212,19 +242,24 @@ status_t abr_send_page_fetch_req(lsnd_t *lsnd, lsnd_abr_task_t *task)
 
     lsnd->last_send_time = now;
 
-    if (cs_write_stream(&lsnd->pipe, (char *)&rep_msg_header, sizeof(rep_msg_header_t),
+    if (cs_write_stream(pipe, (char *)&rep_msg_header, sizeof(rep_msg_header_t),
                         (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[ABR] failed to send abr request header to standby");
         return OG_ERROR;
     }
 
-    if (cs_write_stream(&lsnd->pipe, (char *)&abr_req, sizeof(rep_abr_req_t),
+    if (cs_write_stream(pipe, (char *)&abr_req, sizeof(rep_abr_req_t),
                         (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[ABR] failed to send abr request data to standby");
         return OG_ERROR;
     }
 
     return OG_SUCCESS;
+}
+
+status_t abr_send_page_fetch_req(lsnd_t *lsnd, lsnd_abr_task_t *task)
+{
+    return abr_send_page_fetch_req_to(lsnd, task, &lsnd->pipe);
 }
 
 bool32 abr_repair_page_from_standy(knl_session_t *session, buf_ctrl_t *ctrl)

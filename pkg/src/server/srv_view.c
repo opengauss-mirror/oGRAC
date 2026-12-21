@@ -14,6 +14,7 @@
 #include "cm_system.h"
 #include "repl_log_replay.h"
 #include "knl_context.h"
+#include "knl_archive.h"
 #include "knl_mtrl.h"
 #include "srv_view.h"
 #include "srv_view_sga.h"
@@ -36,6 +37,7 @@
 #include "dtc_view.h"
 #include "srv_view_dtc_local.h"
 #include "repl_log_send.h"
+#include "repl_para_channel.h"
 
 #define MAX_OPEN_CURSOR_SQL_LENGTH 1024
 #define MAX_STR_DISPLAY_LEN 8000
@@ -315,6 +317,32 @@ static knl_column_t g_repl_status_columns[] = {
     { 1, "DATABASE_CONDITION", 0, 0, OG_TYPE_STRING, 16, 0, 0, OG_FALSE, 0, { 0 } },
     { 2, "SWITCHOVER_STATUS",  0, 0, OG_TYPE_STRING, 20, 0, 0, OG_FALSE, 0, { 0 } },
 };
+
+#define VW_PARA_REPL_COLS 12
+#define VW_PARA_REPL_COLUMNS(base) \
+    { (base) + 0, "SOURCE_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 1, "ARCH_DEST_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 2, "ACTIVE_ARCH_DEST_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 3, "PEER_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 4, "LANE_COUNT", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 5, "CHANNEL_COUNT", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 6, "BOUND_CHANNELS", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 7, "READY_LANES", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 8, "CAUGHT_UP_LANES", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 9, "CERTIFIED_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 10, "COMPLETE_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0} }, \
+    { (base) + 11, "NEED_REPAIR", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0} },
+
+static knl_column_t g_para_repl_status_columns[] = {
+    {0, "DIRECTION", 0, 0, OG_TYPE_VARCHAR, 8, 0, 0, OG_FALSE, 0, {0}},
+    {1, "STATUS", 0, 0, OG_TYPE_VARCHAR, OG_DYNVIEW_NORMAL_LEN, 0, 0, OG_FALSE, 0, {0}},
+    {2, "LOCAL_NODE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_FALSE, 0, {0}},
+    VW_PARA_REPL_COLUMNS(3)
+    {15, "PEER_HOST", 0, 0, OG_TYPE_VARCHAR, OG_HOST_NAME_BUFFER_SIZE, 0, 0, OG_TRUE, 0, {0}},
+    {16, "PEER_PORT", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {17, "SYNC_ACTIVE", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+};
+#define PARA_REPL_STATUS_COLS ELEMENT_COUNT(g_para_repl_status_columns)
 
 static knl_column_t g_managed_standby_columns[] = {
     { 0, "PROCESS",            0, 0, OG_TYPE_STRING,  OG_DYNVIEW_NORMAL_LEN, 0, 0, OG_FALSE, 0, { 0 } },
@@ -2398,6 +2426,10 @@ static char *vm_get_arch_dest_status(knl_handle_t session, uint32 id, arch_attr_
         return "INACTIVE";
     }
 
+    if (para_log_dual_cluster_enabled(session) && arch_attr->dest_mode == LOG_ARCH_DEST_SERVICE) {
+        return arch_dest_state_match_role(session, arch_attr) ? "VALID" : "INACTIVE";
+    }
+
     if ((knl_db_is_primary(session) && arch_attr->role_valid == VALID_FOR_PRIMARY_ROLE) ||
         (knl_db_is_physical_standby(session) && arch_attr->role_valid == VALID_FOR_STANDBY_ROLE)) {
         return "VALID";
@@ -2861,7 +2893,7 @@ status_t vw_lrpl_detail_fetch(knl_handle_t session, knl_cursor_t *cursor)
 
 typedef struct st_managed_standby_row {
     char *name;
-    char status[OG_DYNVIEW_NORMAL_LEN];
+    char status[OG_DYNVIEW_NORMAL_LEN + 1]; /* full STATUS column plus terminator */
     uint32 rst_id;
     char thread_id[OG_DYNVIEW_NORMAL_LEN];
     uint32 asn;
@@ -3072,6 +3104,87 @@ static lrcv_context_t *vm_managed_standby_get_stream(knl_handle_t session, uint3
     return NULL;
 }
 
+static status_t vw_para_repl_summary_put(row_assist_t *ra, const para_repl_summary_t *summary)
+{
+    if (!summary->enabled) {
+        for (uint32 i = 0; i < VW_PARA_REPL_COLS; i++) OG_RETURN_IFERR(row_put_null(ra));
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(row_put_uint32(ra, summary->source));
+    if (summary->sending) {
+        /* Same zero-based destination IDs as DV_ARCHIVE_DEST_STATUS and the lane view. */
+        OG_RETURN_IFERR(row_put_uint32(ra, summary->destination));
+        OG_RETURN_IFERR(row_put_uint32(ra, summary->active_destination));
+        if (summary->peer_node == OG_INVALID_ID32) OG_RETURN_IFERR(row_put_null(ra));
+        else OG_RETURN_IFERR(row_put_uint32(ra, summary->peer_node));
+    } else {
+        for (uint32 i = 0; i < 3; i++) OG_RETURN_IFERR(row_put_null(ra));
+    }
+    OG_RETURN_IFERR(row_put_uint32(ra, summary->lanes));
+    OG_RETURN_IFERR(row_put_uint32(ra, summary->channels));
+    OG_RETURN_IFERR(row_put_uint32(ra, summary->bound_channels));
+    OG_RETURN_IFERR(row_put_uint32(ra, summary->ready_lanes));
+    if (summary->sending) OG_RETURN_IFERR(row_put_uint32(ra, summary->caught_up_lanes));
+    else OG_RETURN_IFERR(row_put_null(ra));
+    OG_RETURN_IFERR(row_put_int64(ra, (int64)summary->certified_lsn));
+    OG_RETURN_IFERR(row_put_int64(ra, (int64)summary->complete_lsn));
+    return row_put_uint32(ra, summary->needs_repair);
+}
+
+static status_t vw_para_repl_status_fetch(knl_handle_t handle, knl_cursor_t *cursor)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    if (!para_log_dual_cluster_enabled(session)) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    uint64 id = cursor->rowid.vmid;
+    bool32 primary = DB_IS_PRIMARY(&session->kernel->db);
+    bool32 sending = id < OG_MAX_PHYSICAL_STANDBY;
+    para_repl_summary_t summary = {0};
+    ha_sync_info_t info;
+    const char *status = NULL;
+    knl_get_sync_info(handle, &info);
+    if (sending) {
+        if (id < info.count) {
+            summary = info.sync_info[id].parallel;
+            status = info.sync_info[id].status;
+        }
+    }
+    if (status == NULL && !primary) {
+        sending = OG_FALSE;
+        id = MAX(id, OG_MAX_PHYSICAL_STANDBY);
+        for (; id < OG_MAX_PHYSICAL_STANDBY + session->kernel->db.ctrl.core.node_count; id++) {
+            if (para_repl_receiver_summary(session, (uint32)(id - OG_MAX_PHYSICAL_STANDBY), &summary)) {
+                status = para_repl_summary_status(&summary);
+                break;
+            }
+        }
+    }
+    if (status == NULL) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    row_assist_t ra;
+    row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, PARA_REPL_STATUS_COLS);
+    OG_RETURN_IFERR(row_put_str(&ra, sending ? "SEND" : "RECEIVE"));
+    OG_RETURN_IFERR(row_put_str(&ra, status));
+    OG_RETURN_IFERR(row_put_uint32(&ra, session->kernel->id));
+    OG_RETURN_IFERR(vw_para_repl_summary_put(&ra, &summary));
+    if (sending) {
+        OG_RETURN_IFERR(row_put_str(&ra, info.sync_info[id].peer_host));
+        OG_RETURN_IFERR(row_put_uint32(&ra, info.sync_info[id].peer_port));
+        OG_RETURN_IFERR(row_put_uint32(&ra, summary.synchronous));
+    } else {
+        for (uint32 i = 0; i < 3; i++) {
+            OG_RETURN_IFERR(row_put_null(&ra));
+        }
+    }
+    cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);
+    cursor->rowid.vmid = id + 1;
+    return OG_SUCCESS;
+}
+
 static status_t vw_managed_standby_row_put(row_assist_t *ra, managed_standby_row_t *row)
 {
     OG_RETURN_IFERR(row_put_str(ra, row->name));
@@ -3084,6 +3197,63 @@ static status_t vw_managed_standby_row_put(row_assist_t *ra, managed_standby_row
     OG_RETURN_IFERR(row_put_str(ra, row->replay_point));
     OG_RETURN_IFERR(row_put_uint64(ra, row->replay_lsn));
     OG_RETURN_IFERR(row_put_int32(ra, row->node_id));
+    return OG_SUCCESS;
+}
+
+/* A physical point is meaningful only within one source/lane. Keep the old
+ * schemas, but explicitly label the parallel coordinate instead of inventing
+ * a scalar LFN or selecting the fastest lane. */
+static status_t vw_para_point(char *buffer, uint32 capacity, uint32 lane, const para_repl_pos_t *point)
+{
+    buffer[0] = '\0';
+    if (point->asn == 0 || point->asn == OG_INVALID_ASN) return OG_SUCCESS;
+    PRTS_RETURN_IFERR(snprintf_s(buffer, capacity, capacity - 1, "L%u:%u-%u/F%u@%llu", lane,
+        point->rst_id, point->asn, point->file_id, (unsigned long long)point->end_offset));
+    return OG_SUCCESS;
+}
+
+static status_t vw_managed_standby_fetch_para(knl_session_t *session, knl_cursor_t *cursor)
+{
+    uint64 id = cursor->rowid.vmid;
+    uint32 sources = session->kernel->db.ctrl.core.node_count * CPU_SEG_MAX_NUM;
+    managed_standby_row_t row = {0};
+    para_repl_summary_t summary;
+    for (; id < sources; id++) {
+        para_repl_lane_stat_t stat;
+        if (!para_repl_lane_stat(session, (uint32)id, &stat) ||
+            stat.channels == 0 ||
+            !para_repl_receiver_summary(session, stat.source, &summary)) {
+            continue;
+        }
+        row.name = "RFS";
+        row.node_id = (int32)stat.source;
+        row.rst_id = stat.initialized ? stat.durable.rst_id : OG_INVALID_ASN;
+        row.asn = stat.initialized ? stat.durable.asn : OG_INVALID_ASN;
+        PRTS_RETURN_IFERR(snprintf_s(row.thread_id, sizeof(row.thread_id), sizeof(row.thread_id) - 1,
+            "%llx", (unsigned long long)stat.thread_id));
+        if (stat.initialized) {
+            OG_RETURN_IFERR(vw_para_point(row.flush_point, sizeof(row.flush_point), stat.lane, &stat.durable));
+        }
+        OG_RETURN_IFERR(vw_para_point(row.primary_curr_point, sizeof(row.primary_curr_point),
+            stat.lane, &stat.primary_tail));
+        PRTS_RETURN_IFERR(snprintf_s(row.status, sizeof(row.status), sizeof(row.status) - 1,
+            "%s L%u/C%u", para_repl_summary_status(&summary), stat.lane, stat.channel));
+        break;
+    }
+    if (id >= sources) {
+        if (id >= sources + MANAGED_STANDBY_FIXED_ROWS) {
+            cursor->eof = OG_TRUE;
+            return OG_SUCCESS;
+        }
+        vw_managed_standby_fill_fixed(session, (uint32)(id - sources), &row);
+        /* A parallel replay LSN has no single RST/ASN/offset representation. */
+        if (id == sources) row.replay_point[0] = '\0';
+    }
+    row_assist_t ra;
+    row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, MANAGED_STANDBY_COLS);
+    OG_RETURN_IFERR(vw_managed_standby_row_put(&ra, &row));
+    cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);
+    cursor->rowid.vmid = id + 1;
     return OG_SUCCESS;
 }
 
@@ -3102,6 +3272,9 @@ static status_t vw_managed_standby_fetch(knl_handle_t session, knl_cursor_t *cur
 
     id = cursor->rowid.vmid;
     stream_count = vm_managed_standby_stream_count(session);
+    if (para_log_dual_cluster_enabled((knl_session_t *)session)) {
+        return vw_managed_standby_fetch_para((knl_session_t *)session, cursor);
+    }
     if (id >= stream_count + MANAGED_STANDBY_FIXED_ROWS) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
@@ -3132,6 +3305,55 @@ static status_t vw_managed_standby_fetch(knl_handle_t session, knl_cursor_t *cur
     return OG_SUCCESS;
 }
 
+/* Enumerate configured destinations and lanes. Resolve each destination to a
+ * pinned sender snapshot; a configured but stopped destination remains visible. */
+static bool32 vw_para_sync_row(knl_session_t *session, knl_cursor_t *cursor, ha_sync_info_t *info)
+{
+    uint64 index = cursor->rowid.vmid;
+    for (; index < (uint64)info->count * CPU_SEG_MAX_NUM; index++) {
+        uint32 config = (uint32)(index / CPU_SEG_MAX_NUM), lane = (uint32)(index % CPU_SEG_MAX_NUM);
+        sync_info_t selected = info->sync_info[config];
+        if (lane >= MAX(1, selected.parallel.lanes)) continue;
+        para_repl_lane_stat_t stat = {0};
+        stat.source = selected.parallel.source;
+        stat.lane = lane;
+        stat.flush_lag_ms = stat.replay_lag_ms = -1;
+        bool32 found = OG_FALSE;
+        for (uint32 slot = 0; slot < OG_MAX_PHYSICAL_STANDBY; slot++) {
+            para_repl_lane_stat_t candidate;
+            if (para_repl_lane_stat(session, (slot * CPU_SEG_MAX_NUM + lane) | PARA_REPL_STAT_SEND_FLAG, &candidate) &&
+                candidate.destination == selected.parallel.destination) {
+                stat = candidate;
+                found = OG_TRUE;
+                break;
+            }
+        }
+        {
+            info->sync_info[0] = selected;
+            sync_info_t *row = &info->sync_info[0];
+            if (vw_para_point(row->local_point, sizeof(row->local_point), stat.lane, &stat.sent) != OG_SUCCESS ||
+                vw_para_point(row->peer_point, sizeof(row->peer_point), stat.lane, &stat.durable) != OG_SUCCESS ||
+                vw_para_point(row->peer_cont_point, sizeof(row->peer_cont_point), stat.lane, &stat.durable) != OG_SUCCESS)
+                return OG_FALSE;
+            if (!stat.initialized) row->peer_point[0] = row->peer_cont_point[0] = '\0';
+            int32 length = snprintf_s(row->status, sizeof(row->status), sizeof(row->status) - 1,
+                "%s S%u/L%u", !found ? selected.status : stat.repair_reason != PARA_REPL_REPAIR_NONE ? "NEED_REPAIR" :
+                !stat.connected ? "DISCONNECTED" : !stat.initialized ? "INITIALIZING" :
+                stat.backlog_bytes == 0 ? "STREAMING" : "CATCHING_UP",
+                stat.source, stat.lane);
+            knl_securec_check_ss(length);
+            row->local_lfn = row->peer_lfn = 0;
+            row->local_lsn = stat.source_lsn;
+            row->peer_lsn = stat.applied_lsn;
+            row->flush_lag = stat.flush_lag_ms;
+            row->replay_lag = (uint64)stat.replay_lag_ms;
+            cursor->rowid.vmid = index;
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
 static status_t vw_ha_sync_info_fetch(knl_handle_t session, knl_cursor_t *cursor)
 {
     ha_sync_info_t ha_sync_info;
@@ -3140,14 +3362,19 @@ static status_t vw_ha_sync_info_fetch(knl_handle_t session, knl_cursor_t *cursor
 
     knl_get_sync_info(session, &ha_sync_info);
 
-    id = cursor->rowid.vmid;
+    bool32 parallel = para_log_dual_cluster_enabled((knl_session_t *)session);
+    if (parallel && !vw_para_sync_row((knl_session_t *)session, cursor, &ha_sync_info)) {
+        cursor->eof = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    id = parallel ? 0 : cursor->rowid.vmid;
     if (id >= ha_sync_info.count) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
     }
 
     row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, HA_SYNC_INFO_COLS);
-    OG_RETURN_IFERR(row_put_int32(&ra, (int32)(id + 1)));
+    OG_RETURN_IFERR(row_put_int32(&ra, (int32)(cursor->rowid.vmid + 1)));
     OG_RETURN_IFERR(row_put_str(&ra, ha_sync_info.sync_info[id].status));
     OG_RETURN_IFERR(row_put_str(&ra, ha_sync_info.sync_info[id].local_host));
     OG_RETURN_IFERR(row_put_str(&ra, ha_sync_info.sync_info[id].role_valid));
@@ -6715,6 +6942,8 @@ VW_DECL dv_managed_standby = { "SYS",          "DV_STANDBYS",           MANAGED_
                                vw_common_open, vw_managed_standby_fetch };
 VW_DECL dv_ha_sync_info = { "SYS",          "DV_HA_SYNC_INFO",    HA_SYNC_INFO_COLS, g_ha_sync_info_columns,
                             vw_common_open, vw_ha_sync_info_fetch };
+VW_DECL dv_para_repl_status = { "SYS", "DV_PARA_REPL_STATUS", PARA_REPL_STATUS_COLS, g_para_repl_status_columns,
+                               vw_common_open, vw_para_repl_status_fetch };
 VW_DECL dv_me = { "SYS", "DV_ME", ME_COLS, g_me_columns, vw_common_open, vw_me_fetch };
 VW_DECL dv_dynamic_view = { "SYS",          "DV_DYNAMIC_VIEWS",   DYNAMIC_VIEW_COLS, g_dynamic_view_columns,
                             vw_common_open, vw_dynamic_view_fetch };
@@ -6889,6 +7118,9 @@ dynview_desc_t *vw_describe_local(uint32 id)
 
         case DYN_VIEW_HA_SYNC_INFO:
             return &dv_ha_sync_info;
+
+        case DYN_VIEW_PARA_REPL_STATUS:
+            return &dv_para_repl_status;
 
 
         case DYN_VIEW_ME:
@@ -7167,6 +7399,8 @@ knl_dynview_t g_dynamic_views[] = {
     { DYN_VIEW_REDO_STAT, vw_describe_stat },
     { DYN_VIEW_RCY_THROUGHPUT, vw_describe_stat },
     { DYN_VIEW_PARA_LOG_WRITER, vw_describe_stat },
+    { DYN_VIEW_PARA_REPL_LANES, vw_describe_stat },
+    { DYN_VIEW_PARA_REPL_STATUS, vw_describe_local },
     { DYN_VIEW_CKPT_PART_STAT, vw_describe_local },
     { DYN_VIEW_SELF, vw_describe_local },
     { DYN_VIEW_CTRL_VERSION, vw_describe_local },
@@ -7193,6 +7427,8 @@ knl_dynview_t g_dynamic_views_nomount[] = {
 };
 
 knl_dynview_t g_dynamic_views_mount[] = {
+    { DYN_VIEW_PARA_REPL_LANES,      vw_describe_stat },
+    { DYN_VIEW_PARA_REPL_STATUS,     vw_describe_local },
     { DYN_VIEW_LOGFILE,             vw_describe_local },
     { DYN_VIEW_DATABASE,            vw_describe_local },
     { DYN_VIEW_DATAFILE,            vw_describe_local },

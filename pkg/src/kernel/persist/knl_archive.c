@@ -4431,6 +4431,28 @@ char *arch_get_sync_status(knl_session_t *session, uint32 id, arch_attr_t *arch_
                 return "CHECK CONFIGURATION";
             }
 
+            if (para_log_dual_cluster_enabled(session) && DB_IS_PRIMARY(db)) {
+                char *status = "CHECK NETWORK";
+                *sync_type = ARCH_DEST_NO_SYNCHRONIZED;
+                cm_latch_s(&lsnd_ctx->latch, session->id, OG_FALSE, NULL);
+                for (i = 0; i < lsnd_ctx->standby_num; i++) {
+                    proc = lsnd_ctx->lsnd[i];
+                    if (proc == NULL || proc->is_disable || proc->dest_info.attr_idx != id) continue;
+                    para_repl_summary_t summary;
+                    if (!para_repl_sender_summary(proc, &summary)) continue;
+                    if (summary.needs_repair) status = "NEED REPAIR";
+                    else if (summary.connected && summary.ready_lanes == summary.lanes) {
+                        if (summary.caught_up_lanes == summary.lanes && summary.synchronous) {
+                            *sync_type = ARCH_DEST_SYNCHRONIZED;
+                            status = "OK";
+                        } else status = "CATCHING UP";
+                    }
+                    break;
+                }
+                cm_unlatch(&lsnd_ctx->latch, NULL);
+                return status;
+            }
+
             for (i = 0; i < OG_MAX_PHYSICAL_STANDBY; i++) {
                 proc = lsnd_ctx->lsnd[i];
                 if (proc == NULL) {

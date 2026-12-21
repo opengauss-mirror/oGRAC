@@ -12,6 +12,20 @@
 #include "knl_replication_module.h"
 #include "repl_para_stream.h"
 
+status_t para_repl_grow_buffer(aligned_buf_t *buffer, uint32 *capacity)
+{
+    if (buffer == NULL || capacity == NULL || *capacity == 0 || *capacity >= PARA_REPL_MAX_PAYLOAD) {
+        return OG_ERROR;
+    }
+    uint32 grown = (uint32)MIN((uint64)*capacity * 2, (uint64)PARA_REPL_MAX_PAYLOAD);
+    aligned_buf_t replacement = {0};
+    OG_RETURN_IFERR(cm_aligned_malloc(grown, "parallel source frame", &replacement));
+    cm_aligned_free(buffer);
+    *buffer = replacement;
+    *capacity = grown;
+    return OG_SUCCESS;
+}
+
 static bool32 para_repl_zeroes(const char *data, uint32 size)
 {
     for (uint32 i = 0; i < size; i++) {
@@ -51,7 +65,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
                 if (mode != PARA_REPL_PAYLOAD_VALIDATE && (*complete != 0 || mode == PARA_REPL_PAYLOAD_RECOVER)) {
                     break;
                 }
-                return OG_ERROR;
+                return mode == PARA_REPL_PAYLOAD_FRAME ? PARA_REPL_SOURCE_NEED_MORE : OG_ERROR;
             }
             offset = size;
             *complete = offset;
@@ -94,7 +108,7 @@ static status_t para_repl_walk_payload(const para_repl_layout_t *layout, const p
             if (mode != PARA_REPL_PAYLOAD_VALIDATE && (*complete != 0 || mode == PARA_REPL_PAYLOAD_RECOVER)) {
                 break;
             }
-            return OG_ERROR;
+            return mode == PARA_REPL_PAYLOAD_FRAME ? PARA_REPL_SOURCE_NEED_MORE : OG_ERROR;
         }
         uint32 checksum;
         knl_securec_check(memcpy_sp(&checksum, sizeof(checksum), payload + offset + actual, sizeof(checksum)));
@@ -153,7 +167,7 @@ status_t para_repl_frame_prefix(const para_repl_layout_t *layout, para_repl_rang
     OG_RETURN_IFERR(para_repl_walk_payload(layout, range, payload, available,
         PARA_REPL_PAYLOAD_FRAME, bytes, &highest, NULL));
     if (*bytes == 0) {
-        return OG_ERROR;
+        return PARA_REPL_SOURCE_NEED_MORE;
     }
     range->bytes = *bytes;
     range->checksum = cm_get_checksum((void *)payload, *bytes);

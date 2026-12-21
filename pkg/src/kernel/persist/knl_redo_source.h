@@ -70,6 +70,11 @@ typedef struct st_redo_source_state {
     bool32 rotation_blocked;
 } redo_source_state_t;
 
+typedef struct st_para_publication_stat {
+    uint64 certified_lsn;
+    uint32 lane, reason;
+} para_publication_stat_t;
+
 typedef struct st_redo_source_context {
     spinlock_t lock;
     spinlock_t file_lock[OG_MAX_INSTANCES];
@@ -79,10 +84,14 @@ typedef struct st_redo_source_context {
     uint64 para_live_sources; /* atomic cache of validated persistent parallel mailboxes */
     uint64 para_final_version[OG_MAX_INSTANCES];
     uint64 para_cache_sequence[OG_MAX_INSTANCES];
+    /* Validated mailbox data for views only. Keep separate from pending repair retries. */
+    para_publication_stat_t para_view[OG_MAX_INSTANCES];
     date_t para_cache_time;
     uint64 para_complete_frontier;
     uint64 para_primary_view;
     uint64 para_repair_sources;
+    uint64 para_applied_lsn[OG_MAX_INSTANCES];
+    uint64 para_checkpoint_lsn[OG_MAX_INSTANCES];
     struct {
         uint64 owner, build;
         uint32 lane, reason;

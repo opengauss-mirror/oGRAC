@@ -316,12 +316,14 @@ bool32 lsnd_para_destination_valid(lsnd_t *sender)
          * Its socket addresses belong to the active destination, as in serial. */
         valid = owner->enable && owner->dest_mode == LOG_ARCH_DEST_SERVICE &&
             owner->net_mode == sender->dest_info.sync_mode && owner->affirm_mode == sender->dest_info.affirm_mode &&
+            owner->compress_alg == sender->dest_info.compress_alg &&
             target->dest_mode == LOG_ARCH_DEST_SERVICE &&
             (active == preferred || (target->used && (state == STATE_ALTERNATE || state == STATE_ENABLE))) &&
             strcmp(target->service.host, sender->dest_info.peer_host) == 0 &&
             target->service.port == sender->dest_info.peer_port &&
             (target->local_host[0] == '\0' || strcmp(target->local_host, sender->dest_info.local_host) == 0) &&
-            target->net_mode == sender->dest_info.sync_mode && target->affirm_mode == sender->dest_info.affirm_mode;
+            target->net_mode == sender->dest_info.sync_mode && target->affirm_mode == sender->dest_info.affirm_mode &&
+            target->compress_alg == sender->dest_info.compress_alg;
     }
     cm_spin_unlock(&sender->lock);
     return valid;
@@ -772,7 +774,7 @@ static inline void lsnd_trigger_record_backup(knl_session_t *session, uint32 cli
     session->kernel->record_backup_trigger[client_id] = OG_TRUE;
 }
 
-static status_t lsnd_process_record_bak_request(lsnd_t *lsnd)
+static status_t lsnd_record_bak_request(lsnd_t *lsnd, const void *record)
 {
     lsnd_bak_task_t *bak_task = &lsnd->bak_task;
     if (bak_task->task.status != BAK_TASK_DONE) {
@@ -781,12 +783,17 @@ static status_t lsnd_process_record_bak_request(lsnd_t *lsnd)
     }
 
     errno_t err = memcpy_s(&bak_task->record, sizeof(bak_record_t),
-                           lsnd->recv_buf.read_buf.aligned_buf, sizeof(bak_record_t));
+                           record, sizeof(bak_record_t));
     knl_securec_check(err);
     lsnd_trigger_record_backup(lsnd->session, lsnd->id);
     bak_task->task.failed = OG_FALSE;
     bak_task->task.status = BAK_TASK_WAIT_PROCESS;
     return OG_SUCCESS;
+}
+
+static status_t lsnd_process_record_bak_request(lsnd_t *lsnd)
+{
+    return lsnd_record_bak_request(lsnd, lsnd->recv_buf.read_buf.aligned_buf);
 }
 
 static void lsnd_process_abr_resp(lsnd_t *lsnd)
@@ -1386,7 +1393,7 @@ static status_t lsnd_process_message_if_any(lsnd_t *lsnd)
     return OG_SUCCESS;
 }
 
-static status_t lsnd_process_record_backup_response(lsnd_t *lsnd)
+static status_t lsnd_record_backup_response_to(lsnd_t *lsnd, cs_pipe_t *pipe)
 {
     rep_bak_task_t *task = &lsnd->bak_task.task;
     rep_msg_header_t rep_msg_header;
@@ -1398,13 +1405,13 @@ static status_t lsnd_process_record_backup_response(lsnd_t *lsnd)
     rep_msg_header.size = sizeof(rep_msg_header_t) + sizeof(bool32);
     rep_msg_header.type = REP_RECORD_BACKUPSET_RESP;
 
-    if (cs_write_stream(&lsnd->pipe, (char *)&rep_msg_header, sizeof(rep_msg_header_t),
+    if (cs_write_stream(pipe, (char *)&rep_msg_header, sizeof(rep_msg_header_t),
                         (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Sender] failed to send record backupset response message to standby");
         return OG_ERROR;
     }
 
-    if (cs_write_stream(&lsnd->pipe, (char *)&task->failed, sizeof(bool32),
+    if (cs_write_stream(pipe, (char *)&task->failed, sizeof(bool32),
                         (int32)cm_atomic_get(&lsnd->session->kernel->attr.repl_pkg_size)) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[Log Sender] failed to send record backupset status to standby");
         return OG_ERROR;
@@ -1414,6 +1421,11 @@ static status_t lsnd_process_record_backup_response(lsnd_t *lsnd)
 
     task->status = BAK_TASK_DONE;
     return OG_SUCCESS;
+}
+
+static status_t lsnd_process_record_backup_response(lsnd_t *lsnd)
+{
+    return lsnd_record_backup_response_to(lsnd, &lsnd->pipe);
 }
 
 // Process ABR message to standby if any ABR task is triggered
@@ -1440,6 +1452,70 @@ static void lsnd_process_abr_task(lsnd_t *lsnd)
     }
 
     cm_spin_unlock(&task->lock);
+}
+
+/* Only the parallel channel-zero sender writes these frames. The existing
+ * serial sender keeps its pipe, scheduling and task helpers. */
+status_t lsnd_para_send_control(lsnd_t *sender, cs_pipe_t *pipe, bool32 backup_current, uint64 applied_lsn)
+{
+    if (!para_log_dual_cluster_enabled(sender->session)) {
+        return OG_ERROR;
+    }
+    /* A completed request from a disconnected generation must not complete
+     * a newer backup that happens to use the replacement channel. */
+    if (!backup_current && sender->bak_task.task.status == BAK_TASK_WAIT_RESPONSE) {
+        sender->bak_task.task.status = BAK_TASK_DONE;
+    }
+    OG_RETURN_IFERR(lsnd_record_backup_response_to(sender, pipe));
+    lsnd_abr_task_t *task = &sender->abr_task;
+    cm_spin_lock(&task->lock, NULL);
+    status_t status = OG_SUCCESS;
+    /* Channel zero owns this pipe. A replacement peer must catch up to the
+     * original page request before either an initial send or a resend. */
+    if (task->running && !task->executing && applied_lsn >= task->required_lsn) {
+        if (sender->para_abr_sequence == OG_MAX_UINT16) {
+            cm_spin_unlock(&task->lock);
+            return OG_ERROR;
+        }
+        /* Legacy ABR echoes this field without interpreting it. Channel zero
+         * uses a task tag so a late same-page reply cannot complete a new task. */
+        task->lsnd_id = (uint16)++sender->para_abr_sequence;
+        task->executing = OG_TRUE;
+        status = abr_send_page_fetch_req_to(sender, task, pipe);
+        if (status != OG_SUCCESS) {
+            task->executing = OG_FALSE;
+        }
+    }
+    cm_spin_unlock(&task->lock);
+    return status;
+}
+
+status_t lsnd_para_receive_control(lsnd_t *sender, uint32 type, const char *body, uint32 size)
+{
+    if (!para_log_dual_cluster_enabled(sender->session)) {
+        return OG_ERROR;
+    }
+    if (type == REP_RECORD_BACKUPSET_REQ && size == sizeof(bak_record_t)) {
+        return lsnd_record_bak_request(sender, body);
+    }
+    if (type != REP_ABR_RESP || size < sizeof(rep_abr_resp_t)) {
+        return OG_ERROR;
+    }
+    rep_abr_resp_t response;
+    knl_securec_check(memcpy_sp(&response, sizeof(response), body, sizeof(response)));
+    lsnd_abr_task_t *task = &sender->abr_task;
+    cm_spin_lock(&task->lock, NULL);
+    /* A timed-out task may already have been replaced. Never copy a response
+     * for a different page, sender or buffer size into the new task. */
+    if (task->running && task->executing && response.lsnd_id == task->lsnd_id &&
+        response.file == task->file && response.page == task->page && size - sizeof(response) == task->buf_size) {
+        knl_securec_check(memcpy_sp(task->buf, task->buf_size, body + sizeof(response), task->buf_size));
+        task->succeeded = OG_TRUE;
+        task->executing = OG_FALSE;
+        task->running = OG_FALSE;
+    }
+    cm_spin_unlock(&task->lock);
+    return OG_SUCCESS;
 }
 
 static inline bool32 lsnd_need_notify_repair(lsnd_t *lsnd)
@@ -3688,6 +3764,8 @@ void lsnd_para_route_apply(lsnd_t *sender, const para_repl_route_t *route)
 
 bool32 lsnd_para_primary_view(knl_session_t *session, uint64 *bitmap, uint64 *version)
 {
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(&session->kernel->db))
+        return para_repl_cascade_view(session, bitmap, version);
     if (!DB_IS_PRIMARY(&session->kernel->db) || dtc_switch_in_progress() || dtc_failover_active()) {
         *bitmap = *version = 0;
         return OG_FALSE;
@@ -4312,9 +4390,16 @@ static inline uint16 lsnd_get_sync_count(lsnd_context_t *ogx)
 
 static bool32 lsnd_start_precheck(knl_session_t *session, uint32 dest_idx)
 {
+    if (para_log_dual_cluster_enabled(session) && para_repl_cascade_terminal(session)) return OG_FALSE;
     lsnd_context_t *ogx = &session->kernel->lsnd_ctx;
     database_t *db = &session->kernel->db;
     arch_attr_t *arch_attr = &session->kernel->attr.arch_attr[dest_idx];
+
+    /* An existing primary-role/ALL_ROLES SYNC configuration on the standby
+     * must not turn enabling cascade support into a startup failure. Only
+     * explicitly asynchronous destinations participate in the new relay. */
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PHYSICAL_STANDBY(db) &&
+        arch_attr->net_mode != LOG_NET_TRANS_MODE_ASYNC) return OG_FALSE;
 
     if (arch_attr->dest_mode != LOG_ARCH_DEST_SERVICE || !arch_attr->enable) {
         return OG_FALSE;
@@ -4441,8 +4526,9 @@ status_t lsnd_init(knl_session_t *session)
         return OG_ERROR;
     }
 
-    if (para_log_dual_cluster_enabled(session) && !DB_IS_PRIMARY(&session->kernel->db)) {
-        return OG_SUCCESS; /* no cascading or role switching in this implementation */
+    if (para_log_dual_cluster_enabled(session) && !DB_IS_PRIMARY(&session->kernel->db) &&
+        !DB_IS_PHYSICAL_STANDBY(&session->kernel->db)) {
+        return OG_SUCCESS;
     }
 
     // For physical standby, waits for primary's connection in switchover
@@ -5378,13 +5464,29 @@ static void lsnd_set_sync_info(knl_session_t *session, lsnd_t *lsnd, sync_info_t
 
     sync_info->local_lfn = lfn;
     sync_info->local_lsn = lsn;
+    if (sync_info->parallel.enabled) {
+        /* No scalar physical point represents the parallel lane vector. */
+        sync_info->local_lfn = 0;
+        sync_info->flush_lag = -1;
+        sync_info->replay_lag = OG_INVALID_ID64;
+    }
 
     if (lsnd == NULL || lsnd->is_disable) {
         err = strcpy_sp(sync_info->status, sizeof(sync_info->status), "NOT RUNNING");
         knl_securec_check(err);
-    } else if (lsnd->para_group != NULL) {
-        err = strcpy_sp(sync_info->status, sizeof(sync_info->status), para_repl_sender_status(lsnd));
+    } else if (para_log_dual_cluster_enabled(session) && lsnd->para_group != NULL) {
+        (void)para_repl_sender_summary(lsnd, &sync_info->parallel);
+        int64 flush_lag, replay_lag;
+        para_repl_sender_lag(lsnd, &flush_lag, &replay_lag);
+        sync_info->flush_lag = flush_lag;
+        sync_info->replay_lag = (uint64)replay_lag;
+        err = strcpy_sp(sync_info->status, sizeof(sync_info->status), para_repl_summary_status(&sync_info->parallel));
         knl_securec_check(err);
+        cm_spin_lock(&lsnd->lock, NULL);
+        knl_securec_check(strcpy_sp(sync_info->peer_host, sizeof(sync_info->peer_host), lsnd->dest_info.peer_host));
+        knl_securec_check(strcpy_sp(sync_info->local_host, sizeof(sync_info->local_host), lsnd->dest_info.local_host));
+        sync_info->peer_port = lsnd->dest_info.peer_port;
+        cm_spin_unlock(&lsnd->lock);
     } else if (lsnd->status == LSND_DISCONNECTED) {
         err = strcpy_sp(sync_info->status, sizeof(sync_info->status), "DISCONNECTED");
         knl_securec_check(err);
@@ -5432,6 +5534,13 @@ static lsnd_t *lsnd_get_match_thread(lsnd_context_t *ogx, arch_attr_t *arch_attr
             continue;
         }
 
+        if (para_log_dual_cluster_enabled(lsnd->session) && lsnd->para_group != NULL) {
+            if (&lsnd->session->kernel->attr.arch_attr[lsnd->dest_info.attr_idx] == arch_attr) {
+                return lsnd;
+            }
+            lsnd = NULL;
+            continue;
+        }
         if (strcmp(arch_attr->service.host, lsnd->dest_info.peer_host) == 0 &&
             arch_attr->service.port == lsnd->dest_info.peer_port &&
             (arch_attr->enable || (lsnd_cluster_route_enabled(lsnd->session) &&
@@ -5459,6 +5568,8 @@ void lsnd_get_sync_info(knl_session_t *session, ha_sync_info_t *ha_sync_info)
     err = memset_sp(ha_sync_info, sizeof(ha_sync_info_t), 0, sizeof(ha_sync_info_t));
     knl_securec_check(err);
 
+    bool32 parallel = para_log_dual_cluster_enabled(session);
+    if (parallel) cm_latch_s(&ogx->latch, session->id, OG_FALSE, NULL);
     for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
         arch_attr = &attr->arch_attr[i];
 
@@ -5487,10 +5598,19 @@ void lsnd_get_sync_info(knl_session_t *session, ha_sync_info_t *ha_sync_info)
 
             sync_info->peer_port = arch_attr->service.port;
 
+            if (parallel) {
+                sync_info->parallel.enabled = sync_info->parallel.sending = OG_TRUE;
+                sync_info->parallel.source = session->kernel->id;
+                sync_info->parallel.destination = sync_info->parallel.active_destination = i;
+                sync_info->parallel.peer_node = OG_INVALID_ID32;
+                sync_info->parallel.lanes = session->kernel->db.ctrl.core.para_log_groups;
+                sync_info->parallel.channels = para_log_dual_cluster_channel_count(session, sync_info->parallel.lanes);
+            }
             lsnd = lsnd_get_match_thread(ogx, arch_attr);
             lsnd_set_sync_info(session, lsnd, sync_info, redo_ctx->lfn, (uint64)session->kernel->lsn);
         }
     }
+    if (parallel) cm_unlatch(&ogx->latch, NULL);
 }
 
 void lsnd_reset_state(knl_session_t *session)

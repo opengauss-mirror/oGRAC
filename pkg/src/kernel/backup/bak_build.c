@@ -1566,6 +1566,11 @@ static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, ba
     } else {
         ret = memset_sp(build_progress, sizeof(build_progress_t), 0, sizeof(build_progress_t));
         knl_securec_check(ret);
+        if (para_log_dual_cluster_enabled(session) && !ctrl.is_increment && !ctrl.is_repair) {
+            /* A rejected breakpoint can leave its file index in the restore context. */
+            bak->need_check = OG_FALSE;
+            bak->file_count = 0;
+        }
         bak->is_first_link = OG_TRUE;
     }
 

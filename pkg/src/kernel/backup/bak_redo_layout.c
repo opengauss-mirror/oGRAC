@@ -31,6 +31,7 @@
 #include "knl_archive.h"
 #include "knl_recovery.h"
 #include "repl_para_store.h"
+#include "repl_para_channel.h"
 #include "knl_para_archive.h"
 #include "knl_redo_source.h"
 
@@ -38,6 +39,7 @@
 #define BUILD_REDO_ARCHIVE_ID OG_INVALID_ID32
 #define BUILD_REDO_SNAPSHOT_RETRIES 8
 #define BUILD_PARA_REDO_MAGIC 0x50424c31U
+#define BUILD_PARA_FINAL_MAGIC 0x50424c32U
 
 static status_t build_para_send(knl_session_t *session);
 static status_t build_para_receive(knl_session_t *session, const void *header);
@@ -978,6 +980,7 @@ typedef struct st_build_para_file {
 
 typedef struct st_build_para_source {
     build_para_file_t wire;
+    bool32 frozen;
     device_type_t type;
     char name[OG_FILE_NAME_BUFFER_SIZE];
 } build_para_source_t;
@@ -986,8 +989,39 @@ typedef struct st_build_para_node {
     uint64 signature;
     uint64 cut;
     uint32 count;
-    uint32 reserved;
+    uint32 source_tag; /* source + 1 for a membership-bound stream, zero otherwise */
 } build_para_node_t;
+
+/* Only a primary building with absent sources sends this extension. The
+ * ordinary all-online and cascaded streams retain their original framing. */
+typedef struct st_build_para_view {
+    uint64 bitmap;
+    uint64 version;
+} build_para_view_t;
+
+static bool32 build_para_final(const build_para_view_t *view, uint32 source)
+{
+    return view->version != 0 && !(view->bitmap & (UINT64_C(1) << source));
+}
+
+static bool32 build_para_valid_view(const build_para_view_t *view, uint32 nodes)
+{
+    uint64 all = para_repl_all_lanes(nodes);
+    return view->version != 0 && view->version <= REDO_MB_LFN_MAX && view->bitmap != 0 &&
+        view->bitmap != all && (view->bitmap & ~all) == 0;
+}
+
+static status_t build_para_check_view(knl_session_t *session, const build_para_view_t *view)
+{
+    uint64 bitmap, version;
+    if (view->version != 0 && (!DB_IS_PRIMARY(&session->kernel->db) ||
+        !lsnd_para_primary_view(session, &bitmap, &version) ||
+        bitmap != view->bitmap || version != view->version)) {
+        OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "primary membership changed during offline redo capture");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
 
 static int build_para_compare(const void *left, const void *right)
 {
@@ -1006,7 +1040,8 @@ static status_t build_para_body(knl_session_t *session, const para_repl_layout_t
 {
     build_redo_file_t *file = &item->file;
     aligned_buf_t buffer;
-    OG_RETURN_IFERR(cm_aligned_malloc(SIZE_M(2), "BUILD parallel range", &buffer));
+    uint32 capacity = SIZE_M(2);
+    OG_RETURN_IFERR(cm_aligned_malloc(capacity, "BUILD parallel range", &buffer));
     para_repl_pos_t position = {file->head.rst_id, file->head.asn, file->id, 0, file->block_size};
     status_t status = OG_SUCCESS;
     uint64 lowest = OG_INVALID_ID64, highest = 0;
@@ -1018,21 +1053,37 @@ static status_t build_para_body(knl_session_t *session, const para_repl_layout_t
         para_repl_range_t range = {0};
         range.start = position;
         range.lane = item->lane;
-        uint32 available = (uint32)MIN((uint64)SIZE_M(2), file->head.write_pos - position.end_offset);
+        uint64 remaining = file->head.write_pos - position.end_offset;
         if (mode == 0) {
             status = build_redo_read(session, &range, sizeof(range));
             if (status == OG_SUCCESS && (range.lane != item->lane || range.bytes == 0 ||
-                range.bytes > available || memcmp(&position, &range.start, sizeof(position)) != 0)) {
+                range.bytes > remaining || range.bytes > PARA_REPL_MAX_PAYLOAD ||
+                range.bytes % file->block_size != 0 ||
+                memcmp(&position, &range.start, sizeof(position)) != 0)) {
                 status = OG_ERROR;
+            }
+            while (status == OG_SUCCESS && capacity < range.bytes) {
+                status = para_repl_grow_buffer(&buffer, &capacity);
             }
             if (status == OG_SUCCESS) {
                 status = build_redo_read(session, buffer.aligned_buf, range.bytes);
             }
         } else {
-            status = cm_read_device(type, handle, position.end_offset, buffer.aligned_buf, available);
-            if (status == OG_SUCCESS) {
+            for (;;) {
+                uint32 available = (uint32)MIN((uint64)capacity, remaining);
+                status = cm_read_device(type, handle, position.end_offset, buffer.aligned_buf, available);
+                if (status != OG_SUCCESS) break;
                 uint32 framed;
                 status = para_repl_frame_prefix(layout, &range, buffer.aligned_buf, available, &framed);
+                if (status != PARA_REPL_SOURCE_NEED_MORE) break;
+                if (available == remaining) {
+                    status = OG_ERROR; /* A complete captured file cannot end inside a frame. */
+                    break;
+                }
+                status = para_repl_grow_buffer(&buffer, &capacity);
+                if (status != OG_SUCCESS) break;
+                status = bak_check_session_status(session);
+                if (status != OG_SUCCESS) break;
             }
         }
         uint64 low, high;
@@ -1063,7 +1114,8 @@ static status_t build_para_body(knl_session_t *session, const para_repl_layout_t
     return status;
 }
 
-static status_t build_para_refresh_catalog(knl_session_t *session, uint32 source, dtc_node_ctrl_t *catalog)
+static status_t build_para_refresh_catalog(knl_session_t *session, uint32 source, dtc_node_ctrl_t *catalog,
+    bool32 frozen)
 {
     if (source == session->kernel->id) {
         cm_spin_lock(&session->kernel->db.ctrl_lock, NULL);
@@ -1072,7 +1124,11 @@ static status_t build_para_refresh_catalog(knl_session_t *session, uint32 source
         return catalog->archived_start < OG_MAX_ARCH_NUM && catalog->archived_end < OG_MAX_ARCH_NUM ?
             OG_SUCCESS : OG_ERROR;
     }
-    OG_RETURN_IFERR(dtc_bak_get_node_ctrl_by_instance(session, source, catalog));
+    if (frozen) {
+        OG_RETURN_IFERR(redo_mailbox_read_node(session, source, catalog));
+    } else {
+        OG_RETURN_IFERR(dtc_bak_get_node_ctrl_by_instance(session, source, catalog));
+    }
     if (catalog->archived_start >= OG_MAX_ARCH_NUM || catalog->archived_end >= OG_MAX_ARCH_NUM) {
         return OG_ERROR;
     }
@@ -1125,7 +1181,7 @@ static status_t build_para_stage(knl_session_t *session, const para_repl_layout_
             }
         } else {
             dtc_node_ctrl_t catalog;
-            status = build_para_refresh_catalog(session, layout->source, &catalog);
+            status = build_para_refresh_catalog(session, layout->source, &catalog, source->frozen);
             if (status == OG_SUCCESS) {
                 status = para_arch_open_replica(session, layout->source, source->wire.lane,
                     file->head.rst_id, file->head.asn, &handle, &type, &head);
@@ -1133,7 +1189,7 @@ static status_t build_para_stage(knl_session_t *session, const para_repl_layout_
         }
         if (status == OG_SUCCESS && (!LOG_POINT_FILE_EQUAL(head, file->head) ||
             head.block_size != file->block_size || head.cmp_algorithm != COMPRESS_NONE ||
-            head.write_pos < file->head.write_pos ||
+            head.write_pos < file->head.write_pos || (source->frozen && head.write_pos != file->head.write_pos) ||
             (head.dbid != 0 && head.dbid != session->kernel->db.ctrl.core.dbid))) {
             status = OG_ERROR;
         }
@@ -1141,7 +1197,9 @@ static status_t build_para_stage(knl_session_t *session, const para_repl_layout_
             status = build_para_stage_copy(session, layout, source, type, handle, stage, buffer.aligned_buf);
         }
         cm_close_device(type, &handle);
-        if (status == OG_SUCCESS || attempt == 1) {
+        /* Only live writers may rotate a generation during staging. Never
+         * conceal a changed terminal position with an older archive copy. */
+        if (status == OG_SUCCESS || (source->frozen && !source->wire.archive) || attempt == 1) {
             break;
         }
         /* Cancellation is not an archive-lookup failure. */
@@ -1187,11 +1245,12 @@ static status_t build_para_send_file(knl_session_t *session, const para_repl_lay
 }
 
 static status_t build_para_frozen_file(knl_session_t *session, const para_repl_layout_t *layout,
-    const dtc_node_ctrl_t *node, uint32 slot, build_para_source_t *entry)
+    const dtc_node_ctrl_t *node, uint32 slot, build_para_source_t *entry, bool32 offline)
 {
     const log_file_ctrl_t *ctrl = layout->files[slot].ctrl;
     knl_securec_check(memset_sp(entry, sizeof(*entry), 0, sizeof(*entry)));
     entry->wire.lane = ctrl->group_id;
+    entry->frozen = offline;
     entry->type = ctrl->type;
     knl_securec_check(strcpy_sp(entry->name, sizeof(entry->name), ctrl->name));
     build_redo_file_t *file = &entry->wire.file;
@@ -1212,7 +1271,7 @@ static status_t build_para_frozen_file(knl_session_t *session, const para_repl_l
     if (asn == 0 || asn == OG_INVALID_ASN || end < ctrl->block_size || end > (uint64)ctrl->size) {
         return OG_ERROR;
     }
-    if (end == ctrl->block_size) {
+    if (!offline && end == ctrl->block_size) {
         /* The frozen, synced vector proves this generation has no body. Its
          * online slot may already have been reused, with no legacy archive file. */
         file->head.asn = asn;
@@ -1223,10 +1282,16 @@ static status_t build_para_frozen_file(knl_session_t *session, const para_repl_l
     build_redo_source_file_t raw;
     status_t status = build_redo_snapshot_file(session, layout->source, slot, node, &raw, OG_TRUE);
     log_file_head_t head = raw.file.head;
+    if (offline && (status != OG_SUCCESS || head.asn != asn || head.rst_id != file->head.rst_id ||
+        head.write_pos != end || log_head_file_id(&head) != slot)) {
+        OG_LOG_RUN_ERR("[BUILD PARA] frozen generation changed source=%u file=%u ASN=%u end=%llu",
+            layout->source, slot, asn, end);
+        return OG_ERROR;
+    }
     if (status != OG_SUCCESS || head.asn != asn || head.rst_id != file->head.rst_id || head.write_pos < end) {
         cm_reset_error();
         dtc_node_ctrl_t catalog;
-        OG_RETURN_IFERR(build_para_refresh_catalog(session, layout->source, &catalog));
+        OG_RETURN_IFERR(build_para_refresh_catalog(session, layout->source, &catalog, OG_FALSE));
         int32 handle = OG_INVALID_HANDLE;
         device_type_t type = ctrl->type;
         status = para_arch_open_replica(session, layout->source, entry->wire.lane,
@@ -1243,36 +1308,43 @@ static status_t build_para_frozen_file(knl_session_t *session, const para_repl_l
 }
 
 static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *layout,
-    build_para_source_t *files, build_para_node_t *manifest)
+    build_para_source_t *files, build_para_node_t *manifest, const build_para_view_t *view)
 {
     uint32 id = layout->source;
     dtc_node_ctrl_t node;
-    OG_RETURN_IFERR(dtc_bak_get_para_build_ctrl(session, id, &node));
+    bool32 offline = build_para_final(view, id);
+    if (offline) {
+        OG_RETURN_IFERR(build_para_check_view(session, view));
+        OG_RETURN_IFERR(redo_mailbox_read_node(session, id, &node));
+        OG_RETURN_IFERR(para_repl_frozen_build_snapshot(session, layout, node.redo_build_last_lfn,
+            &node.redo_build_end.lsn));
+        OG_RETURN_IFERR(build_para_check_view(session, view));
+    } else {
+        OG_RETURN_IFERR(dtc_bak_get_para_build_ctrl(session, id, &node));
+    }
     manifest->cut = node.redo_build_end.lsn;
     manifest->signature = layout->signature;
     manifest->count = layout->file_hwm;
-    manifest->reserved = 0;
+    manifest->source_tag = view->version == 0 ? 0 : id + 1;
     if (node.log_hwm != layout->file_hwm || manifest->cut == 0 || manifest->cut == OG_INVALID_ID64 ||
         manifest->cut < session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_lrp_point[id].lsn) {
         return OG_ERROR;
     }
-    uint32 minimum[CPU_SEG_MAX_NUM], maximum[CPU_SEG_MAX_NUM] = {0};
-    for (uint32 lane = 0; lane < layout->lane_count; lane++) {
-        minimum[lane] = OG_INVALID_ASN;
-    }
+    /* maximum is also the existence marker for a lane: a nonzero value means
+     * at least one frozen online generation was captured for that lane. */
+    uint32 maximum[CPU_SEG_MAX_NUM] = {0};
     for (uint32 slot = 0; slot < layout->file_hwm; slot++) {
         build_para_source_t *entry = &files[slot];
         const log_file_ctrl_t *ctrl = layout->files[slot].ctrl;
-        OG_RETURN_IFERR(build_para_frozen_file(session, layout, &node, slot, entry));
+        OG_RETURN_IFERR(build_para_frozen_file(session, layout, &node, slot, entry, offline));
         if (!LOG_IS_DROPPED(ctrl->flg) && entry->wire.file.head.asn != 0 && entry->wire.file.head.asn != OG_INVALID_ASN) {
-            minimum[ctrl->group_id] = MIN(minimum[ctrl->group_id], entry->wire.file.head.asn);
             maximum[ctrl->group_id] = MAX(maximum[ctrl->group_id], entry->wire.file.head.asn);
         }
     }
     /* Refresh the remote source's catalog after head capture. A source may have
      * archived a frozen generation while we were reading its online files. */
     dtc_node_ctrl_t catalog;
-    OG_RETURN_IFERR(build_para_refresh_catalog(session, id, &catalog));
+    OG_RETURN_IFERR(build_para_refresh_catalog(session, id, &catalog, offline));
     for (uint32 slot = catalog.archived_start; slot != catalog.archived_end; slot = (slot + 1) % OG_MAX_ARCH_NUM) {
         arch_ctrl_t *arch = db_get_arch_ctrl(session, slot, id);
         if (arch == NULL || arch->recid == 0 || arch->rst_id != session->kernel->db.ctrl.core.resetlogs.rst_id) {
@@ -1291,7 +1363,7 @@ static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *
         }
         uint32 lane;
         knl_securec_check(memcpy_sp(&lane, sizeof(lane), arch->reserve, sizeof(lane)));
-        if (lane >= layout->lane_count || minimum[lane] == OG_INVALID_ASN) {
+        if (lane >= layout->lane_count || maximum[lane] == 0) {
             return OG_ERROR;
         }
         bool32 online = OG_FALSE;
@@ -1300,10 +1372,14 @@ static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *
             online |= !LOG_IS_DROPPED(entry->file.flags) && entry->lane == lane &&
                 entry->file.head.asn == arch->asn && entry->file.head.rst_id == arch->rst_id;
         }
+        if (offline && arch->asn > maximum[lane]) {
+            return OG_ERROR; /* A later required generation contradicts this terminal cut. */
+        }
         if (online || arch->asn > maximum[lane]) {
             continue;
         }
         build_para_source_t *entry = &files[manifest->count++];
+        entry->frozen = offline;
         entry->wire.lane = lane;
         entry->wire.archive = OG_TRUE;
         entry->wire.file.flags = 0;
@@ -1354,11 +1430,24 @@ static status_t build_para_send(knl_session_t *session)
     core_ctrl_t *core = &session->kernel->db.ctrl.core;
     build_redo_header_t header = {BUILD_PARA_REDO_MAGIC, core->dbid, core->node_count,
         core->resetlogs.rst_id, (uint64)cm_now()};
+    build_para_view_t view = {0};
+    if (DB_IS_PRIMARY(&session->kernel->db) && header.nodes > 1) {
+        build_para_view_t current = {0};
+        if (lsnd_para_primary_view(session, &current.bitmap, &current.version) &&
+            build_para_valid_view(&current, header.nodes)) {
+            view = current;
+            header.magic = BUILD_PARA_FINAL_MAGIC;
+            OG_LOG_RUN_INF("[BUILD PARA] offline capture view=%llu online=%llu", view.version, view.bitmap);
+        }
+    }
     for (uint32 id = 0; id < core->node_count; id++) {
         OG_RETURN_IFERR(arch_build_retain(session, id, header.build_id,
             session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_rcy_point[id]));
     }
     OG_RETURN_IFERR(build_redo_send(session, &header, sizeof(header)));
+    if (view.version != 0) {
+        OG_RETURN_IFERR(build_redo_send(session, &view, sizeof(view)));
+    }
     para_repl_layout_t *layout = malloc(sizeof(*layout));
     build_para_source_t *files = calloc(OG_MAX_LOG_FILES + OG_MAX_ARCH_NUM, sizeof(*files));
     if (layout == NULL || files == NULL) {
@@ -1371,13 +1460,16 @@ static status_t build_para_send(knl_session_t *session)
         build_para_node_t manifest = {0};
         status = para_repl_load_layout(session, id, OG_FALSE, layout);
         if (status == OG_SUCCESS) {
-            status = build_para_manifest(session, layout, files, &manifest);
+            status = build_para_manifest(session, layout, files, &manifest, &view);
         }
         if (status == OG_SUCCESS) {
             status = build_redo_send(session, &manifest, sizeof(manifest));
         }
         for (uint32 n = 0; n < manifest.count && status == OG_SUCCESS; n++) {
-            status = build_para_send_file(session, layout, &files[n]);
+            status = build_para_check_view(session, &view);
+            if (status == OG_SUCCESS) {
+                status = build_para_send_file(session, layout, &files[n]);
+            }
         }
         if (status == OG_SUCCESS) {
             status = para_repl_load_layout(session, id, OG_FALSE, layout);
@@ -1393,6 +1485,11 @@ static status_t build_para_send(knl_session_t *session)
     if (status != OG_SUCCESS || core->dbid != header.dbid || core->node_count != header.nodes ||
         core->resetlogs.rst_id != header.history) {
         return OG_ERROR;
+    }
+    if (view.version != 0) {
+        OG_RETURN_IFERR(build_para_check_view(session, &view));
+        OG_RETURN_IFERR(build_redo_send(session, &view, sizeof(view)));
+        OG_RETURN_IFERR(build_para_check_view(session, &view));
     }
     return build_redo_send(session, &header, sizeof(header));
 }
@@ -1592,16 +1689,27 @@ static status_t build_para_restore_file(knl_session_t *session, const para_repl_
 }
 
 static status_t build_para_receive_node(knl_session_t *session, uint32 source, uint64 build_id,
-    para_repl_layout_t *layout, redo_mb_snapshot_t *mailbox)
+    para_repl_layout_t *layout, redo_mb_snapshot_t *mailbox, const build_para_view_t *view)
 {
     OG_RETURN_IFERR(para_repl_load_layout(session, source, OG_FALSE, layout));
     build_para_node_t manifest;
     OG_RETURN_IFERR(build_redo_read(session, &manifest, sizeof(manifest)));
     bak_ctrlinfo_t *ctrlinfo = &session->kernel->backup_ctx.bak.record.ctrlinfo;
-    if (manifest.reserved != 0 || manifest.signature != layout->signature ||
+    bool32 final = build_para_final(view, source);
+    uint64 floor = final ? ctrlinfo->dtc_lrp_point[source].lsn : dtc_bak_get_max_lrp_lsn(ctrlinfo);
+    if (view->version != 0 && !final) {
+        /* The standby's local instance number can name the absent primary.
+         * Include every source explicitly, as the primary barrier does. */
+        for (uint32 id = 0; id < session->kernel->db.ctrl.core.node_count; id++) {
+            floor = MAX(floor, ctrlinfo->dtc_lrp_point[id].lsn);
+        }
+    }
+    if (manifest.source_tag != (view->version == 0 ? 0 : source + 1) || manifest.signature != layout->signature ||
         manifest.count < layout->file_hwm || manifest.count > layout->file_hwm + OG_MAX_ARCH_NUM ||
         manifest.cut == 0 || manifest.cut == OG_INVALID_ID64 ||
-        manifest.cut < dtc_bak_get_max_lrp_lsn(ctrlinfo)) {
+        manifest.cut < floor) {
+        OG_LOG_RUN_ERR("[BUILD PARA] invalid manifest source=%u view=%llu cut=%llu required=%llu",
+            source, view->version, manifest.cut, floor);
         return OG_ERROR;
     }
     knl_securec_check(memset_sp(mailbox, sizeof(*mailbox), 0, sizeof(*mailbox)));
@@ -1610,6 +1718,7 @@ static status_t build_para_receive_node(knl_session_t *session, uint32 source, u
     mailbox->flags = REDO_MB_INITIALIZED | REDO_MB_PARALLEL | REDO_MB_CERTIFICATE;
     mailbox->file_hwm = layout->file_hwm;
     mailbox->frontier_lsn = manifest.cut;
+    mailbox->final_point.lfn = view->version;
     knl_securec_check(memcpy_sp(mailbox->last_batch_digest, sizeof(mailbox->last_batch_digest),
         &layout->signature, sizeof(layout->signature)));
     knl_securec_check(memcpy_sp(mailbox->last_batch_digest + sizeof(uint64),
@@ -1630,6 +1739,11 @@ static status_t build_para_receive_node(knl_session_t *session, uint32 source, u
         }
         OG_RETURN_IFERR(build_para_restore_file(session, layout, &item, build_id));
         build_redo_file_t *file = &item.file;
+        if (final && file->head.write_pos > file->block_size && file->head.last_lsn > manifest.cut) {
+            OG_LOG_RUN_ERR("[BUILD PARA] source=%u lane=%u ASN=%u exceeds terminal cut=%llu",
+                source, item.lane, file->head.asn, manifest.cut);
+            return OG_ERROR;
+        }
         if (!item.archive) {
             seen[file->id] = OG_TRUE;
         }
@@ -1688,6 +1802,12 @@ static status_t build_para_receive_node(knl_session_t *session, uint32 source, u
     }
     mailbox->current_file = current[0];
     mailbox->active_file = current[0];
+    if (final) {
+        /* Only release the global minimum for a fully restored source in
+         * this membership. Every CURRENT above is covered to its exact end. */
+        mailbox->flags |= REDO_MB_FINAL;
+        OG_LOG_RUN_INF("[BUILD PARA] terminal source=%u view=%llu cut=%llu", source, view->version, manifest.cut);
+    }
     node->redo_build_id = build_id;
     knl_securec_check(memset_sp(&node->redo_build_end, sizeof(node->redo_build_end), 0, sizeof(node->redo_build_end)));
     node->redo_build_end.rst_id = session->kernel->db.ctrl.core.resetlogs.rst_id;
@@ -1704,12 +1824,20 @@ static status_t build_para_receive(knl_session_t *session, const void *data)
 {
     const build_redo_header_t *header = data;
     core_ctrl_t *core = &session->kernel->db.ctrl.core;
-    if (header->magic != BUILD_PARA_REDO_MAGIC || header->dbid != core->dbid ||
+    if ((header->magic != BUILD_PARA_REDO_MAGIC && header->magic != BUILD_PARA_FINAL_MAGIC) ||
+        header->dbid != core->dbid ||
         header->nodes != core->node_count || header->history != core->resetlogs.rst_id ||
         header->build_id == 0 || core->redo_build_phase != REDO_BUILD_RESTORING ||
         core->para_log_mode != PARA_LOG_DB_MODE_PARA || core->para_log_groups == 0 ||
         core->para_log_groups > CPU_SEG_MAX_NUM) {
         return OG_ERROR;
+    }
+    build_para_view_t view = {0};
+    if (header->magic == BUILD_PARA_FINAL_MAGIC) {
+        OG_RETURN_IFERR(build_redo_read(session, &view, sizeof(view)));
+        if (!build_para_valid_view(&view, header->nodes)) {
+            return OG_ERROR;
+        }
     }
     /* Mailbox configuration is salted with redo_build_id. Install this
      * identity while RESTORING still fences mount and runtime publishers,
@@ -1728,10 +1856,17 @@ static status_t build_para_receive(knl_session_t *session, const void *data)
     }
     status_t status = OG_SUCCESS;
     for (uint32 id = 0; id < header->nodes && status == OG_SUCCESS; id++) {
-        status = build_para_receive_node(session, id, header->build_id, layout, mailbox);
+        status = build_para_receive_node(session, id, header->build_id, layout, mailbox, &view);
     }
     free(mailbox);
     free(layout);
+    if (status == OG_SUCCESS && view.version != 0) {
+        build_para_view_t confirmed;
+        OG_RETURN_IFERR(build_redo_read(session, &confirmed, sizeof(confirmed)));
+        if (confirmed.version != view.version || confirmed.bitmap != view.bitmap) {
+            return OG_ERROR;
+        }
+    }
     build_redo_header_t commit;
     if (status == OG_SUCCESS) {
         status = build_redo_read(session, &commit, sizeof(commit));

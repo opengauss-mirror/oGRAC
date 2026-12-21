@@ -5418,7 +5418,10 @@ static status_t dtc_init_node_logset(knl_session_t *session, uint8 idx)
             !(snapshot.flags & REDO_MB_CERTIFICATE)) {
             return OG_EAGAIN;
         }
-        OG_RETURN_IFERR(para_repl_mailbox_check(session, &snapshot));
+        /* The parallel caller holds read_latch S. Checkpoint saves hold
+         * ctrl_lock before acquiring read_latch X: never wait for ctrl_lock
+         * here. The caller releases read_latch on EAGAIN before retrying. */
+        OG_RETURN_IFERR(para_repl_mailbox_try_check(session, &snapshot));
         rcy_node->para_frontier_lsn = snapshot.frontier_lsn;
         uint64 view = MAX(dtc_rcy->para_replay_view,
             __atomic_load_n(&session->kernel->redo_source_ctx.para_primary_view, __ATOMIC_ACQUIRE));
@@ -6674,6 +6677,13 @@ static bool32 dtc_rcy_para_wait_failed(knl_session_t *session, date_t begin)
     if (lrpl->is_replaying &&
         (__atomic_load_n(&lrpl->is_closing, __ATOMIC_ACQUIRE) || lrpl->thread.closed)) {
         return OG_TRUE;
+    }
+    /* db_open can block the server loop that refreshes receiver_sources. A returning
+     * source must clear its cached FINAL before the primary can certify the new view.
+     * Refresh all shared mailboxes outside the read latches, using the normal throttle. */
+    if (dtc_rcy_standby_startup_apply(session) && para_repl_refresh_peer_state(session) != OG_SUCCESS) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20, "[PARA REPL] startup peer publication refresh pending");
+        cm_reset_error();
     }
     if (cm_monotonic_now() - begin >= DTC_RCY_PARA_CERT_WARN_US) {
         OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,

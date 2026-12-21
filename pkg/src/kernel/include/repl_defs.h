@@ -245,6 +245,14 @@ typedef struct st_knl_validate {
     validate_type_t validate_type;
 } knl_validate_t;
 
+/* Source/destination summary. Physical positions remain in DV_PARA_REPL_LANES. */
+typedef struct st_para_repl_summary {
+    bool32 enabled, sending, connected, synchronous, needs_repair, final;
+    uint32 source, destination, active_destination, peer_node;
+    uint32 lanes, channels, bound_channels, ready_lanes, caught_up_lanes;
+    uint64 certified_lsn, complete_lsn;
+} para_repl_summary_t;
+
 typedef struct st_sync_info {
     char status[OG_DYNVIEW_NORMAL_LEN];
     char local_host[OG_HOST_NAME_BUFFER_SIZE];
@@ -268,6 +276,7 @@ typedef struct st_sync_info {
     uint64 build_synced_stage_size;
     uint64 build_total_stage_size;
     uint64 build_time;
+    para_repl_summary_t parallel;
 } sync_info_t;
 
 typedef struct st_ha_sync_info {

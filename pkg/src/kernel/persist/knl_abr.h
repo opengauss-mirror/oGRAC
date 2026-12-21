@@ -41,6 +41,7 @@ bool32 abr_wait_task_done(knl_session_t *session, lsnd_abr_task_t *task_handle);
 void abr_finish_task(lsnd_abr_task_t *task, bool32 succeeded, const char *buf, uint32 buf_size);
 void abr_try_save_page(knl_session_t *session, page_head_t *page);
 status_t abr_send_page_fetch_req(lsnd_t *lsnd, lsnd_abr_task_t *task);
+status_t abr_send_page_fetch_req_to(lsnd_t *lsnd, lsnd_abr_task_t *task, cs_pipe_t *pipe);
 status_t abr_repair_page_from_backup(knl_session_t *session, bak_page_search_t *search_ctx, const char *path);
 void abr_clear_page(knl_session_t *session, uint32 file_id);
 bool32 abr_verify_pageid(knl_session_t *session, page_id_t page_id);

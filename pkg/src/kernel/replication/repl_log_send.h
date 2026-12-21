@@ -103,10 +103,12 @@ typedef struct st_lsnd_abr_task_t {
     bool32 executing;
     bool32 succeeded;
     time_t timestamp;
+    uint64 required_lsn; /* parallel ABR replay floor, retained across reconnects */
 } lsnd_abr_task_t;
 
 typedef struct st_lsnd {
     struct st_para_repl_send_group *para_group; /* NULL on the unchanged serial path */
+    uint32 para_abr_sequence; /* channel-zero tag; reconnect before the legacy uint16 wire tag wraps */
     bool32 para_channels_ready; /* atomic diagnostic snapshot; never a durable ACK */
     bool32 para_needs_repair; /* atomic diagnostic; revalidated after reconnect/BUILD */
     spinlock_t lock;
