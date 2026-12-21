@@ -23,6 +23,7 @@
 #include "cm_device.h"
 #include "cm_error.h"
 #include "cm_file.h"
+#include "cm_utils.h"
 #include "srv_device_adpt.h"
 #include "ogbackup_log.h"
 
@@ -670,6 +671,16 @@ status_t bak_offline_init_dss_device_from_env(void)
         return OG_ERROR;
     }
     printf("[ogbackup]DSS device provider initialized, conn_path=%s\n", conn_path);
+    return OG_SUCCESS;
+}
+
+status_t bak_offline_get_dss_exit_register(bak_dss_register_exit_t *register_exit)
+{
+    if (g_raw_device_op.handle == NULL ||
+        cm_load_symbol(g_raw_device_op.handle, "dss_register_exit_callback", (void **)register_exit) != OG_SUCCESS) {
+        printf("[ogbackup]DSS offline restore requires dss_register_exit_callback before writing files\n");
+        return OG_ERROR;
+    }
     return OG_SUCCESS;
 }
 
