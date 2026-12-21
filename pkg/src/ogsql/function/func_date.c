@@ -1098,7 +1098,9 @@ static status_t sql_execute_date_parsing(sql_stmt_t *stmt, const sql_date_func_a
     };
 
     if (cm_text2date_fixed_nls(&params, &result->v_date, &tz_offset) != OG_SUCCESS) {
-        cm_set_error_loc(args->arg1->loc);
+        // Bison can store the argument location only on the expression's root node.
+        source_location_t loc = args->arg1->loc;
+        cm_set_error_loc(loc.line == 0 ? TREE_LOC(args->arg1) : loc);
         return OG_ERROR;
     }
     result->v_tstamp_tz.tz_offset = tz_offset;
