@@ -17,6 +17,7 @@
 #include "load_kernel.h"
 #include "load_others.h"
 #include "srv_param.h"
+#include "knl_archive.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -809,10 +810,7 @@ status_t srv_load_arch_params()
 
     // max archive files
     OG_RETURN_IFERR(srv_get_param_size_uint64("MAX_ARCH_FILES_SIZE", &attr->max_arch_files_size));
-    if (attr->max_arch_files_size > OG_MAX_ARCH_FILES_SIZE) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "MAX_ARCH_FILES_SIZE", OG_MAX_ARCH_FILES_SIZE);
-        return OG_ERROR;
-    }
+    OG_RETURN_IFERR(arch_check_max_files_size(&g_instance->kernel, attr->max_arch_files_size));
     OG_RETURN_IFERR(srv_get_param_bool32("ARCH_LOG_CHECK", &attr->arch_log_check));
     OG_RETURN_IFERR(srv_get_param_bool32("ARCH_CLEAN_IGNORE_BACKUP", &attr->arch_ignore_backup));
     OG_RETURN_IFERR(srv_get_param_bool32("ARCH_CLEAN_IGNORE_STANDBY", &attr->arch_ignore_standby));

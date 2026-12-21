@@ -130,9 +130,11 @@ status_t cm_create_device(const char *name, device_type_t type, uint32 flags, in
         }
 
         if (g_raw_device_op.raw_create(name, mode) != OG_SUCCESS) {
+            OG_THROW_RAW_ERROR;
             return OG_ERROR;
         }
         if (g_raw_device_op.raw_open(name, mode, handle) != OG_SUCCESS) {
+            OG_THROW_RAW_ERROR;
             return OG_ERROR;
         }
     } else if (type == DEV_TYPE_ULOG) {
@@ -275,7 +277,11 @@ static status_t cm_open_device_common(const char *name, device_type_t type, uint
             OG_THROW_ERROR(ERR_DEVICE_NOT_SUPPORT);
             return OG_ERROR;
         }
-        return g_raw_device_op.raw_open(name, O_BINARY | O_RDWR | flags, handle);
+        if (g_raw_device_op.raw_open(name, O_BINARY | O_RDWR | flags, handle) != OG_SUCCESS) {
+            OG_THROW_RAW_ERROR;
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
     } else if (type == DEV_TYPE_ULOG) {
         if (*handle != -1) {
             return OG_SUCCESS;
@@ -541,6 +547,7 @@ status_t cm_write_device(device_type_t type, int32 handle, int64 offset, const v
         }
 
         if (g_raw_device_op.raw_pwrite(handle, buf, size, offset) != OG_SUCCESS) {
+            OG_THROW_RAW_ERROR;
             return OG_ERROR;
         }
     } else if (type == DEV_TYPE_ULOG) {
@@ -946,7 +953,11 @@ status_t cm_prealloc_device(device_type_t type, int32 handle, int64 offset, int6
             return OG_ERROR;
         }
 
-        return g_raw_device_op.raw_fallocate(handle, 0, offset, size);
+        if (g_raw_device_op.raw_fallocate(handle, 0, offset, size) != OG_SUCCESS) {
+            OG_THROW_RAW_ERROR;
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
     } else if (type == DEV_TYPE_ULOG || type == DEV_TYPE_PGPOOL) {
         // dbstor support preallocate internally.
         return OG_SUCCESS;

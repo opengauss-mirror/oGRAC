@@ -65,6 +65,8 @@ status_t sql_verify_als_log_file(void *se, void *lex, void *def);
 status_t sql_verify_als_log_path(void *se, void *lex, void *def);
 status_t sql_verify_als_sql_stage_threshold(void *se, void *lex, void *def);
 status_t sql_verify_als_size(void *se, void *lex, void *def);
+status_t sql_bison_verify_als_max_arch_files_size(void *se, void *source, void *def, int64 min_value,
+    int64 max_value);
 status_t sql_verify_als_arch_size(void *se, void *lex, void *def);
 status_t sql_verify_als_arch_file_size(void *se, void *lex, void *def);
 status_t sql_verify_als_time(void *se, void *lex, void *def);

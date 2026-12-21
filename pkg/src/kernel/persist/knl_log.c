@@ -2698,7 +2698,7 @@ void log_atomic_op_begin(knl_session_t *session)
     knl_end_session_wait(session, wait_event);
 
     if (ENABLE_PARA_LOG_FLUSH(session)) {
-        session->para_page_dep_n = 0;
+        para_log_reset_page_dep(session);
         /* A drop belongs to the previous op. This op has not published a page redo yet. */
         if (para_log_page_redo_phase(session) == PARA_PAGE_REDO_DROP) {
             para_log_set_page_redo_phase(session, PARA_PAGE_REDO_IDLE);

@@ -511,11 +511,13 @@ typedef struct st_knl_session {
     /* Snapped para_redo_pub of each changed page, taken before this group is copied. */
     uint32 para_page_dep_n;
     uint64 para_page_dep_prev[KNL_MAX_ATOMIC_PAGES];
+    /* 1 when para_page_dep_prev[i] was written by this op's note(), including an early return. */
+    uint8 para_page_dep_valid[KNL_MAX_ATOMIC_PAGES];
     /*
      * Atomic page-redo phase of this op: idle, copying, or dropped.
      * DROP means failover restored this op's PENDING. The redo is still copied and
-     * the page still takes the normal log_set_page_lsn path. bind must not publish
-     * READY over the restored word.
+     * the page still takes the normal log_set_page_lsn path. bind publishes
+     * READY(current_lrc) after the copy so page flush waits for this group.
      */
     uint8 para_page_redo_phase;
 

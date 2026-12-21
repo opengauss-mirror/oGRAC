@@ -777,6 +777,10 @@ status_t db_mount(knl_session_t *session)
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;
     }
+    if (arch_check_max_files_size(kernel, kernel->attr.max_arch_files_size) != OG_SUCCESS) {
+        cm_spin_unlock(&kernel->lock);
+        return OG_ERROR;
+    }
     if (lrcv_build_handoff(session) != OG_SUCCESS) {
         cm_spin_unlock(&kernel->lock);
         return OG_ERROR;

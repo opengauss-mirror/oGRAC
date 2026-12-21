@@ -3566,11 +3566,54 @@ void arch_write_proc_all(thread_t *thread)
     g_arch_func[proc_ctx->data_type].write_proc_func(thread);
 }
 
+static uint64 arch_min_files_quota(struct st_knl_instance *kernel)
+{
+    uint64 min_quota = (uint64)OG_PLOG_PAGES * OG_MAX_AGENTS * kernel->attr.page_size +
+        kernel->attr.log_buf_size + kernel->attr.lgwr_async_buf_size + 1;
+    logfile_set_t *file_set = NULL;
+    uint32 i;
+
+    if (kernel->id >= OG_MAX_INSTANCES) {
+        return min_quota;
+    }
+
+    file_set = &kernel->db.logfile_sets[kernel->id];
+    for (i = 0; i < file_set->logfile_hwm; i++) {
+        log_file_t *file = &file_set->items[i];
+        if (file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg) || file->ctrl->size <= 0) {
+            continue;
+        }
+        if ((uint64)file->ctrl->size > min_quota) {
+            min_quota = (uint64)file->ctrl->size;
+        }
+    }
+    return min_quota;
+}
+
+status_t arch_check_max_files_size(struct st_knl_instance *kernel, uint64 size)
+{
+    uint64 min_quota;
+
+    if (size == 0) {
+        return OG_SUCCESS;
+    }
+
+    min_quota = arch_min_files_quota(kernel);
+    if (size < min_quota) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "MAX_ARCH_FILES_SIZE", (int64)min_quota);
+        return OG_ERROR;
+    }
+    if (size > OG_MAX_ARCH_FILES_SIZE) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, "MAX_ARCH_FILES_SIZE", (int64)OG_MAX_ARCH_FILES_SIZE);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t arch_check_dest(arch_context_t *arch_ctx, char *dest, uint32 cur_pos)
 {
     arch_proc_context_t *proc_ctx = NULL;
     uint32 i;
-    knl_attr_t *attr = &arch_ctx->arch_proc[0].session->kernel->attr;
 
     if (strlen(dest) == 0) {
         return OG_SUCCESS;
@@ -3586,8 +3629,7 @@ static status_t arch_check_dest(arch_context_t *arch_ctx, char *dest, uint32 cur
         return OG_ERROR;
     }
 
-    if ((attr->arch_attr[cur_pos].dest_mode == LOG_ARCH_DEST_LOCATION) &&
-        !cm_exist_device_dir(arch_get_device_type(dest), dest)) {
+    if (!cm_exist_device_dir(arch_get_device_type(dest), dest)) {
         if (cm_dbs_is_enable_dbs() && cm_dbs_get_deploy_mode() == DBSTOR_DEPLOY_MODE_NAS) {
             OG_THROW_ERROR(ERR_DIR_NOT_EXISTS, dest);
             return OG_ERROR;
