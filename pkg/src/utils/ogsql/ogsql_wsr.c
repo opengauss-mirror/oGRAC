@@ -60,18 +60,14 @@ static void wsr_print_shd_succ(const char *node_name, const wsr_options_t *wsr_o
 static void ogsql_display_wsr_usage(void)
 {
     ogsql_printf("The syntax of generating a WSR report is as follows: \n\n");
-    ogsql_printf("     Format:  WSR snap_id1 snap_id2 \"FILENAME\" [ shard ] \n");
-    ogsql_printf("     Format:  WSR starttime endtime \"FILENAME\" \n");
+    ogsql_printf("     Format:  WSR snap_id1 snap_id2 [ \"FILENAME\" ] \n");
+    ogsql_printf("     Format:  WSR \"starttime\" \"endtime\" [ \"FILENAME\" ] \n");
     ogsql_printf("              snap_id1 and snap_id2 indicate the IDs of the start and end snapshots,"
         " respectively. FILENAME is optional.\n");
     ogsql_printf("              If no snapshot is generated, you can specify the start time and end time"
         " to generate the report. The time format is yyyy-mm-dd hh24:mi:ss.\n");
-    ogsql_printf("              You can use the command with shard to collect the WSR information of cluster, "
-        "but only support on CN node.\n");
     ogsql_printf("              You can create a snapshot using the SYS.WSR$CREATE_SNAPSHOT stored "
         "procedure and obtain snapshot IDs from the adm_hist_snapshot system view.\n");
-    ogsql_printf("              You can also create a global snapshot to the whole cluster through the "
-        "WSR CREATE_GLOBAL_SNAPSHOT command, but only support on CN node.\n");
     ogsql_printf("              You can drop snapshots using the WSR$DROP_SNAPSHOT_RANGE stored procedure and "
         "obtain the latest 20 snapshot IDs by running the WSR list command.\n");
     ogsql_printf("     Example1: WSR 10 20\n");
@@ -86,11 +82,9 @@ static void ogsql_display_wsr_usage(void)
     ogsql_printf("     Create a snapshot.\n");
     ogsql_printf("     Example6: CALL WSR$DROP_SNAPSHOT_RANGE(10, 20);\n");
     ogsql_printf("     Drop snapshots from snapshot 10 to snapshot 20.\n");
-    ogsql_printf("     Example7: WSR CREATE_GLOBAL_SNAPSHOT\n");
-    ogsql_printf("     Create a golbal snapshot.\n");
-    ogsql_printf("     Example8: wsr \"2021-06-16 10:00:00\" \"2021-06-16 10:10:00\"\n");
+    ogsql_printf("     Example7: WSR \"2021-06-16 10:00:00\" \"2021-06-16 10:10:00\"\n");
     ogsql_printf("     Specify the start time and end time to generate the report.\n");
-    ogsql_printf("Note: For WSR, the values of the SQL_STAT and TIMED_STATS system parameters are true.\n");
+    ogsql_printf("Note: SQL_STAT and TIMED_STATS must both be set to TRUE to generate a WSR report.\n");
     ogsql_printf("\n");
 }
 
@@ -273,8 +267,10 @@ static status_t wsr_parse_opts_filename(lex_t *lex, wsr_options_t *wsr_opts, wsr
     g_wsr_report_path[0] = '\0';
     word_t word;
     clt_stmt_t *stmt = (clt_stmt_t *)STMT;
+    bool32 shard = OG_FALSE;
 
-    if (lex->curr_text->len == 0) {
+    OG_RETURN_IFERR(lex_try_fetch(lex, "shard", &shard));
+    if (lex->curr_text->len == 0 || shard) {
         PRTS_RETURN_IFERR(snprintf_s(wsr_opts->file_name, OG_MAX_FILE_NAME_LEN, OG_MAX_FILE_NAME_LEN - 1,
             "wsrrpt_%u_%u.html", wsr_opts->start_snap_id, wsr_opts->end_snap_id));
     } else {
@@ -291,17 +287,17 @@ static status_t wsr_parse_opts_filename(lex_t *lex, wsr_options_t *wsr_opts, wsr
         }
     }
 
-    if (lex->curr_text->len == 0) {
+    if (!shard) {
+        OG_RETURN_IFERR(lex_try_fetch(lex, "shard", &shard));
+    }
+    OG_RETURN_IFERR(lex_expected_end(lex));
+
+    if (!shard) {
         return OGCONN_SUCCESS;
     }
 
-    if (!cm_text_str_equal_ins(&word.text.value, "shard")) {
-        OG_SRC_THROW_ERROR_EX(LEX_LOC, ERR_SQL_SYNTAX_ERROR, "Wrong input!");
-        return OG_ERROR;
-    }
-
     if (stmt->conn->node_type != CS_TYPE_CN) {
-        OG_SRC_THROW_ERROR_EX(LEX_LOC, ERR_SQL_SYNTAX_ERROR, "This command only support in the CN nodes.");
+        OG_SRC_THROW_ERROR_EX(LEX_LOC, ERR_SQL_SYNTAX_ERROR, "WSR shard reports are not supported in oGRAC.");
         return OG_ERROR;
     }
 
@@ -844,7 +840,7 @@ static status_t wsr_create_glb_snaps_proc()
     }
     
     if (stmt->conn->node_type != CS_TYPE_CN) {
-        OGSQL_PRINTF(ZSERR_WSR, "This command only support in the CN nodes.\n");
+        OGSQL_PRINTF(ZSERR_WSR, "WSR CREATE_GLOBAL_SNAPSHOT is not supported in oGRAC.\n");
         return OG_ERROR;
     }
     
