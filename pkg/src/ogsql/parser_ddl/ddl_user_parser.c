@@ -1243,7 +1243,7 @@ status_t sql_parse_drop_profile(sql_stmt_t *stmt)
     }
 
     if (cm_text_str_equal(&def->name, DEFAULT_PROFILE_NAME)) {
-        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "cannot drop PUBLIC_DEFAULT profile");
+        OG_THROW_ERROR_EX(ERR_SQL_SYNTAX_ERROR, "cannot drop " DEFAULT_PROFILE_NAME " profile");
         return OG_ERROR;
     }
 

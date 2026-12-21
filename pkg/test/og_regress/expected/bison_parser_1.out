@@ -3286,7 +3286,7 @@ OG-00783, The role XBIN does not exist.
 SQL> 
 SQL> drop profile default cascade;
 
-OG-00601, [1:22]Sql syntax error: cannot drop PUBLIC_DEFAULT profile
+OG-00601, [1:22]Sql syntax error: cannot drop DEFAULT profile
 SQL> drop profile xxx cascade;
 
 OG-00785, Profile XXX does not exist
