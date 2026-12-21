@@ -340,6 +340,11 @@ status_t sql_verify_als_data_buffer_size(void *se, void *lex, void *def)
     return sql_verify_pool_size(lex, def, OG_MIN_DATA_BUFFER_SIZE, OG_MAX_SGA_BUF_SIZE);
 }
 
+status_t sql_verify_als_remote_data_buf_size(void *se, void *lex, void *def)
+{
+    return sql_verify_pool_size(lex, def, OG_MIN_DTC_REMOTE_DATA_BUF_SIZE, OG_MAX_DTC_REMOTE_DATA_BUF_SIZE);
+}
+
 status_t sql_verify_als_page_clean_period(void *se, void *lex, void *def)
 {
     uint32 num;

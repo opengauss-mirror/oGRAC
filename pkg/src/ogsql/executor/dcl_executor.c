@@ -55,6 +55,42 @@ static status_t sql_write_param(knl_session_t *se, knl_alter_sys_def_t *def, con
     return cm_alter_config(se->kernel->attr.config, def->param, def->value, def->scope, force);
 }
 
+static bool32 sql_is_gbp_dependent_param(uint32 param_id)
+{
+    switch (param_id) {
+        case PARAM__ENABLE_GBP_RC:
+        case PARAM__ENABLE_GBP_STATS:
+        case PARAM__GBP_PAGE_HOT_THRESHOLD:
+        case PARAM__GBP_PAGE_HOT_TIMEOUT:
+        case PARAM__GBP_RECYCLE_SCAN_BUDGET:
+        case PARAM__GBP_RECYCLE_NEED_CKPT_EARLY:
+        case PARAM_GBP_UBS_CLUSTER_HOSTS:
+        case PARAM_DTC_REMOTE_DATA_BUF_SIZE:
+        case PARAM_DTC_REMOTE_BUF_POOL_NUM:
+        case PARAM_DTC_REMOTE_SGA_SIZE:
+            return OG_TRUE;
+        default:
+            return OG_FALSE;
+    }
+}
+
+/* GBP-dependent parameters remain settable while _ENABLE_GBP is FALSE. */
+static status_t sql_notice_gbp_param_if_disabled(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
+{
+    knl_session_t *se = KNL_SESSION(ogsql_stmt);
+    config_item_t *item = NULL;
+
+    if (se->kernel->attr.enable_gbp || !sql_is_gbp_dependent_param(def->param_id)) {
+        return OG_SUCCESS;
+    }
+
+    item = &se->kernel->attr.config->items[def->param_id];
+    OG_SET_HINT("[NOTICE] parameter %s is set, but it takes effect only when _ENABLE_GBP is TRUE", item->name);
+    OG_RETURN_IFERR(sql_try_send_backup_warning(ogsql_stmt));
+    cm_reset_error();
+    return OG_SUCCESS;
+}
+
 static status_t sql_set_param(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
 {
     CM_POINTER(ogsql_stmt);
@@ -79,7 +115,7 @@ static status_t sql_set_param(sql_stmt_t *ogsql_stmt, knl_alter_sys_def_t *def)
     }
     OG_LOG_RUN_WAR("parameter %s has been changed successfully", def->param);
     OG_LOG_ALARM(WARN_PARAMCHANGE, "parameter : %s", def->param);
-    return OG_SUCCESS;
+    return sql_notice_gbp_param_if_disabled(ogsql_stmt, def);
 }
 
 static status_t sql_set_debug_param(knl_handle_t handle, knl_alter_sys_def_t *def)

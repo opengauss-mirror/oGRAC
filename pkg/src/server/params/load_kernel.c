@@ -1763,12 +1763,20 @@ status_t srv_load_kernel_params(void)
             "(SCN stays in GBP remote SGA)");
     }
     OG_RETURN_IFERR(srv_get_param_bool32("_ENABLE_GBP_STATS", &attr->enable_gbp_stats));
-    OG_RETURN_IFERR(srv_get_param_size_uint32("_GBP_PAGE_HOT_THRESHOLD", &attr->gbp_page_hot_threshold));
-    if (attr->gbp_page_hot_threshold < OG_MIN_GBP_PAGE_HOT_THRESHOLD) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "_GBP_PAGE_HOT_THRESHOLD", OG_MIN_GBP_PAGE_HOT_THRESHOLD);
+    OG_RETURN_IFERR(srv_get_param_uint32("_GBP_PAGE_HOT_THRESHOLD", &attr->gbp_page_hot_threshold));
+    if (attr->gbp_page_hot_threshold < OG_MIN_GBP_PAGE_HOT_THRESHOLD ||
+        attr->gbp_page_hot_threshold > OG_MAX_GBP_PAGE_HOT_THRESHOLD) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_PAGE_HOT_THRESHOLD", (int64)OG_MIN_GBP_PAGE_HOT_THRESHOLD,
+            (int64)OG_MAX_GBP_PAGE_HOT_THRESHOLD);
         return OG_ERROR;
     }
     OG_RETURN_IFERR(srv_get_param_uint32("_GBP_PAGE_HOT_TIMEOUT", &attr->gbp_page_hot_timeout));
+    if (attr->gbp_page_hot_timeout < OG_MIN_GBP_PAGE_HOT_TIMEOUT ||
+        attr->gbp_page_hot_timeout > OG_MAX_GBP_PAGE_HOT_TIMEOUT) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "_GBP_PAGE_HOT_TIMEOUT", (int64)OG_MIN_GBP_PAGE_HOT_TIMEOUT,
+            (int64)OG_MAX_GBP_PAGE_HOT_TIMEOUT);
+        return OG_ERROR;
+    }
 
     OG_RETURN_IFERR(srv_get_param_uint32("_GBP_RECYCLE_SCAN_BUDGET", &attr->gbp_recycle_scan_budget));
     if (attr->gbp_recycle_scan_budget < OG_MIN_GBP_RECYCLE_SCAN_BUDGET ||
@@ -1787,7 +1795,12 @@ status_t srv_load_kernel_params(void)
 
     {
         char *ubs_hosts = srv_get_param("GBP_UBS_CLUSTER_HOSTS");
-        uint32 ubs_hosts_len = (uint32)strlen(ubs_hosts);
+        uint32 ubs_hosts_len;
+        if (ubs_hosts == NULL) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "GBP_UBS_CLUSTER_HOSTS");
+            return OG_ERROR;
+        }
+        ubs_hosts_len = (uint32)strlen(ubs_hosts);
         if (ubs_hosts_len >= sizeof(attr->gbp_ubs_cluster_hosts)) {
             OG_THROW_ERROR(ERR_INVALID_PARAMETER, "GBP_UBS_CLUSTER_HOSTS");
             return OG_ERROR;

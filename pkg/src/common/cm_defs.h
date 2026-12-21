@@ -559,6 +559,10 @@ typedef enum en_cs_distribute_type {
 
 /* sga & pga */
 #define OG_MIN_DATA_BUFFER_SIZE (int64) SIZE_M(64) /* 64M */
+#define OG_MIN_DTC_REMOTE_DATA_BUF_SIZE (int64) SIZE_M(64)  /* 64M */
+#define OG_MAX_DTC_REMOTE_DATA_BUF_SIZE (int64) SIZE_G(100) /* 100G */
+#define OG_MIN_DTC_REMOTE_SGA_SIZE (int64) SIZE_G(1)   /* 1G */
+#define OG_MAX_DTC_REMOTE_SGA_SIZE (int64) SIZE_G(200) /* 200G */
 #define OG_MAX_BUF_POOL_NUM (uint32)128
 #define OG_MIN_CR_POOL_SIZE (int64) SIZE_M(16)     /* 16M */
 #define OG_MAX_CR_POOL_COUNT (uint32)256
