@@ -102,6 +102,7 @@ typedef struct {
     TokenAuxData pushback_auxdata[MAX_PUSHBACKS];
     TokenAuxData last_token;
     bool8 lookup_variables;
+    bool8 in_cursor_arg_type;
     bool8 lex_failed;
 } plsql_yy_extra_type;
 
@@ -113,6 +114,16 @@ static inline plsql_yy_extra_type *plsql_yyget_extra(core_yyscan_t yyscanner)
 void plsql_set_identifier_lookup(core_yyscan_t yyscanner, bool32 lookup_variables)
 {
     plsql_yyget_extra(yyscanner)->lookup_variables = (bool8)lookup_variables;
+}
+
+void plsql_set_cursor_arg_type(core_yyscan_t yyscanner, bool32 in_cursor_arg_type)
+{
+    plsql_yyget_extra(yyscanner)->in_cursor_arg_type = (bool8)in_cursor_arg_type;
+}
+
+bool32 plsql_in_cursor_arg_type(core_yyscan_t yyscanner)
+{
+    return plsql_yyget_extra(yyscanner)->in_cursor_arg_type;
 }
 
 bool32 plsql_scanner_failed(core_yyscan_t yyscanner)

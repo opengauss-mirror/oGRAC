@@ -95,6 +95,8 @@ extern union YYSTYPE *plsql_last_yylval(core_yyscan_t yyscanner);
 extern YYLTYPE *plsql_last_yylloc(core_yyscan_t yyscanner);
 extern int plsql_last_yyleng(core_yyscan_t yyscanner);
 extern void plsql_set_identifier_lookup(core_yyscan_t yyscanner, bool32 lookup_variables);
+extern void plsql_set_cursor_arg_type(core_yyscan_t yyscanner, bool32 in_cursor_arg_type);
+extern bool32 plsql_in_cursor_arg_type(core_yyscan_t yyscanner);
 extern bool32 plsql_scanner_failed(core_yyscan_t yyscanner);
 static void plsql_yyerror(const YYLTYPE *yylloc, core_yyscan_t yyscanner, const char* message);
 
@@ -292,7 +294,7 @@ typedef struct st_pl_bison_end_name {
 %type <expr> decl_defval decl_rec_defval cursor_arg_defval
 %type <text> expr_until_semi expr_until_then expr_until_loop expr_until_range expr_until_when
 %type <text> decl_rec_defval_expr cursor_query cursor_arg_defval_expr
-%type <type> decl_datatype
+%type <type> decl_datatype cursor_arg_datatype
 %type <type> opt_collection_index
 %type <str> decl_varname simple_name label_name opt_loop_end_name opt_exit_label for_index_name
 %type <str> decl_type_name
@@ -1790,7 +1792,7 @@ cursor_arg_list:
         ;
 
 cursor_arg:
-            simple_name opt_cursor_arg_in decl_datatype cursor_arg_defval
+            simple_name opt_cursor_arg_in cursor_arg_datatype cursor_arg_defval
                 {
                     pl_bison_cursor_arg_t *arg = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -1806,6 +1808,16 @@ cursor_arg:
 opt_cursor_arg_in:
             K_IN
             | /* EMPTY */
+        ;
+
+/* Restrict only the formal datatype. The default expression may contain parentheses. */
+cursor_arg_datatype:
+                { plsql_set_cursor_arg_type(yyscanner, OG_TRUE); }
+            decl_datatype
+                {
+                    plsql_set_cursor_arg_type(yyscanner, OG_FALSE);
+                    $$ = $2;
+                }
         ;
 
 cursor_arg_defval:
@@ -1924,6 +1936,11 @@ decl_datatype:
                             YYABORT;
                         }
                         if (tok == '(') {
+                            if (plsql_in_cursor_arg_type(yyscanner)) {
+                                OG_SRC_THROW_ERROR(tok_lloc.loc, ERR_PL_EXPECTED_FAIL_FMT,
+                                    ":= or default or another arg or end of args", "BRACKET symbol '('");
+                                YYABORT;
+                            }
                             expr_tree_t *expr = NULL;
                             is_name_typemode = OG_FALSE;
                             BISON_ABORT_IFERR(sql_create_list(stmt, &typemode));

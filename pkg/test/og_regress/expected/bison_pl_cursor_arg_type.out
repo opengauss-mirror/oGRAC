@@ -1,0 +1,64 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> DECLARE
+  2     CURSOR c(p VARCHAR(10) DEFAULT 'doctor1') IS SELECT 1 FROM SYS_DUMMY;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:23] PLC-00954 := or default or another arg or end of args expected but BRACKET symbol '(' found
+
+SQL>
+SQL> DECLARE
+  2     CURSOR c(p VARCHAR2, n IN NUMBER
+  3         (5, 2)) IS SELECT 1 FROM SYS_DUMMY;
+  4 BEGIN
+  5     NULL;
+  6 END;
+  7 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[3:9] PLC-00954 := or default or another arg or end of args expected but BRACKET symbol '(' found
+
+SQL>
+SQL> DECLARE
+  2     CURSOR c(p IN VARCHAR2 DEFAULT UPPER('a'), n NUMBER DEFAULT 1) IS
+  3         SELECT p, n FROM SYS_DUMMY;
+  4     v VARCHAR2(10);
+  5     x NUMBER(5, 2);
+  6 BEGIN
+  7     OPEN c;
+  8     FETCH c INTO v, x;
+  9     DBE_OUTPUT.PRINT_LINE(v || ',' || x || ',' || c%ROWCOUNT);
+ 10     CLOSE c;
+ 11     OPEN c('B', 2);
+ 12     FETCH c INTO v, x;
+ 13     DBE_OUTPUT.PRINT_LINE(v || ',' || x || ',' || c%ROWCOUNT);
+ 14     CLOSE c;
+ 15 END;
+ 16 /
+
+A,1,1
+B,2,1
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
