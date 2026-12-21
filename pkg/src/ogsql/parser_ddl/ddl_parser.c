@@ -41,26 +41,31 @@
 extern "C" {
 #endif
 
+static status_t sql_parse_create_force_view(sql_stmt_t *stmt, bool32 is_replace)
+{
+    OG_RETURN_IFERR(lex_expected_fetch_word(stmt->session->lex, "VIEW"));
+    return sql_parse_create_view(stmt, is_replace, OG_TRUE);
+}
+
 static status_t sql_create_or_replace_lead(sql_stmt_t *stmt)
 {
     word_t word;
     status_t status;
-    bool32 is_force = OG_FALSE;
 
     if (lex_expected_fetch_word(stmt->session->lex, "REPLACE") != OG_SUCCESS) {
         return OG_ERROR;
     }
-
-    OG_RETURN_IFERR(lex_try_fetch(stmt->session->lex, "FORCE", &is_force));
 
     if (lex_fetch(stmt->session->lex, &word) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
     switch (word.id) {
+        case KEY_WORD_FORCE:
+            return sql_parse_create_force_view(stmt, OG_TRUE);
         case KEY_WORD_VIEW: {
             if (!g_instance->sql.use_bison_parser) {
-                status = sql_parse_create_view(stmt, OG_TRUE, is_force);
+                status = sql_parse_create_view(stmt, OG_TRUE, OG_FALSE);
             } else {
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }
@@ -308,6 +313,8 @@ status_t sql_parse_create(sql_stmt_t *stmt)
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }
             break;
+        case KEY_WORD_FORCE:
+            return sql_parse_create_force_view(stmt, OG_FALSE);
         case KEY_WORD_VIEW:
             if (!g_instance->sql.use_bison_parser) {
                 status = sql_parse_create_view(stmt, OG_FALSE, OG_FALSE);
