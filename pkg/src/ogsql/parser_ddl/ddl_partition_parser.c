@@ -2859,43 +2859,37 @@ static status_t og_generate_subpart_for_storein(sql_stmt_t *stmt, knl_part_obj_d
 static status_t og_part_parse_list_value(sql_stmt_t *stmt, knl_part_def_t *parent_part_def, knl_part_def_t *part_def,
     uint32 key_count, knl_part_obj_def_t *obj_def, galist_t *boundaries)
 {
-    status_t status;
-    expr_tree_t *value_expr = NULL;
-    expr_tree_t *tmp_expr = NULL;
     galist_t *value_list = &part_def->value_list;
-    uint32 count;
+    expr_tree_t *first = cm_galist_get(boundaries, 0);
+    /* Scalars form consecutive keys; each explicit row must supply a whole key. */
+    uint32 item_width = first->next == NULL ? 1 : key_count;
     sql_verifier_t verf = { 0 };
-    verf.context = stmt->context;
-    verf.stmt = stmt;
-    verf.excl_flags = SQL_EXCL_AGGR | SQL_EXCL_COLUMN | SQL_EXCL_STAR | SQL_EXCL_SUBSELECT | SQL_EXCL_JOIN |
-        SQL_EXCL_ROWNUM | SQL_EXCL_ROWID | SQL_EXCL_DEFAULT | SQL_EXCL_ROWSCN | SQL_EXCL_WIN_SORT | SQL_EXCL_ROWNODEID;
+    sql_init_verifier(stmt, &verf);
+
+    if (item_width == 1 && boundaries->count % key_count != 0) {
+        OG_SRC_THROW_ERROR_EX(first->loc, ERR_SQL_SYNTAX_ERROR, "value count must equal to partition keys");
+        return OG_ERROR;
+    }
 
     for (uint32 i = 0; i < boundaries->count; i++) {
-        tmp_expr = (expr_tree_t *)cm_galist_get(boundaries, i);
-        count = 0;
-
-        while (tmp_expr != NULL) {
-            value_expr = tmp_expr;
-            tmp_expr = tmp_expr->next;
-            value_expr->next = NULL;
-
-            status = sql_verify_expr(&verf, value_expr);
-            OG_RETURN_IFERR(status);
-
-            status = cm_galist_insert(value_list, value_expr);
-            OG_RETURN_IFERR(status);
-            count++;
-        }
-
-        if (count != key_count) {
-            OG_SRC_THROW_ERROR_EX(value_expr->loc, ERR_SQL_SYNTAX_ERROR, "value count must equal to partition keys");
+        expr_tree_t *item = cm_galist_get(boundaries, i);
+        expr_tree_t *expr = item;
+        for (uint32 col = 0; col < item_width; col++) {
+            expr_tree_t *next = expr->next;
+            if ((next == NULL) != (col + 1 == item_width)) {
+                OG_SRC_THROW_ERROR_EX(expr->loc, ERR_SQL_SYNTAX_ERROR, "value count must equal to partition keys");
+                return OG_ERROR;
+            }
+            expr->next = NULL;
+            OG_RETURN_IFERR(sql_verify_expr(&verf, expr));
+            OG_RETURN_IFERR(cm_galist_insert(value_list, expr));
+            expr = next;
         }
 
         if (key_count == 1) {
-            OG_RETURN_IFERR(sql_list_verify_one_key(stmt, value_expr, parent_part_def, obj_def, &part_def->name));
-        } else {
-            OG_RETURN_IFERR(sql_list_verify_multi_key(stmt, &part_def->value_list, parent_part_def, obj_def,
-                &part_def->name));
+            OG_RETURN_IFERR(sql_list_verify_one_key(stmt, item, parent_part_def, obj_def, &part_def->name));
+        } else if (value_list->count % key_count == 0) {
+            OG_RETURN_IFERR(sql_list_verify_multi_key(stmt, value_list, parent_part_def, obj_def, &part_def->name));
         }
     }
     return sql_put_list_key(stmt, part_def, obj_def, parent_part_def);
