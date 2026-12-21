@@ -460,6 +460,46 @@ static inline void dtc_rcy_add_to_bucket(rcy_set_bucket_t *bucket, rcy_set_item_
     bucket->count++;
 }
 
+static inline void dtc_rcy_clear_read_buf_source(dtc_rcy_node_t *rcy_node, uint32 slot)
+{
+    if (rcy_node->read_buf_source == NULL) {
+        return;
+    }
+    dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[slot];
+    source->rst_id = 0;
+    source->asn = 0;
+    source->valid = OG_FALSE;
+}
+
+static inline void dtc_rcy_set_read_buf_source(dtc_rcy_node_t *rcy_node, uint32 slot, const log_file_head_t *head)
+{
+    if (rcy_node->read_buf_source == NULL) {
+        return;
+    }
+    dtc_rcy_clear_read_buf_source(rcy_node, slot);
+    if (head == NULL || head->asn == OG_INVALID_ASN) {
+        return;
+    }
+    dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[slot];
+    source->rst_id = head->rst_id;
+    source->asn = head->asn;
+    source->valid = OG_TRUE;
+}
+
+static inline bool32 dtc_rcy_batch_matches_read_source(const dtc_rcy_node_t *rcy_node, uint32 slot,
+    const log_batch_t *batch)
+{
+    if (rcy_node->read_buf_source == NULL || batch == NULL) {
+        return OG_TRUE;
+    }
+    const dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[slot];
+    if (!source->valid) {
+        return OG_TRUE;
+    }
+    return (bool32)((uint32)batch->head.point.rst_id == source->rst_id &&
+                    batch->head.point.asn == source->asn);
+}
+
 static inline void reset_read_buffer()
 {
     dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
@@ -473,6 +513,7 @@ static inline void reset_read_buffer()
             rcy_node->read_pos[j] = 0;
             rcy_node->read_size[j] = OG_INVALID_ID32;
             rcy_node->not_finished[j] = OG_TRUE;
+            dtc_rcy_clear_read_buf_source(rcy_node, (uint32)j);
         }
         rcy_node->read_buf_read_index = 0;
         rcy_node->read_buf_write_index = 0;
@@ -5215,6 +5256,7 @@ void dtc_recovery_close(knl_session_t *session)
             }
             CM_FREE_PTR(dtc_rcy->rcy_nodes[i].read_buf_ready);
             CM_FREE_PTR(dtc_rcy->rcy_nodes[i].read_buf_identity);
+            CM_FREE_PTR(dtc_rcy->rcy_nodes[i].read_buf_source);
             CM_FREE_PTR(dtc_rcy->rcy_nodes[i].read_pos);
             CM_FREE_PTR(dtc_rcy->rcy_nodes[i].write_pos);
             CM_FREE_PTR(dtc_rcy->rcy_nodes[i].read_size);
@@ -6514,6 +6556,7 @@ status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_
 
     rcy_node->read_pos[rcy_node->read_buf_write_index] = 0;
     rcy_node->write_pos[rcy_node->read_buf_write_index] = 0;
+    dtc_rcy_clear_read_buf_source(rcy_node, rcy_node->read_buf_write_index);
 
     if (DB_IS_PRIMARY(&session->kernel->db) && rcy_node->recover_done) {
         return OG_SUCCESS;
@@ -6558,6 +6601,10 @@ status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_
         status = dtc_rcy_read_online_log(session, logfile_id, idx, size_read);
         /* get_logfile_by_node returns with the per-node logfile latched. */
         logfile_set_t *log_set = LOGFILE_SET(session, rcy_log_point->node_id);
+        if (status == OG_SUCCESS && *size_read > 0 && !cm_dbs_is_enable_dbs()) {
+            dtc_rcy_set_read_buf_source(rcy_node, rcy_node->read_buf_write_index,
+                                        &log_set->items[logfile_id].head);
+        }
         /* File-mailbox readers classify EOF as DATA/WAIT/NEXT/END above the
          * storage read. Only other standby readers use CURRENT to infer wait. */
         if (dtc_rcy_standby_replay(session) && !dtc_rcy_standby_file_source(session) && *size_read == 0 &&
@@ -6591,6 +6638,9 @@ status_t dtc_rcy_read_node_log(knl_session_t *session, uint32 idx, uint32 *size_
             *read_archive = OG_TRUE;
         }
         status = dtc_rcy_read_archived_log(session, idx, size_read);
+        if (status == OG_SUCCESS && *size_read > 0 && !cm_dbs_is_enable_dbs()) {
+            dtc_rcy_set_read_buf_source(rcy_node, rcy_node->read_buf_write_index, &rcy_node->arch_file.head);
+        }
         OG_LOG_DEBUG_INF("[DTC RCY] dtc rcy read archived redo log of crashed node=%u, logfile_id=%u, size_read=%u",
                          rcy_node->node_id, logfile_id, *size_read);
         if (status != OG_SUCCESS && dtc_recover_check_assign_nodeid(session, idx) == OG_SUCCESS) {
@@ -6999,6 +7049,23 @@ static status_t find_max_lsn_and_move_point(uint32 idx, uint32 *size_read)
         *size_read = 0;
         return OG_SUCCESS;
     }
+    if (!dtc_rcy_batch_matches_read_source(rcy_node, rcy_node->read_buf_write_index, tmp_batch)) {
+        const dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[rcy_node->read_buf_write_index];
+        reform_rcy_node_t *bad_point = &dtc_rcy->rcy_log_points[idx];
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC RCY] reject stale-lineage redo at read cursor: node=%u source=[%u-%u] "
+            "batch=[%u-%u/%u/%llu/%llu] write_point=[%u-%u/%u/%llu/%llu] read_size=%u",
+            rcy_node->node_id, source->rst_id, source->asn,
+            (uint32)tmp_batch->head.point.rst_id, tmp_batch->head.point.asn, tmp_batch->head.point.block_id,
+            (uint64)tmp_batch->head.point.lfn, tmp_batch->head.point.lsn, bad_point->rcy_write_point.rst_id,
+            bad_point->rcy_write_point.asn, bad_point->rcy_write_point.block_id,
+            (uint64)bad_point->rcy_write_point.lfn, bad_point->rcy_write_point.lsn, *size_read);
+        if (dtc_rcy->ss != NULL && dtc_rcy_standby_replay(dtc_rcy->ss)) {
+            return OG_ERROR;
+        }
+        *size_read = 0;
+        return OG_SUCCESS;
+    }
     reform_rcy_node_t *rcy_log_point = &dtc_rcy->rcy_log_points[idx];
     uint32 old_read_pos = rcy_node->read_pos[rcy_node->read_buf_write_index];
     for (;;) {
@@ -7053,6 +7120,17 @@ static status_t find_max_lsn_and_move_point(uint32 idx, uint32 *size_read)
                 dtc_rcy->rbp_tail_find_max_invalid_bytes += *size_read;
                 dtc_rcy->rbp_tail_find_max_invalid_last_lfn = invalid_lfn;
             }
+            break;
+        }
+        if (!dtc_rcy_batch_matches_read_source(rcy_node, rcy_node->read_buf_write_index, tmp_batch)) {
+            const dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[rcy_node->read_buf_write_index];
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DTC RCY] stop find_max at stale-lineage redo: node=%u source=[%u-%u] "
+                "batch=[%u-%u/%u/%llu/%llu] last_valid_lfn=%llu write_block=%u read_size=%u",
+                rcy_node->node_id, source->rst_id, source->asn,
+                (uint32)tmp_batch->head.point.rst_id, tmp_batch->head.point.asn, tmp_batch->head.point.block_id,
+                (uint64)tmp_batch->head.point.lfn, tmp_batch->head.point.lsn,
+                (uint64)batch->head.point.lfn, rcy_log_point->rcy_write_point.block_id, *size_read);
             break;
         }
     }
@@ -8305,6 +8383,67 @@ static bool32 dtc_rcy_can_wait_in_async_round(knl_session_t *session)
     return same_sources;
 }
 
+/*
+ * Partial RBP prepare advances rcy_log_points[].rcy_point to rbp_rcy_point
+ * without advancing this node's ring read_pos. The next buffered batch may
+ * still start in the skipped LFN range, so LFN_IS_CONTINUOUS would fail and
+ * recover_done would drop the tail redo. Skip valid batches until head.lfn
+ * reaches rcy_point.lfn + 1 (same invariant as single-node log_reset_point +
+ * rcy_load). Only the ring cursor moves: skipped batches are older than the
+ * replayed point and must not replace its physical coordinates.
+ */
+static void dtc_rcy_rbp_ring_align_skip(knl_session_t *session, uint32 idx, log_batch_t **batch_io,
+    uint32 *left_size_io)
+{
+    dtc_rcy_context_t *dtc_rcy = DTC_RCY_CONTEXT;
+    dtc_rcy_node_t *rcy_node = &dtc_rcy->rcy_nodes[idx];
+    reform_rcy_node_t *rcy_log_point = &dtc_rcy->rcy_log_points[idx];
+    log_batch_t *batch = *batch_io;
+    uint32 left_size = *left_size_io;
+    uint8 read_idx = rcy_node->read_buf_read_index;
+
+    for (;;) {
+        if (left_size < sizeof(log_batch_t) || batch == NULL || left_size < batch->space_size) {
+            break;
+        }
+        if (dtc_rcy->phase == PHASE_RECOVERY && !dtc_rcy->full_recovery &&
+            KNL_RECOVERY_WITH_RBP(session->kernel) &&
+            rcy_log_point->node_id < OG_MAX_INSTANCES && dtc_rcy->rbp_jump_taken[rcy_log_point->node_id] &&
+            dtc_rcy_validate_batch(batch, left_size) &&
+            batch->head.point.lfn < rcy_log_point->rcy_point.lfn + 1) {
+            if (!dtc_rcy_batch_matches_read_source(rcy_node, read_idx, batch)) {
+                const dtc_rcy_source_lineage_t *source = &rcy_node->read_buf_source[read_idx];
+                OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[DTC RCY][RBP][partial] stop ring align at stale-lineage batch node=%u "
+                    "head=[%u-%u/%u/%llu/%llu] source=[%u-%u] expect_next_lfn=%llu",
+                    rcy_log_point->node_id, (uint32)batch->head.point.rst_id, batch->head.point.asn,
+                    batch->head.point.block_id, (uint64)batch->head.point.lfn, batch->head.point.lsn,
+                    source->rst_id, source->asn, (uint64)(rcy_log_point->rcy_point.lfn + 1));
+                break;
+            }
+            OG_LOG_RUN_INF(
+                "[DTC RCY][RBP][partial] skip buffered batch node=%u head_lfn=%llu expect_next_lfn=%llu "
+                "(ring align after RBP JUMP)",
+                rcy_log_point->node_id, (uint64)batch->head.point.lfn,
+                (uint64)(rcy_log_point->rcy_point.lfn + 1));
+            rcy_node->read_pos[read_idx] += batch->space_size;
+            rcy_node->curr_file_length += batch->space_size;
+            left_size = rcy_node->write_pos[read_idx] - rcy_node->read_pos[read_idx];
+            if (left_size < sizeof(log_batch_t)) {
+                break;
+            }
+            batch = dtc_rcy_get_curr_batch(dtc_rcy, idx, read_idx);
+            if (batch == NULL || left_size < batch->space_size) {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    *batch_io = batch;
+    *left_size_io = left_size;
+}
+
 /* The replay dispatcher is the only producer of reservations. Completion
  * and checkpoint can only free capacity before it submits the next batch. */
 static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t **batch_out, uint32 *curr_node_idx)
@@ -8494,48 +8633,7 @@ static status_t dtc_rcy_fetch_log_batch_impl(knl_session_t *session, log_batch_t
                 rcy_node->write_pos[rcy_node->read_buf_read_index], rcy_node->read_pos[rcy_node->read_buf_read_index],
                 batch->space_size, rcy_log_point->rcy_point.lsn, rcy_log_point->rcy_point_saved.lsn);
             uint32 left_size = dtc_rcy_read_buffer_available(rcy_node);
-            /*
-             * Partial RBP prepare advances rcy_log_points[].rcy_point to rbp_rcy_point without advancing this node's
-             * ring read_pos. The next buffered batch may still start in the skipped LFN range, so LFN_IS_CONTINUOUS
-             * would fail and recover_done would drop the tail redo. Skip valid batches until head.lfn reaches
-             * rcy_point.lfn + 1 (same invariant as single-node log_reset_point + rcy_load).
-             */
-            for (;;) {
-                if (left_size < sizeof(log_batch_t) || batch == NULL || left_size < batch->space_size) {
-                    break;
-                }
-                if (dtc_rcy->phase == PHASE_RECOVERY && !dtc_rcy->full_recovery &&
-                    KNL_RECOVERY_WITH_RBP(session->kernel) &&
-                    rcy_log_point->node_id < OG_MAX_INSTANCES && dtc_rcy->rbp_jump_taken[rcy_log_point->node_id] &&
-                    dtc_rcy_validate_batch(batch, left_size) &&
-                    batch->head.point.lfn < rcy_log_point->rcy_point.lfn + 1) {
-                    OG_LOG_RUN_INF(
-                        "[DTC RCY][RBP][partial] skip buffered batch node=%u head_lfn=%llu "
-                        "expect_next_lfn=%llu (ring align after "
-                        "RBP JUMP)",
-                        rcy_log_point->node_id, (uint64)batch->head.point.lfn,
-                        (uint64)(rcy_log_point->rcy_point.lfn + 1));
-                    rcy_node->read_pos[rcy_node->read_buf_read_index] += batch->space_size;
-                    rcy_node->curr_file_length += batch->space_size;
-                    /* Preserve the source file/block coordinates while advancing the read cursor. */
-                    rcy_log_point->rcy_point.rst_id = batch->head.point.rst_id;
-                    rcy_log_point->rcy_point.asn = batch->head.point.asn;
-                    rcy_log_point->rcy_point.block_id =
-                        batch->head.point.block_id + batch->space_size / rcy_node->blk_size;
-                    rcy_log_point->rcy_point.lsn = batch->lsn;
-                    left_size = rcy_node->write_pos[rcy_node->read_buf_read_index] -
-                                rcy_node->read_pos[rcy_node->read_buf_read_index];
-                    if (left_size < sizeof(log_batch_t)) {
-                        break;
-                    }
-                    batch = dtc_rcy_get_curr_batch(dtc_rcy, i, rcy_node->read_buf_read_index);
-                    if (left_size < batch->space_size) {
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
+            dtc_rcy_rbp_ring_align_skip(session, i, &batch, &left_size);
             if (left_size < sizeof(log_batch_t) || batch == NULL || left_size < batch->space_size) {
                 retry_rbp_tail = (bool32)(retry_rbp_tail || (dtc_rcy_rbp_tail_replay_active(session, dtc_rcy) &&
                     rcy_log_point->node_id < OG_MAX_INSTANCES && dtc_rcy->rbp_jump_taken[rcy_log_point->node_id] &&
@@ -9258,10 +9356,19 @@ static status_t dtc_rcy_update_node_info(knl_session_t *session, reform_rcy_node
             return OG_SUCCESS;
         }
     } else {
-        if (!db_dual_cluster_enabled(session)) {
-            knl_panic(DB_IS_MAXFIX(session) || log_cmp_point(&ctrl->rcy_point, &rcy_log_point->rcy_point) <= 0);
-        }
-        knl_panic(DB_IS_MAXFIX(session) || ctrl->rcy_point.lfn <= rcy_log_point->rcy_point.lfn);
+        bool32 dual_cluster = db_dual_cluster_enabled(session);
+        bool32 physical_regressed = !dual_cluster && !DB_IS_MAXFIX(session) &&
+            log_cmp_point(&ctrl->rcy_point, &rcy_log_point->rcy_point) > 0;
+        bool32 lfn_regressed = !DB_IS_MAXFIX(session) &&
+            ctrl->rcy_point.lfn > rcy_log_point->rcy_point.lfn;
+        knl_panic_log(!physical_regressed && !lfn_regressed,
+            "[DTC RCY] recovery end point regressed for instance=%u dual=%u "
+            "ctrl=[%u-%u/%u/%llu/%llu] end=[%u-%u/%u/%llu/%llu]",
+            rcy_log_point->node_id, (uint32)dual_cluster, (uint32)ctrl->rcy_point.rst_id,
+            ctrl->rcy_point.asn, ctrl->rcy_point.block_id, (uint64)ctrl->rcy_point.lfn,
+            ctrl->rcy_point.lsn, (uint32)rcy_log_point->rcy_point.rst_id, rcy_log_point->rcy_point.asn,
+            rcy_log_point->rcy_point.block_id, (uint64)rcy_log_point->rcy_point.lfn,
+            rcy_log_point->rcy_point.lsn);
     }
     if (ENABLE_PARA_LOG_FLUSH(session) && rcy_log_point->node_id == session->kernel->id &&
         !ckpt_para_replay_durable(session)) {
@@ -10774,6 +10881,7 @@ static void dtc_rcy_reset_node_read_ring(dtc_rcy_node_t *rcy_node)
         rcy_node->write_pos[j] = 0;
         rcy_node->read_size[j] = OG_INVALID_ID32;
         rcy_node->not_finished[j] = OG_TRUE;
+        dtc_rcy_clear_read_buf_source(rcy_node, j);
     }
 }
 
@@ -14452,6 +14560,8 @@ static void dtc_init_node(knl_session_t *session, dtc_rcy_node_t *rcy_node, refo
     __atomic_store_n(&rcy_node->checksum_generation, 0, __ATOMIC_RELAXED);
     rcy_node->checksum_cached_valid = OG_FALSE;
     rcy_node->read_buf_ready = (bool32 *)malloc(read_buf_size * sizeof(bool32));
+    rcy_node->read_buf_source = (dtc_rcy_source_lineage_t *)calloc(read_buf_size,
+                                                                    sizeof(*rcy_node->read_buf_source));
     rcy_node->read_buf_identity = NULL;
     if (g_instance->kernel.ckpt_ctx.per_source_rcy_enabled ||
         (DTC_RCY_CONTEXT->full_recovery && dtc_rcy_continuous_apply(session) &&
@@ -14464,7 +14574,8 @@ static void dtc_init_node(knl_session_t *session, dtc_rcy_node_t *rcy_node, refo
     rcy_node->read_size = (uint32 *)malloc(read_buf_size * sizeof(uint32));
     rcy_node->not_finished = (bool32 *)malloc(read_buf_size * sizeof(bool32));
     if (rcy_node->read_buf == NULL || rcy_node->read_pos == NULL || rcy_node->write_pos == NULL ||
-        rcy_node->read_buf_ready == NULL || rcy_node->read_size == NULL || rcy_node->not_finished == NULL) {
+        rcy_node->read_buf_ready == NULL || rcy_node->read_buf_source == NULL ||
+        rcy_node->read_size == NULL || rcy_node->not_finished == NULL) {
         CM_ABORT(0, "[DTC RCY] alloc memory failed");
     }
     for (int i = 0; i < read_buf_size; ++i) {
