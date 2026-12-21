@@ -13005,26 +13005,31 @@ CreateTableStmt:
         ;
 
 external_table:
-            ORGANIZATION EXTERNAL '(' TYPE_P LOADER_P DIRECTORY ColId LOCATION SCONST ')'
+            ORGANIZATION EXTERNAL '(' opt_external_type DIRECTORY ColId LOCATION SCONST ')'
                 {
                     knl_ext_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (og_parse_organization(stmt, &def, $7, $9, NULL, NULL) != OG_SUCCESS) {
+                    if (og_parse_organization(stmt, &def, $6, $8, NULL, NULL) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse organizatioon failed");
                     }
                     $$ = def;
                 }
-            | ORGANIZATION EXTERNAL '(' TYPE_P LOADER_P DIRECTORY ColId ACCESS PARAMETERS
+            | ORGANIZATION EXTERNAL '(' opt_external_type DIRECTORY ColId ACCESS PARAMETERS
             '(' RECORDS DELIMITED BY opt_delimited FIELDS TERMINATED BY field_terminate ')'
             LOCATION SCONST ')'
                 {
                     knl_ext_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (og_parse_organization(stmt, &def, $7, $21, $14, $18) != OG_SUCCESS) {
+                    if (og_parse_organization(stmt, &def, $6, $20, $13, $17) != OG_SUCCESS) {
                         parser_abort_or_yyerror("parse organizatioon failed");
                     }
                     $$ = def;
                 }
+        ;
+
+opt_external_type:
+            TYPE_P LOADER_P
+            | /* empty */
         ;
 
 opt_delimited:
