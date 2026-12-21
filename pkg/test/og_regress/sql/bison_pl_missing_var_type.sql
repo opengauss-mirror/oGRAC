@@ -1,0 +1,35 @@
+ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+DECLARE
+    x miXed_missing_type;
+BEGIN
+    NULL;
+END;
+/
+
+DECLARE
+    x SYS.missing_var_type;
+BEGIN
+    NULL;
+END;
+/
+
+CREATE OR REPLACE TYPE sy_v_obj AS OBJECT (id INT);
+/
+CREATE OR REPLACE SYNONYM sy_v_name FOR sy_v_obj;
+DECLARE
+    x sy_v_name;
+BEGIN
+    NULL;
+END;
+/
+DROP TYPE sy_v_obj;
+DECLARE
+    x sy_v_name;
+BEGIN
+    NULL;
+END;
+/
+DROP SYNONYM sy_v_name;
+
+ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;

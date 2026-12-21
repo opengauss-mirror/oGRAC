@@ -2063,7 +2063,11 @@ decl_datatype:
 /* Shift the datatype's first token before its manual suffix reader runs.
  * An empty rule which consumes the lookahead is invisible to LAC. */
 decl_type_name:
-            T_WORD                                      { $$ = $1.ident; }
+            T_WORD
+                {
+                    /* Keep the original spelling for an unresolved datatype. */
+                    BISON_ABORT_IFERR(pl_bison_word_name(yyscanner, &$1, @1.offset, &$$));
+                }
             | unreserved_keyword                        { $$ = (char *)$1; }
             | K_NUMBER                                  { $$ = (char *)$1; }
             | T_DATUM
