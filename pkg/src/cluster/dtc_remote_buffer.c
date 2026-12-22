@@ -1113,6 +1113,11 @@ static status_t dtc_buf_gbp_reload_decide_or_wait_rc(knl_session_t *session, buf
 {
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     status_t ret;
+    page_head_t *shmem_page_addr = ctrl->shmem_page_addr;
+    if (shmem_page_meta == NULL || shmem_page_addr == NULL ||
+        ctrl->shmem_page_meta != shmem_page_meta || ctrl->shmem_page_addr != shmem_page_addr) {
+        return DTC_GBP_RETRY;
+    }
 
     for (;;) {
         uint64 remote_head_lsn = 0;
@@ -1150,8 +1155,8 @@ static status_t dtc_buf_gbp_reload_decide_or_wait_rc(knl_session_t *session, buf
             bool32 tail_fault = OG_FALSE;
             cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
             if (decide_guarded) {
-                guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
-                    CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+                guard = cm_ub_guard_enter(CM_UB_PAGE_LO(shmem_page_addr),
+                    CM_UB_PAGE_HI((uintptr_t)shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
                 if (guard == NULL) {
                     tail_fault = OG_TRUE;
                 } else if (sigsetjmp(guard->jb, 1) != 0) {
@@ -1165,7 +1170,7 @@ static status_t dtc_buf_gbp_reload_decide_or_wait_rc(knl_session_t *session, buf
                 dtc_gbp_sf_mark_down(decide_home, "GBP reload tail SIGBUS");
                 return DTC_GBP_RETRY;
             }
-            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+            remote_tail_lsn = *gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
         }
 
         if (remote_head_lsn != remote_tail_lsn) {
@@ -2481,6 +2486,9 @@ static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *
 {
     bool32 rc_on = session->kernel->attr.enable_gbp_rc;
     remote_page_info_t *entry_meta = ctrl->shmem_page_meta;
+    if (SECUREC_UNLIKELY(rc_on) && entry_meta == NULL) {
+        return DTC_GBP_RETRY;
+    }
     if (SECUREC_UNLIKELY(rc_on) && entry_meta != NULL &&
         (dtc_gbp_sf_addr_down(entry_meta) || !dtc_buf_gbp_meta_reachable(entry_meta))) {
         uint32 entry_home = dtc_gbp_sf_addr_home(entry_meta);
@@ -2489,6 +2497,17 @@ static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *
     }
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    page_head_t *shmem_page_addr = ctrl->shmem_page_addr;
+    /*
+     * A concurrent stale-mapping retire (or server-fault detach) may clear
+     * ctrl->shmem_page_meta under the shared page latch while this reader is
+     * entering.  Snapshot both pointers and validate them before any
+     * dereference; never reload the ctrl fields across the guard path.
+     */
+    if (shmem_page_meta == NULL || shmem_page_addr == NULL ||
+        ctrl->shmem_page_meta != shmem_page_meta || ctrl->shmem_page_addr != shmem_page_addr) {
+        return DTC_GBP_RETRY;
+    }
     uint32 meta_home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(shmem_page_meta) : DTC_UB_POOL_NODES;
     bool32 meta_guarded = (bool32)(SECUREC_UNLIKELY(rc_on) && dtc_gbp_sf_enabled() &&
         meta_home < DTC_UB_POOL_NODES && meta_home != (uint32)DCS_SELF_INSTID(session));
@@ -2573,6 +2592,11 @@ static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *
     uint32 s_upgraded_count = 0;
     bool32 gbp_stats = GBP_STATS_ENABLED(session);
     date_t gbp_lock_start = gbp_stats ? cm_monotonic_now() : 0;
+
+    /* The binding must still be the one this reader snapshotted above. */
+    if (ctrl->shmem_page_meta != shmem_page_meta || ctrl->shmem_page_addr != shmem_page_addr) {
+        return DTC_GBP_RETRY;
+    }
 
     /*
      * Baseline hot hit: take GBP lock first, then validate. Generation check is only an
@@ -2773,8 +2797,8 @@ static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *
     if (meta_guarded) {
         bool32 pc_fault = OG_FALSE;
         cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
-        guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
-            CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+        guard = cm_ub_guard_enter(CM_UB_PAGE_LO(shmem_page_addr),
+            CM_UB_PAGE_HI((uintptr_t)shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
         if (guard == NULL) {
             pc_fault = OG_TRUE;
         } else if (sigsetjmp(guard->jb, 1) != 0) {
@@ -2787,24 +2811,24 @@ static status_t dtc_buf_check_local_page_rc(knl_session_t *session, buf_ctrl_t *
                 "GBP page validation SIGBUS");
         }
         if (!owns_store_fence) {
-            page_head_t *remote_page = (page_head_t *)ctrl->shmem_page_addr;
+            page_head_t *remote_page = (page_head_t *)shmem_page_addr;
             if (remote_page != NULL && PAGE_SIZE(*remote_page) == DEFAULT_PAGE_SIZE(session) &&
                 !CHECK_PAGE_PCN(remote_page)) {
                 page_pcn_ok = OG_FALSE;
             }
         }
         if (page_pcn_ok) {
-            remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+            remote_tail_lsn = *gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
         }
     } else {
         if (SECUREC_UNLIKELY(rc_on) && !owns_store_fence) {
-            page_head_t *remote_page = (page_head_t *)ctrl->shmem_page_addr;
+            page_head_t *remote_page = (page_head_t *)shmem_page_addr;
             if (remote_page != NULL && PAGE_SIZE(*remote_page) == DEFAULT_PAGE_SIZE(session) &&
                 !CHECK_PAGE_PCN(remote_page)) {
                 page_pcn_ok = OG_FALSE;
             }
         }
-        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        remote_tail_lsn = *gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
     }
     if (!page_pcn_ok) {
         return dtc_buf_gbp_retry_after_check(session, ctrl, lock_offset, mode, x_already_held, did_s_upgrade,
@@ -3106,10 +3130,15 @@ static status_t dtc_buf_try_load_from_gbp_rc(knl_session_t *session, buf_ctrl_t 
     DTC_UB_SCOPE_OR_RETURN(DTC_GBP_RETRY);
     remote_sga_t *remote_sga = &DRC_RES_CTX->remote_sga;
     remote_page_info_t *shmem_page_meta = ctrl->shmem_page_meta;
+    page_head_t *shmem_page_addr = ctrl->shmem_page_addr;
     if (SECUREC_UNLIKELY(rc_on) && !dtc_buf_gbp_meta_reachable(shmem_page_meta)) {
         /* Re-check after entering the scope: the address must still be backed
          * by a mapped pool before the metadata is read below. */
         (void)dtc_gbp_sf_detach_ctrl(session, ctrl, DTC_UB_POOL_NODES, "reload unreachable meta");
+        return DTC_GBP_RETRY;
+    }
+    if (SECUREC_UNLIKELY(rc_on) && (shmem_page_addr == NULL ||
+        ctrl->shmem_page_meta != shmem_page_meta || ctrl->shmem_page_addr != shmem_page_addr)) {
         return DTC_GBP_RETRY;
     }
     uint32 reload_meta_home = SECUREC_UNLIKELY(rc_on) ? dtc_gbp_sf_addr_home(shmem_page_meta) :
@@ -3287,8 +3316,8 @@ static status_t dtc_buf_try_load_from_gbp_rc(knl_session_t *session, buf_ctrl_t 
         bool32 tail_fault = OG_FALSE;
         cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
         if (reload_guarded) {
-            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(ctrl->shmem_page_addr),
-                CM_UB_PAGE_HI((uintptr_t)ctrl->shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
+            guard = cm_ub_guard_enter(CM_UB_PAGE_LO(shmem_page_addr),
+                CM_UB_PAGE_HI((uintptr_t)shmem_page_addr + DEFAULT_PAGE_SIZE(session) - 1));
             if (guard == NULL) {
                 tail_fault = OG_TRUE;
             } else if (sigsetjmp(guard->jb, 1) != 0) {
@@ -3304,7 +3333,7 @@ static status_t dtc_buf_try_load_from_gbp_rc(knl_session_t *session, buf_ctrl_t 
             (void)dtc_gbp_sf_detach_ctrl(session, ctrl, reload_meta_home, "reload tail fault");
             return DTC_GBP_RETRY;
         }
-        remote_tail_lsn = *gbp_tail_ptr_from_page(ctrl->shmem_page_addr, DEFAULT_PAGE_SIZE(session));
+        remote_tail_lsn = *gbp_tail_ptr_from_page(shmem_page_addr, DEFAULT_PAGE_SIZE(session));
     }
 
     if (meta_file != AS_PAGID(heap_page->head.id).file ||
