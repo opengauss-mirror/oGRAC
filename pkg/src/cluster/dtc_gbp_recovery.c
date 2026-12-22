@@ -390,6 +390,31 @@ static void gbp_release_slot(gbp_recovery_page_t *p, knl_session_t *session)
     (void)ub_rw_lock_x_unlock(p->lock, NULL, &location);
 }
 
+/*
+ * Adopt a recovered page into the local DRC under this node's ownership.  The
+ * resource can be absent after remaster cleaned the aborted node's resource
+ * table, so rebuild an empty local entry before retrying the adopt instead of
+ * failing the whole recovery with an unlogged error.
+ */
+static status_t gbp_drc_adopt_page(knl_session_t *session, page_id_t id, uint64 lsn)
+{
+    status_t status = drc_adopt_gbp_page(session, id, lsn);
+    if (status == OG_SUCCESS || status == DTC_GBP_RETRY) {
+        return status;
+    }
+    status_t rebuild = drc_rebuild_gbp_page(session, id, NULL, NULL);
+    if (rebuild != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[GBP-RCY] rebuild DRC page before adopt failed: page=%u-%u adopt=%d rebuild=%d",
+            id.file, id.page, status, rebuild);
+        return rebuild;
+    }
+    status = drc_adopt_gbp_page(session, id, lsn);
+    if (status != OG_SUCCESS && status != DTC_GBP_RETRY) {
+        OG_LOG_RUN_ERR("[GBP-RCY] adopt DRC page failed: page=%u-%u status=%d", id.file, id.page, status);
+    }
+    return status;
+}
+
 static status_t gbp_index_page(uint32 i)
 {
     gbp_recovery_page_t *p = &g_gbp_rcy.pages[i];
@@ -1437,10 +1462,76 @@ static bool32 gbp_check_shared_with_s(knl_session_t *session, gbp_recovery_page_
     return valid;
 }
 
+/*
+ * An untouched inventory page can still hold a complete, self-consistent image
+ * whose version provenance is no longer certified (for example a slot last
+ * written by the peer's previous incarnation).  When the durable disk page is
+ * empty/uninitialized and this recovery has no redo for the page, that shared
+ * body is the only surviving copy; adopt it as a base and let the handoff
+ * checkpoint persist it instead of failing the recovery.
+ */
+static bool32 gbp_try_uncertified_shared_base(knl_session_t *session, gbp_recovery_page_t *p,
+    buf_ctrl_t *ctrl)
+{
+    if (SECUREC_UNLIKELY(g_gbp_rcy.server_fault) || p->analyzed || p->suspect || p->pending ||
+        p->home >= DTC_UB_POOL_NODES || p->meta == NULL || p->page == NULL ||
+        p->meta->lock_ptr != (uint64)(uintptr_t)p->lock ||
+        p->meta->file_id != p->id.file || p->meta->page_id != p->id.page ||
+        p->meta->head_lsn == 0) {
+        return OG_FALSE;
+    }
+    if (dtc_ub_pool_is_down(p->home)) {
+        return OG_FALSE;
+    }
+    uint64 tail_lsn = 0;
+    bool32 copy_fault = OG_FALSE;
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        guard = cm_ub_guard_enter(CM_UB_PAGE_LO(p->page),
+            CM_UB_PAGE_HI((uintptr_t)p->page + DEFAULT_PAGE_SIZE(session) - 1));
+        if (guard == NULL) {
+            return OG_FALSE;
+        }
+        if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            copy_fault = OG_TRUE;
+        }
+        if (!copy_fault) {
+            errno_t err = memcpy_s(ctrl->page, DEFAULT_PAGE_SIZE(session), p->page, DEFAULT_PAGE_SIZE(session));
+            knl_securec_check(err);
+            tail_lsn = *gbp_tail_ptr_from_page(ctrl->page, DEFAULT_PAGE_SIZE(session));
+        }
+    }
+    if (copy_fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(p->home, "GBP recovery stale shared base SIGBUS");
+        return OG_FALSE;
+    }
+    if (ctrl->page->lsn != p->meta->head_lsn || tail_lsn != p->meta->head_lsn ||
+        !gbp_valid_image(session, ctrl->page, p->id)) {
+        return OG_FALSE;
+    }
+    ctrl->gbp_version_valid = OG_FALSE;
+    ctrl->gbp_version_lsn = 0;
+    OG_LOG_RUN_WAR("[GBP-RCY] recovered page %u-%u from uncertified shared image: lsn=%llu pcn=%u",
+        (uint32)p->id.file, (uint32)p->id.page, p->meta->head_lsn, (uint32)ctrl->page->pcn);
+    return OG_TRUE;
+}
+
 static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl, uint8 options,
     bool32 honor_disk_floor)
 {
-    if (ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress || ctrl->is_readonly || ctrl->is_marked ||
+    /*
+     * Replay may re-enter a page it changed and left earlier in the same replay
+     * group: buf_leave_page() marks it is_readonly and the pin is cleared only
+     * at group end.  buf_try_latch_gbp_recovery() already allows that self-held
+     * readonly pin; applying the same rule here prevents spinning on our own
+     * pin until the 60s replay wait timeout.  Foreign readonly pins still wait.
+     */
+    bool32 self_readonly = (bool32)(ctrl->is_readonly && ctrl->latch.xsid == session->id);
+    if (ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress || (ctrl->is_readonly && !self_readonly) ||
+        ctrl->is_marked ||
         cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) != 0 ||
         cm_atomic32_get(&ctrl->gbp_lock_local.ww_ref) != 0 || !dtc_gbp_ckpt_idle()) {
         return DTC_GBP_RETRY;
@@ -1454,10 +1545,54 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
             ctrl->gbp_version_valid = OG_FALSE;
             ctrl->load_status = (uint8)BUF_LOAD_FAILED;
         }
+        bool32 image_valid = (ctrl->page != NULL) && gbp_valid_image(session, ctrl->page, p->id);
         if (ctrl->load_status != BUF_IS_LOADED) {
-            OG_RETURN_IFERR(buf_load_page_from_disk(session, ctrl, p->id));
+            status_t load_status = buf_load_page_from_disk(session, ctrl, p->id);
+            if (load_status != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[GBP-RCY] private page %u-%u disk reload failed: status=%d",
+                    p->id.file, p->id.page, load_status);
+                return load_status;
+            }
+            image_valid = gbp_valid_image(session, ctrl->page, p->id);
+            if (!image_valid) {
+                OG_LOG_RUN_ERR("[GBP-RCY] private page %u-%u invalid image after disk reload: size=%u lsn=%llu",
+                    p->id.file, p->id.page, (uint32)PAGE_SIZE(*ctrl->page), (uint64)ctrl->page->lsn);
+                return OG_ERROR;
+            }
             ctrl->load_status = BUF_IS_LOADED;
             ctrl->lock_mode = DRC_LOCK_EXCLUSIVE;
+            ctrl->gbp_version_valid = OG_FALSE;
+            ctrl->gbp_version_lsn = 0;
+        } else if (!honor_disk_floor && !image_valid) {
+            /*
+             * before_publish sees pages prepared earlier in this recovery.  A
+             * page prepared NO_READ during replay may still hold the zeroed
+             * placeholder with load_status already IS_LOADED; reload a valid
+             * durable base when no local dirty update would be lost, otherwise
+             * report the exact page/slot state instead of failing silently.
+             */
+            if (ctrl->is_dirty || ctrl->is_remote_dirty) {
+                OG_LOG_RUN_ERR("[GBP-RCY] invalid dirty private page %u-%u: lsn=%llu size=%u",
+                    p->id.file, p->id.page, (uint64)ctrl->page->lsn, (uint32)PAGE_SIZE(*ctrl->page));
+                return OG_ERROR;
+            }
+            status_t load_status = buf_load_page_from_disk(session, ctrl, p->id);
+            if (load_status != OG_SUCCESS) {
+                return load_status;
+            }
+            if (!gbp_valid_image(session, ctrl->page, p->id)) {
+                OG_LOG_RUN_ERR("[GBP-RCY] private page %u-%u invalid image after reload: size=%u lsn=%llu",
+                    p->id.file, p->id.page, (uint32)PAGE_SIZE(*ctrl->page), (uint64)ctrl->page->lsn);
+                return OG_ERROR;
+            }
+            ctrl->load_status = BUF_IS_LOADED;
+            ctrl->lock_mode = DRC_LOCK_EXCLUSIVE;
+            ctrl->gbp_version_valid = OG_FALSE;
+            ctrl->gbp_version_lsn = 0;
+            status_t adopt_status = gbp_drc_adopt_page(session, p->id, ctrl->page->lsn);
+            if (adopt_status != OG_SUCCESS) {
+                return adopt_status;
+            }
         }
         if (honor_disk_floor && ctrl->disk_expect_lsn != 0 &&
             ctrl->page->lsn >= ctrl->disk_expect_lsn) {
@@ -1574,6 +1709,7 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
         return OG_ERROR;
     }
     bool32 loaded_from_disk = OG_FALSE;
+    bool32 loaded_from_shared_fallback = OG_FALSE;
     uint64 disk_lsn = 0;
     uint32 disk_pcn = 0;
     if (!local_valid) {
@@ -1582,18 +1718,36 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
             knl_securec_check(err);
             TO_PAGID_DATA(p->id, ctrl->page->id);
         } else {
-            if (buf_load_page_from_disk(session, ctrl, p->id) != OG_SUCCESS ||
-                !gbp_valid_image(session, ctrl->page, p->id)) {
+            status_t load_status = buf_load_page_from_disk(session, ctrl, p->id);
+            if (load_status != OG_SUCCESS) {
+                OG_LOG_RUN_ERR("[GBP-RCY] disk base load failed for %u-%u: state=%u load=%u status=%d",
+                    p->id.file, p->id.page, (uint32)cm_atomic32_get(&p->state), (uint32)ctrl->load_status,
+                    load_status);
                 gbp_release_slot(p, session);
                 return OG_ERROR;
             }
-            loaded_from_disk = OG_TRUE;
-            disk_lsn = ctrl->page->lsn;
-            disk_pcn = ctrl->page->pcn;
+            if (!gbp_valid_image(session, ctrl->page, p->id) &&
+                gbp_try_uncertified_shared_base(session, p, ctrl)) {
+                loaded_from_shared_fallback = OG_TRUE;
+            } else if (!gbp_valid_image(session, ctrl->page, p->id)) {
+                OG_LOG_RUN_ERR("[GBP-RCY] disk base invalid for %u-%u: home=%u state=%u suspect=%u "
+                    "analyzed=%u load=%u dirty=%u size=%u lsn=%llu", p->id.file, p->id.page,
+                    (uint32)p->home, (uint32)cm_atomic32_get(&p->state), (uint32)p->suspect,
+                    (uint32)p->analyzed, (uint32)ctrl->load_status, (uint32)ctrl->is_dirty,
+                    (uint32)PAGE_SIZE(*ctrl->page), (uint64)ctrl->page->lsn);
+                gbp_release_slot(p, session);
+                return OG_ERROR;
+            }
+            if (!loaded_from_shared_fallback) {
+                loaded_from_disk = OG_TRUE;
+                disk_lsn = ctrl->page->lsn;
+                disk_pcn = ctrl->page->pcn;
+            }
         }
     }
     if (disk_floor_forced) {
-        if (loaded_from_disk && ctrl->page->lsn < ctrl->disk_expect_lsn) {
+        if ((loaded_from_disk || loaded_from_shared_fallback) &&
+            ctrl->page->lsn < ctrl->disk_expect_lsn) {
             uint64 floor = ctrl->disk_expect_lsn;
             gbp_release_slot(p, session);
             OG_LOG_RUN_ERR("[GBP-RCY] disk base %u-%u lsn=%llu below server-fault floor %llu",
@@ -1631,7 +1785,7 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
             local_valid = OG_TRUE;
             rebased = OG_TRUE;
         }
-        if (!rebased && !loaded_from_disk) {
+        if (!rebased && !loaded_from_disk && !loaded_from_shared_fallback) {
             if (buf_load_page_from_disk(session, ctrl, p->id) == OG_SUCCESS &&
                 gbp_valid_image(session, ctrl->page, p->id)) {
                 loaded_from_disk = OG_TRUE;
@@ -1673,7 +1827,7 @@ static status_t gbp_prepare_ctrl(knl_session_t *session, gbp_recovery_page_t *p,
     /* A valid local copy contains the survivor's last updates; disk fallback is permitted only when no
      * such dirty copy was lost. Normal buffer eviction must have flushed every earlier survivor update. */
     p->base_lsn = ctrl->page->lsn;
-    status_t status = drc_adopt_gbp_page(session, p->id, ctrl->page->lsn);
+    status_t status = gbp_drc_adopt_page(session, p->id, ctrl->page->lsn);
     if (status != OG_SUCCESS) {
         gbp_release_slot(p, session);
         return status;
@@ -1856,7 +2010,9 @@ static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_pa
 static status_t gbp_finish_page(knl_session_t *session, gbp_recovery_page_t *p)
 {
     if (cm_atomic32_get(&p->state) == GBP_SLOT_CHECKING && !p->suspect && !p->analyzed) {
-        if (gbp_check_shared_with_s(session, p)) {
+        bool32 foreign_owner = (bool32)(p->home == g_gbp_rcy.self && p->meta != NULL &&
+            p->meta->xlog_owner_node != g_gbp_rcy.self);
+        if (!foreign_owner && gbp_check_shared_with_s(session, p)) {
             cm_atomic32_set(&p->state, GBP_SLOT_READY);
             return OG_SUCCESS;
         }
@@ -1874,6 +2030,9 @@ static status_t gbp_finish_page(knl_session_t *session, gbp_recovery_page_t *p)
     }
     status_t status = gbp_prepare_ctrl(session, p, ctrl, ENTER_PAGE_NORMAL, OG_FALSE);
     if (status == OG_SUCCESS && !gbp_valid_image(session, ctrl->page, p->id)) {
+        OG_LOG_RUN_ERR("[GBP-RCY] invalid page image after prepare: page=%u-%u home=%u size=%u lsn=%llu",
+            p->id.file, p->id.page, (uint32)p->home, (uint32)PAGE_SIZE(*ctrl->page),
+            (uint64)ctrl->page->lsn);
         buf_unlatch(session, ctrl, OG_TRUE);
         return OG_ERROR;
     }
@@ -1923,6 +2082,9 @@ status_t dtc_gbp_recovery_before_publish(knl_session_t *session)
             }
         } while (status == DTC_GBP_RETRY);
         if (status != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-RCY] before publish failed: page=%u-%u home=%u state=%u status=%d",
+                g_gbp_rcy.pages[i].id.file, g_gbp_rcy.pages[i].id.page, (uint32)g_gbp_rcy.pages[i].home,
+                (uint32)cm_atomic32_get(&g_gbp_rcy.pages[i].state), status);
             g_gbp_recovery_worker = OG_FALSE;
             return status;
         }
@@ -2073,7 +2235,7 @@ static status_t gbp_adopt_retiring(knl_session_t *session, gbp_recovery_page_t *
                 ckpt_enque_one_page(session, ctrl);
             }
             if (p->home == g_gbp_rcy.abort_node) {
-                status = drc_adopt_gbp_page(session, p->id, ctrl->page->lsn);
+                status = gbp_drc_adopt_page(session, p->id, ctrl->page->lsn);
                 if (status != OG_SUCCESS) {
                     gbp_release_slot(p, session);
                     buf_unlatch(session, ctrl, OG_TRUE);

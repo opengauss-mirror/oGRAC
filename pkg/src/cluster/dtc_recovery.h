@@ -378,6 +378,15 @@ typedef struct st_dtc_rcy_lsn_records {
     uint64 read_log_lsn_record;
 } dtc_rcy_lsn_records_t;
 
+/* Physical redo-file lineage that produced bytes in a read-ring slot. A valid
+ * batch in the slot must belong to the same reset generation and redo file;
+ * otherwise it is residue from an earlier reuse of the physical file. */
+typedef struct st_dtc_rcy_source_lineage {
+    uint32 rst_id;
+    uint32 asn;
+    bool32 valid;
+} dtc_rcy_source_lineage_t;
+
 typedef struct st_dtc_rcy_node {
     uint8 node_id;
     uint8 unused;
@@ -393,6 +402,7 @@ typedef struct st_dtc_rcy_node {
     uint32 checksum_cached_pos;
     bool32 checksum_cached_valid;
     redo_replay_identity_t *read_buf_identity;
+    dtc_rcy_source_lineage_t *read_buf_source;
     bool32 recover_done;
     bool32 wait_for_stream;
     uint32 *read_size;
