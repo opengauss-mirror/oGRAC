@@ -1,0 +1,136 @@
+
+
+SQL> alter system set recyclebin = true scope = memory;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> create tablespace bison_nts datafile 'bison_nts.dbf' size 10M;
+
+Succeed.
+
+SQL> create tablespace "Bison_Nts" datafile 'bison_nts_mixed.dbf' size 10M;
+
+Succeed.
+
+SQL> create table bison_nts_upper(a int) tablespace bison_nts;
+
+Succeed.
+
+SQL> create table bison_nts_mixed(a int) tablespace "Bison_Nts";
+
+Succeed.
+
+SQL> drop table bison_nts_upper;
+
+Succeed.
+
+SQL> drop table bison_nts_mixed;
+
+Succeed.
+
+SQL> purge tablespace "Bison_Nts";
+
+Succeed.
+
+SQL> select org_name from sys.sys_recyclebin where org_name in ('BISON_NTS_UPPER', 'BISON_NTS_MIXED') order by org_name;
+
+ORG_NAME
+----------------------------------------------------------------
+BISON_NTS_UPPER
+
+1 rows fetched.
+
+SQL> purge tablespace bison_nts;
+
+Succeed.
+
+SQL> select count(*) as native_left from sys.sys_recyclebin where org_name in ('BISON_NTS_UPPER', 'BISON_NTS_MIXED');
+
+NATIVE_LEFT
+--------------------
+0
+
+1 rows fetched.
+
+SQL>
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> drop tablespace bison_nts including contents and datafiles cascade;
+
+Succeed.
+
+SQL> drop tablespace "Bison_Nts" including contents and datafiles cascade;
+
+Succeed.
+
+SQL> create tablespace bison_bts datafile 'bison_bts.dbf' size 10M;
+
+Succeed.
+
+SQL> create tablespace "Bison_Bts" datafile 'bison_bts_mixed.dbf' size 10M;
+
+Succeed.
+
+SQL> create table bison_bts_upper(a int) tablespace bison_bts;
+
+Succeed.
+
+SQL> create table bison_bts_mixed(a int) tablespace "Bison_Bts";
+
+Succeed.
+
+SQL> drop table bison_bts_upper;
+
+Succeed.
+
+SQL> drop table bison_bts_mixed;
+
+Succeed.
+
+SQL> purge tablespace "Bison_Bts";
+
+Succeed.
+
+SQL> select org_name from sys.sys_recyclebin where org_name in ('BISON_BTS_UPPER', 'BISON_BTS_MIXED') order by org_name;
+
+ORG_NAME
+----------------------------------------------------------------
+BISON_BTS_UPPER
+
+1 rows fetched.
+
+SQL> purge tablespace bison_bts;
+
+Succeed.
+
+SQL> select count(*) as bison_left from sys.sys_recyclebin where org_name in ('BISON_BTS_UPPER', 'BISON_BTS_MIXED');
+
+BISON_LEFT
+--------------------
+0
+
+1 rows fetched.
+
+SQL> drop tablespace bison_bts including contents and datafiles cascade;
+
+Succeed.
+
+SQL> drop tablespace "Bison_Bts" including contents and datafiles cascade;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> alter system set recyclebin = false scope = memory;
+
+Succeed.
+
+SQL>
