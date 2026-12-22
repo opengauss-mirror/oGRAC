@@ -107,16 +107,16 @@ static int wsr_build_report_event_analyse(wsr_options_t *wsr_opts, wsr_info_t *w
     wsr_write_str2(wsr_opts, "<tr><th>Event</th><th>% DB time</th><th>Recommendations</th></tr></thead><tbody>");
 
     PRTS_RETURN_IFERR(sprintf_s(cmd_buf, MAX_CMD_LEN,
-        "SELECT EVENT, PERCENT FROM ( SELECT B.EVENT, ROUND((B.TIME_WAITED_MIRCO - A.TIME_WAITED_MIRCO)/"
+        "SELECT EVENT, WSR_PERCENT FROM ( SELECT B.EVENT, ROUND((B.TIME_WAITED_MIRCO - A.TIME_WAITED_MIRCO)/"
         "(SELECT NVL(SUM(B.TIME_WAITED_MIRCO - A.TIME_WAITED_MIRCO), 1) "
         "FROM ADM_HIST_SYSTEM_EVENT A, ADM_HIST_SYSTEM_EVENT B "
         "WHERE A.SNAP_ID = %u AND B.SNAP_ID = %u AND A.EVENT# = B.EVENT# "
         "AND NVL(B.TOTAL_WAITS - A.TOTAL_WAITS, -1) <> 0 "
-        "AND (B.WAIT_CLASS <> 'Idle' OR B.WAIT_CLASS IS NULL)) * 100, 2) PERCENT "
+        "AND (B.WAIT_CLASS <> 'Idle' OR B.WAIT_CLASS IS NULL)) * 100, 2) WSR_PERCENT "
         "FROM ADM_HIST_SYSTEM_EVENT A, ADM_HIST_SYSTEM_EVENT B "
         "WHERE A.SNAP_ID = %u AND B.SNAP_ID = %u AND A.EVENT# = B.EVENT# "
         "AND NVL(B.TOTAL_WAITS - A.TOTAL_WAITS, -1) <> 0 AND (B.WAIT_CLASS <> 'Idle' OR B.WAIT_CLASS IS NULL) "
-        "ORDER BY 2 DESC) WHERE PERCENT > 10 ", wsr_opts->start_snap_id, wsr_opts->end_snap_id,
+        "ORDER BY 2 DESC) WHERE WSR_PERCENT > 10 ", wsr_opts->start_snap_id, wsr_opts->end_snap_id,
         wsr_opts->start_snap_id, wsr_opts->end_snap_id));
 
     OG_RETURN_IFERR(ogconn_prepare(wsr_opts->curr_stmt, (const char *)cmd_buf));
