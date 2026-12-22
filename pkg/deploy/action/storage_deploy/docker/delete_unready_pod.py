@@ -92,7 +92,7 @@ def backup_log():
     node_id = get_value('node_id')
     deploy_user = get_value('deploy_user')
     storage_metadata_fs = get_value('storage_metadata_fs')
-    cmd = "sh %s/log_backup.sh %s %s %s %s %s" % (CUR_PATH, cluster_name, cluster_id, node_id, deploy_user, storage_metadata_fs)
+    cmd = "bash %s/log_backup.sh %s %s %s %s %s" % (CUR_PATH, cluster_name, cluster_id, node_id, deploy_user, storage_metadata_fs)
     ret_code, _, stderr = _exec_popen(cmd)
     if ret_code:
         raise Exception("failed to backup log. output:%s" % str(stderr))

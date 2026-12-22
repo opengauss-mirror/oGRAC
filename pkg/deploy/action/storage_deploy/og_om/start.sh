@@ -16,7 +16,7 @@ SERVICE_SCRIPT_PATH_OGMGR=/opt/ograc/og_om/service/ogmgr/scripts
 WAIT_TIME=3
 
 function start_ogmgr() {
-    sh ${SERVICE_SCRIPT_PATH_OGMGR}/start_ogmgr.sh
+    bash ${SERVICE_SCRIPT_PATH_OGMGR}/start_ogmgr.sh
 }
 
 function main()

@@ -420,7 +420,7 @@ def cluster_upgrade_status_check():
 def start_ogracd_by_cms():
     log_and_echo_info("begin to start cms")
     cms_appctl = os.path.join(CUR_PATH, "../cms/appctl.sh")
-    code, _, _ = exec_cmd(f"sh {cms_appctl} start")
+    code, _, _ = exec_cmd(f"bash {cms_appctl} start")
     if code != 0:
         log_and_echo_error("start cms when upgrade failed")
         sys.exit(1)
@@ -475,7 +475,7 @@ def modify_sys_tables():
     upgrade_systable_py = os.path.join(CUR_PATH, "upgrade_systable.py")
     cmd = (
         f'echo -e "{sys_password}" | su -s /bin/bash - "{ograc_user}" -c '
-        f'"sh {CUR_PATH}/../docker/upgrade_systable.sh 127.0.0.1 {bin_path} {old_initdb_sql} {new_initdb_sql} {systable_home}"'
+        f'"bash {CUR_PATH}/../docker/upgrade_systable.sh 127.0.0.1 {bin_path} {old_initdb_sql} {new_initdb_sql} {systable_home}"'
     )
     code, _, _ = exec_cmd(cmd, timeout=1800)
     if code != 0:

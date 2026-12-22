@@ -81,7 +81,7 @@ function do_deploy()
 
 function mod_prepare() {
     # 修改ograc_exporter相关文件归属和权限
-    sh ${CURRENT_PATH}/pre_install.sh ${ACTION}
+    bash ${CURRENT_PATH}/pre_install.sh ${ACTION}
     if [ $? -eq 0 ]; then
         logAndEchoInfo "ograc_exporter change mod and owner success"
     else

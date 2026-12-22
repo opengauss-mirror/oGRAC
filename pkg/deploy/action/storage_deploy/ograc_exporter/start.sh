@@ -20,7 +20,7 @@ source ${CURRENT_PATH}/ograc_exporter_log.sh
 
 function start_exporter()
 {
-    sh ${SERVICE_SCRIPT_PATH}/start_ograc_exporter.sh >> ${ograc_exporter_log}
+    bash ${SERVICE_SCRIPT_PATH}/start_ograc_exporter.sh >> ${ograc_exporter_log}
     return $?
 }
 
@@ -35,7 +35,7 @@ function main()
 
     # 根据进程是否在位确定ograc_exporter拉起成功
     sleep ${WAIT_TIME}
-    sh ${CURRENT_PATH}/check_status.sh
+    bash ${CURRENT_PATH}/check_status.sh
     if [ $? -ne 0 ]; then
         logAndEchoError "Failed to start og_exporter. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         return 1

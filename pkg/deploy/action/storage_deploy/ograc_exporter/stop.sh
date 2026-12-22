@@ -17,7 +17,7 @@ SERVICE_SCRIPT_PATH=/opt/ograc/og_om/service/ograc_exporter/scripts
 source ${CURRENT_PATH}/ograc_exporter_log.sh
 
 # 如果ograc_exporter没有拉起，不停止
-sh ${CURRENT_PATH}/check_status.sh
+bash ${CURRENT_PATH}/check_status.sh
 if [ $? -ne 0 ]; then
     logAndEchoInfo "og_export has been offline already"
     exit 0
@@ -25,7 +25,7 @@ fi
 
 function stop_exporter()
 {
-    sh ${SERVICE_SCRIPT_PATH}/stop_ograc_exporter.sh
+    bash ${SERVICE_SCRIPT_PATH}/stop_ograc_exporter.sh
     return $?
 }
 

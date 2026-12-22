@@ -80,7 +80,7 @@ backFile
 for lib_name in "${BACKUP_ORDER[@]}"
 do
     logAndEchoInfo "backup ${lib_name} . [Line:${LINENO}, File:${SCRIPT_NAME}]"
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh backup
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh backup
     if [ $? -ne 0 ]; then
         logAndEchoError "copy ${lib_name} failed. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         exit 1

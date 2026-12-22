@@ -724,7 +724,7 @@ class DRDeploy(object):
         self.update_install_status(node_id, "start", "default")
         LOG.info("Start node[%s] ograc.", node_id)
         ctl_file_path = os.path.join(CURRENT_PATH, "../../")
-        cmd = "sh %s/start.sh standby" % ctl_file_path
+        cmd = "bash %s/start.sh standby" % ctl_file_path
         _, output, stderr = exec_popen(cmd, timeout=3600)
         if "start success" not in output:
             self.update_install_status(node_id, "start", "failed")
@@ -929,7 +929,7 @@ class DRDeploy(object):
             cert_encrypt_pwd = ""
             if self.dr_deploy_info.get("mes_ssl_switch"):
                 cert_encrypt_pwd = input()
-            cmd = "echo -e \"%s\\n%s\\n%s\\n%s\\n%s\"|sh %s/install.sh %s" \
+            cmd = "echo -e \"%s\\n%s\\n%s\\n%s\\n%s\"|bash %s/install.sh %s" \
                   % (dbstor_user, dbstor_pwd,
                      ograc_pwd, comfirm_ograc_pwd, cert_encrypt_pwd,
                      ctl_file_path, DEFAULT_PARAM_FILE)

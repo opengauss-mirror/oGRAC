@@ -173,7 +173,7 @@ function rollback_check() {
 # 停止ograc，离线升级不停止，滚动升级预留
 function stop_ograc() {
     logAndEchoInfo "begin to stop ograc"
-    sh /opt/ograc/action/stop.sh
+    bash /opt/ograc/action/stop.sh
     if [ $? -ne 0 ]; then
         logAndEchoError "stop ograc failed"
         exit 1
@@ -257,7 +257,7 @@ function install_ograc()
         echo "start rollback ograc package"
         install_dbstor
         if [ $? -ne 0 ];then
-            sh ${CURRENT_PATH}/uninstall.sh ${config_install_type}
+            bash ${CURRENT_PATH}/uninstall.sh ${config_install_type}
             exit 1
         fi
     fi
@@ -296,7 +296,7 @@ function do_rollback() {
     for rollback_module in "${ROLLBACK_ORDER[@]}";
     do
         logAndEchoInfo "begin to rollback ${rollback_module}"
-        sh "${CURRENT_PATH}/${rollback_module}/appctl.sh" rollback ${ROLLBACK_MODE} ${backup_path}
+        bash "${CURRENT_PATH}/${rollback_module}/appctl.sh" rollback ${ROLLBACK_MODE} ${backup_path}
         if [ $? -ne 0 ]; then
             logAndEchoError "rollback ${rollback_module} failed"
             logAndEchoError "For details, see the /opt/ograc/log/${rollback_module}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
@@ -383,7 +383,7 @@ function clear_mem() {
 function start_ograc() {
     rm -rf /dev/shm/ograc* /dev/shm/FDSA* /dev/shm/cpuinfo_shm /dev/shm/cputimeinfo_shm /dev/shm/diag_server_usr_lock
     logAndEchoInfo "begin to start ograc"
-    sh "/opt/ograc/action/start.sh"
+    bash "/opt/ograc/action/start.sh"
     if [ $? -ne 0 ]; then
         logAndEchoError "start ograc after rollback failed"
         stop_ograc
@@ -401,7 +401,7 @@ function start_ograc() {
 ######################################################################
 function start_ogracd_by_cms() {
     logAndEchoInfo "begin to start cms"
-    sh /opt/ograc/action/cms/appctl.sh start
+    bash /opt/ograc/action/cms/appctl.sh start
     if [ $? -ne 0 ]; then
         logAndEchoError "start cms after upgrade failed"
         exit 1
@@ -487,7 +487,7 @@ function check_local_nodes() {
     for check_module in "${POST_UPGRADE_ORDER[@]}";
     do
         logAndEchoInfo "begin post rollback check for ${check_module}"
-        sh "/opt/ograc/action/${check_module}/appctl.sh" post_upgrade
+        bash "/opt/ograc/action/${check_module}/appctl.sh" post_upgrade
         if [ $? -ne 0 ]; then
             logAndEchoError "${check_module} post rollback check failed"
             logAndEchoError "For details, see the /opt/ograc/log/${check_module}. [Line:${LINENO}, File:${SCRIPT_NAME}]"

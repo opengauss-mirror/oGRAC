@@ -216,7 +216,7 @@ class UNDeploy(object):
             share_fs_name = self.dr_deploy_info.get("storage_share_fs")
             install_record_file = f"/mnt/dbdata/remote/share_{share_fs_name}/node{node_id}_install_record.json"
             ctl_file_path = os.path.join(CURRENT_PATH, "../../")
-            cmd = "sh %s/stop.sh;last_cmd=$?" % ctl_file_path
+            cmd = "bash %s/stop.sh;last_cmd=$?" % ctl_file_path
             _, output, stderr = exec_popen(cmd, timeout=3600)
             if "Stop oGRAC Engine success." not in output:
                 err_msg = "Failed to execute stop, stderr:%s, output:%s" % (stderr, output)
@@ -229,7 +229,7 @@ class UNDeploy(object):
 
     def do_uninstall(self):
         ctl_file_path = os.path.join(CURRENT_PATH, "../../")
-        cmd = "sh %s/uninstall.sh override" % ctl_file_path
+        cmd = "bash %s/uninstall.sh override" % ctl_file_path
         _, output, stderr = exec_popen(cmd, timeout=180)
         if "uninstall finished" not in output:
             err_msg = "Failed to execute uninstall, stderr:%s, output:%s" % (stderr, output)

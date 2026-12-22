@@ -122,7 +122,7 @@ class SwitchOver(object):
 
     def standby_logicrep_stop(self):
         LOG.info("logcirep stop by appctl.")
-        cmd = "sh %s shutdown" % LOGICREP_APPCTL_FILE
+        cmd = "bash %s shutdown" % LOGICREP_APPCTL_FILE
         return_code, output, stderr = exec_popen(cmd, timeout=600)
         if return_code:
             err_msg = "logicrep stop failed, error:%s." % output + stderr

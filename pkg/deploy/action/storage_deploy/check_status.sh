@@ -26,7 +26,7 @@ do
         continue
     fi
 
-    sh ${CURRENT_PATH}/${lib_name}/appctl.sh check_status >> ${OM_DEPLOY_LOG_FILE} 2>&1
+    bash ${CURRENT_PATH}/${lib_name}/appctl.sh check_status >> ${OM_DEPLOY_LOG_FILE} 2>&1
     if [ $? -eq 0 ]; then
         logAndEchoInfo "${lib_name} is online. [Line:${LINENO}, File:${SCRIPT_NAME}]"
         allOfflineFlag=1
