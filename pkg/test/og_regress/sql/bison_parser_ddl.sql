@@ -580,6 +580,10 @@ alter profile bison_ddl_profile limit
     password_grace_time default
     sessions_per_user unlimited;
 drop profile bison_ddl_profile;
+create user "bison@Quoted" identified by 'Bison_ddl_123' account lock;
+drop user "bison@Quoted";
+create user `bison_bt_user` identified by 'Bison_ddl_123' account lock;
+drop user `bison_bt_user`;
 create user bison_ddl_user identified by 'Bison_ddl_123'
     password expire account unlock profile default permanent;
 alter user bison_ddl_user identified by 'Bison_ddl_456';
