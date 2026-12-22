@@ -17,6 +17,10 @@ SQL> drop table if exists bison_idxerr_fk_col;
 
 Succeed.
 
+SQL> drop table if exists bison_idxerr_fk_default;
+
+Succeed.
+
 SQL> drop table if exists bison_idxerr_child;
 
 Succeed.
@@ -386,6 +390,70 @@ CHILD_COUNT
 2
 
 1 rows fetched.
+
+SQL>
+SQL> -- Omitted reference columns require a primary key and follow its column order.
+SQL> create table bison_idxerr_fk_default(pid int references bison_idxerr_tab);
+
+OG-00685, The referenced table had no primary key
+SQL> create table bison_idxerr_fk_default(pid int references bison_idxerr_pair);
+
+OG-00601, Sql syntax error: number of referencing columns must match referenced columns.
+SQL> create table bison_idxerr_fk_default(pid int references bison_idxerr_parent on delete cascade, x int, y int,
+  2     foreign key(x, y) references bison_idxerr_pair);
+
+Succeed.
+
+SQL> insert into bison_idxerr_parent values(1);
+
+1 rows affected.
+
+SQL> insert into bison_idxerr_fk_default values(1, 1, 2);
+
+1 rows affected.
+
+SQL> insert into bison_idxerr_fk_default values(2, 1, 2);
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> insert into bison_idxerr_fk_default values(1, 1, 4);
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> drop table bison_idxerr_fk_default purge;
+
+Succeed.
+
+SQL>
+SQL> -- Self-references can precede the primary key and must follow its declared order.
+SQL> create table bison_idxerr_fk_default(pid int references bison_idxerr_fk_default);
+
+OG-00685, The referenced table had no primary key
+SQL> create table bison_idxerr_fk_default(pid int references bison_idxerr_fk_default, id int primary key);
+
+Succeed.
+
+SQL> drop table bison_idxerr_fk_default purge;
+
+Succeed.
+
+SQL> create table bison_idxerr_fk_default(a int, b int, x int, y int,
+  2     foreign key(x, y) references bison_idxerr_fk_default, primary key(b, a));
+
+Succeed.
+
+SQL> insert into bison_idxerr_fk_default values(1, 2, null, null);
+
+1 rows affected.
+
+SQL> insert into bison_idxerr_fk_default values(3, 4, 2, 1);
+
+1 rows affected.
+
+SQL> insert into bison_idxerr_fk_default values(5, 6, 1, 2);
+
+OG-01128, Integrity constraint violated - parent key not found
+SQL> drop table bison_idxerr_fk_default purge;
+
+Succeed.
 
 SQL>
 SQL> -- Valid scalar expressions still build an index, including on populated tables.

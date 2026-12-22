@@ -1422,10 +1422,7 @@ static status_t og_parse_foreign_key(sql_stmt_t *stmt, knl_table_def_t *def, par
     status = og_parse_column_list(stmt, &ref->ref_columns, NULL, cons->ref_cols);
     OG_RETURN_IFERR(status);
 
-    status = sql_append_primary_key_cols(stmt, &ref->ref_user, &ref->ref_table, &ref->ref_columns);
-    OG_RETURN_IFERR(status);
-
-    if (cons_def->columns.count != ref->ref_columns.count) {
+    if (ref->ref_columns.count != 0 && cons_def->columns.count != ref->ref_columns.count) {
         OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR,
             "foreign key columns count must be equal to primary key columns count");
         return OG_ERROR;
