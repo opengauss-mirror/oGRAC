@@ -1173,6 +1173,9 @@ insert into zsharding_tbl12 values(1,'Fluffy',TO_DATE('2018-06-28 13:14:15', 'YY
 select regexp_substr(c_date,'18') from zsharding_tbl12 order by 1;
 --end:2018072601365 
 
+select regexp_replace('a1b2','([a-z])([0-9])','\2\1') as swapped from sys_dummy;
+select regexp_replace('abb','(a)?(b)','<\1,\2,\3>') as optional_group from sys_dummy;
+select regexp_replace('a1b2','([a-z])([0-9])','\\1-\2',1,2) as escaped_group from sys_dummy;
 -- regexp error code should not overwrite sql parser error.
 drop table if exists nls_error_t;
 create table nls_error_t(c1 int, c2 int);
