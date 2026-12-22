@@ -296,14 +296,13 @@ status_t dtc_mmap_remote_data_buf(remote_sga_t *remote_sga, uint32 node_id)
 }
 
 /*
- * _ENABLE_GBP_RC: the CMS restarts a crashed node as soon as the cluster view
- * allows, which can be a few seconds before the survivor's GBP fault cleanup
- * deallocates that node's previous-incarnation provider pool.  Reuse of the
- * stale object is forbidden (the old buffers belong to the dead incarnation),
- * so wait briefly for the survivor to reclaim it instead of failing DRC init
- * and losing the restart ("already exist (ret=6021)", seen 2026-12-06).
+ * _ENABLE_GBP_RC: the failed node's previous-incarnation provider pool is
+ * released by the restarted node itself before it creates a new generation.
+ * Until the survivor has dropped its remote mapping of the old pool, UBSM
+ * reports the object as in use.  Wait for that local detach instead of reusing
+ * the stale object or failing DRC init immediately.
  */
-#define DRC_STALE_POOL_WAIT_SECONDS 60
+#define DRC_STALE_POOL_WAIT_SECONDS 120
 
 static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
 {
@@ -354,35 +353,59 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
     provider.port_id = UINT32_MAX;
 
     remote_sga->data_buf_fresh = OG_FALSE;
-    ret = ubsmem_shmem_allocate_with_provider(&provider, data_buf_name,
-        remote_sga->remote_total_pool_size, 0600,
-        UBSM_FLAG_WR_DELAY_COMP | UBSM_FLAG_ONLY_IMPORT_NONCACHE);
-    if (SECUREC_UNLIKELY(ret == UBSM_ERR_ALREADY_EXIST && g_instance->kernel.attr.enable_gbp_rc)) {
-        for (uint32 waited = 0; waited < DRC_STALE_POOL_WAIT_SECONDS; waited++) {
-            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                "[DRC][UBSM-PROVIDER] pool %s still held by the previous incarnation (ret=%d); "
-                "waiting for the survivor to reclaim it (%us/%us)", data_buf_name, ret, waited,
-                (uint32)DRC_STALE_POOL_WAIT_SECONDS);
-            cm_sleep(1000);
+    if (g_instance->kernel.attr.enable_gbp_rc) {
+        for (uint32 waited = 0; ; waited++) {
+            int del_ret = ubsmem_shmem_deallocate(data_buf_name);
+            if (del_ret == UBSM_OK) {
+                OG_LOG_RUN_INF("[DRC][UBSM-PROVIDER] released old pool %s before allocating a new generation",
+                    data_buf_name);
+            } else if (del_ret == UBSM_ERR_NOT_FOUND) {
+                /* No stale object from a previous incarnation. */
+            } else if (del_ret == UBSM_ERR_IN_USING) {
+                if (waited >= DRC_STALE_POOL_WAIT_SECONDS) {
+                    OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] old pool %s still in use after %us; "
+                        "the surviving node has not released its mapping",
+                        data_buf_name, (uint32)DRC_STALE_POOL_WAIT_SECONDS);
+                    return OG_ERROR;
+                }
+                OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                    "[DRC][UBSM-PROVIDER] waiting for the survivor to release old pool %s (%us/%us)",
+                    data_buf_name, waited, (uint32)DRC_STALE_POOL_WAIT_SECONDS);
+                cm_sleep(1000);
+                continue;
+            } else {
+                OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] release old pool %s failed, ret=%d", data_buf_name, del_ret);
+                return OG_ERROR;
+            }
             ret = ubsmem_shmem_allocate_with_provider(&provider, data_buf_name,
                 remote_sga->remote_total_pool_size, 0600,
                 UBSM_FLAG_WR_DELAY_COMP | UBSM_FLAG_ONLY_IMPORT_NONCACHE);
             if (ret != UBSM_ERR_ALREADY_EXIST) {
                 break;
             }
+            if (waited >= DRC_STALE_POOL_WAIT_SECONDS) {
+                OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s still exists after cleanup (%us), "
+                    "refuse reuse; node_id=%u host=%s size=%llu",
+                    data_buf_name, (uint32)DRC_STALE_POOL_WAIT_SECONDS, node_id, provider.host_name,
+                    remote_sga->remote_total_pool_size);
+                return OG_ERROR;
+            }
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[DRC][UBSM-PROVIDER] pool %s still held after cleanup (ret=%d); retrying (%us/%us)",
+                data_buf_name, ret, waited, (uint32)DRC_STALE_POOL_WAIT_SECONDS);
+            cm_sleep(1000);
         }
+    } else {
+        ret = ubsmem_shmem_allocate_with_provider(&provider, data_buf_name,
+            remote_sga->remote_total_pool_size, 0600,
+            UBSM_FLAG_WR_DELAY_COMP | UBSM_FLAG_ONLY_IMPORT_NONCACHE);
     }
     if (ret == UBSM_ERR_ALREADY_EXIST) {
         remote_sga->data_buf_fresh = OG_FALSE;
-        if (!g_instance->kernel.attr.enable_gbp_rc) {
-            OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
-                "destroy GBP shm then restart. node_id=%u host=%s size=%llu",
-                data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
-            return OG_ERROR;
-        }
-        OG_LOG_RUN_INF("[DRC][UBSM-PROVIDER] data buffer %s already exist, gbp_rc reuses it. "
-            "node_id=%u host=%s size=%llu",
-            data_buf_name, node_id, provider.host_name, remote_sga->remote_total_pool_size);
+        OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
+            "destroy GBP shm then restart. node_id=%u host=%s size=%llu",
+            data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
+        return OG_ERROR;
     } else if (ret != UBSM_OK) {
         OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s allocate fail, ret: %d, node_id=%u, host=%s, size=%llu",
             data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);

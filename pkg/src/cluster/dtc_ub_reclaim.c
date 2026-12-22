@@ -217,8 +217,8 @@ void dtc_ub_reclaim_reset_slot(uint32 node)
     }
     ub_reclaim_task_t *task = &g_ub_tasks[node];
     if (task->attached && !task->sdk_deleted) {
-        OG_LOG_RUN_WAR("[UB-RECLAIM] node=%u rejoined but old pool %s is not deleted locally, release anyway",
-                       node, task->name);
+        OG_LOG_RUN_INF("[UB-RECLAIM] node=%u rejoined; releasing local slot for old pool %s generation=%llu",
+                       node, task->name, task->generation);
     }
     (void)memset_s(task, sizeof(*task), 0, sizeof(*task));
     task->collector = OG_INVALID_ID32;
@@ -300,6 +300,10 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
         sga->map_success[node] = OG_FALSE;
         sga->remote_buf_addr[node] = NULL;
         dtc_ub_local_unmapped(node);
+        if (node != g_instance->kernel.id) {
+            OG_LOG_RUN_INF("[UB-RECLAIM] unmapped local peer pool node=%u name=%s generation=%llu; "
+                           "object cleanup is peer-owned", node, task->name, task->generation);
+        }
     }
     if (task->collector != g_instance->kernel.id || task->sdk_deleted || task->retain_object) {
         return;
@@ -610,7 +614,10 @@ void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
             /* Stop the SCN commit fanout from touching the peer SCN slot before the
              * release is published: the slot is embedded in the pool being released. */
             shmem_scn_forget_node(home);
-            header->collector = leave ? home : session->kernel->id;
+            /* The node whose pool this is owns its object cleanup: a restarted
+             * incarnation releases the previous generation before allocating a
+             * new one.  The survivor only drops its local mapping. */
+            header->collector = home;
             if (!leave) {
                 dtc_ub_control_publish(&header->slots[home].fenced_epoch, epoch);
                 ub_reclaim_task_t *local = &g_ub_tasks[session->kernel->id];
