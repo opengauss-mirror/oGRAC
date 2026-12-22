@@ -261,6 +261,9 @@ inf                  nan
 
 1 rows fetched.
 
+SQL> select binary_float_infinity[1]; --error
+
+OG-00601, [1:8]Sql syntax error: invalid column name 'BINARY_FLOAT_INFINITY'
 SQL> select binary_double_infinity + binary_float_nan as mixed_nan;
 
 MIXED_NAN
@@ -422,6 +425,9 @@ inf                  nan
 
 1 rows fetched.
 
+SQL> select binary_float_infinity[1]; --error
+
+OG-00601, [1:8]Sql syntax error: invalid column name 'BINARY_FLOAT_INFINITY'
 SQL> select binary_double_infinity + cast(1 as number) as inf_add_num_native;
 
 INF_ADD_NUM_NATIVE

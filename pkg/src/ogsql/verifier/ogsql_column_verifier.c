@@ -820,7 +820,8 @@ static status_t sql_try_verify_binary_float_special(sql_verifier_t *verif, expr_
     column_word_t *col = &node->word.column;
     *result = OG_FALSE;
 
-    if (col->user.value.len != 0 || col->table.value.len != 0 || verif->stmt->session == NULL ||
+    if (col->user.value.len != 0 || col->table.value.len != 0 || col->ss_start != OG_INVALID_ID32 ||
+        col->ss_end != OG_INVALID_ID32 || verif->stmt->session == NULL ||
         verif->stmt->session->dbcompatibility != 'A') {
         return OG_SUCCESS;
     }
