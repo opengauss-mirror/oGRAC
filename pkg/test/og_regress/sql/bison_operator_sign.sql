@@ -67,6 +67,9 @@ select a as pl_mod, b as pl_and from bison_operator_sign_tab where id = 3;
 delete from bison_operator_sign_tab where id = 3;
 commit;
 
+select 2 * 9223372036854775807 from sys_dummy;
+select 'xx' % 1 from sys_dummy;
+
 -- Unsupported operators and unsigned assignment still fail.
 select a%%-b from bison_operator_sign_tab;
 select a&&-b from bison_operator_sign_tab;

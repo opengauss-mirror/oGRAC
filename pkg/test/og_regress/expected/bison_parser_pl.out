@@ -4839,7 +4839,7 @@ SQL> DECLARE
   9 /
 
 OG-00932, [7:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
-[7:10] OG-00637, The divisor was zero
+[7:12] OG-00637, The divisor was zero
 
 SQL>
 SQL> DECLARE
@@ -4851,7 +4851,7 @@ SQL> DECLARE
   7 /
 
 OG-00932, [4:1] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
-[3:14] OG-00637, The divisor was zero
+[3:16] OG-00637, The divisor was zero
 
 SQL>
 SQL> DECLARE
@@ -4865,7 +4865,7 @@ SQL> DECLARE
   9 /
 
 OG-00932, [4:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
-[5:14] OG-00637, The divisor was zero
+[5:16] OG-00637, The divisor was zero
 
 SQL>
 SQL> DECLARE
@@ -4905,7 +4905,7 @@ SQL> DECLARE
   7 /
 
 OG-00932, [5:9] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
-[5:46] OG-00637, The divisor was zero
+[5:48] OG-00637, The divisor was zero
 
 SQL> DROP TABLE BISON_LINE_LOC_T PURGE;
 
@@ -4924,7 +4924,7 @@ SQL> DECLARE
  10 /
 
 OG-00932, [6:9] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
-[6:14] OG-00637, The divisor was zero
+[6:16] OG-00637, The divisor was zero
 
 SQL>
 SQL> BEGIN

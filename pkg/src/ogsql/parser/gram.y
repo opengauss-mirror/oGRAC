@@ -159,7 +159,7 @@ static status_t bison_json_column_error(core_yyscan_t yyscanner, lex_location_t 
     lex_location_t target, const char *message);
 static expr_tree_t *bison_cond_node_to_bare_expr(cond_node_t *node);
 static expr_tree_t *bison_make_pl_cursor_attr_or_mod_expr(core_yyscan_t yyscanner, expr_tree_t *left,
-    expr_tree_t *right, source_location_t loc);
+    expr_tree_t *right, source_location_t attr_loc, source_location_t mod_loc);
 static expr_tree_t *bison_make_oper_expr(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *right,
     expr_node_type_t node_type, source_location_t loc);
 static cmp_type_t bison_cmpop_to_cmp_type(const char *op);
@@ -5733,7 +5733,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '+' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_ADD, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_ADD, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5741,7 +5741,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '-' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_SUB, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_SUB, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5749,7 +5749,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '*' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_MUL, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_MUL, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5757,14 +5757,14 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '/' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_DIV, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_DIV, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
             }
             | a_expr '%' a_expr
             {
-                $$ = bison_make_pl_cursor_attr_or_mod_expr(yyscanner, $1, $3, @1.loc);
+                $$ = bison_make_pl_cursor_attr_or_mod_expr(yyscanner, $1, $3, @1.loc, @2.loc);
                 if ($$ == NULL) {
                     parser_abort_or_yyerror("create pl attr or mod expr failed");
                 }
@@ -5772,7 +5772,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '|' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITOR, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITOR, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5780,7 +5780,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr OPER_CAT a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_CAT, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_CAT, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5788,7 +5788,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '&' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITAND, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITAND, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5796,7 +5796,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr '^' a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITXOR, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_BITXOR, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5804,7 +5804,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr OPER_LSHIFT a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_LSHIFT, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_LSHIFT, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -5812,7 +5812,7 @@ a_expr:     c_expr    { $$ = $1; }
             | a_expr OPER_RSHIFT a_expr
             {
                 expr_tree_t *expr = NULL;
-                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_RSHIFT, @1.loc) != OG_SUCCESS) {
+                if (sql_create_oper_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $1->root, $3->root, EXPR_NODE_RSHIFT, @2.loc) != OG_SUCCESS) {
                     parser_abort_or_yyerror("create operator expr failed");
                 }
                 $$ = expr;
@@ -19461,7 +19461,7 @@ static bool32 bison_get_pl_attr_left_name(expr_tree_t *expr, text_t **name)
 }
 
 static expr_tree_t *bison_make_pl_cursor_attr_or_mod_expr(core_yyscan_t yyscanner, expr_tree_t *left,
-    expr_tree_t *right, source_location_t loc)
+    expr_tree_t *right, source_location_t attr_loc, source_location_t mod_loc)
 {
     bool32 matched = OG_FALSE;
     expr_tree_t *expr = NULL;
@@ -19470,16 +19470,16 @@ static expr_tree_t *bison_make_pl_cursor_attr_or_mod_expr(core_yyscan_t yyscanne
     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
 
     if (!bison_get_pl_attr_left_name(left, &left_name) || !bison_get_simple_column_name(right, &attr_name)) {
-        return bison_make_oper_expr(yyscanner, left, right, EXPR_NODE_MOD, loc);
+        return bison_make_oper_expr(yyscanner, left, right, EXPR_NODE_MOD, mod_loc);
     }
-    if (sql_create_pl_attr_expr(stmt, &expr, left_name, attr_name, loc, &matched) != OG_SUCCESS) {
+    if (sql_create_pl_attr_expr(stmt, &expr, left_name, attr_name, attr_loc, &matched) != OG_SUCCESS) {
         return NULL;
     }
     if (matched) {
         return expr;
     }
 
-    return bison_make_oper_expr(yyscanner, left, right, EXPR_NODE_MOD, loc);
+    return bison_make_oper_expr(yyscanner, left, right, EXPR_NODE_MOD, mod_loc);
 }
 
 static expr_tree_t *bison_make_oper_expr(core_yyscan_t yyscanner, expr_tree_t *left, expr_tree_t *right,

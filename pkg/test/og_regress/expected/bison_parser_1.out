@@ -3854,21 +3854,21 @@ SQL> insert into func_res_test_bison(result) select -5423237233838653440 >> 32;
 
 SQL> insert into func_res_test_bison(result) select 542323723383865345324532452343440 >> 32;
 
-OG-00659, [1:48]BIGINT out of range
+OG-00659, [1:82]BIGINT out of range
 SQL> insert into func_res_test_bison(result) select 5423237233838653440 >> 32;
 
 1 rows affected.
 
 SQL> insert into func_res_test_bison(result) select -542323723334534534534535838653440 >> 32;
 
-OG-00659, [1:48]BIGINT out of range
+OG-00659, [1:83]BIGINT out of range
 SQL> insert into func_res_test_bison(result) select -5423237233838653440 >> 30;
 
 1 rows affected.
 
 SQL> insert into func_res_test_bison(result) select 838653440 >> 32234444444444444444444444444444444;
 
-OG-00659, [1:48]BIGINT out of range
+OG-00659, [1:58]BIGINT out of range
 SQL> insert into func_res_test_bison(result) select 2147483648 + 1;
 
 1 rows affected.
@@ -4381,21 +4381,21 @@ SQL> insert into func_res_test_bison_off(result) select -5423237233838653440 >> 
 
 SQL> insert into func_res_test_bison_off(result) select 542323723383865345324532452343440 >> 32;
 
-OG-00659, [1:52]BIGINT out of range
+OG-00659, [1:86]BIGINT out of range
 SQL> insert into func_res_test_bison_off(result) select 5423237233838653440 >> 32;
 
 1 rows affected.
 
 SQL> insert into func_res_test_bison_off(result) select -542323723334534534534535838653440 >> 32;
 
-OG-00659, [1:52]BIGINT out of range
+OG-00659, [1:87]BIGINT out of range
 SQL> insert into func_res_test_bison_off(result) select -5423237233838653440 >> 30;
 
 1 rows affected.
 
 SQL> insert into func_res_test_bison_off(result) select 838653440 >> 32234444444444444444444444444444444;
 
-OG-00659, [1:52]BIGINT out of range
+OG-00659, [1:62]BIGINT out of range
 SQL> insert into func_res_test_bison_off(result) select 2147483648 + 1;
 
 1 rows affected.
