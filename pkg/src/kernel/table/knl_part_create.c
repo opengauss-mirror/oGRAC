@@ -1014,7 +1014,11 @@ static status_t subpart_create_shadowind_default(knl_session_t *session, knl_dic
 
             if (!remain) {
                 index_subpart.desc.entry = INVALID_PAGID;
-                index_subpart.desc.pctfree = index->desc.pctfree;
+                if (rebuild_info.parts_loc.specified_parts == 0) {
+                    index_subpart.desc.pctfree = index->desc.pctfree;
+                } else if (rebuild_info.pctfree != OG_INVALID_ID32) {
+                    index_subpart.desc.pctfree = rebuild_info.pctfree;
+                }
                 index_subpart.desc.is_invalid = OG_FALSE;
             }
             if (!remain && rebuild_info.spc_id != OG_INVALID_ID32) {
@@ -1072,7 +1076,12 @@ static status_t part_create_shadowindex_default(knl_session_t *session, knl_dict
 
             if (!remain) {
                 index_part.desc.entry = INVALID_PAGID;
-                index_part.desc.pctfree = index->desc.pctfree;
+                if (rebuild_info.parts_loc.specified_parts == 0) {
+                    index_part.desc.pctfree = index->desc.pctfree;
+                } else if (rebuild_info.alter_index_type != ALINDEX_TYPE_REBUILD_SUBPART &&
+                           rebuild_info.pctfree != OG_INVALID_ID32) {
+                    index_part.desc.pctfree = rebuild_info.pctfree;
+                }
                 index_part.desc.is_invalid = OG_FALSE;
             }
 

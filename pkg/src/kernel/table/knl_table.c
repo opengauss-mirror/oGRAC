@@ -14010,7 +14010,9 @@ static status_t db_init_shadow_index(knl_session_t *session, rebuild_index_def_t
     desc.is_invalid = OG_FALSE;
     desc.entry = INVALID_PAGID;
     desc.cr_mode = (def->cr_mode == OG_INVALID_ID8) ? desc.cr_mode : def->cr_mode;
-    desc.pctfree = (def->pctfree == OG_INVALID_ID32) ? old_index->desc.pctfree : def->pctfree;
+    if (def->specified_parts == 0 && def->pctfree != OG_INVALID_ID32) {
+        desc.pctfree = def->pctfree;
+    }
     desc.columns_info = old_index->desc.columns_info;
     shadow_index->btree.is_shadow = OG_TRUE;
     shadow_index->btree.index = shadow_index;
@@ -14278,6 +14280,7 @@ status_t db_alter_index_rebuild(knl_session_t *session, knl_alindex_def_t *def, 
     rebuild_info.is_alter = OG_TRUE;
     rebuild_info.spc_id = index.desc.space_id;
     rebuild_info.alter_index_type = def->type;
+    rebuild_info.pctfree = def->rebuild.pctfree;
     if (db_get_index_parts_loc(session, def, dc, old_index, &rebuild_info) != OG_SUCCESS) {
         return OG_ERROR;
     }
