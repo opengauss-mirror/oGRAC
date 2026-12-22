@@ -78,6 +78,7 @@ test: bison_parser_ddl
 test: bison_list_partition_values
 test: bison_parser_stack
 test: bison_index_errors
+test: bison_indexcluster_limit
 test: bison_parser_explain
 test: bison_parser_pl
 test: bison_pl_collection_field
