@@ -358,12 +358,36 @@ static status_t sql_generate_unnamed_pivot_table_name(sql_stmt_t *stmt, sql_tabl
     return OG_SUCCESS;
 }
 
+static status_t sql_verify_column_aliases(sql_table_t *table)
+{
+    if (table->column_aliases == NULL) {
+        return OG_SUCCESS;
+    }
+
+    sql_query_t *query = table->select_ctx->first_query;
+    if (table->column_aliases->count != query->rs_columns->count) {
+        OG_SRC_THROW_ERROR(table->column_aliases_loc, ERR_SQL_SYNTAX_ERROR,
+                           "column alias count does not match derived table columns");
+        return OG_ERROR;
+    }
+
+    for (uint32 i = 0; i < query->columns->count; ++i) {
+        query_column_t *column = (query_column_t *)cm_galist_get(query->columns, i);
+        if (column->exist_alias) {
+            OG_SRC_THROW_ERROR(table->column_aliases_loc, ERR_SQL_SYNTAX_ERROR, "cloumn already have alias");
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
 static status_t sql_verify_subselect_table(sql_verifier_t *verif, sql_query_t *query, sql_table_t *table)
 {
     text_t view_owner;
     saved_schema_t saved_schema;
 
     if (table->type == WITH_AS_TABLE) {
+        OG_RETURN_IFERR(sql_verify_column_aliases(table));
         OG_RETURN_IFERR(sql_create_project_columns(verif->stmt, table));
         return OG_SUCCESS;
     }
@@ -378,6 +402,7 @@ static status_t sql_verify_subselect_table(sql_verifier_t *verif, sql_query_t *q
     status_t status = sql_verify_sub_select(verif->stmt, table->select_ctx, verif);
     sql_restore_schema(verif->stmt, &saved_schema);
     OG_RETURN_IFERR(status);
+    OG_RETURN_IFERR(sql_verify_column_aliases(table));
 
     OG_RETURN_IFERR(sql_create_project_columns(verif->stmt, table));
     if (table->type == SUBSELECT_AS_TABLE && table->alias.len == 0) {
@@ -1091,7 +1116,11 @@ void sql_extract_subslct_projcols(sql_table_t *subslct_tab)
         // f1 from t2) b; select * from (select 1+count(*) as Z_ALIAS_0 from t1) a, (select f1 from t2) b; Z_ALIAS_0 is
         // generated in sql_gen_column_z_alias
         if (project_col_info->col_name == NULL) {
-            project_col_info->col_name = (sub_column->z_alias.len == 0) ? &sub_column->name : &sub_column->z_alias;
+            if (subslct_tab->column_aliases != NULL) {
+                project_col_info->col_name = (text_t *)cm_galist_get(subslct_tab->column_aliases, i);
+            } else {
+                project_col_info->col_name = (sub_column->z_alias.len == 0) ? &sub_column->name : &sub_column->z_alias;
+            }
         }
         project_col_info->project_id = i;
         project_col_info->col_name_has_quote = OG_BIT_TEST(sub_column->rs_flag, RS_HAS_QUOTE) ? OG_TRUE : OG_FALSE;

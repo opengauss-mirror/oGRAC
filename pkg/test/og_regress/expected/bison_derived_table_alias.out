@@ -1,0 +1,78 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_derived_alias_t purge;
+
+Succeed.
+
+SQL> create table bison_derived_alias_t(id int, v int);
+
+Succeed.
+
+SQL> insert into bison_derived_alias_t values(1, 10);
+
+1 rows affected.
+
+SQL> insert into bison_derived_alias_t values(2, 20);
+
+1 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL>
+SQL> select t.* from (select id, v from bison_derived_alias_t) t(c1, c2) where c1 = 1;
+
+C1           C2
+------------ ------------
+1            10
+
+1 rows fetched.
+
+SQL> select t.x, t.y from (select * from bison_derived_alias_t) t(x, y) where t.x = 1;
+
+X            Y
+------------ ------------
+1            10
+
+1 rows fetched.
+
+SQL> select * from (select * from bison_derived_alias_t) t(x); --error
+
+OG-00601, [1:54]Sql syntax error: column alias count does not match derived table columns
+SQL> with q as (select id from bison_derived_alias_t) select t.x from q t(x) where t.x = 2;
+
+X
+------------
+2
+
+1 rows fetched.
+
+SQL> with q as (select id from bison_derived_alias_t)
+  2 select u.id, t.x from q u, (q) t(x) where u.id = t.x order by u.id;
+
+ID           X
+------------ ------------
+1            1
+2            2
+
+2 rows fetched.
+
+SQL> select * from (select id as original_id, v from bison_derived_alias_t) t(c1, c2); --error
+
+OG-00601, [1:73]Sql syntax error: cloumn already have alias
+SQL>
+SQL> drop table if exists bison_derived_alias_t purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>
