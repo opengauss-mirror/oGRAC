@@ -1,0 +1,93 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE OR REPLACE PROCEDURE plcur_p AS
+  2 BEGIN
+  3     FOR r IN (SELECT 2 AS id FROM SYS_DUMMY UNION ALL SELECT 1 FROM SYS_DUMMY ORDER BY id;) LOOP
+  4         DBE_OUTPUT.PRINT_LINE('id=' || r.id);
+  5     END LOOP;
+  6 END;
+  7 /
+
+Succeed.
+
+SQL> CREATE SYNONYM plcur_alias FOR plcur_p;
+
+Succeed.
+
+SQL> CALL plcur_p;
+
+id=1
+id=2
+
+PL/SQL procedure successfully completed.
+
+SQL> CALL plcur_alias;
+
+id=1
+id=2
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP SYNONYM plcur_alias;
+
+Succeed.
+
+SQL> DROP PROCEDURE plcur_p;
+
+Succeed.
+
+SQL>
+SQL> BEGIN
+  2     FOR r IN (SELECT ';' AS v FROM SYS_DUMMY; /* tail */) LOOP
+  3         DBE_OUTPUT.PRINT_LINE(r.v);
+  4     END LOOP;
+  5     FOR r IN (SELECT (1 + 1) AS id FROM SYS_DUMMY) LOOP
+  6         DBE_OUTPUT.PRINT_LINE('normal=' || r.id);
+  7     END LOOP;
+  8 END;
+  9 /
+
+;
+normal=2
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> BEGIN
+  2     FOR r IN (SELECT 1 AS id FROM SYS_DUMMY; SELECT 2 FROM SYS_DUMMY) LOOP
+  3         NULL;
+  4     END LOOP;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:46] PLC-00954 ')' expected but select found
+
+SQL>
+SQL> BEGIN
+  2     FOR r IN (SELECT 1 AS id FROM SYS_DUMMY;;) LOOP
+  3         NULL;
+  4     END LOOP;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:45] PLC-00954 ')' expected but ';' found
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

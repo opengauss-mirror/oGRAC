@@ -15684,7 +15684,14 @@ func_args_with_defaults_list:
 
 func_args_with_defaults:
             '(' func_args_with_defaults_list ')'        { $$ = $2; }
-            | '(' ')'                                   { $$ = NULL; }
+            | '(' ')'
+                {
+                    /* Keep the opening parenthesis as the stored source start even for an empty argument list. */
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (sql_create_temp_list(stmt, &$$) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("create list failed.");
+                    }
+                }
         ;
 
 proc_args:

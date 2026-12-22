@@ -1,0 +1,59 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE OR REPLACE FUNCTION plfun_f RETURN INT AS
+  2     n INT := 0;
+  3 BEGIN
+  4     FOR r IN (SELECT 2 AS id FROM SYS_DUMMY UNION ALL SELECT 1 FROM SYS_DUMMY ORDER BY id;) LOOP
+  5         n := n * 10 + r.id;
+  6     END LOOP;
+  7     RETURN n;
+  8 END;
+  9 /
+
+Succeed.
+
+SQL> CREATE SYNONYM plfun_local FOR plfun_f;
+
+Succeed.
+
+SQL> CREATE PUBLIC SYNONYM plfun_pub FOR plfun_f;
+
+Succeed.
+
+SQL> SELECT plfun_f AS direct_value, plfun_local AS local_value, plfun_pub AS public_value FROM SYS_DUMMY;
+
+DIRECT_VALUE LOCAL_VALUE  PUBLIC_VALUE
+------------ ------------ ------------
+12           12           12
+
+1 rows fetched.
+
+SQL> DROP PUBLIC SYNONYM plfun_pub;
+
+Succeed.
+
+SQL> DROP SYNONYM plfun_local;
+
+Succeed.
+
+SQL> DROP FUNCTION plfun_f;
+
+Succeed.
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
