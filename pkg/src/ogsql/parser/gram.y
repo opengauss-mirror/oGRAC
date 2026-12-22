@@ -364,7 +364,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     alterts_opt         *alts_opt;
 }
 
-%type <res>    stmtblock stmtmulti stored_pl_source ExplainStmt explain_target_stmt explain_dml_stmt InsertStmt SelectStmt simple_select DeleteStmt select_with_parens select_no_parens
+%type <res>    stmtblock stmtmulti stored_pl_source ExplainStmt explain_target_stmt explain_dml_stmt InsertStmt insert_body
+               SelectStmt simple_select DeleteStmt select_with_parens select_no_parens
                UpdateStmt subquery_select subquery_no_parens select_clause select_clause_tail_head MergeStmt DropStmt merge_insert merge_when_insert_clause ReplaceStmt TruncateStmt
                FlashStmt CommentStmt AnalyzeStmt CreatedbStmt CreateUserStmt CreateRoleStmt CreateTenantStmt AlterUserStmt AlterTenantStmt AlterIndexStmt CreateTablespaceStmt
                CreateIndexStmt CreateIndexClusterStmt CreateSequenceStmt CreateViewStmt CreateSynonymStmt CreateProfileStmt CreateDirectoryStmt
@@ -996,6 +997,23 @@ hint_string:
         ;
 
 InsertStmt:
+        insert_body
+        {
+            sql_insert_t *insert_context = $1;
+            /* The source SELECT has closed its own scope. Remaining subqueries belong to the INSERT. */
+            sql_array_t *pending = bison_current_pending_ssa(yyscanner);
+            if (pending->count > 0) {
+                sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                BISON_ABORT_IFERR(sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT",
+                    OG_MAX_SUBSELECT_EXPRS));
+                BISON_ABORT_IFERR(sql_array_concat(&insert_context->ssa, pending));
+                sql_array_reset(pending);
+            }
+            $$ = insert_context;
+        }
+    ;
+
+insert_body:
         INSERT hint_string opt_ignore opt_into insert_target values_clause return_clause
         {
             sql_insert_t *insert_context = NULL;
@@ -1010,11 +1028,6 @@ InsertStmt:
             insert_context->table = $5;
             insert_context->pairs = $6;
             insert_context->pairs_count = ((column_value_pair_t*)cm_galist_get(insert_context->pairs, 0))->exprs->count;
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
-            }
             insert_context->ret_columns = $7;
             $$ = insert_context;
         }
@@ -1052,11 +1065,6 @@ InsertStmt:
                 pair->column_name.value = column->col_name;
             }
             insert_context->pairs_count = ((column_value_pair_t*)cm_galist_get(insert_context->pairs, 0))->exprs->count;
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
-            }
             insert_context->ret_columns = $10;
             $$ = insert_context;
         }
@@ -1076,11 +1084,6 @@ InsertStmt:
             insert_context->select_ctx->type = SELECT_AS_VALUES;
             if (sql_create_list(stmt, &insert_context->pairs) != OG_SUCCESS) {
                 parser_abort_or_yyerror("create column pairs failed.");
-            }
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
             }
             $$ = insert_context;
         }
@@ -1102,11 +1105,6 @@ InsertStmt:
             }
             insert_context->select_ctx = $9;
             insert_context->select_ctx->type = SELECT_AS_VALUES;
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
-            }
             $$ = insert_context;
         }
         | INSERT hint_string opt_ignore opt_into insert_target values_clause upsert_clause return_clause
@@ -1126,11 +1124,6 @@ InsertStmt:
             insert_context->update_ctx = $7;
             if (sql_array_put(&insert_context->update_ctx->query->tables, insert_context->table) != OG_SUCCESS) {
                 parser_abort_or_yyerror("put table into update_ctx failed.");
-            }
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
             }
             insert_context->ret_columns = $8;
             $$ = insert_context;
@@ -1173,11 +1166,6 @@ InsertStmt:
             if (sql_array_put(&insert_context->update_ctx->query->tables, insert_context->table) != OG_SUCCESS) {
                 parser_abort_or_yyerror("put table into update_ctx failed.");
             }
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
-            }
             insert_context->ret_columns = $11;
             $$ = insert_context;
         }
@@ -1217,11 +1205,6 @@ InsertStmt:
             if (sql_array_put(&insert_context->update_ctx->query->tables, insert_context->table) != OG_SUCCESS) {
                 parser_abort_or_yyerror("put table into update_ctx failed.");
             }
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
-            }
             insert_context->ret_columns = $8;
             $$ = insert_context;
         }
@@ -1246,11 +1229,6 @@ InsertStmt:
             insert_context->update_ctx = $10;
             if (sql_array_put(&insert_context->update_ctx->query->tables, insert_context->table) != OG_SUCCESS) {
                 parser_abort_or_yyerror("put table into update_ctx failed.");
-            }
-            if (bison_current_pending_ssa(yyscanner)->count > 0) {
-                sql_create_array(stmt->context, &insert_context->ssa, "SUB-SELECT", OG_MAX_SUBSELECT_EXPRS);
-                sql_array_concat(&insert_context->ssa, bison_current_pending_ssa(yyscanner));
-                sql_array_reset(bison_current_pending_ssa(yyscanner));
             }
             insert_context->ret_columns = $11;
             $$ = insert_context;
