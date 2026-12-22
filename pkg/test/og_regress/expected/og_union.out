@@ -137,6 +137,34 @@ SQL> COMMIT;
 Succeed.
 
 SQL> 
+SQL> -- INTERSECT binds before UNION unless parentheses override the order.
+SQL> SELECT 1 AS K FROM SYS_DUMMY UNION SELECT 2 FROM SYS_DUMMY INTERSECT SELECT 2 FROM SYS_DUMMY ORDER BY 1;
+
+K
+------------
+1
+2
+
+2 rows fetched.
+
+SQL> (SELECT 1 AS K FROM SYS_DUMMY UNION SELECT 2 FROM SYS_DUMMY) INTERSECT SELECT 2 FROM SYS_DUMMY ORDER BY 1;
+
+K
+------------
+2
+
+1 rows fetched.
+
+SQL> SELECT 1 AS K FROM SYS_DUMMY UNION (SELECT 2 FROM SYS_DUMMY INTERSECT SELECT 2 FROM SYS_DUMMY) ORDER BY 1;
+
+K
+------------
+1
+2
+
+2 rows fetched.
+
+SQL>
 SQL> --TEST if there is a virtual memory leak in nl join + hash union
 SQL> SELECT 1 FROM (SELECT * FROM T_UNION_1 A),(SELECT * FROM T_UNION_1 UNION SELECT * FROM T_UNION_1);
 
