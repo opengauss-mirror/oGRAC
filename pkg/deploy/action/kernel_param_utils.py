@@ -17,8 +17,8 @@ import re
 KERNEL_PARAMETER_WHITELIST = {
     "DATA_BUFFER_SIZE": {"type": "size", "range": "[64M,32T]"},
     "TEMP_BUFFER_SIZE": {"type": "size", "range": "[32M,4T]"},
-    "SHARED_POOL_SIZE": {"type": "size", "range": "[82M,32T]"},
-    "LOG_BUFFER_SIZE": {"type": "size", "range": "[1M,110M]"},
+    "SHARED_POOL_SIZE": {"type": "size", "range": "[136M,32T]"},
+    "LOG_BUFFER_SIZE": {"type": "size", "range": "[1M,1024M]"},
     "LOG_BUFFER_COUNT": {"type": "integer", "range": "(0,128]"},
     "CR_POOL_SIZE": {"type": "size", "range": "[16M,32T]"},
     "CR_POOL_COUNT": {"type": "integer", "range": "[1,256]"},

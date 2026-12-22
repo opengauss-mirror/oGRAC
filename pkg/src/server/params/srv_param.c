@@ -69,7 +69,7 @@ config_item_t g_parameters[] = {
     { "HASH_AREA_SIZE", OG_TRUE, ATTR_NONE, "4M", NULL, NULL, "-", "[0,1T]", "OG_TYPE_INTEGER", NULL,
       PARAM_HASH_AREA_SIZE, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_hash_area_size, sql_notify_als_hash_area_size,
       NULL, NULL },
-    { "SHARED_POOL_SIZE", OG_TRUE, ATTR_NONE, "192M", NULL, NULL, "-", "[82M,32T]", "OG_TYPE_INTEGER", NULL,
+    { "SHARED_POOL_SIZE", OG_TRUE, ATTR_NONE, "192M", NULL, NULL, "-", "[136M,32T]", "OG_TYPE_INTEGER", NULL,
       PARAM_SHARED_POOL_SIZE, EFFECT_REBOOT, CFG_INS, sql_verify_als_shared_pool_size, NULL, NULL, NULL },
     { "_SQL_POOL_FACTOR", OG_TRUE, ATTR_NONE, "0.3", NULL, NULL, "-", "[0.001,0.999]", "OG_TYPE_REAL", NULL,
       PARAM_SQL_POOL_FACTOR, EFFECT_REBOOT, CFG_INS, sql_verify_als_sql_pool_fat, NULL, NULL, NULL },
