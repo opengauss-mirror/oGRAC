@@ -69,6 +69,22 @@ select cast(1 as number2) + binary_double_infinity as number2_add_inf;
 select binary_double_nan + cast(1 as number2) as nan_add_number2;
 select cast(1 as number2) + binary_double_nan as number2_add_nan;
 select cast(1.5 as real) + cast(2 as number2) as finite_real_number2;
+
+-- issue #480: infinity equality keeps its sign and DELETE removes only +inf.
+select 1 from sys_dummy where binary_float_infinity = binary_float_infinity;
+select 1 from sys_dummy where binary_float_infinity = -binary_float_infinity;
+select 1 from sys_dummy where binary_double_infinity = binary_double_infinity;
+select 1 from sys_dummy where binary_double_infinity = -binary_double_infinity;
+select 1 from sys_dummy where binary_float_infinity = binary_double_infinity;
+select 1 from sys_dummy where binary_float_infinity = -binary_double_infinity;
+drop table if exists od_inf_compare;
+create table od_inf_compare(id int, r real);
+insert into od_inf_compare values(1, to_binary_float('Inf'));
+insert into od_inf_compare values(2, to_binary_float('-Inf'));
+delete from od_inf_compare where r = binary_float_infinity;
+select * from od_inf_compare;
+drop table od_inf_compare purge;
+
 drop table if exists od_special;
 create table od_special(binary_float_infinity number, binary_double_nan int);
 insert into od_special values(42, 7);
@@ -91,6 +107,12 @@ alter system set use_bison_parser = false scope = memory;
 select binary_float_infinity as bf_inf_native, binary_double_nan as bd_nan_native;
 select binary_float_infinity[1]; --error
 select binary_double_infinity + cast(1 as number) as inf_add_num_native;
+select 1 from sys_dummy where binary_float_infinity = binary_float_infinity;
+select 1 from sys_dummy where binary_float_infinity = -binary_float_infinity;
+select 1 from sys_dummy where binary_double_infinity = binary_double_infinity;
+select 1 from sys_dummy where binary_double_infinity = -binary_double_infinity;
+select 1 from sys_dummy where binary_float_infinity = binary_double_infinity;
+select 1 from sys_dummy where binary_float_infinity = -binary_double_infinity;
 alter system set use_bison_parser = true scope = memory;
 
 -- 3. In A compatibility mode, only LONG RAW consumes RAW and maps to BLOB.

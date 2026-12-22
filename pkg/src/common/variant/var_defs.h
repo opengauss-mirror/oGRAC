@@ -217,19 +217,17 @@ typedef struct st_var_malloc_handle var_malloc_handle_t; /* type of connection h
 typedef void* (*var_malloc_t)(var_malloc_handle_t* handle, uint32 size);
 status_t var_deep_copy(variant_t *src, variant_t *dst, var_malloc_t func, var_malloc_handle_t* handle);
 
-static inline int32 cm_compare_double(double x_input, double y_input)
+static inline int32 cm_compare_double(double x, double y)
 {
-    double x = x_input;
-    double y = y_input;
-    double diff = x - y;
-    
-    x = fabs(x);
-    y = fabs(y);
-    if (fabs(diff) <= VAR_DOUBLE_EPSILON * MAX(x, y)) {
-        return 0;
+    /* Infinity must be ordered before the relative-epsilon comparison: with an
+     * infinite operand, both fabs(x - y) and VAR_DOUBLE_EPSILON * MAX(|x|, |y|)
+     * are infinite, so the epsilon test would declare every value equal to
+     * infinity (issue #390). NaN keeps the historical fallback below. */
+    if (x == y || isinf(x) || isinf(y)) {
+        return (x == y) ? 0 : ((x > y) ? 1 : -1);
     }
-
-    return (diff > 0) ? 1 : -1;
+    double diff = x - y;
+    return (fabs(diff) <= VAR_DOUBLE_EPSILON * MAX(fabs(x), fabs(y))) ? 0 : ((diff > 0) ? 1 : -1);
 }
 
 static inline double cm_get_double_val(unsigned char *x_input)
@@ -244,7 +242,7 @@ static inline double cm_get_double_val(unsigned char *x_input)
 
     return x;
 }
- 
+
 static inline int32 cm_compare_double_by_byte(double x_input, double y_input)
 {
     double x;

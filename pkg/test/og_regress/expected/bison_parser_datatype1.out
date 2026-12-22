@@ -1112,8 +1112,9 @@ SQL> select v from t_float_special where v < BINARY_FLOAT_INFINITY;
 
 V
 ----------------------------------------
+1
 
-0 rows fetched.
+1 rows fetched.
 
 SQL> drop table t_float_special;
 

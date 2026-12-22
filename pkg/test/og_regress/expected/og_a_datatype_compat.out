@@ -336,6 +336,86 @@ FINITE_REAL_NUMBER2
 
 1 rows fetched.
 
+SQL>
+SQL> -- issue #480: infinity equality keeps its sign and DELETE removes only +inf.
+SQL> select 1 from sys_dummy where binary_float_infinity = binary_float_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = -binary_float_infinity;
+
+1
+------------
+
+0 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_double_infinity = binary_double_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_double_infinity = -binary_double_infinity;
+
+1
+------------
+
+0 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = binary_double_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = -binary_double_infinity;
+
+1
+------------
+
+0 rows fetched.
+
+SQL> drop table if exists od_inf_compare;
+
+Succeed.
+
+SQL> create table od_inf_compare(id int, r real);
+
+Succeed.
+
+SQL> insert into od_inf_compare values(1, to_binary_float('Inf'));
+
+1 rows affected.
+
+SQL> insert into od_inf_compare values(2, to_binary_float('-Inf'));
+
+1 rows affected.
+
+SQL> delete from od_inf_compare where r = binary_float_infinity;
+
+1 rows affected.
+
+SQL> select * from od_inf_compare;
+
+ID           R
+------------ --------------------
+2            -inf
+
+1 rows fetched.
+
+SQL> drop table od_inf_compare purge;
+
+Succeed.
+
+SQL>
 SQL> drop table if exists od_special;
 
 Succeed.
@@ -435,6 +515,51 @@ INF_ADD_NUM_NATIVE
 inf
 
 1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = binary_float_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = -binary_float_infinity;
+
+1
+------------
+
+0 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_double_infinity = binary_double_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_double_infinity = -binary_double_infinity;
+
+1
+------------
+
+0 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = binary_double_infinity;
+
+1
+------------
+1
+
+1 rows fetched.
+
+SQL> select 1 from sys_dummy where binary_float_infinity = -binary_double_infinity;
+
+1
+------------
+
+0 rows fetched.
 
 SQL> alter system set use_bison_parser = true scope = memory;
 
