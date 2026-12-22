@@ -3116,7 +3116,11 @@ static knl_column_t g_para_repl_lane_columns[] = {
     {48, "FLUSH_LAG_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
     {49, "REPLAY_LAG_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
     {50, "LAG_SAMPLE_AGE_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
-    {51, "LOCAL_FLUSHED_LRC", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
+    {51, "WAIT_REUSE", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_FALSE, 0, {0}},
+    {52, "REUSE_FILE_ID", 0, 0, OG_TYPE_INTEGER, sizeof(uint32), 0, 0, OG_TRUE, 0, {0}},
+    {53, "REUSE_TARGET_LSN", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {54, "REUSE_WAIT_MS", 0, 0, OG_TYPE_BIGINT, sizeof(uint64), 0, 0, OG_TRUE, 0, {0}},
+    {55, "LOCAL_FLUSHED_LRC", 0, 0, OG_TYPE_INTEGER, sizeof(int32), 0, 0, OG_TRUE, 0, {0}},
 };
 #define PARA_REPL_LANE_COLS (sizeof(g_para_repl_lane_columns) / sizeof(knl_column_t))
 
@@ -3263,6 +3267,16 @@ static status_t vw_para_repl_lane_fetch(knl_handle_t handle, knl_cursor_t *curso
             OG_RETURN_IFERR(row_put_int64(&ra, stat.replay_lag_ms));
             if (stat.sample_age_ms == OG_INVALID_ID64) OG_RETURN_IFERR(row_put_null(&ra));
             else OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.sample_age_ms));
+            OG_RETURN_IFERR(row_put_uint32(&ra, stat.reuse_lsn != 0));
+            if (stat.reuse_lsn != 0) {
+                OG_RETURN_IFERR(row_put_uint32(&ra, stat.reuse_file));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.reuse_lsn));
+                OG_RETURN_IFERR(row_put_int64(&ra, (int64)stat.reuse_wait_ms));
+            } else {
+                for (uint32 i = 0; i < 3; i++) {
+                    OG_RETURN_IFERR(row_put_null(&ra));
+                }
+            }
             if (stat.local_flushed_lrc < 0) OG_RETURN_IFERR(row_put_null(&ra));
             else OG_RETURN_IFERR(row_put_int32(&ra, stat.local_flushed_lrc));
             cm_decode_row((char *)cursor->row, cursor->offsets, cursor->lens, &cursor->data_size);

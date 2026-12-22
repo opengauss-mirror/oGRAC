@@ -269,7 +269,9 @@ status_t para_repl_make_plan(const para_repl_layout_t *layout, uint32 channels, 
                 if (layout->lanes[g].home_numa != n) {
                     continue;
                 }
-                uint32 c = base + ordinal++ * allocation[n] / counts[n];
+                /* Spread adjacent hot writers within their NUMA node. The
+                 * receiver binds the explicit lane mask sent by this owner. */
+                uint32 c = base + ordinal++ % allocation[n];
                 plan->masks[c] |= UINT64_C(1) << g;
                 plan->homes[c] = n;
             }

@@ -519,8 +519,15 @@ void db_close(knl_session_t *session, bool32 need_ckpt)
         }
     }
     ckpt_close(session);
-    log_close(session);
-    lsnd_close_all_thread(session);
+    if (para_log_dual_cluster_enabled(session)) {
+        /* Sender layouts retain writer pointers until the channel threads
+         * have exited. log_close frees those writers and their redo caches. */
+        lsnd_close_all_thread(session);
+        log_close(session);
+    } else {
+        log_close(session);
+        lsnd_close_all_thread(session);
+    }
 
     if (DB_IS_CLUSTER(session)) {
         dtc_shutdown(session, need_ckpt);
@@ -1373,6 +1380,13 @@ static status_t db_initphase2_to_open(knl_session_t *session)
         }
     }
 
+    /* A parallel cluster may be created before replication is configured. Persist the
+     * default with open_count only once, after validating the primary destinations. */
+    if (para_log_dual_cluster_enabled(session) && DB_IS_PRIMARY(db) && db->ctrl.core.para_protection_pending) {
+        OG_RETURN_IFERR(lsnd_check_protection_standby_num(session));
+        db->ctrl.core.protect_mode = MAXIMUM_PROTECTION;
+        db->ctrl.core.para_protection_pending = 0;
+    }
     db->ctrl.core.open_count++;
     if (db_save_core_ctrl(session) != OG_SUCCESS) {
         CM_ABORT(0, "[DB] ABORT INFO: failed to save core control file when open database");

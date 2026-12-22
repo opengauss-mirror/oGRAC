@@ -128,7 +128,8 @@ typedef struct st_core_ctrl {
     uint8 para_log_mode;   // PARA_LOG_DB_MODE_*
     uint8 para_log_groups; // lane group count the database was created with
 
-    char reserved[1510];                          // reserved bytes for nonclustered database
+    uint8 para_protection_pending; // apply default on first dual-cluster primary open; zero for existing databases
+    char reserved[1509];                          // reserved bytes for nonclustered database
     uint32 cluster_epoch;                         // bumped on cluster failover; invalidates old primary streams
     bool32 clustered;                             // is clustered database?
     uint32 node_count;                            // instance nodes

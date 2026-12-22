@@ -23,11 +23,18 @@
 #include "knl_para_archive.h"
 #include "zstd.h"
 #include "lz4.h"
+#ifndef WIN32
+#include "cm_futex.h"
+#include <poll.h>
+#include <sys/ioctl.h>
+#endif
 
 #define PARA_REPL_POLL_MS 10
+#define PARA_REPL_REUSE_PROBE_US (100 * MICROSECS_PER_MILLISEC)
 #define PARA_REPL_HEARTBEAT_US MICROSECS_PER_SECOND
 /* Bound outstanding DATA descriptors and bytes independently of lane count. */
 #define PARA_REPL_SEND_WINDOW 8
+#define PARA_REPL_SYNC_WINDOW 1
 #define PARA_REPL_SEND_BYTES SIZE_M(8)
 #define PARA_REPL_LAG_SAMPLES 64
 /* A dying group and its replacement can coexist until the old agents exit. */
@@ -190,6 +197,10 @@ typedef struct st_para_repl_send_group {
     para_repl_plan_t plan;
     para_repl_send_channel_t *channels;
     para_repl_pos_t peer_end[CPU_SEG_MAX_NUM];
+    uint64 reuse_mask;
+    bool32 reuse_degraded; /* survives reconnect until the durable vector catches up */
+    para_repl_reuse_wait_t reuse_wait[CPU_SEG_MAX_NUM];
+    date_t reuse_probe[CPU_SEG_MAX_NUM];
     para_repl_pos_t sent_end[CPU_SEG_MAX_NUM]; /* speculative; never used for commit or archive admission */
     uint32 repair_reason[CPU_SEG_MAX_NUM]; /* retained until all QUERY baselines validate */
     uint32 source_problem[CPU_SEG_MAX_NUM];
@@ -235,6 +246,20 @@ typedef struct st_para_repl_recv_group {
     } errors[CPU_SEG_MAX_NUM]; /* mgr->lock; retained across ordinary reconnects */
 } para_repl_recv_group_t;
 
+typedef struct st_para_repl_rx_frame {
+    para_repl_channel_io_t io;
+} para_repl_rx_frame_t;
+
+/* One writer-owned batch and one receive buffer per channel. A batch holds
+ * either one control request or consecutive DATA for one lane/file. */
+typedef struct st_para_repl_rx_batch {
+    para_repl_rx_frame_t frames[PARA_REPL_SEND_WINDOW];
+    aligned_buf_t payload;
+    uint32 capacity;
+    uint32 bytes;
+    uint32 count;
+} para_repl_rx_batch_t;
+
 typedef struct st_para_repl_receiver {
     lrcv_context_t context;
     struct st_para_repl_receiver *next;
@@ -243,11 +268,10 @@ typedef struct st_para_repl_receiver {
     uint64 sequence;
     uint64 lane_mask;
     int32 local_numa;
-    para_repl_channel_io_t *io;
+    para_repl_rx_batch_t *batches;
+    para_repl_rx_batch_t *job;
     bool32 io_on_numa;
     bool32 ready;
-    aligned_buf_t payload;
-    uint32 payload_capacity;
     aligned_buf_t wire_payload;
     uint32 wire_capacity;
     thread_t writer_thread;
@@ -256,7 +280,8 @@ typedef struct st_para_repl_receiver {
     cm_thread_eventfd_t done_event;
     uint32 job_state;
     status_t job_result;
-    date_t last_publish;
+    thread_t publisher;
+    bool32 publisher_started;
 } para_repl_receiver_t;
 
 typedef struct st_para_repl_recv_mgr {
@@ -488,6 +513,15 @@ static para_publication_stat_t para_repl_publication_stat(redo_source_context_t 
     return stat;
 }
 
+static void para_repl_reuse_stat(const para_repl_reuse_wait_t *wait, para_repl_lane_stat_t *stat)
+{
+    if (wait->target_lsn != 0) {
+        stat->reuse_file = wait->next.file_id;
+        stat->reuse_lsn = wait->target_lsn;
+        stat->reuse_wait_ms = (cm_monotonic_now() - wait->since) / MICROSECS_PER_MILLISEC;
+    }
+}
+
 bool32 para_repl_lane_stat(knl_session_t *session, uint32 index, para_repl_lane_stat_t *stat)
 {
     if (!para_log_dual_cluster_enabled(session) || stat == NULL) {
@@ -527,6 +561,9 @@ bool32 para_repl_lane_stat(knl_session_t *session, uint32 index, para_repl_lane_
         stat->sequence = channel->sequence;
         stat->acknowledged = channel->acknowledged;
         stat->durable = group->peer_end[lane];
+        if (group->reuse_mask & (UINT64_C(1) << lane)) {
+            para_repl_reuse_stat(&group->reuse_wait[lane], stat);
+        }
         if (stat->initialized) {
             stat->sent = group->sent_end[lane];
             stat->received = group->peer_end[lane]; /* strongest receive position confirmed by the peer */
@@ -656,6 +693,7 @@ bool32 para_repl_lane_stat(knl_session_t *session, uint32 index, para_repl_lane_
         cm_spin_lock(&store->metadata_lock, NULL);
         stat->initialized = store->initialized[lane];
         stat->durable = store->lanes[lane].durable;
+        para_repl_reuse_stat(&store->reuse_wait[lane], stat);
         if (stat->initialized) stat->local_tail = stat->durable;
         stat->revision = store->revision;
         stat->published_revision = store->published_revision;
@@ -904,6 +942,7 @@ static void para_repl_reset_group(para_repl_send_group_t *group)
     }
     group->reconnecting = OG_TRUE;
     group->channels_ready = OG_FALSE;
+    group->reuse_mask = 0;
     group->peer_ready = OG_FALSE;
     group->sender->tmp_async = OG_TRUE;
     group->barrier_phase = 0;
@@ -1216,6 +1255,23 @@ static void para_repl_build_handoff(para_repl_send_group_t *group)
     }
 }
 
+/* Under group->lock. A barrier for the sealed prefix must remain sendable
+ * while the standby waits for its checkpoint to release the next file. */
+static bool32 para_repl_park_lane(para_repl_send_group_t *group, para_repl_channel_req_t *request)
+{
+    uint32 lane = request->range.lane;
+    if (request->operation != PARA_REPL_BIND || !(group->reuse_mask & (UINT64_C(1) << lane))) {
+        return OG_FALSE;
+    }
+    if (cm_monotonic_now() < group->reuse_probe[lane]) {
+        return OG_TRUE;
+    }
+    /* Retry the same SWITCH without reopening a possibly recycled source file. */
+    request->operation = PARA_REPL_SWITCH;
+    request->next = group->reuse_wait[lane].next;
+    return OG_FALSE;
+}
+
 static status_t para_repl_send_heartbeat(para_repl_send_channel_t *channel)
 {
     para_repl_send_group_t *group = channel->group;
@@ -1227,7 +1283,17 @@ static status_t para_repl_send_heartbeat(para_repl_send_channel_t *channel)
     para_repl_channel_req_t request = {0};
     cm_spin_lock(&group->lock, NULL);
     bool32 drained = channel->acknowledged == channel->sequence;
-    bool32 available = channel->sequence - channel->acknowledged < PARA_REPL_SEND_WINDOW &&
+    /* On a dedicated synchronous lane, let later flushes coalesce at the
+     * source until the durable ACK wakes this sender. Keep the full window
+     * for bulk transfers. */
+    uint32 window = PARA_REPL_SEND_WINDOW;
+    if (channel->pending_bytes < PARA_REPL_SEND_BYTES / PARA_REPL_SEND_WINDOW &&
+        group->identity.channel_count == group->identity.lane_count && !group->identity.cascading &&
+        !group->sender->tmp_async && group->sender->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC &&
+        !MODE_MAX_PERFORMANCE(&group->sender->session->kernel->db)) {
+        window = PARA_REPL_SYNC_WINDOW;
+    }
+    bool32 available = channel->sequence - channel->acknowledged < window &&
         (drained || channel->pending[channel->sequence % PARA_REPL_SEND_WINDOW].operation == PARA_REPL_DATA) &&
         (drained || channel->pending_bytes < PARA_REPL_SEND_BYTES) && !group->reconnecting && !group->stopping;
     bool32 transfer = group->channels_ready && !group->proof_scanning;
@@ -1306,8 +1372,15 @@ static status_t para_repl_send_heartbeat(para_repl_send_channel_t *channel)
                 request.barrier_id = group->barrier_id;
                 request.frontier_lsn = group->barrier_lsn;
             }
+            bool32 parked = para_repl_park_lane(group, &request);
             cm_spin_unlock(&group->lock);
-            if (request.operation == PARA_REPL_BARRIER || request.operation == PARA_REPL_REPAIR) {
+            if (parked) {
+                continue;
+            }
+            if (request.operation != PARA_REPL_BIND) {
+                if (request.operation == PARA_REPL_SWITCH && !drained) {
+                    channel->poll_lane = lane;
+                }
                 break;
             }
             if (!baselined) {
@@ -1320,13 +1393,16 @@ static status_t para_repl_send_heartbeat(para_repl_send_channel_t *channel)
                         const para_repl_lane_layout_t *source = &group->layout->lanes[g];
                         if (group->identity.cascading) {
                             capacity = MAX(capacity, (uint64)OG_MAX_LOG_GROUP_SIZE + PARA_LOG_GROUP_CKS_SIZE);
-                            capacity = CM_CALC_ALIGN(capacity,
-                                group->layout->files[source->file_ids[0]].ctrl->block_size);
-                        } else capacity = MAX(capacity, source->writer->flush_buf_size);
+                        } else {
+                            capacity = MAX(capacity, source->writer->flush_buf_size);
+                        }
                     }
                 }
-                if (capacity > PARA_REPL_MAX_PAYLOAD ||
-                    cm_aligned_malloc((int64)capacity, "parallel sender payload", &channel->payload) != OG_SUCCESS) {
+                /* The writer's staging size is a hint, not a wire requirement. A channel
+                 * can read both 512-byte and 4 KiB files with the same buffer. */
+                capacity = MIN(capacity, (uint64)PARA_REPL_MAX_PAYLOAD);
+                capacity = CM_CALC_ALIGN(capacity, (uint64)FILE_BLOCK_SIZE_4096);
+                if (cm_aligned_malloc((int64)capacity, "parallel sender payload", &channel->payload) != OG_SUCCESS) {
                     return OG_ERROR;
                 }
                 channel->payload_capacity = (uint32)capacity;
@@ -1665,6 +1741,16 @@ typedef struct st_para_repl_relay {
     date_t deadline;
 } para_repl_relay_t;
 
+static bool32 para_repl_result_valid(const para_repl_channel_resp_t *resp)
+{
+    if (resp->result != PARA_REPL_WAIT_REUSE) {
+        return resp->result <= PARA_REPL_NEED_REPAIR;
+    }
+    return resp->request.operation == PARA_REPL_SWITCH && !resp->data_ready &&
+        resp->request.range.lane < CPU_SEG_MAX_NUM &&
+        resp->reuse_lsn != 0 && resp->reuse_lsn != OG_INVALID_ID64;
+}
+
 static status_t para_repl_relay_rpc(para_repl_relay_t *relay, para_repl_channel_req_t *request,
     const char *payload, para_repl_pos_t *durable);
 
@@ -1744,7 +1830,7 @@ static status_t para_repl_relay_rpc(para_repl_relay_t *relay, para_repl_channel_
             (response->result == PARA_REPL_NEED_REPAIR ?
                 (response->reserved == PARA_REPL_REPAIR_NONE || response->reserved >= PARA_REPL_REPAIR_REASON_COUNT ||
                  (request->operation != PARA_REPL_QUERY && request->operation != PARA_REPL_REPAIR)) : response->reserved != 0) ||
-            response->padding != 0 || response->route_reserved != 0 || response->result > PARA_REPL_NEED_REPAIR ||
+            response->padding != 0 || response->route_reserved != 0 || !para_repl_result_valid(response) ||
             (request->operation == PARA_REPL_REPAIR && response->result == 0) ||
             response->receiver_epoch != request->identity.cluster_epoch ||
             response->receiver_node_id != peer_node ||
@@ -1756,7 +1842,7 @@ static status_t para_repl_relay_rpc(para_repl_relay_t *relay, para_repl_channel_
                 request->range.lane, para_repl_repair_reason_name(response->reserved));
             return OG_ERROR;
         }
-        if (response->result == PARA_REPL_RETRY) {
+        if (response->result == PARA_REPL_RETRY || response->result == PARA_REPL_WAIT_REUSE) {
             return OG_EAGAIN; /* Other lanes and prefix certificates must be able to make progress. */
         }
         relay->deadline = cm_monotonic_now() + 30 * MICROSECS_PER_SECOND;
@@ -2091,10 +2177,69 @@ static status_t para_repl_receive_available(para_repl_send_channel_t *channel, c
     return OG_ERROR;
 }
 
+/* Readiness is a hint only. Poll outside both locks and never dereference
+ * a saved channel or receive from a saved descriptor after a reconnect. */
+void para_repl_wait_readable(para_repl_ack_wait_t *wait)
+{
+#ifndef WIN32
+    (void)poll(wait->sockets, wait->count, 1);
+#else
+    cm_sleep(1);
+#endif
+}
+
+#ifndef WIN32
+/* A commit drops the registry latch before sleeping. The notification word
+ * must outlive reconnects and destination removal. Only peer_end proves ACK. */
+static atomic32_t g_para_repl_ack_seq[CPU_SEG_MAX_NUM];
+#endif
+
+/* Under group->lock, after matching generation, channel, sequence and request.
+ * A wait completes the RPC only. Only a validated SWITCH can advance peer_end. */
+static void para_repl_switch_wait(para_repl_send_group_t *group, const para_repl_channel_resp_t *resp)
+{
+    uint32 lane = resp->request.range.lane;
+    uint64 bit = UINT64_C(1) << lane;
+    para_repl_reuse_wait_t *wait = &group->reuse_wait[lane];
+    lsnd_t *sender = group->sender;
+    date_t now = cm_monotonic_now();
+    if (resp->result == PARA_REPL_WAIT_REUSE) {
+        if (!(group->reuse_mask & bit)) {
+            group->reuse_mask |= bit;
+            *wait = (para_repl_reuse_wait_t){resp->request.next, resp->reuse_lsn, now};
+            OG_LOG_RUN_INF("[PARA REPL] WAIT_REUSE source=%u dest=%u lane=%u file=%u next_asn=%u target_lsn=%llu",
+                group->identity.src_node_id, sender->dest_info.attr_idx, lane, wait->next.file_id, wait->next.asn,
+                (unsigned long long)wait->target_lsn);
+        }
+        if (MODE_MAX_AVAILABILITY(&sender->session->kernel->db) &&
+            sender->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC) {
+            group->reuse_degraded = OG_TRUE;
+            sender->tmp_async = OG_TRUE;
+        }
+    }
+    if (!(group->reuse_mask & bit)) {
+        return;
+    }
+    if (!resp->data_ready) {
+        group->reuse_probe[lane] = now + PARA_REPL_REUSE_PROBE_US;
+        return;
+    }
+    group->reuse_mask &= ~bit;
+    OG_LOG_RUN_INF("[PARA REPL] WAIT_REUSE released source=%u dest=%u lane=%u file=%u wait_ms=%llu",
+        group->identity.src_node_id, sender->dest_info.attr_idx, lane, wait->next.file_id,
+        (unsigned long long)((now - wait->since) / MICROSECS_PER_MILLISEC));
+}
+
 /* Called only by the existing global ACK receiver, with the lsnd registry pinned. */
-bool32 para_repl_sender_poll(lsnd_t *sender)
+bool32 para_repl_sender_poll(lsnd_t *sender, para_repl_ack_wait_t *wait)
 {
     para_repl_send_group_t *group = sender->para_group;
+#ifndef WIN32
+    uint64 wake_lanes = 0;
+    const bool32 lane_notify = !MODE_MAX_PERFORMANCE(&sender->session->kernel->db);
+#else
+    const bool32 lane_notify = OG_FALSE;
+#endif
     bool32 worked = OG_FALSE;
     cm_spin_lock(&group->lock, NULL);
     for (uint32 i = 0; i < group->identity.channel_count && !group->reconnecting && !group->stopping; i++) {
@@ -2118,6 +2263,11 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
             break;
         }
         if (received == 0) {
+#ifndef WIN32
+            if (channel->pipe.type == CS_TYPE_TCP && wait->count < CPU_SEG_MAX_NUM) {
+                wait->sockets[wait->count++] = (struct pollfd){channel->pipe.link.tcp.sock, POLLIN, 0};
+            }
+#endif
             continue;
         }
         worked = OG_TRUE;
@@ -2163,7 +2313,7 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
                 sizeof(resp->request)) != 0 || resp->bound_count == 0 ||
             resp->bound_count > group->identity.channel_count ||
             resp->channels_ready != (resp->bound_count == group->identity.channel_count) ||
-            resp->result > PARA_REPL_NEED_REPAIR || resp->padding != 0 || resp->route_reserved != 0 ||
+            !para_repl_result_valid(resp) || resp->padding != 0 || resp->route_reserved != 0 ||
             (resp->request.operation == PARA_REPL_REPAIR && resp->result == 0) ||
             (resp->result != PARA_REPL_NEED_REPAIR && resp->reserved != 0) ||
             (resp->result == PARA_REPL_NEED_REPAIR &&
@@ -2230,6 +2380,11 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
                 break;
             }
             group->peer_end[lane] = resp->durable;
+#ifndef WIN32
+            if (lane_notify) {
+                wake_lanes |= UINT64_C(1) << lane;
+            }
+#endif
             if (resp->request.operation == PARA_REPL_QUERY || resp->request.operation == PARA_REPL_SWITCH) {
                 group->sent_end[lane] = resp->durable;
             }
@@ -2248,6 +2403,9 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
                     group->last_barrier = cm_monotonic_now();
                 }
             }
+        }
+        if (resp->request.operation == PARA_REPL_SWITCH && !group->reconnecting) {
+            para_repl_switch_wait(group, resp);
         }
         channel->error_stage = PARA_REPL_ERROR_NONE;
         channel->error_result = OG_SUCCESS;
@@ -2276,10 +2434,13 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
                 knl_securec_check(memset_sp(group->repair_reason, sizeof(group->repair_reason), 0,
                     sizeof(group->repair_reason)));
                 __atomic_store_n(&sender->para_needs_repair, OG_FALSE, __ATOMIC_RELEASE);
-                group->sender->tmp_async = OG_FALSE;
+                /* QUERY restores offsets, but cannot prove catch-up after WAIT_REUSE. */
+                if (!group->reuse_degraded) {
+                    sender->tmp_async = OG_FALSE;
+                }
             }
         }
-        if (sender->tmp_async && resp->data_ready) {
+        if (sender->tmp_async && group->reuse_mask == 0 && resp->data_ready) {
             bool32 caught_up = OG_TRUE;
             for (uint32 lane = 0; lane < group->identity.lane_count && caught_up; lane++) {
                 para_repl_pos_t cut;
@@ -2290,12 +2451,15 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
                     para_repl_cut_covered(group->layout, lane, &group->peer_end[lane], &cut);
             }
             if (caught_up) {
+                group->reuse_degraded = OG_FALSE;
                 sender->tmp_async = OG_FALSE;
                 OG_LOG_RUN_INF("[PARA REPL] durable ACK caught up source=%u destination=%u",
                     group->identity.src_node_id, sender->dest_info.attr_idx);
             }
         }
-        cm_notify_eventfd(&sender->session->kernel->lsnd_ctx.eventfd);
+        if (!lane_notify) {
+            cm_notify_eventfd(&sender->session->kernel->lsnd_ctx.eventfd);
+        }
         group->peer_ready |= resp->channels_ready;
         bool32 ready = group->peer_ready;
         for (uint32 c = 0; c < group->identity.channel_count && ready; c++) {
@@ -2311,6 +2475,15 @@ bool32 para_repl_sender_poll(lsnd_t *sender)
         }
     }
     cm_spin_unlock(&group->lock);
+#ifndef WIN32
+    /* Wake outside the group lock so waiters can immediately recheck coverage. */
+    while (wake_lanes != 0) {
+        uint32 lane = (uint32)__builtin_ctzll(wake_lanes);
+        wake_lanes &= wake_lanes - 1;
+        (void)cm_atomic32_inc(&g_para_repl_ack_seq[lane]);
+        cm_futex_wake_value(&g_para_repl_ack_seq[lane], CM_FUTEX_WAKE_ALL);
+    }
+#endif
     return worked;
 }
 
@@ -2383,16 +2556,47 @@ bool32 para_repl_archive_empty_consumed(knl_session_t *session, uint32 lane, uin
     return para_repl_archive_peer_limit(session, 1, lane, &empty) == 1;
 }
 
+/* Caller holds the sender registry latch. A disconnected AFFIRM destination
+ * still counts in maximum protection, even while its group is being rebuilt. */
+uint32 para_repl_protection_destinations(knl_session_t *session, uint32 quorum, uint32 *affirm)
+{
+    uint32 count = 0;
+    *affirm = 0;
+    for (uint32 i = 1; i < OG_MAX_ARCH_DEST; i++) {
+        const arch_attr_t *attr = &session->kernel->attr.arch_attr[i];
+        if (!attr->enable || attr->dest_mode != LOG_ARCH_DEST_SERVICE || attr->role_valid == VALID_FOR_STANDBY_ROLE ||
+            (quorum == 0 && attr->net_mode != LOG_NET_TRANS_MODE_SYNC)) {
+            continue;
+        }
+        count++;
+        *affirm += (attr->affirm_mode == LOG_ARCH_AFFIRM);
+    }
+    return count;
+}
+
+static bool32 para_repl_commit_satisfied(bool32 protection, uint32 quorum, uint32 eligible, uint32 covered,
+    uint32 affirm, uint32 affirm_covered)
+{
+    if (!protection && eligible == 0) {
+        return OG_TRUE;
+    }
+    if (quorum != 0) {
+        return covered >= (protection ? quorum : MIN(quorum, eligible));
+    }
+    return affirm != 0 ? affirm_covered == affirm : covered != 0;
+}
 status_t para_repl_wait_commit(knl_session_t *session)
 {
     if (!para_log_dual_cluster_enabled(session) || !DB_IS_PRIMARY(&session->kernel->db)) {
         return OG_SUCCESS;
     }
-    if (MODE_MAX_PROTECTION(&session->kernel->db)) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "maximum protection with parallel dual-cluster replication");
-        return OG_ERROR;
+    if (MODE_MAX_PERFORMANCE(&session->kernel->db) || session->curr_lrc < 0) {
+        return OG_SUCCESS;
     }
-    if (!MODE_MAX_AVAILABILITY(&session->kernel->db) || session->curr_lrc < 0) {
+    /* Dictionary initialization precedes lsnd_init. CREATE DATABASE also installs
+     * catalog scripts and its install record before the first standby BUILD. */
+    if (MODE_MAX_PROTECTION(&session->kernel->db) && (session->kernel->db.status == DB_STATUS_INIT_PHASE2 ||
+        (session->bootstrap && !session->kernel->db.ctrl.core.build_completed) || session->para_install_commit)) {
         return OG_SUCCESS;
     }
     uint32 lanes = session->kernel->db.ctrl.core.para_log_groups;
@@ -2417,29 +2621,57 @@ status_t para_repl_wait_commit(knl_session_t *session)
     lsnd_context_t *registry = &session->kernel->lsnd_ctx;
     date_t begin = cm_monotonic_now();
     for (;;) {
+        repl_mode_t mode = session->kernel->db.ctrl.core.protect_mode;
         if (lsnd_para_wait_should_exit(session) || !DB_IS_PRIMARY(&session->kernel->db) ||
-            !MODE_MAX_AVAILABILITY(&session->kernel->db)) {
+            mode == MAXIMUM_PERFORMANCE) {
             return OG_SUCCESS; /* Match serial wait interruption after local redo is durable. */
         }
+        bool32 protection = mode == MAXIMUM_PROTECTION;
         uint32 eligible = 0, covered = 0, affirm = 0, affirm_covered = 0;
+#ifndef WIN32
+        atomic32_t *wake_seq = NULL;
+        uint32 expected = 0;
+#endif
         uint32 quorum = session->kernel->attr.quorum_any;
         cm_latch_s(&registry->latch, session->id, OG_FALSE, NULL);
+        if (protection && quorum == 0) {
+            (void)para_repl_protection_destinations(session, quorum, &affirm);
+        }
         for (uint32 i = 0; i < registry->standby_num; i++) {
             lsnd_t *sender = registry->lsnd[i];
             if (sender == NULL || sender->para_group == NULL || sender->is_disable ||
-                (quorum == 0 && sender->dest_info.sync_mode != LOG_NET_TRANS_MODE_SYNC)) {
+                (quorum == 0 && sender->dest_info.sync_mode != LOG_NET_TRANS_MODE_SYNC) ||
+                (protection && !lsnd_para_destination_valid(sender))) {
                 continue;
             }
             para_repl_send_group_t *group = sender->para_group;
             cm_spin_lock(&group->lock, NULL);
-            bool32 ready = !sender->tmp_async && group->channels_ready && !group->reconnecting;
+            /* In protection mode a recovering sender can satisfy this transaction
+             * before it catches up with unrelated writes on other lanes. */
+            bool32 ready = group->channels_ready && !group->reconnecting;
+            ready &= protection ? !group->stopping && !__atomic_load_n(&sender->para_needs_repair, __ATOMIC_ACQUIRE) :
+                !sender->tmp_async;
             bool32 done = ready;
             for (uint32 lane = 0; lane < lanes && done; lane++) {
                 if (mask & (UINT64_C(1) << lane)) {
+                    uint32 owner = group->plan.owner[lane];
+                    if (protection && !(group->channels[owner].queried_lanes & (UINT64_C(1) << lane))) {
+                        done = OG_FALSE;
+                        break;
+                    }
                     done = para_repl_cut_covered(group->layout, lane, &group->peer_end[lane], &cuts[lane]);
+#ifndef WIN32
+                    /* Snapshot under the same lock as peer_end to close the
+                     * check-to-sleep race. Always recheck all cuts on wake. */
+                    if (!done && wake_seq == NULL) {
+                        wake_seq = &g_para_repl_ack_seq[lane];
+                        expected = (uint32)cm_atomic32_get(wake_seq);
+                    }
+#endif
                 }
             }
-            if (ready && !done && sender->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC && cm_monotonic_now() - begin >=
+            if (!protection && ready && !done && sender->dest_info.sync_mode == LOG_NET_TRANS_MODE_SYNC &&
+                cm_monotonic_now() - begin >=
                 (date_t)__atomic_load_n(&sender->timeout, __ATOMIC_ACQUIRE) * MICROSECS_PER_SECOND * REPL_WAIT_MULTI) {
                 /* MAX_AVAILABILITY retains serial's timeout-to-local-commit behavior.
                  * Do not touch serial destination counters for a parallel group. */
@@ -2452,18 +2684,25 @@ status_t para_repl_wait_commit(knl_session_t *session)
                 eligible++;
                 covered += done;
                 if (sender->dest_info.affirm_mode == LOG_ARCH_AFFIRM) {
-                    affirm++;
+                    affirm += !protection;
                     affirm_covered += done;
                 }
             }
             cm_spin_unlock(&group->lock);
         }
         cm_unlatch(&registry->latch, NULL);
-        if (eligible == 0 || (quorum != 0 && covered >= MIN(quorum, eligible)) ||
-            (quorum == 0 && ((affirm != 0 && affirm_covered == affirm) || (affirm == 0 && covered != 0)))) {
+        if (para_repl_commit_satisfied(protection, quorum, eligible, covered, affirm, affirm_covered)) {
             return OG_SUCCESS;
         }
+#ifndef WIN32
+        if (wake_seq != NULL) {
+            (void)cm_futex_wait_value(wake_seq, expected, 1);
+        } else {
+            cm_timedwait_eventfd(&registry->eventfd, 1);
+        }
+#else
         cm_timedwait_eventfd(&registry->eventfd, 1);
+#endif
     }
 }
 
@@ -2507,9 +2746,8 @@ status_t para_repl_sender_start(knl_session_t *session, uint32 dest_idx, lsnd_t 
     uint32 count = para_log_dual_cluster_channel_count(session, lanes);
     bool32 cascading = DB_IS_PHYSICAL_STANDBY(&session->kernel->db);
     if ((!DB_IS_PRIMARY(&session->kernel->db) && !cascading) ||
-        (cascading && attr->net_mode != LOG_NET_TRANS_MODE_ASYNC) || lanes > CPU_SEG_MAX_NUM || count == 0 ||
-        MODE_MAX_PROTECTION(&session->kernel->db)) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "parallel dual-cluster sender role, layout or protection mode");
+        (cascading && attr->net_mode != LOG_NET_TRANS_MODE_ASYNC) || lanes > CPU_SEG_MAX_NUM || count == 0) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "parallel dual-cluster sender role or layout");
         return OG_ERROR;
     }
     lsnd_t *sender = *result;
@@ -2861,7 +3099,7 @@ static status_t para_repl_receiver_ready(para_repl_receiver_t *slot)
     lrcv_mgr_t *mgr = &slot->context.session->kernel->lrcv_mgr;
     status_t result = OG_ERROR;
     cm_spin_lock(&mgr->lock, NULL);
-    if (slot->group != NULL && !slot->group->closing && !slot->context.thread.closed && slot->io != NULL) {
+    if (slot->group != NULL && !slot->group->closing && !slot->context.thread.closed && slot->batches != NULL) {
         if (!slot->ready) {
             slot->ready = OG_TRUE;
             slot->group->ready_count++;
@@ -2876,8 +3114,9 @@ static status_t para_repl_receiver_apply(para_repl_receiver_t *slot)
 {
     knl_session_t *session = slot->context.session;
     lrcv_mgr_t *mgr = &session->kernel->lrcv_mgr;
-    para_repl_channel_req_t *request = &slot->io->request.body;
-    para_repl_channel_resp_t *response = &slot->io->response.body;
+    para_repl_rx_batch_t *job = slot->job;
+    para_repl_channel_req_t *request = &job->frames[0].io.request.body;
+    para_repl_channel_resp_t *response = &job->frames[0].io.response.body;
     cm_spin_lock(&mgr->lock, NULL);
     para_repl_store_t *store = slot->group->store;
     cm_spin_unlock(&mgr->lock);
@@ -2918,12 +3157,22 @@ static status_t para_repl_receiver_apply(para_repl_receiver_t *slot)
         case PARA_REPL_QUERY:
             status = para_repl_store_query(session, store, request->range.lane, &response->durable);
             break;
-        case PARA_REPL_DATA:
-            status = para_repl_store_append(session, store, &request->range,
-                slot->payload.aligned_buf, request->range.bytes, &response->durable);
+        case PARA_REPL_DATA: {
+            const para_repl_range_t *ranges[PARA_REPL_SEND_WINDOW];
+            for (uint32 i = 0; i < job->count; i++) {
+                ranges[i] = &job->frames[i].io.request.body.range;
+            }
+            status = para_repl_store_append(session, store, ranges, job->count,
+                job->payload.aligned_buf, job->bytes, &response->durable);
             break;
+        }
         case PARA_REPL_SWITCH:
-            status = para_repl_store_switch(session, store, request->range.lane, &request->range.start, &request->next);
+            status = para_repl_store_switch(session, store, request->range.lane, &request->range.start,
+                &request->next, &response->reuse_lsn);
+            if (status == OG_EAGAIN && response->reuse_lsn != 0) {
+                response->result = PARA_REPL_WAIT_REUSE;
+                return OG_SUCCESS;
+            }
             if (status == OG_SUCCESS) {
                 response->durable = request->next;
             }
@@ -2939,7 +3188,8 @@ static status_t para_repl_receiver_apply(para_repl_receiver_t *slot)
             uint32 lane = request->range.lane;
             if (request->identity.primary_view_version == 0 ||
                 (request->identity.primary_view_bitmap & (UINT64_C(1) << slot->identity.src_node_id)) ||
-                memcmp(&request->range.start, &store->lanes[lane].durable, sizeof(para_repl_pos_t)) != 0) {
+                memcmp(&request->range.start, &store->lanes[lane].durable, sizeof(para_repl_pos_t)) != 0 ||
+                para_repl_flush_lane_head(session, store, lane) != OG_SUCCESS) {
                 status = OG_ERROR;
                 break;
             }
@@ -3007,15 +3257,48 @@ static status_t para_repl_receiver_apply(para_repl_receiver_t *slot)
         }
     }
     response->data_ready = status == OG_SUCCESS;
-    if (status == OG_SUCCESS) {
+    if (status == OG_SUCCESS && request->operation == PARA_REPL_DATA) {
+        /* The receiver may already have observed the next batch. Never move
+         * its receive watermark back to the writer's durable position. */
+        rcy_throughput_note_recv(job->bytes);
+    } else if (status == OG_SUCCESS) {
         cm_spin_lock(&mgr->lock, NULL);
         slot->group->received[request->range.lane] = response->durable;
         cm_spin_unlock(&mgr->lock);
-        if (request->operation == PARA_REPL_DATA) {
-            rcy_throughput_note_recv(request->range.bytes);
-        }
     }
     return status;
+}
+
+/* The channel owns its group reference until both helper threads join.
+ * Periodic mirror writes must not queue lane zero's DATA behind DSS IO.
+ * SWITCH, FINAL and barrier callers still publish synchronously under the
+ * same store publication latch. */
+static void para_repl_receiver_publish(thread_t *thread)
+{
+    para_repl_receiver_t *slot = thread->argument;
+    knl_session_t *session = slot->context.session;
+    lrcv_mgr_t *mgr = &session->kernel->lrcv_mgr;
+    cm_set_thread_name("para_publish");
+    while (!thread->closed) {
+        cm_sleep(5);
+        cm_spin_lock(&mgr->lock, NULL);
+        para_repl_store_t *store = slot->group->closing ? NULL : slot->group->store;
+        cm_spin_unlock(&mgr->lock);
+        if (store == NULL || thread->closed) {
+            continue;
+        }
+        status_t published = para_repl_store_publish(session, store);
+        cm_spin_lock(&mgr->lock, NULL);
+        slot->group->publish_result = published;
+        if (published != OG_SUCCESS) {
+            slot->group->publish_failures++;
+        }
+        cm_spin_unlock(&mgr->lock);
+        if (published != OG_SUCCESS) {
+            OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[PARA REPL] source %u publication pending", slot->identity.src_node_id);
+        }
+    }
 }
 
 static void para_repl_receiver_writer(thread_t *thread)
@@ -3025,24 +3308,6 @@ static void para_repl_receiver_writer(thread_t *thread)
     para_repl_bind_numa(slot->local_numa);
     while (!thread->closed) {
         if (__atomic_load_n(&slot->job_state, __ATOMIC_ACQUIRE) != 1) {
-            if (slot->identity.channel_id == 0 && cm_monotonic_now() - slot->last_publish >= 5000) {
-                lrcv_mgr_t *mgr = &slot->context.session->kernel->lrcv_mgr;
-                cm_spin_lock(&mgr->lock, NULL);
-                para_repl_store_t *store = slot->group->store;
-                cm_spin_unlock(&mgr->lock);
-                status_t published = para_repl_store_publish(slot->context.session, store);
-                cm_spin_lock(&mgr->lock, NULL);
-                slot->group->publish_result = published;
-                if (published != OG_SUCCESS) {
-                    slot->group->publish_failures++;
-                }
-                cm_spin_unlock(&mgr->lock);
-                if (published != OG_SUCCESS) {
-                    OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                        "[PARA REPL] source %u publication pending", slot->identity.src_node_id);
-                }
-                slot->last_publish = cm_monotonic_now();
-            }
             cm_timedwait_eventfd(&slot->work_event, 1);
             continue;
         }
@@ -3052,7 +3317,7 @@ static void para_repl_receiver_writer(thread_t *thread)
     }
 }
 
-static status_t para_repl_receiver_submit(para_repl_receiver_t *slot)
+static status_t para_repl_receiver_submit(para_repl_receiver_t *slot, para_repl_rx_batch_t *batch)
 {
     if (!slot->writer_started) {
         cm_init_eventfd(&slot->work_event);
@@ -3063,9 +3328,21 @@ static status_t para_repl_receiver_submit(para_repl_receiver_t *slot)
             return OG_ERROR;
         }
         slot->writer_started = OG_TRUE;
+        if (slot->identity.channel_id == 0) {
+            if (cm_create_thread(para_repl_receiver_publish, 0, slot, &slot->publisher) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            slot->publisher_started = OG_TRUE;
+        }
     }
+    slot->job = batch;
     __atomic_store_n(&slot->job_state, 1, __ATOMIC_RELEASE);
     cm_notify_eventfd(&slot->work_event);
+    return OG_SUCCESS;
+}
+
+static status_t para_repl_receiver_wait(para_repl_receiver_t *slot)
+{
     while (__atomic_load_n(&slot->job_state, __ATOMIC_ACQUIRE) != 2) {
         if (slot->context.thread.closed) {
             return OG_ERROR;
@@ -3200,18 +3477,161 @@ static status_t para_repl_receiver_control(para_repl_receiver_t *slot, const rep
     return OG_SUCCESS;
 }
 
+static status_t para_repl_rx_reserve(para_repl_rx_batch_t *batch, uint32 bytes)
+{
+    if (bytes == 0 || bytes > PARA_REPL_MAX_PAYLOAD ||
+        (batch->count != 0 && (bytes > PARA_REPL_SEND_BYTES || batch->bytes > PARA_REPL_SEND_BYTES - bytes))) {
+        return OG_ERROR;
+    }
+    uint32 needed = batch->bytes + bytes;
+    if (needed <= batch->capacity) {
+        return OG_SUCCESS;
+    }
+    uint32 capacity = MAX(needed, MIN(batch->capacity * 2, PARA_REPL_SEND_BYTES));
+    aligned_buf_t buf = {0};
+    OG_RETURN_IFERR(cm_aligned_malloc(capacity, "parallel receiver payload", &buf));
+    if (batch->bytes != 0) {
+        knl_securec_check(memcpy_sp(buf.aligned_buf, capacity, batch->payload.aligned_buf, batch->bytes));
+    }
+    cm_aligned_free(&batch->payload);
+    batch->payload = buf;
+    batch->capacity = capacity;
+    return OG_SUCCESS;
+}
+
+/* Never enter a blocking read with an ACK outstanding. A fragmented frame,
+ * a control message or an opaque transport drains the writer first. The
+ * normal receive path still validates every header and decoded payload. */
+static bool32 para_repl_rx_available(para_repl_receiver_t *slot, para_repl_rx_batch_t *batch)
+{
+#ifndef WIN32
+    cs_pipe_t *pipe = slot->context.pipe;
+    if (pipe->type != CS_TYPE_TCP || batch->count + slot->job->count >= PARA_REPL_SEND_WINDOW ||
+        batch->bytes >= PARA_REPL_SEND_BYTES || slot->job->bytes >= PARA_REPL_SEND_BYTES - batch->bytes ||
+        __atomic_load_n(&slot->job_state, __ATOMIC_ACQUIRE) == 2) {
+        return OG_FALSE;
+    }
+    int sock = pipe->link.tcp.sock;
+    int available = 0;
+    if (ioctl(sock, FIONREAD, &available) != 0) {
+        return OG_FALSE;
+    }
+    if (available == 0 && batch->count == 0 && slot->done_event.efd >= 0) {
+        /* Wake on either input or I/O completion, never wait to fill a batch. */
+        struct pollfd fds[2] = {{sock, POLLIN, 0}, {slot->done_event.efd, POLLIN, 0}};
+        if (poll(fds, 2, 1) <= 0) {
+            return OG_FALSE;
+        }
+        if (fds[1].revents & POLLIN) {
+            /* Consume the notification even if wait() observes DONE immediately.
+             * Otherwise an old completion would wake the next batch's poll. */
+            cm_timedwait_eventfd(&slot->done_event, 0);
+        }
+        if (!(fds[0].revents & POLLIN) || ioctl(sock, FIONREAD, &available) != 0) {
+            return OG_FALSE;
+        }
+    }
+    para_repl_channel_io_t peek;
+    if (available < (int)sizeof(peek.request) ||
+        recv(sock, (char *)&peek.request, sizeof(peek.request), MSG_PEEK | MSG_DONTWAIT) != (int)sizeof(peek.request) ||
+        peek.request.header.type != REP_PARA_CHANNEL_REQ || peek.request.header.size > (uint32)available ||
+        peek.request.body.operation != PARA_REPL_DATA ||
+        peek.request.body.range.bytes > PARA_REPL_SEND_BYTES - batch->bytes - slot->job->bytes) {
+        return OG_FALSE;
+    }
+    if (batch->count == 0) {
+        return OG_TRUE;
+    }
+    const para_repl_range_t *first = &batch->frames[0].io.request.body.range;
+    const para_repl_range_t *next = &peek.request.body.range;
+    return next->lane == first->lane && para_repl_same_file(&first->start, &next->start) &&
+        next->start.end_offset >= first->start.end_offset &&
+        next->start.end_offset - first->start.end_offset == batch->bytes;
+#else
+    return OG_FALSE;
+#endif
+}
+
+static status_t para_repl_rx_reply(para_repl_receiver_t *slot, para_repl_rx_frame_t *frame)
+{
+    para_repl_channel_io_t *io = &frame->io;
+    OG_RETURN_IFERR(cs_write_stream_timeout(slot->context.pipe, (char *)&io->response,
+        sizeof(io->response), 0, 1000));
+    return io->response.body.result == PARA_REPL_NEED_REPAIR ? OG_ERROR : OG_SUCCESS;
+}
+
+static status_t para_repl_rx_drain(para_repl_receiver_t *slot)
+{
+    para_repl_rx_batch_t *job = slot->job;
+    OG_RETURN_IFERR(para_repl_receiver_wait(slot));
+    para_repl_channel_resp_t *result = &job->frames[0].io.response.body;
+    if (result->request.operation == PARA_REPL_DATA && !result->data_ready) {
+        /* A DATA retry invalidates all later ranges, including the fill buffer. */
+        OG_RETURN_IFERR(para_repl_rx_reply(slot, &job->frames[0]));
+        return OG_ERROR;
+    }
+    if (job->count > 1) {
+        para_repl_pos_t end = result->request.range.start;
+        end.end_offset += job->bytes;
+        if (memcmp(&end, &result->durable, sizeof(end)) != 0) {
+            return OG_ERROR;
+        }
+    }
+    for (uint32 i = 0; i < job->count; i++) {
+        para_repl_channel_resp_t *reply = &job->frames[i].io.response.body;
+        if (job->count > 1) {
+            /* The sender matches each descriptor and exact endpoint in order. */
+            reply->durable = reply->request.range.start;
+            reply->durable.end_offset += reply->request.range.bytes;
+            reply->data_ready = OG_TRUE;
+        }
+        OG_RETURN_IFERR(para_repl_rx_reply(slot, &job->frames[i]));
+    }
+    job->count = 0;
+    job->bytes = 0;
+    slot->job = NULL;
+    return OG_SUCCESS;
+}
+
+static status_t para_repl_rx_dispatch(para_repl_receiver_t *slot, para_repl_rx_batch_t **fill)
+{
+    para_repl_rx_batch_t *batch = *fill;
+    if (slot->job != NULL) {
+        if (para_repl_rx_available(slot, batch)) {
+            return OG_SUCCESS;
+        }
+        OG_RETURN_IFERR(para_repl_rx_drain(slot));
+        OG_RETURN_IFERR(para_repl_receiver_ready(slot));
+        if (slot->identity.channel_id == 0) {
+            OG_RETURN_IFERR(para_repl_receiver_backup(slot));
+        }
+    }
+    uint32 op = batch->frames[0].io.request.body.operation;
+    if (op == PARA_REPL_BIND) {
+        batch->count = 0;
+        return para_repl_rx_reply(slot, &batch->frames[0]);
+    }
+    OG_RETURN_IFERR(para_repl_receiver_submit(slot, batch));
+    para_repl_rx_batch_t *next = &slot->batches[batch == slot->batches ? 1 : 0];
+    if (op == PARA_REPL_DATA && para_repl_rx_available(slot, next)) {
+        *fill = next;
+        return OG_SUCCESS;
+    }
+    return para_repl_rx_drain(slot);
+}
 static status_t para_repl_receiver_run(lrcv_context_t *receiver)
 {
     para_repl_receiver_t *slot = receiver->para_channel;
     cm_set_thread_name("para_log_recv");
+    para_repl_rx_batch_t *batch = NULL;
     while (!receiver->thread.closed) {
-        if (slot->ready) {
+        if (slot->ready && slot->job == NULL) {
             OG_RETURN_IFERR(para_repl_receiver_backup(slot));
         }
         uint32 timeout = (uint32)MIN((uint64)__atomic_load_n(&receiver->timeout, __ATOMIC_ACQUIRE) *
             MILLISECS_PER_SECOND, (uint64)OG_MAX_INT32);
         para_repl_channel_io_t bootstrap;
-        para_repl_channel_io_t *io = slot->io == NULL ? &bootstrap : slot->io;
+        para_repl_channel_io_t *io = batch == NULL ? &bootstrap : &batch->frames[batch->count].io;
         int32 received = 0;
         OG_RETURN_IFERR(cs_read_stream_cancelable(receiver->pipe, (char *)&io->request.header, timeout,
             sizeof(io->request.header), &received, para_repl_receiver_canceled, receiver));
@@ -3288,30 +3708,27 @@ static status_t para_repl_receiver_run(lrcv_context_t *receiver)
                 request->source_lsn, request->sample_age_ms, request->flush_lag_ms, request->replay_lag_ms, cm_monotonic_now()};
             cm_spin_unlock(&mgr->lock);
         }
-        if (slot->io == NULL) {
+        if (batch == NULL) {
             para_repl_bind_numa(slot->local_numa);
-            slot->io = para_repl_alloc_local(sizeof(*slot->io), slot->local_numa, &slot->io_on_numa);
-            if (slot->io == NULL) {
+            slot->batches = para_repl_alloc_local(2 * sizeof(*batch), slot->local_numa, &slot->io_on_numa);
+            if (slot->batches == NULL) {
                 return OG_ERROR;
             }
+            batch = slot->batches;
+            knl_securec_check(memset_sp(batch, 2 * sizeof(*batch), 0, 2 * sizeof(*batch)));
+            io = &batch->frames[0].io;
+            io->request = bootstrap.request;
         }
-        if (io != slot->io) {
-            slot->io->request = io->request;
+        if (slot->job != NULL && io->request.body.operation != PARA_REPL_DATA) {
+            return OG_ERROR;
         }
-        if (slot->io->request.body.operation == PARA_REPL_DATA) {
-            uint32 bytes = slot->io->request.body.range.bytes;
-            if (bytes == 0 || bytes > PARA_REPL_MAX_PAYLOAD) {
-                return OG_ERROR;
-            }
-            if (slot->payload_capacity < bytes) {
-                cm_aligned_free(&slot->payload);
-                slot->payload_capacity = 0;
-                OG_RETURN_IFERR(cm_aligned_malloc(bytes, "parallel receiver payload", &slot->payload));
-                slot->payload_capacity = bytes;
-            }
-            uint32 wire_bytes = slot->io->request.header.size - sizeof(slot->io->request);
-            uint32 algorithm = slot->io->request.body.reserved;
-            char *wire = slot->payload.aligned_buf;
+        if (io->request.body.operation == PARA_REPL_DATA) {
+            uint32 bytes = io->request.body.range.bytes;
+            OG_RETURN_IFERR(para_repl_rx_reserve(batch, bytes));
+            char *raw = batch->payload.aligned_buf + batch->bytes;
+            uint32 wire_bytes = io->request.header.size - sizeof(io->request);
+            uint32 algorithm = io->request.body.reserved;
+            char *wire = raw;
             if (algorithm != COMPRESS_NONE) {
                 OG_RETURN_IFERR(para_repl_wire_buffer(&slot->wire_payload, &slot->wire_capacity, wire_bytes));
                 wire = slot->wire_payload.aligned_buf;
@@ -3322,47 +3739,41 @@ static status_t para_repl_receiver_run(lrcv_context_t *receiver)
                 return OG_ERROR;
             }
             if (algorithm != COMPRESS_NONE) {
-                OG_RETURN_IFERR(para_repl_decode_payload(algorithm, wire, wire_bytes, slot->payload.aligned_buf, bytes));
+                OG_RETURN_IFERR(para_repl_decode_payload(algorithm, wire, wire_bytes, raw, bytes));
             }
+            batch->bytes += bytes;
         }
         OG_RETURN_IFERR(para_repl_receiver_ready(slot));
-        knl_securec_check(memset_sp(&slot->io->response, sizeof(slot->io->response), 0, sizeof(slot->io->response)));
-        slot->io->response.header.type = REP_PARA_CHANNEL_RESP;
-        slot->io->response.header.size = sizeof(slot->io->response);
-        slot->io->response.body.request = io->request.body;
-        slot->io->response.body.data_ready = OG_FALSE;
-        slot->io->response.body.reserved = 0;
-        slot->io->response.body.build_id = receiver->session->kernel->db.ctrl.core.redo_build_id;
-        lrcv_para_peer_view(receiver->session, &slot->io->response.body);
+        knl_securec_check(memset_sp(&io->response, sizeof(io->response), 0, sizeof(io->response)));
+        io->response.header.type = REP_PARA_CHANNEL_RESP;
+        io->response.header.size = sizeof(io->response);
+        io->response.body.request = io->request.body;
+        io->response.body.data_ready = OG_FALSE;
+        io->response.body.reserved = 0;
+        io->response.body.build_id = receiver->session->kernel->db.ctrl.core.redo_build_id;
+        lrcv_para_peer_view(receiver->session, &io->response.body);
         redo_source_context_t *source_ctx = &receiver->session->kernel->redo_source_ctx;
-        slot->io->response.body.applied_lsn =
+        io->response.body.applied_lsn =
             __atomic_load_n(&source_ctx->para_applied_lsn[slot->identity.src_node_id], __ATOMIC_ACQUIRE);
-        slot->io->response.body.checkpoint_lsn =
+        io->response.body.checkpoint_lsn =
             __atomic_load_n(&source_ctx->para_checkpoint_lsn[slot->identity.src_node_id], __ATOMIC_ACQUIRE);
         lrcv_mgr_t *mgr = &receiver->session->kernel->lrcv_mgr;
         cm_spin_lock(&mgr->lock, NULL);
-        slot->io->response.body.bound_count = slot->group->ready_count;
-        slot->io->response.body.channels_ready = !slot->group->closing &&
+        io->response.body.bound_count = slot->group->ready_count;
+        io->response.body.channels_ready = !slot->group->closing &&
             slot->group->ready_count == slot->group->identity.channel_count &&
             slot->group->assigned_lanes == para_repl_all_lanes(slot->group->identity.lane_count);
-        if (slot->io->request.body.operation == PARA_REPL_DATA) {
-            para_repl_pos_t position = slot->io->request.body.range.start;
-            uint32 bytes = slot->io->request.body.range.bytes;
+        if (io->request.body.operation == PARA_REPL_DATA) {
+            para_repl_pos_t position = io->request.body.range.start;
+            uint32 bytes = io->request.body.range.bytes;
             if (position.end_offset <= OG_INVALID_ID64 - bytes) {
                 position.end_offset += bytes;
-                slot->group->received[slot->io->request.body.range.lane] = position;
+                slot->group->received[io->request.body.range.lane] = position;
             }
         }
         cm_spin_unlock(&mgr->lock);
-        if (slot->io->request.body.operation != PARA_REPL_BIND) {
-            OG_RETURN_IFERR(para_repl_receiver_submit(slot));
-        }
-        /* Only the completed I/O job can set data_ready or a durable endpoint. */
-        OG_RETURN_IFERR(cs_write_stream_timeout(receiver->pipe, (char *)&slot->io->response,
-            sizeof(slot->io->response), 0, 1000));
-        if (slot->io->response.body.result == PARA_REPL_NEED_REPAIR) {
-            return OG_ERROR;
-        }
+        batch->count++;
+        OG_RETURN_IFERR(para_repl_rx_dispatch(slot, &batch));
         if (receiver->terminal) {
             return OG_SUCCESS;
         }
@@ -3372,6 +3783,9 @@ static status_t para_repl_receiver_run(lrcv_context_t *receiver)
 
 status_t para_repl_receiver_proc(lrcv_context_t *receiver)
 {
+    if (!para_log_dual_cluster_enabled(receiver->session) || receiver->para_channel == NULL) {
+        return OG_ERROR;
+    }
     status_t status = para_repl_receiver_run(receiver);
     para_repl_receiver_t *slot = receiver->para_channel;
     if (status != OG_SUCCESS && !receiver->thread.closed && slot->group != NULL) {
@@ -3399,6 +3813,10 @@ void para_repl_receiver_release(lrcv_context_t *receiver)
 {
     para_repl_receiver_t *slot = receiver->para_channel;
     lrcv_mgr_t *mgr = &receiver->session->kernel->lrcv_mgr;
+    if (slot->publisher_started) {
+        cm_close_thread(&slot->publisher);
+        slot->publisher_started = OG_FALSE;
+    }
     if (slot->writer_started) {
         slot->writer_thread.closed = OG_TRUE;
         cm_notify_eventfd(&slot->work_event);
@@ -3408,15 +3826,19 @@ void para_repl_receiver_release(lrcv_context_t *receiver)
         slot->writer_started = OG_FALSE;
     }
     slot->job_state = 0;
-    cm_aligned_free(&slot->payload);
+    slot->job = NULL;
+    if (slot->batches != NULL) {
+        cm_aligned_free(&slot->batches[0].payload);
+        cm_aligned_free(&slot->batches[1].payload);
+        para_repl_free_local(slot->batches, 2 * sizeof(*slot->batches), slot->io_on_numa);
+        slot->batches = NULL;
+    }
     cm_aligned_free(&slot->wire_payload);
-    slot->payload_capacity = 0;
     slot->wire_capacity = 0;
-    para_repl_free_local(slot->io, sizeof(para_repl_channel_io_t), slot->io_on_numa);
-    slot->io = NULL;
     slot->io_on_numa = OG_FALSE;
     para_repl_layout_t *layout = NULL;
     para_repl_store_t *store = NULL;
+    para_repl_recv_group_t *closing_group = NULL;
     cm_spin_lock(&mgr->lock, NULL);
     if (slot->group != NULL) {
         para_repl_recv_mgr_t *parallel = mgr->para_channels;
@@ -3440,7 +3862,7 @@ void para_repl_receiver_release(lrcv_context_t *receiver)
                 store = group->store;
                 group->store = NULL;
                 layout = group->layout;
-                group->layout = NULL;
+                closing_group = group;
             }
         }
         if (slot->local_numa >= 0) {
@@ -3454,10 +3876,16 @@ void para_repl_receiver_release(lrcv_context_t *receiver)
     slot->lane_mask = 0;
     slot->local_numa = -1;
     receiver->pipe = NULL;
-    knl_session_t *session = receiver->session;
+    if (closing_group != NULL) {
+        /* Keep BIND fenced by layout and shutdown fenced by session until
+         * the old writer finishes flushing its deferred file heads. */
+        cm_spin_unlock(&mgr->lock);
+        para_repl_store_close(receiver->session, &store);
+        cm_spin_lock(&mgr->lock, NULL);
+        closing_group->layout = NULL;
+    }
     receiver->session = NULL;
     cm_spin_unlock(&mgr->lock);
-    para_repl_store_close(session, &store);
     free(layout);
 }
 

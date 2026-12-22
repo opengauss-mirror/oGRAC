@@ -12,6 +12,7 @@
 #include "knl_persist_module.h"
 #include "knl_database.h"
 #include "knl_log.h"
+#include "knl_parallel_log.h"
 #include "cm_log.h"
 #include "cm_file.h"
 #include "cm_checksum.h"
@@ -2071,7 +2072,9 @@ void log_commit(knl_session_t *session)
 
     knl_panic_log((!DB_IS_READONLY(session) || DB_IS_MAXFIX(session) || !DB_IS_PRIMARY(&session->kernel->db)), "current DB is readonly.");
 
-    if (session->commit_nowait) {
+    /* NOWAIT must not bypass the local flush and remote durability fence. */
+    if (session->commit_nowait && !(para_log_dual_cluster_enabled(session) &&
+        DB_IS_PRIMARY(&session->kernel->db) && MODE_MAX_PROTECTION(&session->kernel->db))) {
         session->stat->nowait_commits++;
         return;
     }
