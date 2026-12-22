@@ -786,7 +786,7 @@ class OgracDeploy:
         vip_attrs = (
             f"script=,home_node={nid},"
             f"start_timeout=30000,stop_timeout=30000,"
-            f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
+            f"check_timeout=10000,check_interval=5000,HB_TIMEOUT=5000,RESTART_TIMES=3"
         )
         if self._cms_has_res(name):
             ret, out, err = run_as_user(
@@ -822,7 +822,7 @@ class OgracDeploy:
                 sname = f"scanvip{i}"
                 sv_attrs = (
                     f"script=,start_timeout=30000,stop_timeout=30000,"
-                    f"check_timeout=10000,check_interval=5000,RESTART_TIMES=3"
+                    f"check_timeout=10000,check_interval=5000,HB_TIMEOUT=5000,RESTART_TIMES=3"
                 )
                 if self._cms_has_res(sname):
                     ret, out, err = run_as_user(
@@ -926,40 +926,39 @@ class OgracDeploy:
         else:
             LOG.info("Start %s success", vip_name)
 
-        # SCAN VIP: node0 places them after local vip0 is up (only on normal CMS path)
-        if self.node_id == 0:
-            self._cms_res_list_cache = None
-            for line in self._cms_res_list_text().splitlines():
-                cols = line.split()
-                if not cols or not cols[0].lower().startswith("scanvip"):
-                    continue
-                sname = cols[0]
-                LOG.info("Starting %s (cluster placement from node0)", sname)
-                ret, out, err = run_as_user(
-                    f"source ~/.bashrc 2>/dev/null; cms res -start {sname}",
-                    self.ograc_user,
-                    timeout=120,
+        # SCAN VIP (#494): appctl stop leaves TARGET=OFFLINE; start must bring them back.
+        # Placement stays with CMS (no -node pin). Skip resources already ONLINE.
+        self._cms_res_list_cache = None
+        for line in self._cms_res_list_text().splitlines():
+            cols = line.split()
+            if not cols or not cols[0].lower().startswith("scanvip"):
+                continue
+            sname = cols[0]
+            ret_chk, _, _ = run_as_user(
+                "source ~/.bashrc 2>/dev/null; cms stat 2>/dev/null | "
+                f"awk -v n={shlex.quote(sname)} "
+                "'NR==1 {next} $2==n && $3==\"ONLINE\" && $5==\"ONLINE\" {found=1} "
+                "END {if (found) exit 0; exit 1}'",
+                self.ograc_user,
+                timeout=30,
+            )
+            if ret_chk == 0:
+                LOG.info("%s already ONLINE, skip", sname)
+                continue
+            LOG.info("Starting %s (recover TARGET=OFFLINE)", sname)
+            ret, out, err = run_as_user(
+                f"source ~/.bashrc 2>/dev/null; cms res -start {sname}",
+                self.ograc_user,
+                timeout=120,
+            )
+            if ret != 0:
+                LOG.warning(
+                    "cms res -start %s rc=%s: %s %s",
+                    sname,
+                    ret,
+                    (out or "").strip(),
+                    (err or "").strip(),
                 )
-                if ret != 0:
-                    LOG.warning(
-                        "cms res -start %s rc=%s: %s %s",
-                        sname,
-                        ret,
-                        (out or "").strip(),
-                        (err or "").strip(),
-                    )
-                # If CMS thought resource already ONLINE (stale check), force script bind.
-                bin_dir = os.path.join(self.paths.cms_home, "service", "bin")
-                wrapper = os.path.join(bin_dir, f"{sname}_contrl.sh")
-                common = os.path.join(bin_dir, "scanvip_contrl.sh")
-                script = wrapper if os.path.isfile(wrapper) else common
-                if os.path.isfile(script):
-                    run_as_user(
-                        f"source ~/.bashrc 2>/dev/null; "
-                        f"RES_KEY={sname} sh {shlex.quote(script)} -start {self.node_id}",
-                        self.ograc_user,
-                        timeout=60,
-                    )
 
         # P1: VIP arbitration is in CMS C; do not start Python failoverd by default.
         # Opt-in: CMS_VIP_FAILOVERD=1

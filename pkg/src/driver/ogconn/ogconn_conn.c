@@ -15,6 +15,7 @@
 #include "ogconn_fetch.h"
 #include "ogconn_common.h"
 #include "cm_ip.h"
+#include "cm_text.h"
 #include "cm_utils.h"
 
 #ifdef __cplusplus
@@ -935,21 +936,86 @@ static void ogconn_shuffle_scan_ips(char ips[][CM_MAX_IP_LEN], uint32 cnt)
     }
 }
 
-/* Toggles: ON/TRUE/1 enable; OFF/FALSE/0 disable. */
-static bool32 ogconn_parse_onoff(const char *v, bool32 default_on)
+#define OGCONN_SCAN_VALUE_LEN 128
+#define OGCONN_SCAN_RETRY_MAX 16
+
+static bool32 ogconn_is_space(char c)
 {
-    if (v == NULL || v[0] == '\0') {
-        return default_on;
-    }
-    if (cm_strcmpi(v, "0") == 0 || cm_strcmpi(v, "off") == 0 || cm_strcmpi(v, "false") == 0 ||
-        cm_strcmpi(v, "no") == 0) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n') ? OG_TRUE : OG_FALSE;
+}
+
+/* Trim the whole value. Overflow or copy failure returns OG_FALSE. */
+static bool32 ogconn_trim_copy(const char *v, char *buf, size_t buf_size)
+{
+    size_t start = 0;
+    size_t end;
+
+    if (buf == NULL || buf_size == 0) {
         return OG_FALSE;
     }
-    if (cm_strcmpi(v, "1") == 0 || cm_strcmpi(v, "on") == 0 || cm_strcmpi(v, "true") == 0 ||
-        cm_strcmpi(v, "yes") == 0) {
+    buf[0] = '\0';
+    if (v == NULL) {
         return OG_TRUE;
     }
-    return default_on;
+    while (ogconn_is_space(v[start])) {
+        start++;
+    }
+    end = strlen(v + start);
+    while (end > 0 && ogconn_is_space(v[start + end - 1])) {
+        end--;
+    }
+    if (end + 1 > buf_size) {
+        return OG_FALSE;
+    }
+    if (end > 0 && memcpy_s(buf, buf_size, v + start, end) != EOK) {
+        return OG_FALSE;
+    }
+    buf[end] = '\0';
+    return OG_TRUE;
+}
+
+/* ogsql URL: whole value must be a known toggle; unknown/empty rejects connect. */
+static status_t ogconn_parse_onoff(clt_conn_t *conn, const char *name, const char *v, bool32 *out)
+{
+    char tok[OGCONN_SCAN_VALUE_LEN];
+
+    if (!ogconn_trim_copy(v, tok, sizeof(tok)) || tok[0] == '\0') {
+        CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, name, (uint32)0);
+        return OG_ERROR;
+    }
+    if (cm_strcmpi(tok, "0") == 0 || cm_strcmpi(tok, "off") == 0 || cm_strcmpi(tok, "false") == 0 ||
+        cm_strcmpi(tok, "no") == 0) {
+        *out = OG_FALSE;
+        return OG_SUCCESS;
+    }
+    if (cm_strcmpi(tok, "1") == 0 || cm_strcmpi(tok, "on") == 0 || cm_strcmpi(tok, "true") == 0 ||
+        cm_strcmpi(tok, "yes") == 0) {
+        *out = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, name, (uint32)0);
+    return OG_ERROR;
+}
+
+/* Integer text must convert fully and stay in [0, 16]. Same reject style as CONNECT_TIMEOUT. */
+static status_t ogconn_parse_scan_retry(clt_conn_t *conn, const char *v, int32 *out)
+{
+    char tok[OGCONN_SCAN_VALUE_LEN];
+    int32 n = 0;
+
+    if (!ogconn_trim_copy(v, tok, sizeof(tok)) || tok[0] == '\0') {
+        CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", (uint32)0);
+        return OG_ERROR;
+    }
+    if (cm_str2int(tok, &n) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (n < 0 || n > OGCONN_SCAN_RETRY_MAX) {
+        CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", (uint32)n);
+        return OG_ERROR;
+    }
+    *out = n;
+    return OG_SUCCESS;
 }
 
 /* Master switch; default off → non-SCAN connects skip GET/REDIRECT (align JDBC). */
@@ -980,8 +1046,7 @@ static bool32 ogconn_scan_fo(const clt_options_t *opt)
 static uint32 ogconn_scan_retry(const clt_options_t *opt)
 {
     if (opt != NULL && opt->scan_retry_count >= 0) {
-        uint32 n = (uint32)opt->scan_retry_count;
-        return n > 16 ? 16 : n;
+        return (uint32)opt->scan_retry_count;
     }
     return 0;
 }
@@ -989,19 +1054,20 @@ static uint32 ogconn_scan_retry(const clt_options_t *opt)
 /*
  * Apply ?enableScanRedirect=on&scanLoadBalance=on&scanFailover=on&scanRetryCount=0
  * from URL into conn options (only keys present). Strip query from url_buf.
+ * Known keys with an invalid value fail the connect.
  */
-static void ogconn_apply_scan_url_query(clt_options_t *opt, char *url_buf)
+static status_t ogconn_apply_scan_url_query(clt_conn_t *conn, clt_options_t *opt, char *url_buf)
 {
     char *q;
     char *tok;
     char *save = NULL;
 
     if (opt == NULL || url_buf == NULL) {
-        return;
+        return OG_SUCCESS;
     }
     q = strchr(url_buf, '?');
     if (q == NULL) {
-        return;
+        return OG_SUCCESS;
     }
     *q = '\0';
     q++;
@@ -1010,38 +1076,39 @@ static void ogconn_apply_scan_url_query(clt_options_t *opt, char *url_buf)
         char *eq = strchr(tok, '=');
         char key[64];
         char *val;
-        if (eq == NULL || eq == tok) {
-            tok = strtok_s(NULL, "&", &save);
-            continue;
-        }
-        if ((size_t)(eq - tok) >= sizeof(key)) {
-            tok = strtok_s(NULL, "&", &save);
-            continue;
-        }
-        if (memcpy_s(key, sizeof(key), tok, (size_t)(eq - tok)) != EOK) {
-            tok = strtok_s(NULL, "&", &save);
-            continue;
-        }
-        key[eq - tok] = '\0';
-        val = eq + 1;
-        if (cm_strcmpi(key, "enableScanRedirect") == 0) {
-            opt->scan_enable_redirect = ogconn_parse_onoff(val, OG_FALSE) ? 1 : 0;
-        } else if (cm_strcmpi(key, "scanLoadBalance") == 0 || cm_strcmpi(key, "load_balance") == 0) {
-            opt->scan_load_balance = ogconn_parse_onoff(val, OG_TRUE) ? 1 : 0;
-        } else if (cm_strcmpi(key, "scanFailover") == 0 || cm_strcmpi(key, "failover") == 0) {
-            opt->scan_failover = ogconn_parse_onoff(val, OG_TRUE) ? 1 : 0;
-        } else if (cm_strcmpi(key, "scanRetryCount") == 0 || cm_strcmpi(key, "retry_count") == 0) {
-            int n = atoi(val);
-            if (n < 0) {
-                n = 0;
+        bool32 on = OG_FALSE;
+        int32 retry = 0;
+
+        if (eq != NULL && eq != tok && (size_t)(eq - tok) < sizeof(key) &&
+            memcpy_s(key, sizeof(key), tok, (size_t)(eq - tok)) == EOK) {
+            key[eq - tok] = '\0';
+            val = eq + 1;
+            if (cm_strcmpi(key, "enableScanRedirect") == 0) {
+                OG_RETURN_IFERR(ogconn_parse_onoff(conn, "enableScanRedirect", val, &on));
+                opt->scan_enable_redirect = on ? 1 : 0;
+            } else if (cm_strcmpi(key, "scanLoadBalance") == 0 || cm_strcmpi(key, "load_balance") == 0) {
+                OG_RETURN_IFERR(ogconn_parse_onoff(conn, "scanLoadBalance", val, &on));
+                opt->scan_load_balance = on ? 1 : 0;
+            } else if (cm_strcmpi(key, "scanFailover") == 0 || cm_strcmpi(key, "failover") == 0) {
+                OG_RETURN_IFERR(ogconn_parse_onoff(conn, "scanFailover", val, &on));
+                opt->scan_failover = on ? 1 : 0;
+            } else if (cm_strcmpi(key, "scanRetryCount") == 0 || cm_strcmpi(key, "retry_count") == 0) {
+                OG_RETURN_IFERR(ogconn_parse_scan_retry(conn, val, &retry));
+                opt->scan_retry_count = (int16)retry;
             }
-            if (n > 16) {
-                n = 16;
+        } else if (eq == NULL) {
+            /* Bare known key with no value is invalid on the ogsql URL. */
+            if (cm_strcmpi(tok, "enableScanRedirect") == 0 || cm_strcmpi(tok, "scanLoadBalance") == 0 ||
+                cm_strcmpi(tok, "load_balance") == 0 || cm_strcmpi(tok, "scanFailover") == 0 ||
+                cm_strcmpi(tok, "failover") == 0 || cm_strcmpi(tok, "scanRetryCount") == 0 ||
+                cm_strcmpi(tok, "retry_count") == 0) {
+                CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, tok, (uint32)0);
+                return OG_ERROR;
             }
-            opt->scan_retry_count = (int16)n;
         }
         tok = strtok_s(NULL, "&", &save);
     }
+    return OG_SUCCESS;
 }
 
 static bool32 ogconn_parse_host_port(const char *endpoint, char *host, uint32 host_size, uint16 *port)
@@ -1143,7 +1210,7 @@ static bool32 ogconn_scan_probe_redirect(const char *host, uint16 port, const ch
     return OG_TRUE;
 }
 
-static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 url_buf_size, const char *tenant)
+static status_t ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 url_buf_size, const char *tenant)
 {
     char tmp[CM_UNIX_DOMAIN_PATH_LEN + OG_STR_RESERVED_LEN];
     char *tok;
@@ -1160,19 +1227,19 @@ static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 
     (void)tenant;
 
     if (url_buf == NULL || url_buf[0] == '\0') {
-        return;
+        return OG_SUCCESS;
     }
     /* URL query (?enableScanRedirect=...&scanLoadBalance=...) for this connect. */
     if (conn != NULL) {
-        ogconn_apply_scan_url_query(&conn->options, url_buf);
+        OG_RETURN_IFERR(ogconn_apply_scan_url_query(conn, &conn->options, url_buf));
         opt = &conn->options;
     }
     /* Default off: non-SCAN / legacy connects skip probe (same as JDBC). */
     if (!ogconn_scan_enable(opt)) {
-        return;
+        return OG_SUCCESS;
     }
     if (strcpy_s(tmp, sizeof(tmp), url_buf) != EOK) {
-        return;
+        return OG_SUCCESS;
     }
     /*
      * SCAN name: DNS/hosts may return 1~N SCAN VIPs; try each until REDIRECT.
@@ -1218,7 +1285,7 @@ static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 
                     for (i = 0; i < use_cnt; i++) {
                         if (ogconn_scan_probe_redirect(ips[i], port, service, resolved, sizeof(resolved))) {
                             (void)strcpy_s(url_buf, url_buf_size, resolved);
-                            return;
+                            return OG_SUCCESS;
                         }
                         cm_reset_error();
                         if (!failover) {
@@ -1230,6 +1297,7 @@ static void ogconn_try_resolve_scan_url(clt_conn_t *conn, char *url_buf, uint32 
         }
         tok = strtok_s(NULL, ",", &save);
     }
+    return OG_SUCCESS;
 }
 
 status_t ogconn_connect_inner(ogconn_conn_t pconn, const char *url, const char *user, const char *password, uint32
@@ -1257,7 +1325,7 @@ status_t ogconn_connect_inner(ogconn_conn_t pconn, const char *url, const char *
     cm_text2str_with_upper(&tenant, tenant_buf, OG_TENANT_BUFFER_SIZE);
 
     /* SCAN URL -> REDIRECT to Node VIP before DB handshake */
-    ogconn_try_resolve_scan_url(conn, url_buf, (uint32)sizeof(url_buf), tenant_buf);
+    OG_RETURN_IFERR(ogconn_try_resolve_scan_url(conn, url_buf, (uint32)sizeof(url_buf), tenant_buf));
     cm_str2text(url_buf, &cls_url);
 
     OG_RETURN_IFERR(clt_lock_conn(conn));
@@ -1525,18 +1593,22 @@ status_t clt_set_conn_attr(clt_conn_t *conn, int32 attr, const void *data, uint3
             break;
 
         case OGCONN_ATTR_SCAN_ENABLE_REDIRECT:
-            conn->options.scan_enable_redirect = (*(const uint32 *)data) ? 1 : 0;
+            OG_RETURN_IFERR(clt_check_input_onoff_num(conn, data, &attr_value));
+            conn->options.scan_enable_redirect = (int8)attr_value;
             break;
         case OGCONN_ATTR_SCAN_LOAD_BALANCE:
-            conn->options.scan_load_balance = (*(const uint32 *)data) ? 1 : 0;
+            OG_RETURN_IFERR(clt_check_input_onoff_num(conn, data, &attr_value));
+            conn->options.scan_load_balance = (int8)attr_value;
             break;
         case OGCONN_ATTR_SCAN_FAILOVER:
-            conn->options.scan_failover = (*(const uint32 *)data) ? 1 : 0;
+            OG_RETURN_IFERR(clt_check_input_onoff_num(conn, data, &attr_value));
+            conn->options.scan_failover = (int8)attr_value;
             break;
         case OGCONN_ATTR_SCAN_RETRY_COUNT: {
             uint32 v = *(const uint32 *)data;
-            if (v > 16) {
-                v = 16;
+            if (v > OGCONN_SCAN_RETRY_MAX) {
+                CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", v);
+                return OG_ERROR;
             }
             conn->options.scan_retry_count = (int16)v;
             break;

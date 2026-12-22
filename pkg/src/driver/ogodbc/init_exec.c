@@ -15,7 +15,10 @@
 #include "cm_file.h"
 #include "cm_spinlock.h"
 #include "cm_timer.h"
+#include "cm_text.h"
 #include "cm_utils.h"
+
+#define OGODBC_SCAN_RETRY_MAX 16
 
 roundrobin_counter_map counter_map[MAX_HOST_SIZE];
 int host_counter = 0;
@@ -1287,38 +1290,109 @@ static status_t create_connection(connection_class *conn, ConnInfo *info)
     return OG_ERROR;
 }
 
-static bool32 ogodbc_parse_onoff(const char *v)
+static bool32 ogodbc_is_space(char c)
 {
-    if (v == NULL || v[0] == '\0') {
-        return OG_TRUE;
-    }
-    if (cm_strcmpi(v, "0") == 0 || cm_strcmpi(v, "off") == 0 || cm_strcmpi(v, "false") == 0 ||
-        cm_strcmpi(v, "no") == 0) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n') ? OG_TRUE : OG_FALSE;
+}
+
+/* Trim the whole DSN value. Overflow returns OG_FALSE. */
+static bool32 ogodbc_trim_copy(const char *v, char *buf, size_t buf_size)
+{
+    size_t start = 0;
+    size_t end;
+
+    if (buf == NULL || buf_size == 0) {
         return OG_FALSE;
     }
+    buf[0] = '\0';
+    if (v == NULL) {
+        return OG_TRUE;
+    }
+    while (ogodbc_is_space(v[start])) {
+        start++;
+    }
+    end = strlen(v + start);
+    while (end > 0 && ogodbc_is_space(v[start + end - 1])) {
+        end--;
+    }
+    if (end + 1 > buf_size) {
+        return OG_FALSE;
+    }
+    if (end > 0 && memcpy_s(buf, buf_size, v + start, end) != EOK) {
+        return OG_FALSE;
+    }
+    buf[end] = '\0';
     return OG_TRUE;
 }
 
-static void ogodbc_apply_scan_attrs(connection_class *conn, ConnInfo *info)
+/*
+ * ODBC enum strings follow sslmode/Autobalance: unrecognized whole value keeps default_on.
+ * Known toggles: on/true/1/yes, off/false/0/no.
+ */
+static bool32 ogodbc_parse_onoff(const char *v, bool32 default_on)
+{
+    char tok[MAX_NUMBER_LEN];
+
+    if (!ogodbc_trim_copy(v, tok, sizeof(tok)) || tok[0] == '\0') {
+        return default_on;
+    }
+    if (cm_strcmpi(tok, "0") == 0 || cm_strcmpi(tok, "off") == 0 || cm_strcmpi(tok, "false") == 0 ||
+        cm_strcmpi(tok, "no") == 0) {
+        return OG_FALSE;
+    }
+    if (cm_strcmpi(tok, "1") == 0 || cm_strcmpi(tok, "on") == 0 || cm_strcmpi(tok, "true") == 0 ||
+        cm_strcmpi(tok, "yes") == 0) {
+        return OG_TRUE;
+    }
+    return default_on;
+}
+
+static SQLRETURN ogodbc_set_scan_attr(connection_class *conn, int32 attr, uint32 value)
+{
+    if (ogconn_set_conn_attr(conn->ogconn, attr, &value, sizeof(value)) != OGCONN_SUCCESS) {
+        get_err(conn);
+        return SQL_ERROR;
+    }
+    return SQL_SUCCESS;
+}
+
+static SQLRETURN ogodbc_apply_scan_attrs(connection_class *conn, ConnInfo *info)
 {
     uint32 v;
+    char tok[MAX_NUMBER_LEN];
+    int32 n = 0;
 
     if (info->scan_enable_redirect[0] != '\0') {
-        v = ogodbc_parse_onoff(info->scan_enable_redirect) ? 1 : 0;
-        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_ENABLE_REDIRECT, &v, sizeof(v));
+        v = ogodbc_parse_onoff(info->scan_enable_redirect, OG_FALSE) ? 1 : 0;
+        if (ogodbc_set_scan_attr(conn, OGCONN_ATTR_SCAN_ENABLE_REDIRECT, v) != SQL_SUCCESS) {
+            return SQL_ERROR;
+        }
     }
     if (info->scan_load_balance[0] != '\0') {
-        v = ogodbc_parse_onoff(info->scan_load_balance) ? 1 : 0;
-        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_LOAD_BALANCE, &v, sizeof(v));
+        v = ogodbc_parse_onoff(info->scan_load_balance, OG_TRUE) ? 1 : 0;
+        if (ogodbc_set_scan_attr(conn, OGCONN_ATTR_SCAN_LOAD_BALANCE, v) != SQL_SUCCESS) {
+            return SQL_ERROR;
+        }
     }
     if (info->scan_failover[0] != '\0') {
-        v = ogodbc_parse_onoff(info->scan_failover) ? 1 : 0;
-        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_FAILOVER, &v, sizeof(v));
+        v = ogodbc_parse_onoff(info->scan_failover, OG_TRUE) ? 1 : 0;
+        if (ogodbc_set_scan_attr(conn, OGCONN_ATTR_SCAN_FAILOVER, v) != SQL_SUCCESS) {
+            return SQL_ERROR;
+        }
     }
     if (info->scan_retry_count[0] != '\0') {
-        v = (uint32)atoi(info->scan_retry_count);
-        (void)ogconn_set_conn_attr(conn->ogconn, OGCONN_ATTR_SCAN_RETRY_COUNT, &v, sizeof(v));
+        /* Same as Autobalance PRIORITY suffix: full integer text, reject invalid, no clamp. */
+        if (!ogodbc_trim_copy(info->scan_retry_count, tok, sizeof(tok)) || tok[0] == '\0' ||
+            cm_str2int(tok, &n) != OG_SUCCESS || n < 0 || n > OGODBC_SCAN_RETRY_MAX) {
+            set_conn_error(conn, "scanRetryCount is invalid.");
+            return SQL_ERROR;
+        }
+        v = (uint32)n;
+        if (ogodbc_set_scan_attr(conn, OGCONN_ATTR_SCAN_RETRY_COUNT, v) != SQL_SUCCESS) {
+            return SQL_ERROR;
+        }
     }
+    return SQL_SUCCESS;
 }
 
 SQLRETURN og_db_connect(connection_class *conn, ConnInfo *info)
@@ -1346,7 +1420,9 @@ SQLRETURN og_db_connect(connection_class *conn, ConnInfo *info)
     }
 
     /* Client SCAN policy via DSN/conn attrs (enableScanRedirect default off). */
-    ogodbc_apply_scan_attrs(conn, info);
+    if (ogodbc_apply_scan_attrs(conn, info) != SQL_SUCCESS) {
+        return SQL_ERROR;
+    }
 
     if (init_ssl_info(conn, info) != OG_SUCCESS) {
         return SQL_ERROR;

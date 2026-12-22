@@ -151,32 +151,15 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
     {{"res",  "-stop", "*[RESOURCE NAME]"}, cms_res_stop_cmd, "stop a resource"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]"}, cms_res_stop_with_node, "stop a resource in a specified node"},
     {{"res",  "-stop", "*[RESOURCE NAME]", "-node", "*[NODE_ID]", "-f"}, cms_res_stop_with_node_force, "stop a resource in a specified node by force"},
-    /* VIP / SCAN management (status/config/start/stop/relocate) */
+    /* VIP / SCAN: status/start/stop */
     {{"vip", "-status"}, cms_vip_status_cmd, "display all node VIP status"},
     {{"vip", "-status", "*[VIP NAME]"}, cms_vip_status_one_cmd, "display one node VIP status"},
-    {{"vip", "-config"}, cms_vip_config_cmd, "display all node VIP configuration"},
-    {{"vip", "-config", "*[VIP NAME]"}, cms_vip_config_one_cmd, "display one node VIP configuration"},
     {{"vip", "-start", "*[VIP NAME]"}, cms_vip_start_cmd, "start a node VIP (cluster placement)"},
     {{"vip", "-stop", "*[VIP NAME]"}, cms_vip_stop_cmd, "stop a node VIP on all nodes"},
-    {{"vip", "-check"}, cms_vip_check_cmd, "check VIP/SCAN conf consistency, DNS, listener, deps, NIC"},
-    {{"vip", "-sync"}, cms_vip_sync_cmd, "heal local conf and sync VIP/SCAN conf to peer nodes"},
-    {{"vip", "-dns"}, cms_vip_dns_cmd, "verify SCAN_NAME DNS A records vs SCAN_VIP_MAP"},
-    {{"vip", "-listener"}, cms_vip_listener_cmd, "write/verify LOCAL/REMOTE/SCAN listener.conf"},
-    {{"vip", "-deps"}, cms_vip_deps_cmd, "check VIP -> SCAN -> DB start/stop dependency"},
-    {{"vip", "-metrics"}, cms_vip_metrics_cmd, "show VIP/SCAN failover metrics"},
-    {{"vip", "-lsnr"}, cms_vip_lsnr_cmd, "show fixed LSNR policy (Node VIP home-only; SCAN never)"},
     {{"scan", "-status"}, cms_scan_status_cmd, "display all SCAN VIP status"},
     {{"scan", "-status", "*[SCANVIP NAME]"}, cms_scan_status_one_cmd, "display one SCAN VIP status"},
-    {{"scan", "-config"}, cms_scan_config_cmd, "display all SCAN VIP configuration"},
-    {{"scan", "-config", "*[SCANVIP NAME]"}, cms_scan_config_one_cmd, "display one SCAN VIP configuration"},
     {{"scan", "-start", "*[SCANVIP NAME]"}, cms_scan_start_cmd, "start a SCAN VIP (cluster placement)"},
     {{"scan", "-stop", "*[SCANVIP NAME]"}, cms_scan_stop_cmd, "stop a SCAN VIP on all nodes"},
-    {{"scan", "-check"}, cms_scan_check_cmd, "check SCAN/VIP conf consistency"},
-    {{"scan", "-sync"}, cms_scan_sync_cmd, "heal and sync SCAN/VIP conf to peers"},
-    {{"scan", "-dns"}, cms_scan_dns_cmd, "verify SCAN_NAME DNS A records vs SCAN_VIP_MAP"},
-    {{"scan", "-listener", "-status"}, cms_scan_listener_status_cmd, "SCAN listener bind/pause status"},
-    {{"scan", "-listener", "-start"}, cms_scan_listener_start_cmd, "resume SCAN listener binds"},
-    {{"scan", "-listener", "-stop"}, cms_scan_listener_stop_cmd, "pause SCAN listener binds"},
     {{"stat"}, cms_stat_cluster, "display the cluster's status"},
     {{"stat", "-res"}, cms_stat_res, "display the all resource's status"},
     {{"stat", "-res", "*[RESOURCE NAME]"}, cms_stat_res, "display the resource's status"},
@@ -202,13 +185,38 @@ cms_cmd_def_t    g_cms_cmd_defs[] = {
 #endif
 };
 
+/* Commands unavailable under CMS_DEV_TYPE_LUN (issue #543): DBS-only gcc/gccmark. */
+static bool32 cms_cmd_supported_on_lun(const cms_cmd_def_t *cmd_def)
+{
+    cmd_pro_func_t f;
+
+    if (cmd_def == NULL) {
+        return OG_FALSE;
+    }
+    f = cmd_def->cmd_pro_func;
+    if (f == cms_gcc_create || f == cms_gcc_delete ||
+        f == cms_create_mark_file || f == cms_check_mark_file) {
+        return OG_FALSE;
+    }
+    return OG_TRUE;
+}
+
 int32 cms_cmd_help(int32 argc, char* argv[])
 {
+    (void)argc;
+    (void)argv;
 #ifndef _WIN32
     printf("cms version:%s\n", oGRACd_get_dbversion());
 #endif
-    for (int32 i = 0; i < sizeof(g_cms_cmd_defs) / sizeof(cms_cmd_def_t); i++) {
+    if (g_cms_param != NULL && g_cms_param->gcc_type == CMS_DEV_TYPE_LUN) {
+        printf("GCC_TYPE=LUN: listing commands supported on LUN deployment only\n");
+    }
+    for (int32 i = 0; i < (int32)(sizeof(g_cms_cmd_defs) / sizeof(cms_cmd_def_t)); i++) {
         cms_cmd_def_t* cmd_def = &g_cms_cmd_defs[i];
+        if (g_cms_param != NULL && g_cms_param->gcc_type == CMS_DEV_TYPE_LUN &&
+            !cms_cmd_supported_on_lun(cmd_def)) {
+            continue;
+        }
         printf("cms");
         for (int32 p = 0; p < CMS_MAX_CMD_PARAM_COUNT; p++) {
             if (cmd_def->param[p] == NULL) {
@@ -272,10 +280,14 @@ static inline void cms_info_log_print(cms_cmd_def_t* cmd_def)
         OG_LOG_RUN_INF("CMS_CMD_DESC:%s.", cmd_def->desc);
         return;
     }
-    char dev_type[CMS_DEV_TYPE_BUTT][CMS_MAX_INFO_LEN] = {{"SD"}, {"FILE"}, {"NFS"}, {"DBS"}};
+    char dev_type[][CMS_MAX_INFO_LEN] = {{"SD"}, {"FILE"}, {"NFS"}, {"DBS"}, {"LUN"}};
+    const char *gcc_type_name = "UNKNOWN";
+    if (g_cms_param->gcc_type >= CMS_DEV_TYPE_SD && g_cms_param->gcc_type <= CMS_DEV_TYPE_LUN) {
+        gcc_type_name = dev_type[g_cms_param->gcc_type - 1];
+    }
     OG_LOG_RUN_INF("CMS START INFO NODE_ID:%d, CMS_HOME:%s, GCC_HOME:%s, GCC_TYPE:%s.",
                    (int32)g_cms_param->node_id, g_cms_param->cms_home, g_cms_param->gcc_home,
-                   dev_type[g_cms_param->gcc_type - 1]);
+                   gcc_type_name);
     OG_LOG_RUN_INF("CMS_CMD_DESC:%s.", cmd_def->desc);
 }
 

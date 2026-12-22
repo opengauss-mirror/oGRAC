@@ -68,6 +68,7 @@ typedef struct st_cms_params {
     bool8           cms_mes_crc_check_switch;
     bool8           cms_skip_vote_reconnect; // explicit opt-in for dual-cluster deployments
     char            xalarm_node_map[CMS_PATH_BUFFER_SIZE * 4];
+    char            gateway_ip[CMS_PATH_BUFFER_SIZE]; /* empty: gateway arbitration disabled */
 }cms_param_t;
 
 status_t cms_load_param(int64* time);

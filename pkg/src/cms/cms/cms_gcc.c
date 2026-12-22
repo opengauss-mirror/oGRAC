@@ -1230,6 +1230,11 @@ static inline status_t cms_gcc_set_res(cms_res_t* res, uint32 res_id, const char
         OG_THROW_ERROR(ERR_SYSTEM_CALL, ret);
         return OG_ERROR;
     }
+    if (cm_strcmpi(res->type, CMS_RES_TYPE_VIP) == 0 || cm_strcmpi(res->type, CMS_RES_TYPE_SCANVIP) == 0 ||
+        cm_strcmpni(res->name, "scanvip", 7) == 0 ||
+        (cm_strcmpni(res->name, "vip", 3) == 0 && cm_strcmpni(res->name, "scanvip", 7) != 0)) {
+        res->hb_timeout = CMS_VIP_RES_HB_TIMEOUT;
+    }
 
     return OG_SUCCESS;
 }

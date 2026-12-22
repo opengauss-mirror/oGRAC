@@ -27,8 +27,12 @@ def parse_cmd_result(cmd_res):
     for (idx, key) in enumerate(keys):
         stat_json[key] = values[idx]
     res = True
-    if stat_json.get('HB_TIMEOUT(ms)') != '10000':
-        res = False 
+    res_type = (stat_json.get('RESOURCE_TYPE') or '').upper()
+    res_name = (stat_json.get('RESOURCE_NAME') or '').lower()
+    vip_res = res_type in ('VIP', 'SCANVIP') or res_name.startswith('vip') or res_name.startswith('scanvip')
+    expect_hb = '5000' if vip_res else '10000'
+    if stat_json.get('HB_TIMEOUT(ms)') != expect_hb:
+        res = False
     return (res)
 
 
@@ -49,13 +53,15 @@ def fetch_cms_hbtime(logger):
         result_json["error"]["description"] = "cms res check error!"
         logger.error("cms res check error!")
         return (result_json)
+    res = True
     for cmd_res in output:
-        (res) = parse_cmd_result(cmd_res)
+        if cmd_res.strip() and not parse_cmd_result(cmd_res):
+            res = False
     if res:
-        result_json['data']["RESULT"] = 'HB_TIMEOUT is 10 seconds'
+        result_json['data']["RESULT"] = 'HB_TIMEOUT is 5 seconds for VIP/SCAN and 10 seconds for others'
     else:
         result_json["error"]["code"] = -1
-        result_json['error']["description"] = '[WAR]: HB_TIMEOUT  greater than 10 seconds'
+        result_json['error']["description"] = '[WAR]: HB_TIMEOUT mismatch'
         result_json['data']["RESULT"] = output
     logger.info("cms res check succ!")
     return (result_json)

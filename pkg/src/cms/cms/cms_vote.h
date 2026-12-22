@@ -80,6 +80,7 @@ typedef struct st_one_vote_data_t {
     uint64 vote_round;
     int64 vote_time;
     uint8 vote_info[CMS_MAX_NODE_COUNT];
+    uint8 gateway_reachable; /* 1: this node reached _CMS_GATEWAY_IP; 0: no/disabled */
 } one_vote_data_t;
 
 typedef struct st_vote_ctx {

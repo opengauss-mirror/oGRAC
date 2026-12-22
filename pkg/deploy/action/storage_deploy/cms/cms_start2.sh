@@ -85,10 +85,14 @@ start_cms() {
 		if ! cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^vip${NODE_ID}$"; then
 			log "=========== add vip${NODE_ID} (home ${NODE_ID}) ================"
 			cms res -add "vip${NODE_ID}" -type vip \
-				-attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+                -attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},\
+start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,\
+HB_TIMEOUT=5000,RESTART_TIMES=3" || true
 		else
 			cms res -edit "vip${NODE_ID}" \
-				-attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+                -attr "script=${CMS_INSTALL_PATH}/bin/vip${NODE_ID}_contrl.sh,home_node=${NODE_ID},\
+start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,\
+HB_TIMEOUT=5000,RESTART_TIMES=3" || true
 		fi
 	fi
 	if [ "${NODE_ID}" -eq 0 ] && [ -x "${CMS_INSTALL_PATH}/bin/scanvip_contrl.sh" ]; then
@@ -97,10 +101,14 @@ start_cms() {
 				if ! cms res -list 2>/dev/null | awk '{print $1}' | grep -qi "^scanvip${si}$"; then
 					log "=========== add scanvip${si} ================"
 					cms res -add "scanvip${si}" -type scanvip \
-						-attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+                        -attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,\
+start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,\
+HB_TIMEOUT=5000,RESTART_TIMES=3" || true
 				else
 					cms res -edit "scanvip${si}" \
-						-attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,RESTART_TIMES=3" || true
+                        -attr "script=${CMS_INSTALL_PATH}/bin/scanvip${si}_contrl.sh,\
+start_timeout=30000,stop_timeout=30000,check_timeout=10000,check_interval=5000,\
+HB_TIMEOUT=5000,RESTART_TIMES=3" || true
 				fi
 			fi
 		done

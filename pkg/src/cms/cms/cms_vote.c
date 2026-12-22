@@ -20,6 +20,14 @@
 #include "cms_cmd_imp.h"
 #include "cms_log.h"
 #include "mes_func.h"
+#include "cms_gcc.h"
+#include "cm_ip.h"
+#include "securec.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
 
 static vote_ctx_t g_vote_context;
 static vote_ctx_t *g_vote_ctx = &g_vote_context;
@@ -297,6 +305,81 @@ status_t cms_get_vote_result(vote_result_ctx_t *vote_result)
     return OG_SUCCESS;
 }
 
+static bool32 cms_gateway_enabled(void)
+{
+    return (g_cms_param != NULL && g_cms_param->gateway_ip[0] != '\0') ? OG_TRUE : OG_FALSE;
+}
+
+/* ICMP probe; IP already validated and normalized at param load. */
+static bool32 cms_ping_gateway_ip(const char *ip)
+{
+    char cmd[CMS_CMD_BUFFER_SIZE];
+    int rc;
+    int status;
+
+    if (ip == NULL || !cm_check_ip_valid(ip)) {
+        return OG_FALSE;
+    }
+    if (strchr(ip, ':') != NULL) {
+        rc = sprintf_s(cmd, sizeof(cmd), "ping -6 -c 1 -W 1 %s >/dev/null 2>&1", ip);
+    } else {
+        rc = sprintf_s(cmd, sizeof(cmd), "ping -c 1 -W 1 %s >/dev/null 2>&1", ip);
+    }
+    if (rc < 0) {
+        return OG_FALSE;
+    }
+    status = system(cmd);
+    if (status == -1) {
+        return OG_FALSE;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? OG_TRUE : OG_FALSE;
+}
+
+static bool32 cms_probe_gateway(void)
+{
+    char tmp[CMS_PATH_BUFFER_SIZE];
+    char *tok;
+    char *save = NULL;
+    uint32 ip_cnt = 0;
+
+    if (!cms_gateway_enabled()) {
+        return OG_FALSE;
+    }
+    if (strcpy_s(tmp, sizeof(tmp), g_cms_param->gateway_ip) != EOK) {
+        return OG_FALSE;
+    }
+    tok = strtok_s(tmp, ",", &save);
+    while (tok != NULL) {
+        if (tok[0] != '\0') {
+            ip_cnt++;
+            if (!cms_ping_gateway_ip(tok)) {
+                CMS_LOG_WAR("cms gateway %s unreachable", tok);
+                return OG_FALSE;
+            }
+        }
+        tok = strtok_s(NULL, ",", &save);
+    }
+    return (ip_cnt > 0) ? OG_TRUE : OG_FALSE;
+}
+
+static status_t cms_load_vote_info(uint16 node_id, one_vote_data_t *vote_ctx)
+{
+    uint32 data_size = 0;
+    errno_t err;
+
+    err = memset_s(vote_ctx, sizeof(one_vote_data_t), 0, sizeof(one_vote_data_t));
+    MEMS_RETURN_IFERR(err);
+    if (cms_get_vote_data(node_id, CMS_VOTE_INFO, (char *)vote_ctx, sizeof(one_vote_data_t), &data_size) !=
+        OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    /* Older vote records omit gateway_reachable; treat as unreachable. */
+    if (data_size < sizeof(one_vote_data_t)) {
+        vote_ctx->gateway_reachable = 0;
+    }
+    return OG_SUCCESS;
+}
+
 static void cms_update_vote_info(void)
 {
     for (uint16 i = 0; i < CMS_MAX_NODE_COUNT; i++) {
@@ -318,6 +401,16 @@ static void cms_update_vote_info(void)
             CMS_LOG_ERR("Detected node:%d lost heartbeat %lld times, send:%lld, recv:%lld, last_recv:%lld", i,
                 stat->lost_cnt, stat->send_cnt, stat->recv_cnt, stat->last_recv);
         }
+    }
+}
+
+static void cms_update_gateway_vote(void)
+{
+    if (cms_gateway_enabled() && cms_get_gcc_node_count() == 2) {
+        g_vote_ctx->vote_data.gateway_reachable = cms_probe_gateway() ? 1 : 0;
+        CMS_LOG_INF("cms vote gateway_reachable=%u", (uint32)g_vote_ctx->vote_data.gateway_reachable);
+    } else {
+        g_vote_ctx->vote_data.gateway_reachable = 0;
     }
 }
 
@@ -347,6 +440,8 @@ status_t cms_start_new_voting(void)
     CMS_RETRY_IF_ERR(cms_set_vote_data(g_cms_param->node_id, CMS_VOTE_TRIGGER_ROUND,
         (char *)&g_vote_ctx->vote_data.vote_round, sizeof(uint64_t), OG_INVALID_ID64));
     CMS_LOG_INF("cms set new trigger round succeed");
+    /* Probe before vote_time so gateway check does not consume the vote window. */
+    cms_update_gateway_vote();
     g_vote_ctx->vote_data.vote_time = cm_now();
     char vote_time[32];
     cms_date2str(g_vote_ctx->vote_data.vote_time, vote_time, sizeof(vote_time));
@@ -426,9 +521,7 @@ int64 cms_get_round_start_time(uint64 new_round)
             continue;
         }
         one_vote_data_t vote_ctx;
-        vote_ctx.vote_round = 0;
-        vote_ctx.vote_time = 0;
-        while (cms_get_vote_data(i, CMS_VOTE_INFO, (char *)(&vote_ctx), sizeof(one_vote_data_t), NULL) != OG_SUCCESS) {
+        while (cms_load_vote_info((uint16)i, &vote_ctx) != OG_SUCCESS) {
             CMS_LOG_ERR("cms read node(%u) vote data failed.", i);
             cm_sleep(CMS_RETRY_SLEEP_TIME);
         }
@@ -641,8 +734,45 @@ void cms_get_max_num_index(max_clique_t *clique, uint8 *online_node_set, uint8 *
     return;
 }
 
+/*
+ * 2-node partition: if gateway is configured and exactly one node reached it,
+ * keep that node. Otherwise leave the original max-clique / min-node decision.
+ */
+static void cms_apply_gateway_tiebreak(max_clique_t *clique, const uint8 *gateway_ok)
+{
+    uint32 alive = 0;
+    uint32 winner = 0;
+    uint32 reachable_cnt = 0;
+    uint32 i;
+
+    if (!cms_gateway_enabled() || gateway_ok == NULL || clique->node_count != 2) {
+        return;
+    }
+    for (i = 0; i < clique->node_count; i++) {
+        if (clique->specify_node_clique_num[i] == 1) {
+            alive++;
+        }
+    }
+    /* Both sides voted and cannot see each other. */
+    if (alive != 2 || clique->contain_specify_node_clique[0][1] == 1) {
+        return;
+    }
+    for (i = 0; i < clique->node_count; i++) {
+        if (gateway_ok[i] == 1) {
+            reachable_cnt++;
+            winner = i;
+        }
+    }
+    if (reachable_cnt != 1) {
+        CMS_LOG_INF("cms gateway tie-break skipped, reachable_cnt=%u", reachable_cnt);
+        return;
+    }
+    clique->max_clique_num_index = winner;
+    CMS_LOG_INF("cms gateway tie-break keep node %u (peer cannot reach gateway)", winner);
+}
+
 static void cms_get_final_vote_res(vote_result_ctx_t *vote_result, uint32 *adjacency_matrix,
-    max_clique_t *clique_struct)
+    max_clique_t *clique_struct, const uint8 *gateway_ok)
 {
     status_t ret = OG_ERROR;
     uint8 retry_num = 0;
@@ -661,6 +791,7 @@ static void cms_get_final_vote_res(vote_result_ctx_t *vote_result, uint32 *adjac
         }
     }
     cms_get_max_num_index(clique_struct, online_node_arr, online_joined_node_arr);
+    cms_apply_gateway_tiebreak(clique_struct, gateway_ok);
 
     vote_result->new_cluster_bitmap = 0;
     for (uint32 i = 0; i < clique_struct->node_count; i++) {
@@ -695,7 +826,8 @@ static void cms_solve_max_clique_inner(max_clique_t *clique_struct, uint32 *adja
     }
 }
 
-static void cms_solve_max_clique(vote_result_ctx_t *vote_result, uint32 *adjacency_matrix, max_clique_t *clique_struct)
+static void cms_solve_max_clique(vote_result_ctx_t *vote_result, uint32 *adjacency_matrix, max_clique_t *clique_struct,
+    const uint8 *gateway_ok)
 {
     uint32 tmp_conclude_edge_ij_res[CMS_MAX_NODE_COUNT] = {0};
     for (uint32 i = 0; i < clique_struct->node_count; i++) {
@@ -714,10 +846,11 @@ static void cms_solve_max_clique(vote_result_ctx_t *vote_result, uint32 *adjacen
             }
         }
     }
-    cms_get_final_vote_res(vote_result, adjacency_matrix, clique_struct);
+    cms_get_final_vote_res(vote_result, adjacency_matrix, clique_struct, gateway_ok);
 }
 
-static status_t cms_get_max_full_connect(vote_result_ctx_t *vote_result, uint32 *all_nodes_vote_msg, const uint32 node_count)
+static status_t cms_get_max_full_connect(vote_result_ctx_t *vote_result, uint32 *all_nodes_vote_msg,
+    const uint32 node_count, const uint8 *gateway_ok)
 {
     uint32 save_tmp_res_arr[node_count][node_count];
     for (uint32 i = 0; i < node_count; i++) {
@@ -733,7 +866,7 @@ static status_t cms_get_max_full_connect(vote_result_ctx_t *vote_result, uint32 
         }
     }
     max_clique_t clique_back_track = { node_count, 0, { { 0 } }, { 0 } };
-    cms_solve_max_clique(vote_result, &save_tmp_res_arr[0][0], &clique_back_track);
+    cms_solve_max_clique(vote_result, &save_tmp_res_arr[0][0], &clique_back_track, gateway_ok);
     return OG_SUCCESS;
 }
 
@@ -741,6 +874,7 @@ status_t cms_get_votes_count_res(vote_result_ctx_t *vote_result, uint64 new_roun
 {
     const uint32 node_count = cms_get_gcc_node_count();
     uint32 all_nodes_vote_msg[node_count][node_count];
+    uint8 gateway_ok[CMS_MAX_NODE_COUNT] = {0};
     char start_time[32];
     char end_time[32];
     char node_vote_time[32];
@@ -749,9 +883,7 @@ status_t cms_get_votes_count_res(vote_result_ctx_t *vote_result, uint64 new_roun
             continue;
         }
         one_vote_data_t vote_ctx;
-        errno_t err = memset_s(&vote_ctx, sizeof(one_vote_data_t), 0, sizeof(one_vote_data_t));
-        MEMS_RETURN_IFERR(err);
-        while (cms_get_vote_data(i, CMS_VOTE_INFO, (char *)(&vote_ctx), sizeof(one_vote_data_t), NULL) != OG_SUCCESS) {
+        while (cms_load_vote_info((uint16)i, &vote_ctx) != OG_SUCCESS) {
             CMS_LOG_ERR("cms read node(%u) vote data failed.", i);
             cm_sleep(CMS_RETRY_SLEEP_TIME);
         }
@@ -767,18 +899,23 @@ status_t cms_get_votes_count_res(vote_result_ctx_t *vote_result, uint64 new_roun
             for (uint32 j = 0; j < node_count; j++) {
                 all_nodes_vote_msg[i][j] = 0;
             }
+            gateway_ok[i] = 0;
         } else {
             for (uint32 j = 0; j < node_count; j++) {
                 all_nodes_vote_msg[i][j] = vote_ctx.vote_info[j];
             }
+            gateway_ok[i] = vote_ctx.gateway_reachable;
         }
         for (uint32 j = 0; j < node_count; j++) {
             CMS_LOG_INF("cms get vote count res from disk, vote_ctx[%u] = %u", j, vote_ctx.vote_info[j]);
             CMS_LOG_INF("cms adjacency matrix of directed graph is adj_mat[%u][%u] = %u", i, j,
                         all_nodes_vote_msg[i][j]);
         }
+        if (cms_gateway_enabled()) {
+            CMS_LOG_INF("cms node[%u] gateway_reachable=%u", i, (uint32)gateway_ok[i]);
+        }
     }
-    if (cms_get_max_full_connect(vote_result, &all_nodes_vote_msg[0][0], node_count) != OG_SUCCESS) {
+    if (cms_get_max_full_connect(vote_result, &all_nodes_vote_msg[0][0], node_count, gateway_ok) != OG_SUCCESS) {
         CMS_LOG_ERR("cms get max full connect subset failed.");
         return OG_ERROR;
     }
