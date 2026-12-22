@@ -194,8 +194,10 @@ bool32 dtc_gbp_recovery_active(void)
 }
 
 /* The retired epoch is safe to forget only after the handoff checkpoint, a
- * successful retire pass, the binding cleanup, and the reclaimed pool object's
- * local teardown.  Any earlier state must keep the new-reform quarantine. */
+ * successful retire pass, the binding cleanup, and local teardown.  The object
+ * itself is released by the failed node's next incarnation before it creates
+ * a new generation, so for the survivor an unmapped local view is sufficient.
+ * Any earlier state must keep the new-reform quarantine. */
 static bool32 dtc_gbp_recovery_retired_ready(void)
 {
     if (cm_atomic32_get(&g_gbp_rcy.phase) != GBP_RCY_RETIRED ||
@@ -208,7 +210,7 @@ static bool32 dtc_gbp_recovery_retired_ready(void)
         return OG_FALSE;
     }
     ub_local_state_t state = dtc_ub_local_state(home);
-    return state == UB_LOCAL_UNUSED || state == UB_LOCAL_DEALLOCATED;
+    return state == UB_LOCAL_UNUSED || state == UB_LOCAL_UNMAPPED || state == UB_LOCAL_DEALLOCATED;
 }
 
 /* Drop the post-recovery quarantine so a later reform can initialize a fresh
@@ -801,10 +803,12 @@ status_t dtc_gbp_recovery_prepare(knl_session_t *session, reform_info_t *info)
     }
     if (dtc_gbp_recovery_active()) {
         /* The quarantine must cover only an in-flight retire/reclaim.  Once the
-         * old pool has been handed off, detached and deallocated, allow the
-         * next reform to initialize a fresh epoch instead of rejecting it until
-         * process exit (which would wedge every later join/view-update reform
-         * and hang every reader waiting for its remaster). */
+         * old pool has been handed off, detached and locally unmapped (the
+         * failed node releases the old object before its next generation),
+         * allow the next reform to initialize a fresh epoch instead of
+         * rejecting it until process exit (which would wedge every later
+         * join/view-update reform and hang every reader waiting for its
+         * remaster). */
         dtc_gbp_recovery_reset();
     }
     if (dtc_gbp_recovery_active()) {
@@ -2464,8 +2468,8 @@ status_t dtc_gbp_recovery_forget_pool(uint32 home)
     }
     if (home == g_gbp_rcy.abort_node) {
         /* All inventory bindings of the retired home are gone.  The reclaim
-         * worker still has to unmap/deallocate the SDK object; reset waits for
-         * that local teardown via dtc_ub_local_state(). */
+         * worker still has to unmap the local view; reset waits for that local
+         * teardown via dtc_ub_local_state(). */
         cm_atomic32_set(&g_gbp_rcy.pool_forgotten, 1);
     }
     return OG_SUCCESS;
