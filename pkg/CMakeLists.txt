@@ -12,6 +12,22 @@ set(OGRACDB_TAG "oGRACd_${COMMIT_ID}")
 set(EXECUTABLE_OUTPUT_PATH ${OGRACDB_BIN})
 set(LIBRARY_OUTPUT_PATH ${OGRACDB_LIB})
 
+# Keep scripts in the same output directory as the compiled server tools.
+# An always-run target also refreshes incremental builds after script edits.
+add_custom_target(dual_ctl ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${OGRACDB_BIN}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/deploy/action/dual_cluster/dual_ctl"
+        "${OGRACDB_BIN}/dual_ctl"
+    VERBATIM
+)
+if(UNIX)
+    add_custom_command(TARGET dual_ctl POST_BUILD
+        COMMAND chmod 500 "${OGRACDB_BIN}/dual_ctl"
+        VERBATIM
+    )
+endif()
+
 MESSAGE(STATUS ${DD_OG_LIB_VERSION})
 MESSAGE(STATUS ${DD_CT_LIB_VER_APINAME})
 
@@ -46,6 +62,9 @@ endif ()
 
 # add subdir
 add_subdirectory(src)
+if(TARGET ogracd)
+    add_dependencies(ogracd dual_ctl)
+endif()
 if(NOT USE_OSS_BUILD)
    add_subdirectory(test)
 endif()
