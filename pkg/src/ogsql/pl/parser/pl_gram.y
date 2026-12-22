@@ -1935,6 +1935,18 @@ decl_datatype:
                         if (tok == LEX_ERROR_TOKEN) {
                             YYABORT;
                         }
+                        if (cm_strcmpi(typename, "long") == 0 &&
+                            compiler->stmt->session->dbcompatibility == 'A') {
+                            BISON_ABORT_IFERR(pl_token_text_equal(yyscanner, tok, &tok_lval, &tok_lloc, tok_len,
+                                "raw", &token_matches));
+                            if (token_matches) {
+                                typename = "long raw";
+                                tok = pl_read_type_token(yyscanner, &tok_lval, &tok_lloc, &tok_len);
+                                if (tok == LEX_ERROR_TOKEN) {
+                                    YYABORT;
+                                }
+                            }
+                        }
                         if (tok == '(') {
                             if (plsql_in_cursor_arg_type(yyscanner)) {
                                 OG_SRC_THROW_ERROR(tok_lloc.loc, ERR_PL_EXPECTED_FAIL_FMT,
