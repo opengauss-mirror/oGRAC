@@ -1,0 +1,97 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> create directory issue574_dir as './';
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_ext_no_type;
+
+Succeed.
+
+SQL> create table bison_ext_no_type (
+  2     id int, name varchar(50)
+  3 ) organization external (
+  4     directory issue574_dir
+  5     location 'simple.csv'
+  6 );
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_ext_with_type;
+
+Succeed.
+
+SQL> create table bison_ext_with_type (
+  2     id int, name varchar(50)
+  3 ) organization external (
+  4     type loader directory issue574_dir
+  5     location 'simple.csv'
+  6 );
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_ext_params;
+
+Succeed.
+
+SQL> create table bison_ext_params (
+  2     id int, name varchar(50)
+  3 ) organization external (
+  4     directory issue574_dir
+  5     access parameters (records delimited by newline fields terminated by ',')
+  6     location 'simple.csv'
+  7 );
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists native_ext_no_type;
+
+Succeed.
+
+SQL> create table native_ext_no_type (
+  2     id int, name varchar(50)
+  3 ) organization external (
+  4     directory issue574_dir
+  5     location 'simple.csv'
+  6 );
+
+Succeed.
+
+SQL>
+SQL> drop table if exists bison_ext_no_type;
+
+Succeed.
+
+SQL> drop table if exists bison_ext_with_type;
+
+Succeed.
+
+SQL> drop table if exists bison_ext_params;
+
+Succeed.
+
+SQL> drop table if exists native_ext_no_type;
+
+Succeed.
+
+SQL> drop directory issue574_dir;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>
