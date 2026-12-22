@@ -1868,6 +1868,34 @@ TEST_F(TestCtbackup, OfflineRestoreCopiesLargeFilesWithStreamingCopy)
     RemoveTree(root);
 }
 
+TEST_F(TestCtbackup, OfflineRestoreDssExitPublishesFailure)
+{
+    std::string target = MakeTempDir("ogbak_dss_exit_");
+    WriteTextFile(target + "/.ogbackup_offline_restore_in_progress", "restoring\n");
+
+    ogbak_restore_simulate_dss_exit(target.c_str(), 1);
+
+    EXPECT_FALSE(Exists(target + "/.ogbackup_offline_restore_in_progress"));
+    EXPECT_FALSE(Exists(target + "/.ogbackup_offline_restore_file_phase_complete"));
+    std::string failure = ReadWholeFile(target + "/.ogbackup_offline_restore_failed");
+    EXPECT_NE(failure.find("do not start this database directory"), std::string::npos);
+    EXPECT_NE(failure.find("reason=DSS client forced exit, code=1"), std::string::npos);
+    RemoveTree(target);
+}
+
+TEST_F(TestCtbackup, OfflineRestoreDssExitKeepsProgressWhenFailureMarkerCannotBeWritten)
+{
+    std::string target = MakeTempDir("ogbak_dss_exit_io_");
+    WriteTextFile(target + "/.ogbackup_offline_restore_in_progress", "restoring\n");
+    MakeDir(target + "/.ogbackup_offline_restore_failed");
+
+    ogbak_restore_simulate_dss_exit(target.c_str(), 1);
+
+    EXPECT_EQ(ReadWholeFile(target + "/.ogbackup_offline_restore_in_progress"), "restoring\n");
+    EXPECT_FALSE(Exists(target + "/.ogbackup_offline_restore_file_phase_complete"));
+    RemoveTree(target);
+}
+
 TEST_F(TestCtbackup, OfflineRestoreFailsOnDataPageChecksumMismatch)
 {
     std::string root = MakeTempDir("ogbak_restore_pagecks_");

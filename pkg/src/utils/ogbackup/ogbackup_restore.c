@@ -4077,6 +4077,41 @@ static status_t ogbak_restore_remove_marker(const char *target_dir, const char *
     return OG_SUCCESS;
 }
 
+static void ogbak_restore_publish_failure(const char *target_dir, const char *content)
+{
+    if (bak_offline_write_marker(target_dir, OGBAK_RESTORE_MARKER_FAILED, content) != OG_SUCCESS) {
+        printf("[ogbackup]offline restore failed and writing failed marker also failed; target-dir is unsafe\n");
+        return;
+    }
+    (void)ogbak_restore_remove_marker(target_dir, OGBAK_RESTORE_MARKER_IN_PROGRESS);
+}
+
+static const char *g_ogbak_dss_restore_dir = NULL;
+
+/* DSS calls this synchronously before _exit(). Only use the local marker directory here. */
+static void ogbak_restore_on_dss_exit(int exit_code)
+{
+    if (g_ogbak_dss_restore_dir == NULL) {
+        return;
+    }
+    char content[OG_MAX_CONFIG_LINE_SIZE] = {0};
+    if (snprintf_s(content, sizeof(content), sizeof(content) - 1,
+        "offline restore failed after writing began; do not start this database directory\n"
+        "reason=DSS client forced exit, code=%d\n", exit_code) == -1) {
+        return;
+    }
+    ogbak_restore_publish_failure(g_ogbak_dss_restore_dir, content);
+}
+
+#ifdef CMS_UT_TEST
+void ogbak_restore_simulate_dss_exit(const char *target_dir, int exit_code)
+{
+    g_ogbak_dss_restore_dir = target_dir;
+    ogbak_restore_on_dss_exit(exit_code);
+    g_ogbak_dss_restore_dir = NULL;
+}
+#endif
+
 static bool32 ogbak_restore_marker_exists(const char *target_dir, const char *name)
 {
     char path[OG_MAX_FILE_PATH_LENGH] = {0};
@@ -4843,8 +4878,11 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
         return OG_ERROR;
     }
     ogbak_restore_print_report(ogbak_param, &manifest, &plan);
+    bak_dss_register_exit_t register_exit = NULL;
     if (ogbak_param->is_dry_run != OG_TRUE) {
-        if (ogbak_restore_remove_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED) != OG_SUCCESS ||
+        if ((ogbak_restore_storage_dss(ogbak_param) == OG_TRUE &&
+            bak_offline_get_dss_exit_register(&register_exit) != OG_SUCCESS) ||
+            ogbak_restore_remove_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED) != OG_SUCCESS ||
             ogbak_restore_remove_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_COMPLETE) != OG_SUCCESS) {
             ogbak_restore_release_deferred_ctrl(&preflight_ctrl);
             CM_FREE_PTR(scheme_d_plan);
@@ -4881,11 +4919,9 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
         ogbak_scheme_d_mark_first_write(ogbak_param->target_dir.str, &scheme_d_evidence, scheme_d_plan,
         failure_reason, sizeof(failure_reason)) != OG_SUCCESS) {
         printf("[ogbackup]scheme_d=true stopped before payload write; %s\n", failure_reason);
-        if (bak_offline_write_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED,
+        ogbak_restore_publish_failure(ogbak_param->target_dir.str,
             "offline restore stopped after publishing the in-progress marker and before payload writes; "
-            "do not start this database directory\n") == OG_SUCCESS) {
-            (void)ogbak_restore_remove_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_IN_PROGRESS);
-        }
+            "do not start this database directory\n");
         ogbak_restore_release_deferred_ctrl(&preflight_ctrl);
         CM_FREE_PTR(scheme_d_plan);
         ogbak_offline_free_plan(&plan);
@@ -4898,6 +4934,10 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
     bak_offline_set_dss_inplace_offline_vg_check(offline_dss_vg_check);
     bak_offline_clear_last_dss_error();
     g_ogbak_preflight_deferred_ctrl = has_preflight_ctrl == OG_TRUE ? &preflight_ctrl : NULL;
+    if (register_exit != NULL) {
+        g_ogbak_dss_restore_dir = ogbak_param->target_dir.str;
+        register_exit(ogbak_restore_on_dss_exit);
+    }
 #ifdef CMS_UT_TEST
     g_ogbak_scheme_d_active_plan = ogbak_param->dss_scheme_d == OG_TRUE ? scheme_d_plan : NULL;
     status_t status = (g_restore_execute_hook == NULL) ?
@@ -4907,6 +4947,10 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
     g_ogbak_scheme_d_active_plan = ogbak_param->dss_scheme_d == OG_TRUE ? scheme_d_plan : NULL;
     status_t status = ogbak_restore_execute_files(ogbak_param, &plan, failure_reason, sizeof(failure_reason));
 #endif
+    if (register_exit != NULL) {
+        register_exit(NULL);
+        g_ogbak_dss_restore_dir = NULL;
+    }
     g_ogbak_preflight_deferred_ctrl = NULL;
     g_ogbak_scheme_d_active_plan = NULL;
     bak_offline_set_dss_inplace_offline_vg_check(OG_FALSE);
@@ -4917,12 +4961,9 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
                 ogbak_scheme_d_mark_complete(ogbak_param->target_dir.str, &scheme_d_evidence, scheme_d_plan,
                 failure_reason, sizeof(failure_reason)) != OG_SUCCESS) {
                 printf("[ogbackup]scheme_d=true complete marker failed after writes; %s\n", failure_reason);
-                if (bak_offline_write_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED,
+                ogbak_restore_publish_failure(ogbak_param->target_dir.str,
                     "offline restore wrote files but could not publish the Scheme D completion marker; "
-                    "do not start this database directory\n") == OG_SUCCESS) {
-                    (void)ogbak_restore_remove_marker(ogbak_param->target_dir.str,
-                        OGBAK_RESTORE_MARKER_IN_PROGRESS);
-                }
+                    "do not start this database directory\n");
                 CM_FREE_PTR(scheme_d_plan);
                 ogbak_offline_free_plan(&plan);
                 ogbak_offline_free_manifest(&manifest);
@@ -4930,12 +4971,9 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
                 return OG_ERROR;
             }
             if (ogbak_restore_write_complete_marker(ogbak_param, &plan) != OG_SUCCESS) {
-                if (bak_offline_write_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED,
+                ogbak_restore_publish_failure(ogbak_param->target_dir.str,
                     "offline restore wrote files but could not publish the file-phase completion marker; "
-                    "do not start this database directory\n") == OG_SUCCESS) {
-                    (void)ogbak_restore_remove_marker(ogbak_param->target_dir.str,
-                        OGBAK_RESTORE_MARKER_IN_PROGRESS);
-                }
+                    "do not start this database directory\n");
                 ogbak_offline_free_plan(&plan);
                 ogbak_offline_free_manifest(&manifest);
                 CM_FREE_PTR(scheme_d_plan);
@@ -4968,12 +5006,7 @@ status_t ogbak_do_offline_restore(ogbak_param_t *ogbak_param)
             (void)strcpy_s(failed_content, sizeof(failed_content),
                 "offline restore failed after writing began; do not start this database directory\n");
         }
-        if (bak_offline_write_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_FAILED,
-            failed_content) != OG_SUCCESS) {
-            printf("[ogbackup]offline restore failed and writing failed marker also failed; target-dir is unsafe\n");
-        } else {
-            (void)ogbak_restore_remove_marker(ogbak_param->target_dir.str, OGBAK_RESTORE_MARKER_IN_PROGRESS);
-        }
+        ogbak_restore_publish_failure(ogbak_param->target_dir.str, failed_content);
         printf("[ogbackup]offline restore failed after file writes began; target-dir is not safe to start\n");
     }
 

@@ -30,6 +30,9 @@ status_t bak_offline_check_no_symlink(const char *path, bool32 path_may_not_exis
 status_t bak_offline_write_marker(const char *target_dir, const char *name, const char *content);
 status_t bak_offline_copy_file_stream(const char *src, const char *dst);
 status_t bak_offline_init_dss_device_from_env(void);
+typedef void (*bak_dss_exit_callback_t)(int exit_code);
+typedef void (*bak_dss_register_exit_t)(bak_dss_exit_callback_t callback);
+status_t bak_offline_get_dss_exit_register(bak_dss_register_exit_t *register_exit);
 void bak_offline_set_dss_inplace_offline_vg_check(bool32 enabled);
 void bak_offline_clear_last_dss_error(void);
 const char *bak_offline_get_last_dss_error(void);

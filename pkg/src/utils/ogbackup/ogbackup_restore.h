@@ -176,6 +176,7 @@ void ogbak_restore_set_scheme_d_unit_test_hooks(ogbak_scheme_d_provider_check_ho
     ogbak_scheme_d_stat_target_hook_t stat_hook, ogbak_scheme_d_init_dss_hook_t init_dss_hook,
     ogbak_scheme_d_preflight_probe_hook_t preflight_probe_hook, ogbak_restore_execute_files_hook_t execute_hook);
 void ogbak_restore_clear_scheme_d_unit_test_hooks(void);
+void ogbak_restore_simulate_dss_exit(const char *target_dir, int exit_code);
 #endif
 
 #ifdef __cplusplus
