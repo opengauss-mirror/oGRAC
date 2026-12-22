@@ -212,7 +212,7 @@ EOF
         exit 1
     fi
     
-    # ogsql exits non-zero for every SQL error. Lock conflict is OG-00676:
+    # ogsql -c exits with the SQL statement status. Lock conflict is OG-00676:
     # the other node holds the cluster shutdown latch. Wait and retry until it leaves.
     lock_retry_sec=5
     count=0
@@ -220,9 +220,9 @@ EOF
     pid_info_b="${pid_info_a}"
     while [ "${count}" -le "${TMOUT}" ]; do
         if [ "$LOGIN_TYPE" = "Auth" ]; then
-            ogsql "${DB_USER}"/"${DB_PVALUE}"@"${HOST}":"${PORT}" -q -e -c "shutdown $MODE" > ~/ograc_shutdown.log
+            ogsql "${DB_USER}"/"${DB_PVALUE}"@"${HOST}":"${PORT}" -q -c "shutdown $MODE" > ~/ograc_shutdown.log
         else
-            ogsql / as sysdba "${HOST}":"${PORT}" -q -e -D "${DB_DATA}" -c "shutdown $MODE" > ~/ograc_shutdown.log
+            ogsql / as sysdba "${HOST}":"${PORT}" -q -D "${DB_DATA}" -c "shutdown $MODE" > ~/ograc_shutdown.log
         fi
         shutdown_rc=$?
         pid_info_b=$(ps -eo pid,lstart,cmd | grep -w ${proc_id} |grep ogracd | grep -v grep)
