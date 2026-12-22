@@ -189,7 +189,7 @@ status_t sql_func_numtodsinterval(sql_stmt_t *stmt, expr_node_t *func, variant_t
 
     ds_unit_id = cm_get_dsitvl_unit(&unit_var.v_text);
     if (sql_num2dsitvl(&num_var, ds_unit_id, &res->v_itvl_ds) != OG_SUCCESS) {
-        cm_set_error_loc(arg2->loc);
+        cm_set_error_loc(sql_expr_error_loc(arg2));
         return OG_ERROR;
     }
 

@@ -104,7 +104,7 @@ status_t sql_func_add_months(sql_stmt_t *stmt, expr_node_t *func, variant_t *res
     CM_POINTER(arg1);
     SQL_EXEC_FUNC_ARG_EX(arg1, &date_var, res);
     if (var_as_date(SESSION_NLS(stmt), &date_var) != OG_SUCCESS) {
-        cm_set_error_loc(arg1->loc);
+        cm_set_error_loc(sql_expr_error_loc(arg1));
         return OG_ERROR;
     }
 
@@ -114,7 +114,7 @@ status_t sql_func_add_months(sql_stmt_t *stmt, expr_node_t *func, variant_t *res
     SQL_EXEC_FUNC_ARG_EX(arg2, &month_var, res);
 
     if (var_as_floor_integer(&month_var) != OG_SUCCESS) {
-        cm_set_error_loc(arg2->loc);
+        cm_set_error_loc(sql_expr_error_loc(arg2));
         return OG_ERROR;
     }
 
@@ -1098,9 +1098,7 @@ static status_t sql_execute_date_parsing(sql_stmt_t *stmt, const sql_date_func_a
     };
 
     if (cm_text2date_fixed_nls(&params, &result->v_date, &tz_offset) != OG_SUCCESS) {
-        // Bison can store the argument location only on the expression's root node.
-        source_location_t loc = args->arg1->loc;
-        cm_set_error_loc(loc.line == 0 ? TREE_LOC(args->arg1) : loc);
+        cm_set_error_loc(sql_expr_error_loc(args->arg1));
         return OG_ERROR;
     }
     result->v_tstamp_tz.tz_offset = tz_offset;
@@ -1558,7 +1556,7 @@ status_t sql_func_unix_timestamp(sql_stmt_t *stmt, expr_node_t *func, variant_t 
         sql_session_nlsparam_geter(stmt, NLS_TIMESTAMP_FORMAT, &fmt_text);
 
         if (cm_text2date(&date_var.v_text, &fmt_text, (date_t *)&ts_val) != OG_SUCCESS) {
-            cm_set_error_loc(arg->loc);
+            cm_set_error_loc(sql_expr_error_loc(arg));
             return OG_ERROR;
         }
         res->v_bigint = cm_get_unix_timestamp(ts_val, SESSION_TIME_ZONE(stmt->session));

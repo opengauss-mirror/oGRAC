@@ -459,6 +459,12 @@ typedef struct st_expr_tree {
     uint32 subscript;
 } expr_tree_t;
 
+/* Bison may record an argument's location only on the root node. */
+static inline source_location_t sql_expr_error_loc(const expr_tree_t *expr)
+{
+    return expr->loc.line == 0 ? TREE_LOC(expr) : expr->loc;
+}
+
 typedef struct st_sql_walker {
     sql_stmt_t *stmt;
     sql_context_t *context;
