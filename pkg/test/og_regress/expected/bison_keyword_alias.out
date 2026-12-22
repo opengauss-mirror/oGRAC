@@ -91,6 +91,14 @@ OVER
 
 1 rows fetched.
 
+SQL> select percent from (select 12 percent from sys_dummy) where percent > 10;
+
+PERCENT
+------------
+12
+
+1 rows fetched.
+
 SQL>
 SQL> -- TRIM direction keywords also work as ordinary column names.
 SQL> create table bison_kw_columns (leading int, trailing int, both int);

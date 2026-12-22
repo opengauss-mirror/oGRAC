@@ -4273,6 +4273,7 @@ target_alias_keyword:
             | OWNER       { $$ = "OWNER"; }
             | PARTITION   { $$ = "PARTITION"; }
             | PATH        { $$ = "PATH"; }
+            | PERCENT     { $$ = "PERCENT"; }
             | POSITION    { $$ = "POSITION"; }
             | PRECEDING   { $$ = "PRECEDING"; }
             | PRECISION   { $$ = "PRECISION"; }
