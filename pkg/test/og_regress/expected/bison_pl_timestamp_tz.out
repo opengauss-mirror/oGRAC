@@ -1,0 +1,87 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> ALTER SESSION SET TIME_ZONE = '+08:00';
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE OR REPLACE PROCEDURE bison_pl_ts_tz(p IN TIMESTAMP WITH TIME ZONE) AS
+  2     v_tz TIMESTAMP(6) WITH TIME ZONE;
+  3     v_ltz TIMESTAMP(6) WITH LOCAL TIME ZONE;
+  4 BEGIN
+  5     v_tz := p;
+  6     v_ltz := v_tz;
+  7     DBE_OUTPUT.PRINT_LINE('TZ=' || v_tz || ', LTZ=' || v_ltz);
+  8 END;
+  9 /
+
+Succeed.
+
+SQL> CALL bison_pl_ts_tz('2018-01-07 17:18:18.123456 +05:30');
+
+TZ=2018-01-07 17:18:18.123456 +05:30, LTZ=2018-01-07 19:48:18.123456
+
+PL/SQL procedure successfully completed.
+
+SQL> CALL bison_pl_ts_tz(NULL);
+
+TZ=, LTZ=
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP PROCEDURE bison_pl_ts_tz;
+
+Succeed.
+
+SQL>
+SQL> DECLARE
+  2     a TIMESTAMP WITH TIME ZONE DEFAULT '2018-01-07 17:18:18.123456 +05:30';
+  3     b TIMESTAMP WITH LOCAL TIME ZONE := a;
+  4     c TIMESTAMP(3) WITHOUT TIME ZONE := b;
+  5 BEGIN
+  6     DBE_OUTPUT.PRINT_LINE('TZ=' || a || ', LTZ=' || b || ', plain=' || c);
+  7 END;
+  8 /
+
+TZ=2018-01-07 17:18:18.123456 +05:30, LTZ=2018-01-07 19:48:18.123456, plain=2018-01-07 19:48:18.123000
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> DECLARE
+  2     v TIMESTAMP WITH LOCAL ZONE;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:28] PLC-00601 Sql syntax error: 'TIME ZONE' expected
+
+SQL>
+SQL> DECLARE
+  2     v TIMESTAMP(6) WITH TIME;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:29] PLC-00601 Sql syntax error: 'TIME ZONE' expected
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

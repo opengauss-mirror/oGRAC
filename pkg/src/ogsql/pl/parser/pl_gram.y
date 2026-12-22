@@ -163,6 +163,7 @@ static status_t pl_token_text_equal(core_yyscan_t yyscanner, int token, union YY
     int token_len, const char *expected, bool32 *matched);
 static status_t pl_read_interval_datatype(core_yyscan_t yyscanner, sql_stmt_t *stmt, char **typename,
     galist_t **typemode, galist_t **second_typemode, int *tok);
+static status_t pl_read_timestamp_timezone(core_yyscan_t yyscanner, int *tok, timezone_type_t *zone);
 static status_t pl_read_array_datatype(core_yyscan_t yyscanner, bool32 *is_array, int *tok);
 static bool32 pl_bison_is_ident_char(char c);
 static bool32 pl_bison_is_ident_text(const char *str, uint32 len);
@@ -1898,6 +1899,7 @@ decl_datatype:
                     type_word_t *type = NULL;
                     bool32 pl_type = OG_FALSE;
                     bool32 pl_rowtype = OG_FALSE;
+                    timezone_type_t zone = WITHOUT_TIMEZONE;
                     bool32 is_interval = OG_FALSE;
                     bool32 is_name_typemode = OG_FALSE;
                     bool32 is_char = OG_FALSE;
@@ -2032,6 +2034,9 @@ decl_datatype:
                             }
                         }
                     }
+                    if (!is_name_typemode && cm_strcmpi(typename, "timestamp") == 0) {
+                        BISON_ABORT_IFERR(pl_read_timestamp_timezone(yyscanner, &tok, &zone));
+                    }
                     BISON_ABORT_IFERR(pl_read_array_datatype(yyscanner, &is_array, &tok));
                     if (tok == '%') {
                         if (is_array) {
@@ -2067,6 +2072,8 @@ decl_datatype:
 
                     if (is_interval) {
                         type->second_typemde = second_typemode;
+                    } else if (zone != WITHOUT_TIMEZONE) {
+                        type->timezone = zone;
                     }
                     $$ = type;
                 }
@@ -2549,6 +2556,47 @@ static int pl_read_type_token(core_yyscan_t yyscanner, union YYSTYPE *lval, YYLT
     *lloc = *PLSQL_YYLLOC(yyscanner);
     *leng = PLSQL_YYLENG(yyscanner);
     return token;
+}
+
+/* Match the source spelling because even a quoted "WITH" can be returned as K_WITH. */
+static bool32 pl_is_timezone_word(core_yyscan_t yyscanner, int tok, const char *word)
+{
+    if (tok != K_WITH && tok != T_WORD) {
+        return OG_FALSE;
+    }
+    text_t text = {
+        .str = og_yyget_extra(yyscanner)->core_yy_extra.scanbuf + PLSQL_YYLLOC(yyscanner)->offset,
+        .len = (uint32)PLSQL_YYLENG(yyscanner)
+    };
+    return cm_text_str_equal_ins(&text, word);
+}
+
+static status_t pl_read_timestamp_timezone(core_yyscan_t yyscanner, int *tok, timezone_type_t *zone)
+{
+    bool32 with_zone = pl_is_timezone_word(yyscanner, *tok, "with");
+    if (!with_zone && !pl_is_timezone_word(yyscanner, *tok, "without")) {
+        return OG_SUCCESS;
+    }
+
+    *tok = PLSQL_YYLEX(yyscanner);
+    bool32 is_local = pl_is_timezone_word(yyscanner, *tok, "local");
+    if (is_local) {
+        *tok = PLSQL_YYLEX(yyscanner);
+    }
+    if (pl_is_timezone_word(yyscanner, *tok, "time")) {
+        *tok = PLSQL_YYLEX(yyscanner);
+        if (pl_is_timezone_word(yyscanner, *tok, "zone")) {
+            if (with_zone) {
+                *zone = is_local ? WITH_LOCAL_TIMEZONE : WITH_TIMEZONE;
+            }
+            *tok = PLSQL_YYLEX(yyscanner);
+            return *tok == LEX_ERROR_TOKEN ? OG_ERROR : OG_SUCCESS;
+        }
+    }
+    if (*tok != LEX_ERROR_TOKEN && !plsql_scanner_failed(yyscanner)) {
+        OG_SRC_THROW_ERROR(PLSQL_YYLLOC(yyscanner)->loc, ERR_SQL_SYNTAX_ERROR, "'TIME ZONE' expected");
+    }
+    return OG_ERROR;
 }
 
 static status_t pl_read_array_datatype(core_yyscan_t yyscanner, bool32 *is_array, int *tok)
