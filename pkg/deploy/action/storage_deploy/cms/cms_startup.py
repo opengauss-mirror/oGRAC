@@ -429,7 +429,7 @@ class CmsStartup:
         vip_attrs = (
             f'script=,home_node={self.node_id},'
             f'start_timeout=30000,stop_timeout=30000,'
-            f'check_timeout=10000,check_interval=1000,RESTART_TIMES=3'
+            f'check_timeout=10000,check_interval=1000,HB_TIMEOUT=5000,RESTART_TIMES=3'
         )
         if self._cms_res_exists(name):
             LOGGER.info("cms resource %s already exists, ensure builtin VIP attrs", name)
@@ -448,7 +448,7 @@ class CmsStartup:
                 sname = f"scanvip{i}"
                 sv_attrs = (
                     f'script=,start_timeout=30000,stop_timeout=30000,'
-                    f'check_timeout=10000,check_interval=1000,RESTART_TIMES=3'
+                    f'check_timeout=10000,check_interval=1000,HB_TIMEOUT=5000,RESTART_TIMES=3'
                 )
                 if self._cms_res_exists(sname):
                     LOGGER.info("cms resource %s already exists, ensure builtin SCANVIP attrs", sname)

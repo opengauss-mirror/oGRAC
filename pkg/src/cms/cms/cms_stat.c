@@ -97,13 +97,57 @@ cms_io_record_wait_t g_cms_io_record_event_wait[CMS_IO_COUNT];
 #define CMS_MES_CHANNEL_POS (CMS_MES_CHANNEL_OFFSET + \
     ((size_t)&(((cms_mes_channel_t*)NULL)->channel_info[g_cms_param->node_id])))
 
+static thread_lock_t g_res_stat_lock_init_lock;
+static bool32 g_res_stat_lock_inited[CMS_MAX_NODE_COUNT][CMS_RES_STAT_MAX_RESOURCE_COUNT];
+static bool32 g_res_stat_lock_init_lock_ready = OG_FALSE;
+
+static void cms_ensure_res_stat_lock_init_lock(void)
+{
+    if (!g_res_stat_lock_init_lock_ready) {
+        cm_init_thread_lock(&g_res_stat_lock_init_lock);
+        g_res_stat_lock_init_lock_ready = OG_TRUE;
+    }
+}
+
+static status_t cms_init_one_res_stat_lock(uint32 node_id, uint32 res_id)
+{
+    if (g_res_stat_lock_inited[node_id][res_id]) {
+        return OG_SUCCESS;
+    }
+
+    cms_ensure_res_stat_lock_init_lock();
+    cm_thread_lock(&g_res_stat_lock_init_lock);
+    if (g_res_stat_lock_inited[node_id][res_id]) {
+        cm_thread_unlock(&g_res_stat_lock_init_lock);
+        return OG_SUCCESS;
+    }
+
+    if (cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, "",
+        CMS_RES_STAT_LOCK_POS(node_id, res_id), CMS_RLOCK_RES_STAT_LOCK_START(node_id, res_id),
+        CMS_RLOCK_RES_STAT_LOCK_LEN, g_cms_param->node_id,
+        &g_cms_inst->res_stat_lock[node_id][res_id], NULL, 0, OG_FALSE) != OG_SUCCESS) {
+        cm_thread_unlock(&g_res_stat_lock_init_lock);
+        CMS_LOG_ERR("init res stat lock failed, node_id=%u, res_id=%u.", node_id, res_id);
+        return OG_ERROR;
+    }
+    if (g_cms_inst->is_server) {
+        cms_disk_unlock(&g_cms_inst->res_stat_lock[node_id][res_id], DISK_LOCK_READ);
+    }
+    g_res_stat_lock_inited[node_id][res_id] = OG_TRUE;
+    cm_thread_unlock(&g_res_stat_lock_init_lock);
+    return OG_SUCCESS;
+}
+
 cms_disk_lock_t *cms_get_res_stat_lock(uint32 node_id, uint32 res_id)
 {
-    if (res_id < CMS_RES_STAT_MAX_RESOURCE_COUNT) {
-        return &g_cms_inst->res_stat_lock[node_id][res_id];
+    if (node_id >= CMS_MAX_NODE_COUNT || res_id >= CMS_RES_STAT_MAX_RESOURCE_COUNT) {
+        CMS_LOG_ERR("invalid res stat lock index, node_id=%u, res_id=%u.", node_id, res_id);
+        return NULL;
     }
-    /* Optional resources share stat_lock so the existing on-disk lock layout stays compatible. */
-    return &g_cms_inst->stat_lock;
+    if (cms_init_one_res_stat_lock(node_id, res_id) != OG_SUCCESS) {
+        return NULL;
+    }
+    return &g_cms_inst->res_stat_lock[node_id][res_id];
 }
 
 static inline status_t stat_read(uint64 offset, char* data, uint32 size)
@@ -200,6 +244,10 @@ bool32 cms_check_node_dead(uint32 node_id)
 static status_t cms_sync_cur_res_stat(uint32 res_id, cms_res_stat_t* res_stat)
 {
     cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(g_cms_param->node_id, res_id);
+    if (res_stat_lock == NULL) {
+        CMS_LOG_ERR("get res stat lock failed, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
+        return OG_ERROR;
+    }
     if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
         CMS_LOG_ERR("cms_disk_lock timeout, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
         return OG_ERROR;
@@ -248,11 +296,11 @@ status_t cms_is_all_restart(bool32 *all_restart)
         }
 
         if (node_stat->disk_hb + detect_timemout * CMS_SECOND_TRANS_MICROSECOND > cm_now()) {
-            CMS_LOG_INF("node %u cms is online, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
+            CMS_LOG_TIMER("node %u cms is online, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
             *all_restart = OG_FALSE;
             return OG_SUCCESS;
         }
-        CMS_LOG_INF("node %u cms is offline, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
+        CMS_LOG_TIMER("node %u cms is offline, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
     }
     *all_restart = OG_TRUE;
     CMS_LOG_INF("cms is full retart");
@@ -533,6 +581,7 @@ status_t cms_vote_disk_init(void)
 
 status_t cms_res_lock_init(void)
 {
+    cms_ensure_res_stat_lock_init_lock();
     // init res start lock
     OG_RETURN_IFERR(cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, "", CMS_RES_START_LOCK_POS,
         CMS_RLOCK_RES_START_LOCK_START, CMS_RLOCK_RES_START_LOCK_LEN, g_cms_param->node_id,
@@ -546,13 +595,11 @@ status_t cms_res_lock_init(void)
             continue;
         }
         for (int32 res_id = 0; res_id < CMS_RES_STAT_MAX_RESOURCE_COUNT; res_id++) {
-            OG_RETURN_IFERR(cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, "",
-                CMS_RES_STAT_LOCK_POS(node_id, res_id), CMS_RLOCK_RES_STAT_LOCK_START(node_id, res_id),
-                CMS_RLOCK_RES_STAT_LOCK_LEN, g_cms_param->node_id,
-                &g_cms_inst->res_stat_lock[node_id][res_id], NULL, 0, OG_FALSE));
-                if (g_cms_inst->is_server) {
-                    cms_disk_unlock(&g_cms_inst->res_stat_lock[node_id][res_id], DISK_LOCK_READ);
-                }
+            /* Core db/dss locks stay preallocated. Optional resources get a lock when they exist. */
+            if ((uint32)res_id >= CMS_CORE_RES_STAT_LOCK_COUNT && cms_res_is_invalid((uint32)res_id)) {
+                continue;
+            }
+            OG_RETURN_IFERR(cms_init_one_res_stat_lock((uint32)node_id, (uint32)res_id));
         }
         cm_init_thread_lock(&g_node_lock[node_id]);
     }
@@ -586,10 +633,30 @@ status_t cms_init_stat_for_dbs(void)
     return OG_SUCCESS;
 }
 
+static status_t cms_check_stat_layout(void)
+{
+    cms_cluster_stat_head_t head __attribute__((aligned(CMS_BLOCK_SIZE)));
+
+    if (stat_read(CMS_STAT_HEAD_POS, (char *)&head, sizeof(cms_cluster_stat_head_t)) != OG_SUCCESS) {
+        CMS_LOG_ERR("read cms stat head failed when checking layout.");
+        return OG_ERROR;
+    }
+    if (head.magic == 0) {
+        return OG_SUCCESS;
+    }
+    if (head.magic != CMS_STAT_HEAD_MAGIC || head.layout_ver != CMS_STAT_LAYOUT_VERSION) {
+        CMS_LOG_ERR("cms stat layout mismatch, disk layout_ver=%llu, expect=%u. rebuild gcc before start.",
+            (unsigned long long)head.layout_ver, (uint32)CMS_STAT_LAYOUT_VERSION);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t cms_init_stat(void)
 {
     g_stat = (cms_cluster_stat_t*)(CMS_ALIGN_ADDR_512(&g_cms_stat_buff));
     CM_ASSERT((char*)g_stat + sizeof(cms_cluster_stat_t) < (char*)(&g_cms_stat_buff) + sizeof(cms_stat_buff_t));
+    OG_RETURN_IFERR(cms_check_stat_layout());
 
     // init master lock
     OG_RETURN_IFERR(cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, "_master_lock",
@@ -650,6 +717,7 @@ status_t inc_stat_version(void)
     g_stat->head.data_ver++;
     g_stat->head.stat_ver++;
     g_stat->head.magic = CMS_STAT_HEAD_MAGIC;
+    g_stat->head.layout_ver = CMS_STAT_LAYOUT_VERSION;
 
     ret = stat_write(CMS_STAT_HEAD_POS, (char*)(&g_stat->head), sizeof(cms_cluster_stat_head_t));
     if (ret != OG_SUCCESS) {
@@ -1311,7 +1379,7 @@ status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
             for (;;) {
                 cms_res_t cur_res;
 
-                if (!cms_vip_desired_is_online(res_id) || cms_vip_desired_gen(res_id) != gen) {
+                if (!cms_vip_desired_is_online(res_id)) {
                     CMS_LOG_WAR("float-IP start preempted by stop, res_id=%u name=%s", res_id, res.name);
                     (void)cms_vip_do_stop(&res);
                     (void)cms_res_detect_offline(res_id, NULL);
@@ -1321,18 +1389,39 @@ status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
                     }
                     return OG_ERROR;
                 }
+                if (cms_vip_desired_gen(res_id) != gen) {
+                    /* Stop then start already raised Desired again. Keep run_node. */
+                    CMS_LOG_WAR("float-IP start superseded, desired still ONLINE, res_id=%u name=%s",
+                        res_id, res.name);
+                    return OG_ERROR;
+                }
                 if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS) {
                     break;
                 }
                 if ((poll % 20) == 0) {
                     CMS_LOG_INF("float-IP wait re-bind, res_id=%u name=%s poll=%u", res_id, res.name, poll);
                     (void)cms_vip_do_start(&res);
+                    if (cms_res_is_scanvip_res(&res)) {
+                        cms_scan_listener_refresh();
+                    }
                 }
                 if ((cm_now() - begin_time) > (uint64)wait_ms * MICROSECS_PER_MILLISEC) {
+                    cms_vip_conf_t conf;
+                    bool32 nic_up = OG_FALSE;
+
                     CMS_LOG_ERR("float-IP start timeout: IP not present, res_id=%u name=%s", res_id, res.name);
                     (void)cms_vip_do_stop(&res);
                     (void)cms_res_detect_offline(res_id, NULL);
-                    if (cms_get_res_by_id(res_id, &cur_res) == OG_SUCCESS &&
+                    if (cms_vip_load_conf(res.name, &conf) == OG_SUCCESS) {
+                        nic_up = cms_vip_nic_is_up(conf.nic);
+                    }
+                    /*
+                     * NIC still up: keep TARGET ONLINE and run_node so local
+                     * repair continues. Drift stays gated on NIC health.
+                     */
+                    if (cms_vip_desired_is_online(res_id) && nic_up) {
+                        (void)cms_res_started(res_id);
+                    } else if (cms_get_res_by_id(res_id, &cur_res) == OG_SUCCESS &&
                         cur_res.run_node == g_cms_param->node_id) {
                         (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
                     }
@@ -1347,12 +1436,17 @@ status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
             (void)cms_vip_do_stop(&res);
             return OG_ERROR;
         }
-        if (!cms_vip_desired_is_online(res_id) || cms_vip_desired_gen(res_id) != gen) {
+        if (!cms_vip_desired_is_online(res_id)) {
             CMS_LOG_WAR("float-IP start rolled back after IP up: stop won, res_id=%u name=%s",
                 res_id, res.name);
             (void)cms_vip_do_stop(&res);
             (void)cms_res_stopped(res_id);
             (void)cms_res_detect_offline(res_id, NULL);
+            return OG_ERROR;
+        }
+        if (cms_vip_desired_gen(res_id) != gen) {
+            CMS_LOG_WAR("float-IP start superseded after IP up, desired still ONLINE, res_id=%u name=%s",
+                res_id, res.name);
             return OG_ERROR;
         }
         if (cms_res_detect_online(res_id, NULL) != OG_SUCCESS) {
@@ -1402,7 +1496,6 @@ status_t cms_check_script_res_stat(cms_res_t res)
 {
     status_t res_status = OG_SUCCESS;
     status_t ret;
-    static uint8 g_vip_miss_streak[CMS_MAX_RESOURCE_COUNT] = {0};
 
     ret = cms_res_check(res.res_id, &res_status);
     if (ret != OG_SUCCESS) {
@@ -1423,29 +1516,16 @@ status_t cms_check_script_res_stat(cms_res_t res)
             /* Non-holder local miss is normal; do not detect_offline. */
             if (res.run_node != CMS_RES_INVALID_NODE_ID &&
                 res.run_node != g_cms_param->node_id) {
-                if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
-                    g_vip_miss_streak[res.res_id] = 0;
-                }
                 return OG_SUCCESS;
             }
             /* Start in flight (TARGET not ONLINE): skip detect_online/offline. */
             get_cur_res_stat(res.res_id, &cur_st);
             if (cur_st.target_stat != CMS_RES_ONLINE) {
-                if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
-                    g_vip_miss_streak[res.res_id] = 0;
-                }
                 return OG_ERROR;
             }
-            /* 3 misses required to avoid bind/check race flap. */
-            if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
-                g_vip_miss_streak[res.res_id]++;
-                if (g_vip_miss_streak[res.res_id] < 3) {
-                    CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                        "float-IP check miss (streak=%u), defer offline, res=%s",
-                        g_vip_miss_streak[res.res_id], res.name);
-                    return OG_ERROR;
-                }
-                g_vip_miss_streak[res.res_id] = 0;
+            /* Move in progress: source unbind is expected. Do not mark OFFLINE or repair yet. */
+            if (cms_vip_move_out(res.res_id)) {
+                return OG_ERROR;
             }
         }
         CMS_LOG_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
@@ -1453,9 +1533,6 @@ status_t cms_check_script_res_stat(cms_res_t res)
                           res.res_id, res.name, res.script, ret, res_status);
         cms_res_detect_offline(res.res_id, NULL);
         return OG_ERROR;
-    }
-    if (cms_res_is_float_ip_res(&res) && res.res_id < CMS_MAX_RESOURCE_COUNT) {
-        g_vip_miss_streak[res.res_id] = 0;
     }
 
     if (res_status == OG_TIMEDOUT) {
@@ -1586,6 +1663,13 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
         return OG_ERROR;
     }
 
+    /* A start that waited on the lock must not bind after another healthy node already holds it. */
+    if (cms_res_is_float_ip_res(&res) && cms_vip_peer_holder_healthy(res_id)) {
+        CMS_LOG_INF("float-IP skip stale start, peer holder healthy, res_id=%u name=%s", res_id, res.name);
+        cms_release_res_start_lock(res_id);
+        return OG_SUCCESS;
+    }
+
     get_cur_res_stat(res_id, &res_stat);
     if (res_stat.cur_stat == CMS_RES_ONLINE) {
         if (cms_res_is_float_ip_res(&res)) {
@@ -1675,7 +1759,7 @@ status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
     OG_RETURN_IFERR(cms_get_res_by_id(res_id, &res));
 
     /*
-     * Float-IP: mark TARGET=OFFLINE before unbinding so self-heal / vip_failover
+     * Float-IP: mark TARGET=OFFLINE before unbinding so self-heal
      * cannot observe "IP missing + TARGET=ONLINE" and auto-repair during stop.
      */
     if (cms_res_is_float_ip_res(&res) && need_write_disk == OG_TRUE) {
@@ -1881,6 +1965,72 @@ status_t cms_res_hb(uint32 res_id)
     cms_enque(&g_hb_aync_gap_que, node_hb_aync);
     cms_enque(&g_cms_inst->aync_write_que, node);
 
+    return OG_SUCCESS;
+}
+
+status_t cms_vip_publish_obs(uint32 res_id)
+{
+    cms_res_t res;
+    cms_vip_conf_t conf;
+    cms_res_stat_t *res_stat;
+    status_t chk = OG_ERROR;
+    bool32 nic_up = OG_FALSE;
+    uint8 addr_stat = CMS_VIP_ADDR_BAD;
+    date_t now_time;
+    static uint8 last_nic_ok[CMS_MAX_RESOURCE_COUNT];
+    static uint8 last_addr[CMS_MAX_RESOURCE_COUNT];
+    biqueue_node_t *node;
+    cms_packet_aync_write_t *msg;
+    biqueue_node_t *node_hb_aync;
+    cms_hb_aync_start_t *msg_hb_aync;
+
+    if (cms_get_res_by_id(res_id, &res) != OG_SUCCESS || !cms_res_is_float_ip_res(&res)) {
+        return OG_SUCCESS;
+    }
+    if (cms_stat_is_local_powering_off()) {
+        return OG_SUCCESS;
+    }
+
+    if (cms_vip_load_conf(res.name, &conf) == OG_SUCCESS) {
+        nic_up = cms_vip_nic_is_up(conf.nic);
+        if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS) {
+            addr_stat = CMS_VIP_ADDR_OK;
+        }
+    }
+
+    now_time = cm_now();
+    res_stat = CMS_CUR_RES_STAT(res_id);
+    cm_thread_lock(&g_res_session[res_id].lock);
+    if (res_id < CMS_MAX_RESOURCE_COUNT &&
+        (last_nic_ok[res_id] != (uint8)nic_up || last_addr[res_id] != addr_stat)) {
+        CMS_LOG_INF("float-IP obs res=%s nic_ok=%u addr=%u", res.name, (uint32)nic_up, addr_stat);
+        last_nic_ok[res_id] = (uint8)nic_up;
+        last_addr[res_id] = addr_stat;
+    }
+    res_stat->vip_addr_stat = addr_stat;
+    /* Refresh the healthy time only while the NIC is up. A down NIC leaves the old time. */
+    if (nic_up) {
+        res_stat->vip_obs_time = now_time;
+    }
+    cm_thread_unlock(&g_res_session[res_id].lock);
+
+    node = cms_que_alloc_node(sizeof(cms_packet_aync_write_t));
+    if (node == NULL) {
+        CMS_LOG_ERR("cms malloc msg cms_packet_aync_write_t failed.");
+        return OG_ERROR;
+    }
+    msg = (cms_packet_aync_write_t *)cms_que_node_data(node);
+    node_hb_aync = cms_que_alloc_node(sizeof(cms_hb_aync_start_t));
+    if (node_hb_aync == NULL) {
+        CMS_LOG_ERR("cms malloc msg cms_hb_aync_start_t failed.");
+        cms_que_free_node(node);
+        return OG_ERROR;
+    }
+    msg_hb_aync = (cms_hb_aync_start_t *)cms_que_node_data(node_hb_aync);
+    msg->res_id = res_id;
+    (void)cm_gettimeofday(&(msg_hb_aync->hb_time_aync_start));
+    cms_enque(&g_hb_aync_gap_que, node_hb_aync);
+    cms_enque(&g_cms_inst->aync_write_que, node);
     return OG_SUCCESS;
 }
 
@@ -2161,6 +2311,11 @@ status_t get_res_stat(uint32 node_id, uint32 res_id, cms_res_stat_t* res_stat)
     cms_res_stat_t res_cur_stat __attribute__((aligned(512)));
 
     cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(node_id, res_id);
+    if (res_stat_lock == NULL) {
+        CMS_LOG_ERR("get res stat lock failed, node_id=%u, res_id=%u.", node_id, res_id);
+        cm_thread_unlock(&g_node_lock[node_id]);
+        return OG_ERROR;
+    }
     if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_READ) != OG_SUCCESS) {
         CMS_LOG_ERR("cms_disk_lock timeout.");
         cm_thread_unlock(&g_node_lock[node_id]);
@@ -3248,6 +3403,11 @@ status_t cms_aync_update_res_hb(cms_res_stat_t *res_stat_disk, uint32 res_id)
     }
 
     cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(g_cms_param->node_id, res_id);
+    if (res_stat_lock == NULL) {
+        CMS_LOG_ERR("get res stat lock failed, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
+        cm_thread_unlock(&g_res_session[res_id].lock);
+        return OG_ERROR;
+    }
     if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
         CMS_LOG_ERR("cms_disk_lock timeout, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
         cm_thread_unlock(&g_res_session[res_id].lock);
@@ -3262,7 +3422,9 @@ status_t cms_aync_update_res_hb(cms_res_stat_t *res_stat_disk, uint32 res_id)
     }
     res_stat_disk->hb_time = res_stat->hb_time;
     res_stat_disk->last_check = res_stat->last_check;
-    // In this function, we simply update the hb_time and last_check.
+    res_stat_disk->vip_addr_stat = res_stat->vip_addr_stat;
+    res_stat_disk->vip_obs_time = res_stat->vip_obs_time;
+    /* Heartbeat write also persists the latest float-IP NIC healthy time and address observation. */
     CMS_LOG_DEBUG_INF("[CMS] cms aync update res hb, stat_ver=%llu, node_id=%u, "
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
@@ -3372,22 +3534,43 @@ status_t cms_update_disk_hb(void)
 
 status_t cms_server_stat(uint32 node_id, bool32* cms_online)
 {
+    /* -1 unknown, 0 offline, 1 online. Log only on transition to avoid VIP/SCAN
+     * arb hot-path flooding cms_srv.rlog (issue #537). */
+    static int8 last_online[CMS_MAX_NODE_COUNT];
+    static bool32 last_online_inited = OG_FALSE;
     cms_node_stat_t *node_stat;
     char disk_hb[32];
     char now_str[32];
+    bool32 online;
+    int8 cur;
+    uint32 i;
+
+    if (!last_online_inited) {
+        for (i = 0; i < CMS_MAX_NODE_COUNT; i++) {
+            last_online[i] = -1;
+        }
+        last_online_inited = OG_TRUE;
+    }
+
     node_stat = CMS_NODE_STAT(node_id);
     OG_RETURN_IFERR(cms_get_node_stat(node_id, (char *)node_stat));
 
     uint64_t now_time = cm_now();
     cms_date2str(node_stat->disk_hb, disk_hb, sizeof(disk_hb));
     cms_date2str(now_time, now_str, sizeof(now_str));
-    if (node_stat->disk_hb + g_cms_param->detect_disk_timeout * CMS_SECOND_TRANS_MICROSECOND > cm_now()) {
-        CMS_LOG_INF("node %u cms is online, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
-        *cms_online = OG_TRUE;
-        return OG_SUCCESS;
+    online = (node_stat->disk_hb + g_cms_param->detect_disk_timeout * CMS_SECOND_TRANS_MICROSECOND > cm_now()) ?
+        OG_TRUE : OG_FALSE;
+    *cms_online = online;
+    cur = online ? 1 : 0;
+
+    if (node_id < CMS_MAX_NODE_COUNT && last_online[node_id] != cur) {
+        if (online) {
+            CMS_LOG_INF("node %u cms is online, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
+        } else {
+            CMS_LOG_INF("node %u cms is offline, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
+        }
+        last_online[node_id] = cur;
     }
-    *cms_online = OG_FALSE;
-    CMS_LOG_INF("node %u cms is offline, last disk_hb %s, now time %s", node_id, disk_hb, now_str);
     return OG_SUCCESS;
 }
 

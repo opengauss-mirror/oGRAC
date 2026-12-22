@@ -194,12 +194,16 @@ static status_t cms_check_server_status(bool32 *is_start)
 int32 cms_server_start(int32 argc, char* argv[])
 {
     int32 err_code = 0;
-    char dev_type[CMS_DEV_TYPE_BUTT][CMS_MAX_INFO_LEN] = {{"SD"}, {"FILE"}, {"NFS"}, {"DBS"}};
+    char dev_type[][CMS_MAX_INFO_LEN] = {{"SD"}, {"FILE"}, {"NFS"}, {"DBS"}, {"LUN"}};
+    const char *gcc_type_name = "UNKNOWN";
     const char *err_msg = NULL;
+    if (g_cms_param->gcc_type >= CMS_DEV_TYPE_SD && g_cms_param->gcc_type <= CMS_DEV_TYPE_LUN) {
+        gcc_type_name = dev_type[g_cms_param->gcc_type - 1];
+    }
     cms_printf("NODE_ID     = %hu\n", g_cms_param->node_id);
     cms_printf("CMS_HOME    = %s\n", g_cms_param->cms_home);
     cms_printf("GCC_HOME    = %s\n", g_cms_param->gcc_home);
-    cms_printf("CMS GCC_TYPE:%s\n", dev_type[g_cms_param->gcc_type - 1]);
+    cms_printf("CMS GCC_TYPE:%s\n", gcc_type_name);
 #ifndef _WIN32
     cms_printf("VERSION     = %s\n", oGRACd_get_dbversion());
 #endif
@@ -1150,6 +1154,10 @@ static status_t cms_stat_from_server()
             cms_date2str(res_stat->hb_time, hb_time, sizeof(hb_time));
             cms_print_node_str(res->home_node, home_str, sizeof(home_str));
             cms_print_node_str(res->run_node, run_str, sizeof(run_str));
+            if (cm_now() > res_stat->last_check + res->hb_timeout * MICROSECS_PER_MILLISEC &&
+                res_stat->target_stat != CMS_RES_OFFLINE && res_stat->cur_stat != CMS_RES_OFFLINE) {
+                res_stat->cur_stat = CMS_RES_UNKNOWN;
+            }
             printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    show_node, res->name, cms_stat_str(res_stat->cur_stat), cms_stat_str(res_stat->pre_stat),
                    cms_stat_str(res_stat->target_stat), (int32)res_stat->work_stat, (int64)res_stat->session_id,
@@ -1231,6 +1239,10 @@ int32 cms_stat_cluster(int32 argc, char* argv[])
             cms_date2str(res_stat.hb_time, hb_time, sizeof(hb_time));
             cms_print_node_str(res->home_node, home_str, sizeof(home_str));
             cms_print_node_str(res->run_node, run_str, sizeof(run_str));
+            if (cm_now() > res_stat.last_check + res->hb_timeout * MICROSECS_PER_MILLISEC &&
+                res_stat.target_stat != CMS_RES_OFFLINE && res_stat.cur_stat != CMS_RES_OFFLINE) {
+                res_stat.cur_stat = CMS_RES_UNKNOWN;
+            }
             printf("%7u  %-10s%-8s%-12s%-14s%9d   %10lld   %11lld   %-9s%-11s%-11s%-24s%-24s%s\n",
                    show_node, res->name, cms_stat_str(res_stat.cur_stat), cms_stat_str(res_stat.pre_stat),
                    cms_stat_str(res_stat.target_stat), (int32)res_stat.work_stat, (int64)res_stat.session_id,

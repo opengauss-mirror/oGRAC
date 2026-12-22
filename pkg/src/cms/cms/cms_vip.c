@@ -19,16 +19,22 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include "cms_log_module.h"
 #include "cms_vip.h"
 #include "cms_param.h"
 #include "cms_stat.h"
+#include "cms_scan_listener.h"
 #include "cms_log.h"
+#include "cms_gcc.h"
+#include "cm_date.h"
 #include "cm_file.h"
 #include "cm_text.h"
 #include "securec.h"
@@ -261,6 +267,55 @@ status_t cms_vip_load_conf(const char *res_name, cms_vip_conf_t *conf)
         return OG_ERROR;
     }
     return OG_SUCCESS;
+}
+
+static bool32 cms_vip_nic_name_ok(const char *nic)
+{
+    uint32 i;
+
+    if (nic == NULL || nic[0] == '\0') {
+        return OG_FALSE;
+    }
+    for (i = 0; nic[i] != '\0'; i++) {
+        char c = nic[i];
+        if (i >= CMS_VIP_NIC_LEN) {
+            return OG_FALSE;
+        }
+        if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == ':')) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
+/*
+ * Same rule as openGauss CM IsNicAvailable(): the NIC is usable only when
+ * getifaddrs() reports both IFF_UP and IFF_RUNNING.
+ * Lookup is by the configured NIC name. VIP/SCAN observation is published
+ * even when this node does not currently hold the address.
+ */
+bool32 cms_vip_nic_is_up(const char *nic)
+{
+    struct ifaddrs *if_list = NULL;
+    struct ifaddrs *ifa;
+
+    if (!cms_vip_nic_name_ok(nic)) {
+        return OG_FALSE;
+    }
+    if (getifaddrs(&if_list) != 0) {
+        return OG_FALSE;
+    }
+    for (ifa = if_list; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, nic) != 0) {
+            continue;
+        }
+        if ((ifa->ifa_flags & IFF_UP) != 0 && (ifa->ifa_flags & IFF_RUNNING) != 0) {
+            freeifaddrs(if_list);
+            return OG_TRUE;
+        }
+    }
+    freeifaddrs(if_list);
+    return OG_FALSE;
 }
 
 bool32 cms_vip_addr_present(const cms_vip_conf_t *conf)
@@ -756,30 +811,24 @@ static bool32 cms_vip_alter_lsnr(const char *action, const char *vip)
 
 /*
  * Fixed listener policy (no configuration option):
- * - SCAN VIP: never modify instance LSNR_ADDR (SCAN Listener owns the port).
- * - Node VIP: only preferred home adds/removes LSNR_ADDR → drift = fail-fast, not service follow.
+ * - SCAN VIP: never ADD to LSNR_ADDR; on start/stop DELETE so ogracd cannot keep
+ *   zombie listens on SCAN VIP:port (blocks CMS SCAN listener + F1 GET probe).
+ * - Node VIP: only preferred home adds/removes LSNR_ADDR -> drift = fail-fast.
  */
-static bool32 cms_vip_lsnr_should_update(const cms_res_t *res, const cms_vip_conf_t *conf)
-{
-    if (res == NULL || conf == NULL) {
-        return OG_FALSE;
-    }
-    if (conf->is_scanvip) {
-        CMS_LOG_INF("VIP LSNR skipped (SCAN VIP), res=%s", res->name);
-        return OG_FALSE;
-    }
-    if (!cms_vip_is_home(res, conf)) {
-        CMS_LOG_INF("VIP LSNR skipped (not home, fail-fast), res=%s", res->name);
-        return OG_FALSE;
-    }
-    return OG_TRUE;
-}
-
 void cms_vip_lsnr_on_start(const cms_res_t *res, const cms_vip_conf_t *conf)
 {
     char data[CMS_PATH_BUFFER_SIZE];
 
-    if (!cms_vip_lsnr_should_update(res, conf)) {
+    if (res == NULL || conf == NULL) {
+        return;
+    }
+    if (conf->is_scanvip) {
+        CMS_LOG_INF("VIP LSNR reclaim DELETE for SCAN VIP, res=%s vip=%s", res->name, conf->vip);
+        (void)cms_vip_alter_lsnr("DELETE", conf->vip);
+        return;
+    }
+    if (!cms_vip_is_home(res, conf)) {
+        CMS_LOG_INF("VIP LSNR skipped (not home, fail-fast), res=%s", res->name);
         return;
     }
     if (cms_vip_alter_lsnr("ADD", conf->vip)) {
@@ -794,7 +843,16 @@ void cms_vip_lsnr_on_stop(const cms_res_t *res, const cms_vip_conf_t *conf)
 {
     char data[CMS_PATH_BUFFER_SIZE];
 
-    if (!cms_vip_lsnr_should_update(res, conf)) {
+    if (res == NULL || conf == NULL) {
+        return;
+    }
+    if (conf->is_scanvip) {
+        /* Keep ogracd off SCAN VIP:port after unbind / drift away. */
+        (void)cms_vip_alter_lsnr("DELETE", conf->vip);
+        return;
+    }
+    if (!cms_vip_is_home(res, conf)) {
+        CMS_LOG_INF("VIP LSNR skipped (not home, fail-fast), res=%s", res->name);
         return;
     }
     if (cms_vip_alter_lsnr("DELETE", conf->vip)) {
@@ -866,7 +924,23 @@ status_t cms_vip_do_check(const cms_res_t *res, status_t *res_status)
      * `cms res -start -node <peer>` short-circuited with "already started"
      * and SCAN rebalance could never move the VIP.
      */
-    *res_status = cms_vip_addr_present(&conf) ? OG_SUCCESS : OG_ERROR;
+    if (!cms_vip_addr_present(&conf)) {
+        *res_status = OG_ERROR;
+        return OG_SUCCESS;
+    }
+    /*
+     * SCAN VIP (F1): IP on NIC is not enough; require local SCAN listener
+     * bound on this VIP and answering a short GET probe. Avoids false ONLINE
+     * when ogracd occupies SCAN VIP:port.
+     */
+    if (conf.is_scanvip && !cms_scan_listener_ip_ready(conf.vip)) {
+        CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "SCANVIP check fail: IP present but listener not ready, res=%s vip=%s",
+            res->name, conf.vip);
+        *res_status = OG_ERROR;
+        return OG_SUCCESS;
+    }
+    *res_status = OG_SUCCESS;
     return OG_SUCCESS;
 }
 
@@ -895,6 +969,10 @@ void cms_vip_desired_set(uint32 res_id, bool32 online)
     if (res_id >= CMS_MAX_RESOURCE_COUNT) {
         return;
     }
+    /* Same state is not a new command. A repeated ONLINE must not preempt wait. */
+    if (g_cms_vip_desired_online[res_id] == online) {
+        return;
+    }
     g_cms_vip_desired_online[res_id] = online;
     g_cms_vip_desired_gen[res_id]++;
     CMS_LOG_INF("float-IP desired %s, res_id=%u gen=%llu",
@@ -917,4 +995,76 @@ uint64 cms_vip_desired_gen(uint32 res_id)
         return 0;
     }
     return g_cms_vip_desired_gen[res_id];
+}
+
+static bool32 g_cms_vip_start_inflight[CMS_MAX_RESOURCE_COUNT];
+
+void cms_vip_start_mark(uint32 res_id, bool32 inflight)
+{
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return;
+    }
+    g_cms_vip_start_inflight[res_id] = inflight ? OG_TRUE : OG_FALSE;
+}
+
+bool32 cms_vip_start_inflight(uint32 res_id)
+{
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return OG_FALSE;
+    }
+    return g_cms_vip_start_inflight[res_id];
+}
+
+bool32 cms_vip_peer_holder_healthy(uint32 res_id)
+{
+    cms_res_t res;
+    cms_res_stat_t st;
+    date_t now_time;
+
+    if (cms_get_res_by_id(res_id, &res) != OG_SUCCESS || !cms_res_is_float_ip_res(&res)) {
+        return OG_FALSE;
+    }
+    if (res.run_node == CMS_RES_INVALID_NODE_ID || res.run_node == g_cms_param->node_id ||
+        res.run_node >= CMS_MAX_NODE_COUNT) {
+        return OG_FALSE;
+    }
+    if (get_res_stat(res.run_node, res_id, &st) != OG_SUCCESS || st.vip_obs_time == 0) {
+        return OG_FALSE;
+    }
+    /* NIC healthy is not enough. A move unbinds the old holder while run_node is unchanged. */
+    if (st.cur_stat != CMS_RES_ONLINE || st.vip_addr_stat != CMS_VIP_ADDR_OK) {
+        return OG_FALSE;
+    }
+    now_time = cm_now();
+    return ((uint64)now_time < (uint64)st.vip_obs_time +
+        (uint64)CMS_VIP_NIC_OK_STALE_MS * MICROSECS_PER_MILLISEC) ? OG_TRUE : OG_FALSE;
+}
+
+#define CMS_VIP_MOVE_OUT_MS 20000
+static date_t g_cms_vip_move_out_since[CMS_MAX_RESOURCE_COUNT];
+
+void cms_vip_move_out_set(uint32 res_id, bool32 on)
+{
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return;
+    }
+    g_cms_vip_move_out_since[res_id] = on ? cm_now() : 0;
+}
+
+bool32 cms_vip_move_out(uint32 res_id)
+{
+    date_t since;
+
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return OG_FALSE;
+    }
+    since = g_cms_vip_move_out_since[res_id];
+    if (since == 0) {
+        return OG_FALSE;
+    }
+    if ((uint64)cm_now() > (uint64)since + (uint64)CMS_VIP_MOVE_OUT_MS * MICROSECS_PER_MILLISEC) {
+        g_cms_vip_move_out_since[res_id] = 0;
+        return OG_FALSE;
+    }
+    return OG_TRUE;
 }

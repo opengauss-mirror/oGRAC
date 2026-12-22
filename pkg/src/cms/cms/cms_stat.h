@@ -71,6 +71,7 @@ typedef struct st_cms_hb_aync_start_t {
     (CMS_MAX_NODE_COUNT * CMS_RES_STAT_MAX_RESOURCE_COUNT * CMS_DISK_LOCK_BLOCKS_SIZE)
 
 #define CMS_STAT_HEAD_MAGIC         (*((uint64*)"STATHEAD"))
+#define CMS_STAT_LAYOUT_VERSION     1
 #define CMS_RES_DATA_MAGIC          (*((uint64*)"RES_DATA"))
 #define CMS_RES_STAT_MAGIC          (*((uint64*)"RES_STAT"))
 #define CMS_REFORMER_MAGIC          (*((uint64*)"REFORMER"))
@@ -146,6 +147,12 @@ typedef union u_cms_res_stat_t {
         int32               restart_count;
         int64               restart_time;
         atomic32_t          checking;
+        uint8               vip_obs_pad0;
+        uint8               vip_addr_stat;
+        uint8               vip_obs_pad[6];
+        /* Last time the local VIP/SCAN NIC was observed healthy. */
+        int64               vip_obs_time;
+        int64               vip_obs_pad1;
     };
     char                placeholder[CMS_BLOCK_SIZE];
 }cms_res_stat_t;
@@ -204,7 +211,7 @@ CM_STATIC_ASSERT(DISK_LOCK_BODY_LEN >= sizeof(cms_res_reformer_t));
 typedef union st_cms_cluster_stat_head {
     struct {
         uint64              magic;
-        uint64              not_used;
+        uint64              layout_ver;
         uint64              data_ver;
         uint64              stat_ver;
     };
@@ -286,6 +293,7 @@ status_t cms_tool_connect(socket_t sock, cms_cli_msg_req_conn_t *req, cms_cli_ms
 status_t cms_res_dis_conn(const char* res_type, uint32 inst_id);
 status_t cms_res_set_workstat(const char* res_type, uint32 inst_id, uint8 work_stat);
 status_t cms_res_hb(uint32 res_id);
+status_t cms_vip_publish_obs(uint32 res_id);
 status_t cms_res_no_hb(uint32 res_id);
 status_t cms_res_detect_online(uint32 res_id, cms_res_stat_t *old_stat);
 status_t cms_res_detect_offline(uint32 res_id, cms_res_stat_t *old_stat);

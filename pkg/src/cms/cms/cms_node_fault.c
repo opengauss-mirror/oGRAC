@@ -74,6 +74,11 @@ status_t cms_node_all_res_offline(uint32 node_id, bool32 *stat_changed)
         CMS_SYNC_POINT_GLOBAL_END;
         cm_thread_lock(&g_node_lock[node_id]);
         cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(node_id, res_id);
+        if (res_stat_lock == NULL) {
+            CMS_LOG_ERR("get res stat lock failed, node_id=%u, res_id=%u.", node_id, res_id);
+            cm_thread_unlock(&g_node_lock[node_id]);
+            return OG_ERROR;
+        }
         if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
             CMS_LOG_ERR("cms_disk_lock timeout.");
             cm_thread_unlock(&g_node_lock[node_id]);

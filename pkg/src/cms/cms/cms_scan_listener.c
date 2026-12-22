@@ -15,7 +15,6 @@
  *   GET ogdb\n               -> REDIRECT <ip> <port>\n | ERROR ...
  *     (service name fixed to ogdb; other names still accepted if registered)
  *   REG <svc> <inst> <ip> <port> <sessions> <resp_ms> <tps>\n
- *     (legacy) REG ... <load>\n  -> sessions=load, resp_ms=0, tps=0
  *   UNREG <svc> <inst>\n     -> OK\n
  *   LIST\n                   -> multi-line registry dump (metrics)
  *
@@ -46,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,7 +65,7 @@ typedef struct st_cms_scan_endpoint {
     uint32 sessions;   /* LONG metric */
     uint32 resp_ms;    /* SHORT metric (avg exec ms) */
     uint32 tps;        /* throughput hint */
-    uint32 load;       /* legacy / selected metric snapshot for share% */
+    uint32 load;       /* selected metric snapshot for share% */
     bool32 used;
     time_t last_reg;
     uint64 redirect_count;
@@ -109,17 +109,13 @@ typedef struct st_cms_scan_ctx {
     cms_scan_node_vip_t node_vips[CMS_MAX_NODE_COUNT];
     uint32 node_vip_count;
     volatile bool32 refresh_req;
-    volatile bool32 admin_paused;
     volatile bool32 workers_started;
     cms_scan_clb_t clb_mode;
     uint32 ep_ttl_sec;
     uint32 rr_cursor;
     uint64 redirect_total;
     uint64 stale_evict_total;
-    uint64 accept_total;
-    uint64 serve_total;
     uint64 queue_drop_total;
-    uint64 drift_skip_total;
 } cms_scan_ctx_t;
 
 static cms_scan_ctx_t g_scan;
@@ -136,17 +132,36 @@ static status_t cms_scan_set_nonblock(int fd)
     return OG_SUCCESS;
 }
 
+/* Prevent ogracd/scripts forked from CMS from inheriting SCAN listen fds
+ * (SO_REUSEADDR + missing CLOEXEC -> ogracd steals VIP:port, F1 probe dies). */
+static status_t cms_scan_set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags < 0) {
+        return OG_ERROR;
+    }
+    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static int cms_scan_listen_on(const char *ip, uint16 port)
 {
     int sock;
     struct sockaddr_in addr;
     int on = 1;
 
+#if defined(SOCK_CLOEXEC)
+    sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     sock = socket(AF_INET, SOCK_STREAM, 0);
+#endif
     if (sock < 0) {
         CMS_LOG_ERR("scan listen socket failed errno=%d", errno);
         return -1;
     }
+    (void)cms_scan_set_cloexec(sock);
     (void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     if (memset_s(&addr, sizeof(addr), 0, sizeof(addr)) != EOK) {
         close(sock);
@@ -170,6 +185,7 @@ static int cms_scan_listen_on(const char *ip, uint16 port)
         return -1;
     }
     (void)cms_scan_set_nonblock(sock);
+    (void)cms_scan_set_cloexec(sock);
     CMS_LOG_INF("SCAN listener bound on %s:%u fd=%d", ip, (uint32)port, sock);
     return sock;
 }
@@ -231,7 +247,6 @@ static bool32 cms_scan_landing_redirectable(const char *ip)
         if (res.home_node >= CMS_MAX_NODE_COUNT ||
             res.run_node == CMS_RES_INVALID_NODE_ID ||
             res.run_node != res.home_node) {
-            g_scan.drift_skip_total++;
             CMS_LOG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
                 "SCAN skip drifted Node VIP landing=%s res=%s run=%u home=%u",
                 ip, res.name, res.run_node, res.home_node);
@@ -321,34 +336,61 @@ static void cms_scan_load_node_vip_map(void)
     }
 }
 
-static bool32 cms_scan_disable_file_exists(void)
+/* Soft bounds (cms_param-style clamp/default; scan.conf does not hard-fail load). */
+#define CMS_SCAN_TTL_MIN_SEC   3u
+#define CMS_SCAN_TTL_MAX_SEC   3600u
+#define CMS_SCAN_DEFAULT_TTL_SEC 5u
+#define CMS_SCAN_PORT_MIN      1024u
+#define CMS_SCAN_PORT_MAX      65535u
+#define CMS_SCAN_MS_PER_SEC    1000u
+#define CMS_SCAN_PROBE_TIMEOUT_US 300000
+
+static void cms_scan_trim_token(const char *v, char *buf, size_t buf_size)
 {
-    char path[CMS_FILE_NAME_BUFFER_SIZE];
-    if (g_cms_param == NULL) {
-        return OG_FALSE;
+    size_t i = 0;
+
+    if (buf == NULL || buf_size == 0) {
+        return;
     }
-    if (sprintf_s(path, sizeof(path), "%s/cfg/scan_listener.disable", g_cms_param->cms_home) < 0) {
-        return OG_FALSE;
+    buf[0] = '\0';
+    if (v == NULL) {
+        return;
     }
-    return cm_file_exist(path) ? OG_TRUE : OG_FALSE;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') {
+        v++;
+    }
+    while (*v != '\0' && *v != ' ' && *v != '\t' && *v != '\r' && *v != '\n' && i + 1 < buf_size) {
+        buf[i++] = *v++;
+    }
+    buf[i] = '\0';
 }
 
+/*
+ * Same soft style as original: known tokens -> mode; LONG / CLB_LONG / unknown -> LONG.
+ * Trim so " RR " still matches (align F4 token trim).
+ */
 static cms_scan_clb_t cms_scan_parse_clb(const char *v)
 {
-    if (v == NULL || v[0] == '\0') {
+    char tok[32];
+
+    cms_scan_trim_token(v, tok, sizeof(tok));
+    if (tok[0] == '\0') {
         return CMS_SCAN_CLB_LONG;
     }
-    if (cm_strcmpi(v, "RR") == 0 || cm_strcmpi(v, "CLB_RR") == 0) {
+    if (cm_strcmpi(tok, "RR") == 0 || cm_strcmpi(tok, "CLB_RR") == 0) {
         return CMS_SCAN_CLB_RR;
     }
-    if (cm_strcmpi(v, "SHORT") == 0 || cm_strcmpi(v, "CLB_SHORT") == 0 ||
-        cm_strcmpi(v, "SERVICE_TIME") == 0) {
+    if (cm_strcmpi(tok, "SHORT") == 0 || cm_strcmpi(tok, "CLB_SHORT") == 0 ||
+        cm_strcmpi(tok, "SERVICE_TIME") == 0) {
         return CMS_SCAN_CLB_SHORT;
     }
-    if (cm_strcmpi(v, "THROUGHPUT") == 0 || cm_strcmpi(v, "CLB_THROUGHPUT") == 0) {
+    if (cm_strcmpi(tok, "THROUGHPUT") == 0 || cm_strcmpi(tok, "CLB_THROUGHPUT") == 0) {
         return CMS_SCAN_CLB_THROUGHPUT;
     }
-    /* LONG / CLB_LONG / unknown -> Default */
+    if (cm_strcmpi(tok, "LONG") == 0 || cm_strcmpi(tok, "CLB_LONG") == 0) {
+        return CMS_SCAN_CLB_LONG;
+    }
+    CMS_LOG_WAR("scan.conf unknown SCAN_CLB_MODE=%s, fallback LONG", v);
     return CMS_SCAN_CLB_LONG;
 }
 
@@ -388,15 +430,10 @@ static void cms_scan_sync_binds(void)
     char want[CMS_SCAN_MAX_VIPS][CMS_SCAN_IP_LEN];
     uint32 want_n = 0;
 
-    g_scan.admin_paused = cms_scan_disable_file_exists();
-    if (g_scan.admin_paused) {
-        want_n = 0;
-    } else {
-        for (i = 0; i < g_scan.scan_vip_count; i++) {
-            if (cms_scan_local_holds_ip(g_scan.scan_vips[i])) {
-                (void)strcpy_s(want[want_n], CMS_SCAN_IP_LEN, g_scan.scan_vips[i]);
-                want_n++;
-            }
+    for (i = 0; i < g_scan.scan_vip_count; i++) {
+        if (cms_scan_local_holds_ip(g_scan.scan_vips[i])) {
+            (void)strcpy_s(want[want_n], CMS_SCAN_IP_LEN, g_scan.scan_vips[i]);
+            want_n++;
         }
     }
 
@@ -475,9 +512,6 @@ static void cms_scan_handle_reg(char *args)
     char inst[CMS_SCAN_NAME_LEN] = {0};
     char ip[CMS_SCAN_IP_LEN] = {0};
     uint32 port = 0;
-    uint32 a = 0;
-    uint32 b = 0;
-    uint32 c = 0;
     uint32 sessions = 0;
     uint32 resp_ms = 0;
     uint32 tps = 0;
@@ -485,24 +519,12 @@ static void cms_scan_handle_reg(char *args)
     uint32 i;
     int slot = -1;
 
-    /* New: REG svc inst ip port sessions resp_ms tps
-     * Legacy: REG svc inst ip port load
-     */
+    /* REG svc inst ip port sessions resp_ms tps */
     nfield = (uint32)sscanf_s(args, "%63s %63s %63s %u %u %u %u",
         svc, (uint32)sizeof(svc), inst, (uint32)sizeof(inst),
-        ip, (uint32)sizeof(ip), &port, &a, &b, &c);
-    if (nfield < 5) {
+        ip, (uint32)sizeof(ip), &port, &sessions, &resp_ms, &tps);
+    if (nfield < 7) {
         return;
-    }
-    if (nfield >= 7) {
-        sessions = a;
-        resp_ms = b;
-        tps = c;
-    } else {
-        /* legacy single load -> treat as sessions */
-        sessions = a;
-        resp_ms = 0;
-        tps = 0;
     }
     if (cm_strcmpi(ip, "127.0.0.1") == 0 || cm_strcmpi(ip, "0.0.0.0") == 0) {
         CMS_LOG_WAR("SCAN REG reject loopback landing svc=%s inst=%s", svc, inst);
@@ -799,7 +821,7 @@ static void cms_scan_serve_client(int cfd, const char *peer_ip)
         p++;
     }
     if (cm_strcmpni(p, "REG ", 4) == 0) {
-        (void)peer_ip; /* peer ACL removed; REG allowed from any source */
+        (void)peer_ip;
         cms_scan_handle_reg(p + 4);
         (void)cms_scan_reply(cfd, "OK\n");
     } else if (cm_strcmpni(p, "UNREG ", 6) == 0) {
@@ -817,7 +839,6 @@ static void cms_scan_serve_client(int cfd, const char *peer_ip)
         (void)cms_scan_reply(cfd, "ERROR unknown_cmd\n");
     }
     close(cfd);
-    g_scan.serve_total++;
 }
 
 static bool32 cms_scan_enqueue_job(int cfd, const char *peer_ip)
@@ -918,7 +939,6 @@ static void cms_scan_accept_once(void)
             if (cfd < 0) {
                 break;
             }
-            g_scan.accept_total++;
             (void)inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
             if (!cms_scan_enqueue_job(cfd, peer_ip)) {
                 g_scan.queue_drop_total++;
@@ -928,15 +948,60 @@ static void cms_scan_accept_once(void)
     }
 }
 
+static status_t cms_scan_load_conf(bool32 verbose);
+
+/* Close all listen sockets so sync_binds rebinds (e.g. after SCAN_PORT change). */
+static void cms_scan_close_all_binds(void)
+{
+    uint32 i;
+
+    cm_thread_lock(&g_scan.lock);
+    for (i = 0; i < CMS_SCAN_MAX_VIPS; i++) {
+        if (g_scan.binds[i].active) {
+            cms_scan_close_bind(&g_scan.binds[i]);
+        }
+    }
+    cm_thread_unlock(&g_scan.lock);
+}
+
+/*
+ * Re-read scan.conf into runtime, then rebind if needed.
+ * Used when SCAN VIP start/stop or check asks for a refresh.
+ */
+static void cms_scan_reload_conf_and_sync(void)
+{
+    uint16 old_port = g_scan.port;
+    bool32 old_enable = g_scan.enable;
+    cms_scan_clb_t old_clb = g_scan.clb_mode;
+    uint32 old_ttl = g_scan.ep_ttl_sec;
+    uint32 old_vip_n = g_scan.scan_vip_count;
+    bool32 changed;
+
+    (void)cms_scan_load_conf(OG_FALSE);
+    changed = (g_scan.port != old_port || g_scan.enable != old_enable ||
+        g_scan.clb_mode != old_clb || g_scan.ep_ttl_sec != old_ttl ||
+        g_scan.scan_vip_count != old_vip_n);
+    if (changed) {
+        CMS_LOG_INF("SCAN conf hot-reloaded enable=%u port=%u clb=%s ttl=%u vip_count=%u",
+            (uint32)g_scan.enable, (uint32)g_scan.port, cms_scan_clb_name(g_scan.clb_mode),
+            g_scan.ep_ttl_sec, g_scan.scan_vip_count);
+    }
+    if (g_scan.port != old_port || (!old_enable && g_scan.enable)) {
+        cms_scan_close_all_binds();
+    }
+    cms_scan_sync_binds();
+}
+
 static void cms_scan_mgr_entry(thread_t *thread)
 {
+    static uint32 tick = 0;
+
     cm_set_thread_name("scan_accept");
     while (!thread->closed) {
         if (g_scan.refresh_req) {
             g_scan.refresh_req = OG_FALSE;
-            cms_scan_sync_binds();
+            cms_scan_reload_conf_and_sync();
         } else {
-            static uint32 tick = 0;
             if ((tick++ % 25) == 0) {
                 cms_scan_sync_binds();
             }
@@ -1013,28 +1078,129 @@ static void cms_scan_stop_workers(void)
     g_scan.busy_workers = 0;
 }
 
-static status_t cms_scan_load_conf(void)
+static void cms_scan_reset_conf_defaults(void)
+{
+    g_scan.enable = OG_FALSE;
+    g_scan.port = CMS_SCAN_DEFAULT_PORT;
+    g_scan.scan_vip_count = 0;
+    g_scan.node_vip_count = 0;
+    g_scan.clb_mode = CMS_SCAN_CLB_LONG;
+    g_scan.ep_ttl_sec = CMS_SCAN_DEFAULT_TTL_SEC;
+    g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS;
+    cms_scan_load_node_vip_map();
+}
+
+static void cms_scan_apply_port(const char *v)
+{
+    int p = atoi(v);
+
+    /* Soft like cms _LOG_LEVEL: atoi + out-of-range -> default. */
+    if (p < (int)CMS_SCAN_PORT_MIN || p > (int)CMS_SCAN_PORT_MAX) {
+        CMS_LOG_WAR("scan.conf SCAN_PORT=%s out of [%u,%u], fallback %u",
+            v, CMS_SCAN_PORT_MIN, CMS_SCAN_PORT_MAX, (uint32)CMS_SCAN_DEFAULT_PORT);
+        g_scan.port = CMS_SCAN_DEFAULT_PORT;
+        return;
+    }
+    g_scan.port = (uint16)p;
+}
+
+static void cms_scan_apply_ttl(const char *k, const char *v)
+{
+    int ttl_i = atoi(v);
+    uint32 ttl;
+
+    /* Original: atoi + min clamp 3; also soft-clamp max. */
+    if (ttl_i < 0) {
+        ttl_i = 0;
+    }
+    ttl = (uint32)ttl_i;
+    if (cm_strcmpi(k, "SCAN_EP_TTL_MS") == 0) {
+        ttl = (ttl + CMS_SCAN_MS_PER_SEC - 1) / CMS_SCAN_MS_PER_SEC;
+    }
+    if (ttl < CMS_SCAN_TTL_MIN_SEC) {
+        ttl = CMS_SCAN_TTL_MIN_SEC;
+    }
+    if (ttl > CMS_SCAN_TTL_MAX_SEC) {
+        CMS_LOG_WAR("scan.conf %s=%s clamped to %u", k, v, CMS_SCAN_TTL_MAX_SEC);
+        ttl = CMS_SCAN_TTL_MAX_SEC;
+    }
+    g_scan.ep_ttl_sec = ttl;
+}
+
+static status_t cms_scan_apply_vip_map(const char *v)
+{
+    char *tok;
+    char *save = NULL;
+    char tmp[512];
+    char ip_tok[CMS_SCAN_IP_LEN];
+
+    if (strcpy_s(tmp, sizeof(tmp), v) != EOK) {
+        return OG_ERROR;
+    }
+    g_scan.scan_vip_count = 0;
+    tok = strtok_s(tmp, ",;", &save);
+    while (tok != NULL && g_scan.scan_vip_count < CMS_SCAN_MAX_VIPS) {
+        char *colon = strchr(tok, ':');
+        const char *ip = (colon != NULL) ? (colon + 1) : tok;
+
+        cms_scan_trim_token(ip, ip_tok, sizeof(ip_tok));
+        if (ip_tok[0] != '\0') {
+            if (strcpy_s(g_scan.scan_vips[g_scan.scan_vip_count], CMS_SCAN_IP_LEN, ip_tok) != EOK) {
+                return OG_ERROR;
+            }
+            g_scan.scan_vip_count++;
+        }
+        tok = strtok_s(NULL, ",;", &save);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t cms_scan_apply_conf_kv(const char *k, const char *v)
+{
+    if (cm_strcmpi(k, "ENABLE_SCAN") == 0) {
+        char etok[32];
+        cms_scan_trim_token(v, etok, sizeof(etok));
+        g_scan.enable = (cm_strcmpi(etok, "true") == 0 || cm_strcmpi(etok, "1") == 0 ||
+            cm_strcmpi(etok, "on") == 0 || cm_strcmpi(etok, "yes") == 0);
+        return OG_SUCCESS;
+    }
+    if (cm_strcmpi(k, "SCAN_PORT") == 0) {
+        cms_scan_apply_port(v);
+        return OG_SUCCESS;
+    }
+    if (cm_strcmpi(k, "SCAN_CLB_MODE") == 0 || cm_strcmpi(k, "CLB_MODE") == 0) {
+        g_scan.clb_mode = cms_scan_parse_clb(v);
+        return OG_SUCCESS;
+    }
+    if (cm_strcmpi(k, "SCAN_EP_TTL_SEC") == 0 || cm_strcmpi(k, "SCAN_EP_TTL_MS") == 0) {
+        cms_scan_apply_ttl(k, v);
+        return OG_SUCCESS;
+    }
+    if (cm_strcmpi(k, "SCAN_VIP_MAP") == 0 || cm_strcmpi(k, "SCAN_VIPS") == 0) {
+        return cms_scan_apply_vip_map(v);
+    }
+    /* SCAN_REG_ALLOW / SCAN_WORKER_N / SERVICE_CLB_* ignored (removed). */
+    return OG_SUCCESS;
+}
+
+static status_t cms_scan_load_conf(bool32 verbose)
 {
     char path[CMS_FILE_NAME_BUFFER_SIZE];
     char line[256];
     FILE *fp;
     errno_t err;
+    status_t ret = OG_SUCCESS;
 
-    g_scan.enable = OG_FALSE;
-    g_scan.port = CMS_SCAN_DEFAULT_PORT;
-    g_scan.scan_vip_count = 0;
-    g_scan.node_vip_count = 0;
-    g_scan.clb_mode = CMS_SCAN_CLB_LONG; /* Default */
-    g_scan.ep_ttl_sec = 5; /* default matches ~5 missed 1s REG heartbeats */
-    g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS; /* fixed; not configurable */
-    cms_scan_load_node_vip_map();
+    cms_scan_reset_conf_defaults();
 
     err = sprintf_s(path, sizeof(path), "%s/cfg/scan.conf", g_cms_param->cms_home);
     if (err == -1) {
         return OG_ERROR;
     }
     if (!cm_file_exist(path)) {
-        CMS_LOG_INF("scan.conf not found, SCAN listener disabled");
+        if (verbose) {
+            CMS_LOG_INF("scan.conf not found, SCAN listener disabled");
+        }
         return OG_SUCCESS;
     }
     fp = fopen(path, "r");
@@ -1044,10 +1210,8 @@ static status_t cms_scan_load_conf(void)
     }
     while (fgets(line, sizeof(line), fp) != NULL) {
         char *eq;
-        char *k;
-        char *v;
         char *nl = strchr(line, '\n');
-        if (nl) {
+        if (nl != NULL) {
             *nl = '\0';
         }
         if (line[0] == '#' || line[0] == '\0') {
@@ -1058,48 +1222,21 @@ static status_t cms_scan_load_conf(void)
             continue;
         }
         *eq = '\0';
-        k = line;
-        v = eq + 1;
-        if (cm_strcmpi(k, "ENABLE_SCAN") == 0) {
-            g_scan.enable = (cm_strcmpi(v, "true") == 0 || cm_strcmpi(v, "1") == 0 || cm_strcmpi(v, "on") == 0);
-        } else if (cm_strcmpi(k, "SCAN_PORT") == 0) {
-            g_scan.port = (uint16)atoi(v);
-        } else if (cm_strcmpi(k, "SCAN_CLB_MODE") == 0 || cm_strcmpi(k, "CLB_MODE") == 0) {
-            g_scan.clb_mode = cms_scan_parse_clb(v);
-        } else if (cm_strcmpi(k, "SCAN_EP_TTL_SEC") == 0 || cm_strcmpi(k, "SCAN_EP_TTL_MS") == 0) {
-            uint32 ttl = (uint32)atoi(v);
-            if (cm_strcmpi(k, "SCAN_EP_TTL_MS") == 0) {
-                ttl = (ttl + 999) / 1000;
-            }
-            if (ttl < 3) {
-                ttl = 3;
-            }
-            g_scan.ep_ttl_sec = ttl;
-        } else if (cm_strcmpi(k, "SCAN_VIP_MAP") == 0 || cm_strcmpi(k, "SCAN_VIPS") == 0) {
-            char *tok;
-            char *save = NULL;
-            char tmp[512];
-            MEMS_RETURN_IFERR(strcpy_s(tmp, sizeof(tmp), v));
-            tok = strtok_s(tmp, ",;", &save);
-            while (tok != NULL && g_scan.scan_vip_count < CMS_SCAN_MAX_VIPS) {
-                char *colon = strchr(tok, ':');
-                const char *ip = colon ? colon + 1 : tok;
-                while (*ip == ' ') {
-                    ip++;
-                }
-                MEMS_RETURN_IFERR(strcpy_s(g_scan.scan_vips[g_scan.scan_vip_count], CMS_SCAN_IP_LEN, ip));
-                g_scan.scan_vip_count++;
-                tok = strtok_s(NULL, ",;", &save);
-            }
+        ret = cms_scan_apply_conf_kv(line, eq + 1);
+        if (ret != OG_SUCCESS) {
+            break;
         }
-        /* SCAN_REG_ALLOW / SCAN_WORKER_N / SERVICE_CLB_* ignored (removed). */
     }
     (void)fclose(fp);
-    /* Always pin worker count; ignore any stale conf value. */
+    if (ret != OG_SUCCESS) {
+        return ret;
+    }
     g_scan.worker_n = CMS_SCAN_DEFAULT_WORKERS;
-    CMS_LOG_INF("SCAN conf loaded enable=%u port=%u vip_count=%u node_vip=%u clb=%s ttl=%u workers=%u(fixed)",
-        (uint32)g_scan.enable, (uint32)g_scan.port, g_scan.scan_vip_count, g_scan.node_vip_count,
-        cms_scan_clb_name(g_scan.clb_mode), g_scan.ep_ttl_sec, g_scan.worker_n);
+    if (verbose) {
+        CMS_LOG_INF("SCAN conf loaded enable=%u port=%u vip_count=%u node_vip=%u clb=%s ttl=%u workers=%u(fixed)",
+            (uint32)g_scan.enable, (uint32)g_scan.port, g_scan.scan_vip_count, g_scan.node_vip_count,
+            cms_scan_clb_name(g_scan.clb_mode), g_scan.ep_ttl_sec, g_scan.worker_n);
+    }
     return OG_SUCCESS;
 }
 
@@ -1111,7 +1248,7 @@ status_t cms_scan_listener_init(void)
         g_scan.binds[i].sock = -1;
     }
     cm_init_thread_lock(&g_scan.lock);
-    return cms_scan_load_conf();
+    return cms_scan_load_conf(OG_TRUE);
 }
 
 status_t cms_scan_listener_start(void)
@@ -1152,130 +1289,131 @@ void cms_scan_listener_refresh(void)
     g_scan.refresh_req = OG_TRUE;
 }
 
-void cms_scan_listener_admin_stop(void)
+/* Short GET probe: prove the peer speaks SCAN (not a bare ogracd on same port). */
+static bool32 cms_scan_probe_get(const char *ip, uint16 port)
 {
-    char path[CMS_FILE_NAME_BUFFER_SIZE];
-    FILE *fp;
+    int sock = -1;
+    struct sockaddr_in addr;
+    struct timeval tv;
+    fd_set wfds;
+    fd_set rfds;
+    int so_err = 0;
+    socklen_t so_len = sizeof(so_err);
+    char req[] = "GET ogdb\n";
+    char buf[128];
+    ssize_t n;
+    int flags;
 
-    if (g_cms_param == NULL) {
-        return;
+    if (ip == NULL || ip[0] == '\0' || port == 0) {
+        return OG_FALSE;
     }
-    if (sprintf_s(path, sizeof(path), "%s/cfg/scan_listener.disable", g_cms_param->cms_home) < 0) {
-        return;
+#if defined(SOCK_CLOEXEC)
+    sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    if (sock < 0) {
+        return OG_FALSE;
     }
-    fp = fopen(path, "w");
-    if (fp != NULL) {
-        (void)fprintf(fp, "paused_by_admin=1\n");
-        (void)fclose(fp);
+    if (sock >= FD_SETSIZE) {
+        close(sock);
+        return OG_FALSE;
     }
-    g_scan.admin_paused = OG_TRUE;
-    g_scan.refresh_req = OG_TRUE;
-    CMS_LOG_INF("SCAN listener admin stop (disable file)");
+    (void)cms_scan_set_cloexec(sock);
+    flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(sock);
+        return OG_FALSE;
+    }
+    if (memset_s(&addr, sizeof(addr), 0, sizeof(addr)) != EOK) {
+        close(sock);
+        return OG_FALSE;
+    }
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        close(sock);
+        return OG_FALSE;
+    }
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) {
+        close(sock);
+        return OG_FALSE;
+    }
+    FD_ZERO(&wfds);
+    FD_SET(sock, &wfds);
+    tv.tv_sec = 0;
+    tv.tv_usec = CMS_SCAN_PROBE_TIMEOUT_US;
+    if (select(sock + 1, NULL, &wfds, NULL, &tv) <= 0) {
+        close(sock);
+        return OG_FALSE;
+    }
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+        close(sock);
+        return OG_FALSE;
+    }
+    if (send(sock, req, sizeof(req) - 1, 0) != (ssize_t)(sizeof(req) - 1)) {
+        close(sock);
+        return OG_FALSE;
+    }
+    FD_ZERO(&rfds);
+    FD_SET(sock, &rfds);
+    tv.tv_sec = 0;
+    tv.tv_usec = CMS_SCAN_PROBE_TIMEOUT_US;
+    if (select(sock + 1, &rfds, NULL, NULL, &tv) <= 0) {
+        close(sock);
+        return OG_FALSE;
+    }
+    n = recv(sock, buf, sizeof(buf) - 1, 0);
+    close(sock);
+    if (n <= 0) {
+        return OG_FALSE;
+    }
+    buf[n] = '\0';
+    /* REDIRECT... or ERROR... both prove SCAN listener, not a DB handshake. */
+    if (cm_strcmpni(buf, "REDIRECT", 8) == 0 || cm_strcmpni(buf, "ERROR", 5) == 0) {
+        return OG_TRUE;
+    }
+    return OG_FALSE;
 }
 
-void cms_scan_listener_admin_start(void)
+bool32 cms_scan_listener_ip_ready(const char *ip)
 {
-    char path[CMS_FILE_NAME_BUFFER_SIZE];
-
-    if (g_cms_param == NULL) {
-        return;
-    }
-    if (sprintf_s(path, sizeof(path), "%s/cfg/scan_listener.disable", g_cms_param->cms_home) < 0) {
-        return;
-    }
-    if (cm_file_exist(path)) {
-        (void)cm_remove_file(path);
-    }
-    g_scan.admin_paused = OG_FALSE;
-    g_scan.refresh_req = OG_TRUE;
-    CMS_LOG_INF("SCAN listener admin start (disable file cleared)");
-}
-
-status_t cms_scan_listener_status(char *buf, uint32 buf_size)
-{
+    bool32 bound = OG_FALSE;
+    uint16 port = 0;
     uint32 i;
-    uint32 n = 0;
-    int32 wr;
-    uint32 off = 0;
-    char binds[256] = {0};
-    char eps[1536] = {0};
-    uint32 eoff = 0;
-    time_t now = time(NULL);
 
-    if (buf == NULL || buf_size == 0) {
-        return OG_ERROR;
+    if (ip == NULL || ip[0] == '\0') {
+        return OG_FALSE;
     }
-    g_scan.admin_paused = cms_scan_disable_file_exists();
+    /* SCAN not enabled: VIP check falls back to address only. */
+    if (!g_scan.enable) {
+        return OG_TRUE;
+    }
+
     cm_thread_lock(&g_scan.lock);
-    cms_scan_evict_stale_locked(now);
+    port = g_scan.port;
     for (i = 0; i < CMS_SCAN_MAX_VIPS; i++) {
-        int32 w;
-        if (!g_scan.binds[i].active) {
-            continue;
-        }
-        if (n > 0 && off + 1 < sizeof(binds)) {
-            binds[off++] = ',';
-            binds[off] = '\0';
-        }
-        w = sprintf_s(binds + off, sizeof(binds) - off, "%s", g_scan.binds[i].ip);
-        if (w > 0) {
-            off += (uint32)w;
-            n++;
-        }
-    }
-    for (i = 0; i < CMS_SCAN_MAX_SERVICES; i++) {
-        int32 w;
-        uint32 age;
-        uint32 metric;
-        if (!g_scan.eps[i].used) {
-            continue;
-        }
-        metric = cms_scan_metric_of(&g_scan.eps[i], g_scan.clb_mode);
-        age = (now >= g_scan.eps[i].last_reg) ? (uint32)(now - g_scan.eps[i].last_reg) : 0;
-        w = sprintf_s(eps + eoff, sizeof(eps) - eoff,
-            "  %s@%s -> %s:%u clb=%s sessions=%u resp_ms=%u tps=%u metric=%u age=%us redir=%llu\n",
-            g_scan.eps[i].service, g_scan.eps[i].instance, g_scan.eps[i].ip,
-            (uint32)g_scan.eps[i].port, cms_scan_clb_name(g_scan.clb_mode),
-            g_scan.eps[i].sessions, g_scan.eps[i].resp_ms, g_scan.eps[i].tps, metric, age,
-            (unsigned long long)g_scan.eps[i].redirect_count);
-        if (w > 0) {
-            eoff += (uint32)w;
-        }
-        if (eoff + 96 >= sizeof(eps)) {
+        if (g_scan.binds[i].active && g_scan.binds[i].sock >= 0 &&
+            cm_strcmpi(g_scan.binds[i].ip, ip) == 0) {
+            bound = OG_TRUE;
             break;
         }
     }
     cm_thread_unlock(&g_scan.lock);
 
-    wr = sprintf_s(buf, buf_size,
-        "SCAN listener: %s\n"
-        "Enable conf : %s\n"
-        "Admin paused: %s\n"
-        "Port        : %u\n"
-        "CLB mode    : %s\n"
-        "EP TTL sec  : %u\n"
-        "Workers     : %u (fixed; busy=%u queue=%u/%u)\n"
-        "Bound IPs   : %s\n"
-        "Accepts     : %llu\n"
-        "Serves      : %llu\n"
-        "Queue drops : %llu\n"
-        "Redirects   : %llu\n"
-        "Stale evict : %llu\n"
-        "Registry:\n%s",
-        (g_scan.enable && !g_scan.admin_paused && n > 0) ? "LISTENING" :
-            (g_scan.admin_paused ? "PAUSED" : (g_scan.enable ? "IDLE" : "DISABLED")),
-        g_scan.enable ? "true" : "false",
-        g_scan.admin_paused ? "true" : "false",
-        (uint32)g_scan.port,
-        cms_scan_clb_name(g_scan.clb_mode),
-        g_scan.ep_ttl_sec,
-        g_scan.worker_n, g_scan.busy_workers, g_scan.q_count, CMS_SCAN_QUEUE_DEPTH,
-        n > 0 ? binds : "-",
-        (unsigned long long)g_scan.accept_total,
-        (unsigned long long)g_scan.serve_total,
-        (unsigned long long)g_scan.queue_drop_total,
-        (unsigned long long)g_scan.redirect_total,
-        (unsigned long long)g_scan.stale_evict_total,
-        eoff > 0 ? eps : "  (empty)\n");
-    return (wr < 0) ? OG_ERROR : OG_SUCCESS;
+    if (!bound) {
+        /* Ask mgr to retry bind; caller will mark check fail until ready. */
+        g_scan.refresh_req = OG_TRUE;
+        return OG_FALSE;
+    }
+    if (port == 0) {
+        port = CMS_SCAN_DEFAULT_PORT;
+    }
+    if (!cms_scan_probe_get(ip, port)) {
+        CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "SCAN probe failed on %s:%u (bound but not answering GET)", ip, (uint32)port);
+        g_scan.refresh_req = OG_TRUE;
+        return OG_FALSE;
+    }
+    return OG_TRUE;
 }

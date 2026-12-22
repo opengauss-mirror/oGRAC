@@ -26,6 +26,8 @@
 #include "cm_kmc.h"
 #include "cm_encrypt.h"
 #include "cm_file_iofence.h"
+#include "cm_ip.h"
+#include "securec.h"
 
 
 config_item_t g_cms_params[] = {
@@ -72,6 +74,8 @@ config_item_t g_cms_params[] = {
     { "UDS_WORKER_THREAD_COUNT", OG_TRUE, ATTR_NONE, "20", NULL, NULL, "-", "[1,64]", "OG_TYPE_INTEGER", NULL, 0,
       EFFECT_REBOOT, CFG_INS, NULL, NULL },
     { "_SPLIT_BRAIN", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "-", "OG_TYPE_STRING", NULL, 0, EFFECT_REBOOT,
+      CFG_INS, NULL, NULL },
+    { "_CMS_GATEWAY_IP", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_STRING", NULL, 0, EFFECT_REBOOT,
       CFG_INS, NULL, NULL },
     { "_DETECT_DISK_TIMEOUT", OG_TRUE, ATTR_NONE, "3600", NULL, NULL, "-", "-", "OG_TYPE_INTEGER", NULL, 0,
       EFFECT_REBOOT, CFG_INS, NULL, NULL },
@@ -399,6 +403,83 @@ status_t cms_get_dbstor_config_value(config_t *cfg)
     return OG_ERROR;
 }
 
+static void cms_trim_token_inplace(char *tok)
+{
+    char *start;
+    char *end;
+    size_t len;
+
+    if (tok == NULL) {
+        return;
+    }
+    start = tok;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+        end--;
+    }
+    len = (size_t)(end - start);
+    if (start != tok && len > 0) {
+        if (memmove_s(tok, strlen(tok) + 1, start, len) != EOK) {
+            tok[0] = '\0';
+            return;
+        }
+    }
+    tok[len] = '\0';
+}
+
+/* Empty keeps original vote flow. Non-empty enables 2-node gateway arbitration. */
+static status_t cms_load_gateway_param(config_t *cfg)
+{
+    const char *value;
+    char tmp[CMS_PATH_BUFFER_SIZE];
+    char norm[CMS_PATH_BUFFER_SIZE];
+    char *tok;
+    char *save = NULL;
+    uint32 ip_cnt = 0;
+
+    g_param.gateway_ip[0] = '\0';
+    value = cm_get_config_value(cfg, "_CMS_GATEWAY_IP");
+    if (value == NULL || value[0] == '\0') {
+        return OG_SUCCESS;
+    }
+    if (strcpy_s(tmp, sizeof(tmp), value) != EOK) {
+        OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_GATEWAY_IP'");
+        return OG_ERROR;
+    }
+
+    norm[0] = '\0';
+    tok = strtok_s(tmp, ",", &save);
+    while (tok != NULL) {
+        cms_trim_token_inplace(tok);
+        if (tok[0] != '\0') {
+            if (!cm_check_ip_valid(tok)) {
+                CMS_LOG_ERR("invalid parameter value of '_CMS_GATEWAY_IP':%s", tok);
+                OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_GATEWAY_IP':%s", tok);
+                return OG_ERROR;
+            }
+            if (ip_cnt > 0 && strcat_s(norm, sizeof(norm), ",") != EOK) {
+                OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_GATEWAY_IP':%s", value);
+                return OG_ERROR;
+            }
+            if (strcat_s(norm, sizeof(norm), tok) != EOK) {
+                OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_GATEWAY_IP':%s", value);
+                return OG_ERROR;
+            }
+            ip_cnt++;
+        }
+        tok = strtok_s(NULL, ",", &save);
+    }
+    if (ip_cnt == 0 || strcpy_s(g_param.gateway_ip, sizeof(g_param.gateway_ip), norm) != EOK) {
+        OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_CMS_GATEWAY_IP':%s", value);
+        return OG_ERROR;
+    }
+    CMS_LOG_INF("cms gateway arbitration enabled, _CMS_GATEWAY_IP=%s", g_param.gateway_ip);
+    return OG_SUCCESS;
+}
+
 status_t cms_load_param(int64 *time_stamp)
 {
     char file_name[CMS_FILE_NAME_BUFFER_SIZE];
@@ -572,6 +653,8 @@ status_t cms_load_param(int64 *time_stamp)
         OG_THROW_ERROR(ERR_CTSTORE_INVALID_PARAM, "invalid parameter value of '_SPLIT_BRAIN':%s", value);
         return OG_ERROR;
     }
+
+    OG_RETURN_IFERR(cms_load_gateway_param(&cfg));
 
     value = cm_get_config_value(&cfg, "_DETECT_DISK_TIMEOUT");
     if (value == NULL || cm_str2uint32(value, &val_uint32) != OG_SUCCESS) {

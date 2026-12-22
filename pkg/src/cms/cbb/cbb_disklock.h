@@ -25,7 +25,7 @@
 #ifndef __CBB_DISKLOCK_H__
 #define __CBB_DISKLOCK_H__
 
-#define CM_MAX_DISKLOCK_COUNT (1000)
+#define CM_MAX_DISKLOCK_COUNT (8192)
 #define CM_MAX_PATH_SIZE (256)
 #define CM_MAX_INST_COUNT (64)
 

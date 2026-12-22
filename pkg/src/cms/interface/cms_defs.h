@@ -102,6 +102,7 @@
 #define CMS_RES_CHECK_INTERVAL          1000
 #define CMS_RES_RESTART_INTERVAL        45000
 #define CMS_RES_HB_TIMEOUT              10000
+#define CMS_VIP_RES_HB_TIMEOUT          5000
 #define CMS_REQUEST_STAT_TIMEOUT        200
 #define CMS_MAX_CMD_PARAM_COUNT         16
 #define CMS_HB_WORKER_FLAG              ((void*)1)

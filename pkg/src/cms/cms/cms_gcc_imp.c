@@ -667,7 +667,14 @@ static status_t cms_import_res_attrs(cms_gcc_t *gcc, cms_res_t *res)
     gcc_res->start_timeout = (res->start_timeout == 0) ? CMS_RES_START_TIMEOUT : res->start_timeout;
     gcc_res->stop_timeout = (res->stop_timeout == 0) ? CMS_RES_STOP_TIMEOUT : res->stop_timeout;
     gcc_res->check_timeout = (res->check_timeout == 0) ? CMS_RES_CHECK_TIMEOUT : res->check_timeout;
-    gcc_res->hb_timeout = (res->hb_timeout == 0) ? CMS_RES_HB_TIMEOUT : res->hb_timeout;
+    {
+        uint32 hb_dft = CMS_RES_HB_TIMEOUT;
+        if (cm_strcmpi(gcc_res->type, CMS_RES_TYPE_VIP) == 0 ||
+            cm_strcmpi(gcc_res->type, CMS_RES_TYPE_SCANVIP) == 0) {
+            hb_dft = CMS_VIP_RES_HB_TIMEOUT;
+        }
+        gcc_res->hb_timeout = (res->hb_timeout == 0) ? hb_dft : res->hb_timeout;
+    }
     gcc_res->check_interval = (res->check_interval == 0) ? CMS_RES_CHECK_INTERVAL : res->check_interval;
     gcc_res->restart_times = res->restart_times;
     gcc_res->home_node = res->home_node;

@@ -30,6 +30,7 @@
 #include "cms_log.h"
 #include "cms_disk_usage.h"
 #include "cms_vip.h"
+#include "cms_scan_listener.h"
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -39,13 +40,15 @@
 #endif
 
 #define PRINT_LEN 128
-/* Master relocates float-IP; intervals match former vip_failover.py. */
+/* Master relocates float-IP. */
 #define CMS_VIP_ARB_INTERVAL_MS        1000
 #define CMS_VIP_FAILBACK_DELAY_MS      (30 * 1000)
 #define CMS_VIP_UNHEALTHY_THRESHOLD    3
-#define CMS_VIP_SCAN_REBALANCE_DIFF    1
+#define CMS_VIP_STICKY_STALL_MULT      5
 /* Local IP missing on live holder: do not wait db/dss RESTART_INTERVAL (45s). */
 #define CMS_VIP_LOCAL_REPAIR_INTERVAL_MS 1000
+#define CMS_VIP_SCAN_REBALANCE_DIFF    1
+#define CMS_VIP_SCAN_REBALANCE_DELAY_MS (30 * 1000)
 void cms_date2str(date_t date, char* str, uint32 max_size);
 
 void cms_proc_msg_req_hb(cms_packet_head_t* msg)
@@ -121,8 +124,125 @@ static bool32 cms_vip_node_is_online(uint32 node_id)
     return online;
 }
 
+static bool32 cms_vip_node_voted_out(uint32 node_id)
+{
+    vote_result_ctx_t *vote_result;
+
+    if (g_cms_param->split_brain != CMS_OPEN_WITH_SPLIT_BRAIN) {
+        return OG_FALSE;
+    }
+    vote_result = get_current_vote_result();
+    if (vote_result == NULL || vote_result->vote_stat != VOTE_DONE) {
+        return OG_FALSE;
+    }
+    return is_node_in_cluster(node_id) ? OG_FALSE : OG_TRUE;
+}
+
+static bool32 cms_vip_obs_published(const cms_res_stat_t *st)
+{
+    return (st != NULL && st->vip_addr_stat != CMS_VIP_ADDR_UNKNOWN) ? OG_TRUE : OG_FALSE;
+}
+
+/* NIC is healthy only while GCC still has a healthy time newer than 5s. */
+static bool32 cms_vip_nic_healthy(const cms_res_stat_t *st, date_t now_time)
+{
+    if (st == NULL || st->vip_obs_time == 0) {
+        return OG_FALSE;
+    }
+    return ((uint64)now_time < (uint64)st->vip_obs_time +
+        (uint64)CMS_VIP_NIC_OK_STALE_MS * MICROSECS_PER_MILLISEC) ? OG_TRUE : OG_FALSE;
+}
+
+/*
+ * A node can hold this float-IP only when its NIC healthy time is still fresh.
+ * Before the first publish, fall back to CMS disk hb.
+ */
+static bool32 cms_vip_node_can_hold(const cms_res_t *res, uint32 node_id)
+{
+    cms_res_stat_t st;
+
+    if (res == NULL || node_id >= CMS_MAX_NODE_COUNT || cms_node_is_invalid(node_id)) {
+        return OG_FALSE;
+    }
+    if (cms_vip_node_voted_out(node_id)) {
+        return OG_FALSE;
+    }
+    if (get_res_stat(node_id, res->res_id, &st) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    if (!cms_vip_obs_published(&st)) {
+        return cms_vip_node_is_online(node_id);
+    }
+    return cms_vip_nic_healthy(&st, cm_now());
+}
+
+typedef enum e_cms_vip_holder_act {
+    CMS_VIP_HOLDER_HEALTHY = 0,
+    CMS_VIP_HOLDER_WAIT_LOCAL = 1,
+    CMS_VIP_HOLDER_RELOCATE = 2
+} cms_vip_holder_act_t;
+
+static cms_vip_holder_act_t cms_vip_holder_action(const cms_res_t *res, uint32 run)
+{
+    cms_res_stat_t st;
+    date_t now_time;
+
+    if (res == NULL || run == CMS_RES_INVALID_NODE_ID || run >= CMS_MAX_NODE_COUNT) {
+        return CMS_VIP_HOLDER_RELOCATE;
+    }
+    if (cms_vip_node_voted_out(run)) {
+        return CMS_VIP_HOLDER_RELOCATE;
+    }
+    if (get_res_stat(run, res->res_id, &st) != OG_SUCCESS) {
+        return CMS_VIP_HOLDER_RELOCATE;
+    }
+    now_time = cm_now();
+    if (!cms_vip_obs_published(&st)) {
+        if (cms_vip_node_is_online(run) &&
+            st.target_stat == CMS_RES_ONLINE && st.cur_stat == CMS_RES_ONLINE) {
+            return CMS_VIP_HOLDER_HEALTHY;
+        }
+        return CMS_VIP_HOLDER_RELOCATE;
+    }
+    if (!cms_vip_nic_healthy(&st, now_time)) {
+        CMS_LOG_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "VIP arb: holder NIC healthy time stale beyond %u ms, res %s run=%u",
+            (uint32)CMS_VIP_NIC_OK_STALE_MS, res->name, run);
+        return CMS_VIP_HOLDER_RELOCATE;
+    }
+    if (st.target_stat == CMS_RES_ONLINE && st.cur_stat == CMS_RES_ONLINE &&
+        st.vip_addr_stat == CMS_VIP_ADDR_OK) {
+        return CMS_VIP_HOLDER_HEALTHY;
+    }
+    /* NIC is up: stay on this holder and repair locally. Drift looks at NIC only. */
+    return CMS_VIP_HOLDER_WAIT_LOCAL;
+}
+
+/* Published NIC healthy time already older than 5s is a confirmed NIC fault. */
+static bool32 cms_vip_holder_nic_confirmed_bad(const cms_res_t *res, uint32 run)
+{
+    cms_res_stat_t st;
+
+    if (res == NULL || run == CMS_RES_INVALID_NODE_ID || run >= CMS_MAX_NODE_COUNT) {
+        return OG_FALSE;
+    }
+    if (get_res_stat(run, res->res_id, &st) != OG_SUCCESS) {
+        return OG_FALSE;
+    }
+    if (!cms_vip_obs_published(&st)) {
+        return OG_FALSE;
+    }
+    return cms_vip_nic_healthy(&st, cm_now()) ? OG_FALSE : OG_TRUE;
+}
+
 /* Optional one-shot placement hint from SCAN rebalance / sticky stall recovery. */
 static uint32 g_cms_vip_force_start_node[CMS_MAX_RESOURCE_COUNT];
+static uint32 g_cms_scan_reserve_node[CMS_MAX_RESOURCE_COUNT];
+static date_t g_cms_scan_reserve_time[CMS_MAX_RESOURCE_COUNT];
+static thread_lock_t g_cms_scan_place_lock;
+static bool32 g_cms_scan_place_lock_inited = OG_FALSE;
+static date_t g_cms_vip_last_scan_rebalance = 0;
+static date_t g_cms_scan_stable_since = 0;
 
 static void cms_vip_force_start_init_once(void)
 {
@@ -134,6 +254,12 @@ static void cms_vip_force_start_init_once(void)
     }
     for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
         g_cms_vip_force_start_node[i] = CMS_RES_INVALID_NODE_ID;
+        g_cms_scan_reserve_node[i] = CMS_RES_INVALID_NODE_ID;
+        g_cms_scan_reserve_time[i] = 0;
+    }
+    if (!g_cms_scan_place_lock_inited) {
+        cm_init_thread_lock(&g_cms_scan_place_lock);
+        g_cms_scan_place_lock_inited = OG_TRUE;
     }
     inited = OG_TRUE;
 }
@@ -153,7 +279,7 @@ static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
     cms_vip_force_start_init_once();
     force = (res->res_id < CMS_MAX_RESOURCE_COUNT) ? g_cms_vip_force_start_node[res->res_id] :
         CMS_RES_INVALID_NODE_ID;
-    if (force != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(force)) {
+    if (force != CMS_RES_INVALID_NODE_ID && cms_vip_node_can_hold(res, force)) {
         *target_node = force;
         g_cms_vip_force_start_node[res->res_id] = CMS_RES_INVALID_NODE_ID;
         CMS_LOG_INF("VIP start placement: force node %u, res %s", force, res->name);
@@ -163,14 +289,14 @@ static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
         g_cms_vip_force_start_node[res->res_id] = CMS_RES_INVALID_NODE_ID;
     }
 
-    if (cms_vip_node_is_online(res->home_node)) {
+    if (cms_vip_node_can_hold(res, res->home_node)) {
         *target_node = res->home_node;
         CMS_LOG_INF("VIP start placement: home_node %u online, res %s", res->home_node, res->name);
         return OG_TRUE;
     }
 
     /* home down: prefer previous run_node if still online (e.g. drifted copy still up). */
-    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(res->run_node)) {
+    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_can_hold(res, res->run_node)) {
         *target_node = res->run_node;
         CMS_LOG_INF("VIP start placement: home %u offline, use run_node %u, res %s",
             res->home_node, res->run_node, res->name);
@@ -179,7 +305,7 @@ static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
 
     node_count = cms_get_gcc_node_count();
     for (i = 0; i < node_count; i++) {
-        if (!cms_vip_node_is_online(i)) {
+        if (!cms_vip_node_can_hold(res, i)) {
             continue;
         }
         *target_node = i;
@@ -206,19 +332,26 @@ static bool32 cms_scanvip_pick_start_node(const cms_res_t *res, uint32 *target_n
         return OG_FALSE;
     }
     cms_vip_force_start_init_once();
+    cm_thread_lock(&g_cms_scan_place_lock);
     force = (res->res_id < CMS_MAX_RESOURCE_COUNT) ? g_cms_vip_force_start_node[res->res_id] :
         CMS_RES_INVALID_NODE_ID;
-    if (force != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(force)) {
+    if (force != CMS_RES_INVALID_NODE_ID && cms_vip_node_can_hold(res, force)) {
         *target_node = force;
         g_cms_vip_force_start_node[res->res_id] = CMS_RES_INVALID_NODE_ID;
+        if (res->res_id < CMS_MAX_RESOURCE_COUNT) {
+            g_cms_scan_reserve_node[res->res_id] = force;
+            g_cms_scan_reserve_time[res->res_id] = cm_now();
+        }
+        cm_thread_unlock(&g_cms_scan_place_lock);
         CMS_LOG_INF("SCANVIP start placement: force node %u, res %s", force, res->name);
         return OG_TRUE;
     }
     if (force != CMS_RES_INVALID_NODE_ID) {
         g_cms_vip_force_start_node[res->res_id] = CMS_RES_INVALID_NODE_ID;
     }
-    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(res->run_node)) {
+    if (res->run_node != CMS_RES_INVALID_NODE_ID && cms_vip_node_can_hold(res, res->run_node)) {
         *target_node = res->run_node;
+        cm_thread_unlock(&g_cms_scan_place_lock);
         CMS_LOG_INF("SCANVIP start placement: keep run_node %u, res %s", res->run_node, res->name);
         return OG_TRUE;
     }
@@ -226,22 +359,35 @@ static bool32 cms_scanvip_pick_start_node(const cms_res_t *res, uint32 *target_n
     node_count = cms_get_gcc_node_count();
     for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
         cms_res_t other;
+        uint32 load_node = CMS_RES_INVALID_NODE_ID;
         if (cms_get_res_by_id(i, &other) != OG_SUCCESS) {
             continue;
         }
         if (!cms_res_is_scanvip_res(&other)) {
             continue;
         }
-        /* Exclude self so a missing/restarting SCAN VIP is not charged to old holder. */
+        /* Exclude self; skip admin-stopped (desired OFFLINE) so they do not skew load. */
         if (other.res_id == res->res_id) {
             continue;
         }
+        if (!cms_vip_desired_is_online(other.res_id)) {
+            continue;
+        }
         if (other.run_node < CMS_MAX_NODE_COUNT) {
-            counts[other.run_node]++;
+            load_node = other.run_node;
+        } else if (other.res_id < CMS_MAX_RESOURCE_COUNT &&
+            g_cms_scan_reserve_node[other.res_id] < CMS_MAX_NODE_COUNT &&
+            g_cms_scan_reserve_time[other.res_id] != 0 &&
+            (uint64)cm_now() < (uint64)g_cms_scan_reserve_time[other.res_id] +
+                (uint64)CMS_VIP_SCAN_REBALANCE_DELAY_MS * MICROSECS_PER_MILLISEC) {
+            load_node = g_cms_scan_reserve_node[other.res_id];
+        }
+        if (load_node < CMS_MAX_NODE_COUNT) {
+            counts[load_node]++;
         }
     }
     for (i = 0; i < node_count; i++) {
-        if (!cms_vip_node_is_online(i)) {
+        if (!cms_vip_node_can_hold(res, i)) {
             continue;
         }
         if (counts[i] < best_cnt) {
@@ -250,12 +396,55 @@ static bool32 cms_scanvip_pick_start_node(const cms_res_t *res, uint32 *target_n
         }
     }
     if (best == CMS_RES_INVALID_NODE_ID) {
+        cm_thread_unlock(&g_cms_scan_place_lock);
         CMS_LOG_ERR("SCANVIP start placement: no online node for res %s", res->name);
         return OG_FALSE;
     }
     *target_node = best;
+    if (res->res_id < CMS_MAX_RESOURCE_COUNT) {
+        g_cms_scan_reserve_node[res->res_id] = best;
+        g_cms_scan_reserve_time[res->res_id] = cm_now();
+    }
+    cm_thread_unlock(&g_cms_scan_place_lock);
     CMS_LOG_INF("SCANVIP start placement: pick node %u (load=%u), res %s", best, best_cnt, res->name);
     return OG_TRUE;
+}
+
+static void cms_scan_reserve_clear(uint32 res_id)
+{
+    cms_vip_force_start_init_once();
+    if (res_id >= CMS_MAX_RESOURCE_COUNT) {
+        return;
+    }
+    cm_thread_lock(&g_cms_scan_place_lock);
+    g_cms_scan_reserve_node[res_id] = CMS_RES_INVALID_NODE_ID;
+    g_cms_scan_reserve_time[res_id] = 0;
+    cm_thread_unlock(&g_cms_scan_place_lock);
+}
+
+/*
+ * Exclusive clear during a move: unbind only. Do not set TARGET OFFLINE or clear run_node.
+ * The current holder is marked move-out so local repair does not bind the address back.
+ */
+static status_t cms_vip_exclusive_unbind(uint32 res_id)
+{
+    cms_res_t res;
+
+    if (cms_get_res_by_id(res_id, &res) != OG_SUCCESS || !cms_res_is_float_ip_res(&res)) {
+        return OG_ERROR;
+    }
+    if (res.run_node == g_cms_param->node_id) {
+        cms_vip_move_out_set(res_id, OG_TRUE);
+    }
+    (void)cms_vip_do_stop(&res);
+    /* Publish addr loss before the destination decides the old holder still owns the IP. */
+    (void)cms_vip_publish_obs(res_id);
+    if (cms_res_is_scanvip_res(&res)) {
+        cms_scan_listener_refresh();
+    }
+    CMS_LOG_INF("float-IP exclusive unbind, res_id=%u name=%s run_node=%u",
+        res_id, res.name, res.run_node);
+    return OG_SUCCESS;
 }
 
 /*
@@ -296,9 +485,26 @@ static void cms_vip_ensure_exclusive(const char *name, uint32 keep_node)
         if (i == g_cms_param->node_id) {
             uint32 res_id = CMS_MAX_RESOURCE_COUNT;
             if (cms_get_res_id_by_name(name, &res_id) == OG_SUCCESS) {
-                (void)cms_res_stop(res_id, OG_TRUE);
+                (void)cms_vip_exclusive_unbind(res_id);
             }
             continue;
+        }
+        /*
+         * Peer NIC healthy time has not been refreshed for 5s. Treat the NIC
+         * as abnormal and skip the MES stop, so a dead or isolated peer does
+         * not hold the local bind for the stop timeout.
+         */
+        {
+            uint32 res_id = CMS_MAX_RESOURCE_COUNT;
+            cms_res_stat_t peer_stat;
+
+            if (cms_get_res_id_by_name(name, &res_id) == OG_SUCCESS &&
+                get_res_stat(i, res_id, &peer_stat) == OG_SUCCESS &&
+                cms_vip_obs_published(&peer_stat) &&
+                !cms_vip_nic_healthy(&peer_stat, cm_now())) {
+                CMS_LOG_INF("VIP peer-stop %s skip node %u, nic healthy time stale", name, i);
+                continue;
+            }
         }
         /* best-effort peer stop; ignore failures (peer offline / already absent) */
         if (cms_msg_stop_res_send_to_other((uint16)i, &req.head, CMS_CMD_STOP_RES_TMOUT_MS, err_info,
@@ -347,7 +553,6 @@ static bool32 cms_vip_cluster_target_node(const char *name, bool32 for_start, ui
 static date_t g_cms_vip_failback_since[CMS_MAX_RESOURCE_COUNT] = {0};
 static uint32 g_cms_vip_unhealthy_cnt[CMS_MAX_RESOURCE_COUNT] = {0};
 static date_t g_cms_vip_last_arb_time = 0;
-static date_t g_cms_vip_last_scan_rebalance = 0;
 /* Admin `res -start -node X` sticks on X until cluster stop/start clears it. */
 static bool32 g_cms_vip_sticky_run[CMS_MAX_RESOURCE_COUNT] = {0};
 static uint32 g_cms_vip_sticky_node[CMS_MAX_RESOURCE_COUNT];
@@ -424,47 +629,109 @@ static void cms_vip_enqueue_cluster_start(const char *name)
     cms_enque(&g_cms_inst->recv_que, node);
 }
 
-static uint32 cms_scanvip_least_load_node(const cms_res_t *self, uint32 *out_load)
+/*
+ * Master-only float-IP arbitration:
+ *  - holder offline / missing -> cluster start (placement)
+ *  - Node VIP failback to home after delay
+ *  - SCAN VIP least-load rebalance only after every online SCAN is healthy
+ */
+static bool32 cms_scan_cluster_settled(void)
 {
-    uint32 node_count = cms_get_gcc_node_count();
+    uint32 i;
+
+    for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
+        cms_res_t res;
+        if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
+            continue;
+        }
+        if (!cms_vip_desired_is_online(res.res_id)) {
+            return OG_FALSE;
+        }
+        if (res.run_node == CMS_RES_INVALID_NODE_ID ||
+            cms_vip_holder_action(&res, res.run_node) != CMS_VIP_HOLDER_HEALTHY) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
+static void cms_scan_try_rebalance(date_t now_time)
+{
     uint32 counts[CMS_MAX_NODE_COUNT] = {0};
+    uint32 node_count = cms_get_gcc_node_count();
     uint32 i;
     uint32 best = CMS_RES_INVALID_NODE_ID;
     uint32 best_cnt = 0xFFFFFFFF;
+    uint32 heavy = CMS_RES_INVALID_NODE_ID;
+    uint32 heavy_cnt = 0;
+    uint32 pick_res = CMS_MAX_RESOURCE_COUNT;
+    cms_res_t pick;
+
+    if (!cms_scan_cluster_settled()) {
+        g_cms_scan_stable_since = 0;
+        return;
+    }
+    if (g_cms_scan_stable_since == 0) {
+        g_cms_scan_stable_since = now_time;
+        return;
+    }
+    if ((uint64)now_time < (uint64)g_cms_scan_stable_since +
+        (uint64)CMS_VIP_SCAN_REBALANCE_DELAY_MS * MICROSECS_PER_MILLISEC) {
+        return;
+    }
+    if (g_cms_vip_last_scan_rebalance != 0 &&
+        (uint64)now_time < (uint64)g_cms_vip_last_scan_rebalance +
+            (uint64)CMS_VIP_SCAN_REBALANCE_DELAY_MS * MICROSECS_PER_MILLISEC) {
+        return;
+    }
 
     for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
-        cms_res_t other;
-        if (cms_get_res_by_id(i, &other) != OG_SUCCESS || !cms_res_is_scanvip_res(&other)) {
+        cms_res_t res;
+        if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
             continue;
         }
-        if (self != NULL && other.res_id == self->res_id) {
-            continue;
-        }
-        if (other.run_node < CMS_MAX_NODE_COUNT) {
-            counts[other.run_node]++;
+        if (res.run_node < CMS_MAX_NODE_COUNT) {
+            counts[res.run_node]++;
         }
     }
     for (i = 0; i < node_count; i++) {
-        if (!cms_vip_node_is_online(i)) {
+        if (cms_node_is_invalid(i)) {
             continue;
         }
         if (counts[i] < best_cnt) {
             best_cnt = counts[i];
             best = i;
         }
+        if (counts[i] > heavy_cnt) {
+            heavy_cnt = counts[i];
+            heavy = i;
+        }
     }
-    if (out_load != NULL) {
-        *out_load = (best == CMS_RES_INVALID_NODE_ID) ? 0 : best_cnt;
+    if (best == CMS_RES_INVALID_NODE_ID || heavy == CMS_RES_INVALID_NODE_ID || best == heavy ||
+        heavy_cnt <= best_cnt + CMS_VIP_SCAN_REBALANCE_DIFF) {
+        return;
     }
-    return best;
+    for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
+        if (cms_get_res_by_id(i, &pick) != OG_SUCCESS || !cms_res_is_scanvip_res(&pick)) {
+            continue;
+        }
+        if (pick.run_node == heavy && cms_vip_node_can_hold(&pick, best)) {
+            pick_res = i;
+            break;
+        }
+    }
+    if (pick_res == CMS_MAX_RESOURCE_COUNT) {
+        return;
+    }
+    CMS_LOG_INF("VIP arb: SCAN rebalance %s %u(load=%u) -> %u(load=%u)",
+        pick.name, heavy, heavy_cnt, best, best_cnt);
+    g_cms_vip_last_scan_rebalance = now_time;
+    g_cms_scan_stable_since = now_time;
+    cms_vip_force_start_init_once();
+    g_cms_vip_force_start_node[pick.res_id] = best;
+    cms_vip_enqueue_cluster_start(pick.name);
 }
 
-/*
- * Master-only float-IP arbitration (replaces vip_failover.py decision path):
- *  - holder offline / missing -> cluster start (placement)
- *  - Node VIP failback to home after delay
- *  - SCAN least-load rebalance when imbalance > 1
- */
 static void cms_vip_arbitrate(void)
 {
     bool32 is_master = OG_FALSE;
@@ -485,7 +752,6 @@ static void cms_vip_arbitrate(void)
     for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
         cms_res_t res;
         uint32 run;
-        uint32 ideal = CMS_RES_INVALID_NODE_ID;
         bool32 holder_ok;
 
         if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_float_ip_res(&res)) {
@@ -498,20 +764,34 @@ static void cms_vip_arbitrate(void)
         }
 
         run = res.run_node;
-        holder_ok = (run != CMS_RES_INVALID_NODE_ID && cms_vip_node_is_online(run)) ? OG_TRUE : OG_FALSE;
+        /*
+         * Relocate only when the holder NIC is abnormal, voted out, or has no
+         * run_node. A healthy NIC keeps WAIT_LOCAL while the resource is repaired.
+         */
+        holder_ok = OG_FALSE;
+        if (run != CMS_RES_INVALID_NODE_ID) {
+            cms_vip_holder_act_t act = cms_vip_holder_action(&res, run);
+            if (act == CMS_VIP_HOLDER_HEALTHY) {
+                holder_ok = OG_TRUE;
+            } else if (act == CMS_VIP_HOLDER_WAIT_LOCAL) {
+                g_cms_vip_unhealthy_cnt[i] = 0;
+                continue;
+            }
+        }
         if (!holder_ok) {
             uint32 sticky_node = (i < CMS_MAX_RESOURCE_COUNT) ? g_cms_vip_sticky_node[i] : CMS_RES_INVALID_NODE_ID;
 
             /* Sticky start in flight: wait sticky node; do not relocate to home. */
             if (g_cms_vip_sticky_run[i] && sticky_node < CMS_MAX_NODE_COUNT &&
-                cms_vip_node_is_online(sticky_node)) {
+                cms_vip_node_can_hold(&res, sticky_node)) {
                 if (g_cms_vip_unhealthy_cnt[i] == 0 ||
                     (g_cms_vip_unhealthy_cnt[i] % CMS_VIP_UNHEALTHY_THRESHOLD) == 0) {
-                    CMS_LOG_INF("VIP arb: sticky node %u online, wait admin start, res %s (run=%u)",
+                    CMS_LOG_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                        "VIP arb: sticky node %u online, wait admin start, res %s (run=%u)",
                         sticky_node, res.name, run);
                 }
                 g_cms_vip_unhealthy_cnt[i]++;
-                if (g_cms_vip_unhealthy_cnt[i] >= CMS_VIP_UNHEALTHY_THRESHOLD * 5) {
+                if (g_cms_vip_unhealthy_cnt[i] >= CMS_VIP_UNHEALTHY_THRESHOLD * CMS_VIP_STICKY_STALL_MULT) {
                     CMS_LOG_WAR("VIP arb: sticky start stalled, force sticky node %u, res %s",
                         sticky_node, res.name);
                     g_cms_vip_unhealthy_cnt[i] = 0;
@@ -522,11 +802,19 @@ static void cms_vip_arbitrate(void)
                 }
                 continue;
             }
-            g_cms_vip_unhealthy_cnt[i]++;
-            if (g_cms_vip_unhealthy_cnt[i] < CMS_VIP_UNHEALTHY_THRESHOLD) {
-                continue;
+            /*
+             * The 5s NIC healthy-time window already confirms the fault.
+             * Relocate immediately instead of adding the generic 3 arb checks.
+             */
+            if (!cms_vip_holder_nic_confirmed_bad(&res, run)) {
+                g_cms_vip_unhealthy_cnt[i]++;
+                if (g_cms_vip_unhealthy_cnt[i] < CMS_VIP_UNHEALTHY_THRESHOLD) {
+                    continue;
+                }
+                CMS_LOG_WAR("VIP arb: holder offline for %s (run=%u), relocate", res.name, run);
+            } else {
+                CMS_LOG_WAR("VIP arb: holder NIC healthy time stale for %s (run=%u), relocate", res.name, run);
             }
-            CMS_LOG_WAR("VIP arb: holder offline for %s (run=%u), relocate", res.name, run);
             g_cms_vip_unhealthy_cnt[i] = 0;
             g_cms_vip_failback_since[i] = 0;
             cms_vip_enqueue_cluster_start(res.name);
@@ -534,7 +822,7 @@ static void cms_vip_arbitrate(void)
         }
         g_cms_vip_unhealthy_cnt[i] = 0;
 
-        if (cms_res_is_vip_res(&res) && cms_vip_node_is_online(res.home_node) && run != res.home_node) {
+        if (cms_res_is_vip_res(&res) && cms_vip_node_can_hold(&res, res.home_node) && run != res.home_node) {
             if (g_cms_vip_sticky_run[i]) {
                 g_cms_vip_failback_since[i] = 0;
                 continue;
@@ -555,49 +843,9 @@ static void cms_vip_arbitrate(void)
             continue;
         }
         g_cms_vip_failback_since[i] = 0;
-
-        if (cms_res_is_scanvip_res(&res)) {
-            uint32 best_load = 0;
-            uint32 cur_load = 0;
-            uint32 j;
-
-            ideal = cms_scanvip_least_load_node(&res, &best_load);
-            if (ideal == CMS_RES_INVALID_NODE_ID || ideal == run) {
-                continue;
-            }
-            for (j = 0; j < CMS_MAX_RESOURCE_COUNT; j++) {
-                cms_res_t other;
-                if (cms_get_res_by_id(j, &other) != OG_SUCCESS || !cms_res_is_scanvip_res(&other)) {
-                    continue;
-                }
-                if (other.res_id == res.res_id) {
-                    continue;
-                }
-                if (other.run_node == run) {
-                    cur_load++;
-                }
-            }
-            /* Include self once for imbalance check (others already counted). */
-            cur_load++;
-            if (cur_load <= best_load + CMS_VIP_SCAN_REBALANCE_DIFF) {
-                continue;
-            }
-            if (g_cms_vip_last_scan_rebalance != 0 &&
-                (uint64)now_time < (uint64)g_cms_vip_last_scan_rebalance +
-                    (uint64)CMS_VIP_FAILBACK_DELAY_MS * MICROSECS_PER_MILLISEC) {
-                continue;
-            }
-            CMS_LOG_INF("VIP arb: SCAN rebalance %s %u(load=%u) -> %u(load=%u)",
-                res.name, run, cur_load, ideal, best_load);
-            g_cms_vip_last_scan_rebalance = now_time;
-            /* Keep run_node until move succeeds; force_start hints the target. */
-            cms_vip_force_start_init_once();
-            if (res.res_id < CMS_MAX_RESOURCE_COUNT) {
-                g_cms_vip_force_start_node[res.res_id] = ideal;
-            }
-            cms_vip_enqueue_cluster_start(res.name);
-        }
     }
+
+    cms_scan_try_rebalance(now_time);
 }
 
 status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 err_info_len)
@@ -627,6 +875,9 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
             ret = cms_start_res_node(src_msg, err_info, err_info_len);
             if (ret == OG_SUCCESS) {
                 g_cms_vip_suppress_sticky = OG_FALSE;
+                if (cms_res_is_scanvip_res(&vip_res)) {
+                    cms_scan_reserve_clear(vip_res.res_id);
+                }
                 CMS_LOG_INF("start VIP res succ on node %u", vip_target);
                 return OG_SUCCESS;
             }
@@ -636,16 +887,20 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
                 uint32 try_node;
                 uint32 n;
 
-                if (prev != CMS_RES_INVALID_NODE_ID && prev != vip_target && cms_vip_node_is_online(prev)) {
+                if (prev != CMS_RES_INVALID_NODE_ID && prev != vip_target &&
+                    cms_vip_node_can_hold(&vip_res, prev)) {
                     CMS_LOG_WAR("float-IP fallback to previous run_node %u, res %s", prev, req->name);
                     req->target_node = (uint16)prev;
                     if (cms_start_res_node(src_msg, err_info, err_info_len) == OG_SUCCESS) {
                         g_cms_vip_suppress_sticky = OG_FALSE;
+                        if (cms_res_is_scanvip_res(&vip_res)) {
+                            cms_scan_reserve_clear(vip_res.res_id);
+                        }
                         return OG_SUCCESS;
                     }
                 }
                 if (cms_res_is_vip_res(&vip_res) && vip_res.home_node != vip_target &&
-                    cms_vip_node_is_online(vip_res.home_node)) {
+                    cms_vip_node_can_hold(&vip_res, vip_res.home_node)) {
                     CMS_LOG_WAR("float-IP fallback to home %u, res %s", vip_res.home_node, req->name);
                     req->target_node = (uint16)vip_res.home_node;
                     if (cms_start_res_node(src_msg, err_info, err_info_len) == OG_SUCCESS) {
@@ -656,7 +911,7 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
                 for (n = 0; n < node_count; n++) {
                     try_node = n;
                     if (try_node == vip_target || cms_node_is_invalid(try_node) ||
-                        !cms_vip_node_is_online(try_node)) {
+                        !cms_vip_node_can_hold(&vip_res, try_node)) {
                         continue;
                     }
                     if (try_node == prev ||
@@ -667,11 +922,17 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
                     req->target_node = (uint16)try_node;
                     if (cms_start_res_node(src_msg, err_info, err_info_len) == OG_SUCCESS) {
                         g_cms_vip_suppress_sticky = OG_FALSE;
+                        if (cms_res_is_scanvip_res(&vip_res)) {
+                            cms_scan_reserve_clear(vip_res.res_id);
+                        }
                         return OG_SUCCESS;
                     }
                 }
             }
             g_cms_vip_suppress_sticky = OG_FALSE;
+            if (cms_res_is_scanvip_res(&vip_res)) {
+                cms_scan_reserve_clear(vip_res.res_id);
+            }
             return ret;
         }
     }
@@ -975,7 +1236,14 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
             CMS_LOG_INF("float-IP skip LOCAL_REPAIR start, desired OFFLINE, res %s", req->name);
             return OG_SUCCESS;
         }
+        if (req->timeout == CMS_RES_RESTART_INTERVAL &&
+            req->target_node == g_cms_param->node_id &&
+            cms_vip_start_inflight(res_id)) {
+            CMS_LOG_INF("float-IP skip LOCAL_REPAIR start, start already in flight, res %s", req->name);
+            return OG_SUCCESS;
+        }
 
+        cms_vip_start_mark(res_id, OG_TRUE);
         cms_vip_desired_set(res_id, OG_TRUE);
         if (!g_cms_vip_suppress_sticky && req->scope == CMS_MSG_SCOPE_NODE &&
             req->target_node != OG_MAX_UINT16 &&
@@ -988,20 +1256,28 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
             status_t chk = OG_ERROR;
 
             ret = cms_start_res_remote(msg, res_id, err_info);
+            cms_vip_start_mark(res_id, OG_FALSE);
             if (ret != OG_SUCCESS) {
                 return ret;
             }
-            /* Peer start won; drop residual local IP without clearing run_node. */
+            /*
+             * Peer start won: only drop residual local IP.
+             * Do NOT cms_res_stopped / detect_offline here; those flip cluster
+             * Target/Status to OFFLINE and race the peer ONLINE (issue #534).
+             */
             if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS) {
                 CMS_LOG_INF("float-IP still local after remote start, del local IP %s", req->name);
+                cms_vip_move_out_set(res_id, OG_TRUE);
                 (void)cms_vip_do_stop(&res);
-                (void)cms_res_stopped(res_id);
-                (void)cms_res_detect_offline(res_id, NULL);
             }
             return OG_SUCCESS;
         }
         cms_vip_ensure_exclusive(req->name, keep);
-        return cms_start_res_local(res_id, req->timeout, err_info);
+        /* This node is taking the address. Drop any previous move-out mark. */
+        cms_vip_move_out_set(res_id, OG_FALSE);
+        ret = cms_start_res_local(res_id, req->timeout, err_info);
+        cms_vip_start_mark(res_id, OG_FALSE);
+        return ret;
     }
     if (req->target_node != OG_MAX_UINT16 && g_cms_param->node_id != req->target_node) {
         ret = cms_start_res_remote(msg, res_id, err_info);
@@ -1515,6 +1791,10 @@ status_t cms_stop_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_in
     }
     if (req->scope == CMS_MSG_SCOPE_FLOATIP_FENCE) {
         return cms_stop_res_local(res_id, err_info);
+    }
+    /* Move/exclusive clear: drop the local address only. Keep TARGET, Desired and run_node. */
+    if (req->scope == CMS_MSG_SCOPE_NODE_EXCLUSIVE) {
+        return cms_vip_exclusive_unbind(res_id);
     }
     if (req->target_node != OG_MAX_UINT16 && g_cms_param->node_id != req->target_node) {
         ret = cms_stop_res_remote(msg, res_id, err_info);
@@ -5008,20 +5288,31 @@ static void cms_stat_chg_restart_res(cms_res_t res, cms_res_stat_t stat, date_t 
     {
         bool32 can_restart = (res.script[0] != '\0' || cms_res_is_float_ip_res(&res)) ? OG_TRUE : OG_FALSE;
         bool32 local_holder = OG_TRUE;
+        bool32 restart_left = (stat.restart_count == -1 || stat.restart_count > 0) ? OG_TRUE : OG_FALSE;
 
         /* Float-IP: local holder self-heals; cross-node moves use cms_vip_arbitrate. */
         uint32 restart_gap_ms = res.restart_interval;
         if (cms_res_is_float_ip_res(&res)) {
+            cms_vip_conf_t vip_conf;
+
             if (!cms_vip_desired_is_online(res.res_id)) {
+                return;
+            }
+            if (cms_vip_start_inflight(res.res_id) || cms_vip_move_out(res.res_id)) {
                 return;
             }
             local_holder = (res.run_node == g_cms_param->node_id) ||
                 (res.run_node == CMS_RES_INVALID_NODE_ID && res.home_node == g_cms_param->node_id);
             /* ip addr del / NIC blip: re-bind in ~1s, not RESTART_INTERVAL (45s). */
             restart_gap_ms = CMS_VIP_LOCAL_REPAIR_INTERVAL_MS;
+            /* NIC up: keep repairing after restart_count reaches 0. */
+            if (!restart_left && cms_vip_load_conf(res.name, &vip_conf) == OG_SUCCESS &&
+                cms_vip_nic_is_up(vip_conf.nic)) {
+                restart_left = OG_TRUE;
+            }
         }
         if (can_restart && local_holder && res.restart_times != 0 && stat.cur_stat == CMS_RES_OFFLINE &&
-            stat.target_stat == CMS_RES_ONLINE && (stat.restart_count == -1 || stat.restart_count > 0) &&
+            stat.target_stat == CMS_RES_ONLINE && restart_left &&
             (stat.restart_time != 0 &&
             (uint64)stat.restart_time + (uint64)restart_gap_ms * MICROSECS_PER_MILLISEC <= (uint64)now_time)) {
             CMS_LOG_INF("send restart msg, restart_count: %d, gap_ms=%u, res=%s",
@@ -5116,6 +5407,10 @@ void cms_res_check_timer_entry(thread_t* thread)
             min_interval = MIN(res.check_interval, min_interval);
             min_interval = MAX(max_interval, min_interval);
 
+            if (cms_res_is_float_ip_res(&res)) {
+                (void)cms_vip_publish_obs(i);
+            }
+
             /*
              * Float-IP start in flight (Desired ONLINE, TARGET not yet ONLINE):
              * neither promote nor demote — wait_res_started owns the transition.
@@ -5129,6 +5424,9 @@ void cms_res_check_timer_entry(thread_t* thread)
                 cms_res_detect_online(i, &stat);
                 continue;
             }
+            if (cms_res_is_float_ip_res(&res)) {
+                get_cur_res_stat(i, &stat);
+            }
             now_time = cm_now(); // cluster time
             cms_detect_osclock_abnormal(now_time, last_refresh_time);
             last_refresh_time = now_time;
@@ -5140,7 +5438,8 @@ void cms_res_check_timer_entry(thread_t* thread)
             cms_date2str(now_time, now_str, sizeof(now_str));
 
             if (now_time > stat.hb_time + res.hb_timeout * MICROSECS_PER_MILLISEC &&
-                stat.cur_stat == CMS_RES_ONLINE) {
+                stat.cur_stat == CMS_RES_ONLINE &&
+                !(cms_res_is_float_ip_res(&res) && cms_vip_move_out(i))) {
                 CMS_LOG_ERR("resource state offline, res_id %u, cur_stat %s, hb_time %s, last_check %s, now %s",
                     i, cms_stat_str(stat.cur_stat), hb_time, last_check, now_str);
                 cms_res_detect_offline(i, &stat);

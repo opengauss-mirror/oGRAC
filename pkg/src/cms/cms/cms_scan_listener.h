@@ -42,11 +42,13 @@ void cms_scan_listener_stop(void);
 /* Re-evaluate bind set after scanvip start/stop on this node. */
 void cms_scan_listener_refresh(void);
 
-/* Admin pause/resume without tearing down CMS (cfg/scan_listener.disable). */
-void cms_scan_listener_admin_stop(void);
-void cms_scan_listener_admin_start(void);
-/* Fill buf with human status; returns OG_SUCCESS. */
-status_t cms_scan_listener_status(char *buf, uint32 buf_size);
+/*
+ * SCAN VIP health (issue F1): IP alone is not enough.
+ * True when this CMS holds an active listen on ip:SCAN_PORT and a short
+ * GET probe gets a SCAN protocol reply (REDIRECT or ERROR).
+ * When SCAN is disabled, returns OG_TRUE (caller only checks address presence).
+ */
+bool32 cms_scan_listener_ip_ready(const char *ip);
 
 #ifdef __cplusplus
 }
