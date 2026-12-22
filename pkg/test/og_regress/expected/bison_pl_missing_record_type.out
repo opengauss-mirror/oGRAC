@@ -1,0 +1,79 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (
+  3         x miXed_missing_type,
+  4         y INT
+  5     );
+  6 BEGIN
+  7     NULL;
+  8 END;
+  9 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[3:11] PLC-00828 type SYS.MIXED_MISSING_TYPE does not exist
+
+SQL>
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (
+  3         x SYS.missing_rec_type
+  4     );
+  5 BEGIN
+  6     NULL;
+  7 END;
+  8 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[3:11] PLC-00828 type SYS.MISSING_REC_TYPE does not exist
+
+SQL>
+SQL> CREATE OR REPLACE TYPE sy_r_obj AS VARRAY(5) OF INT;
+  2 /
+
+Succeed.
+
+SQL> CREATE OR REPLACE SYNONYM sy_r_name FOR sy_r_obj;
+
+Succeed.
+
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (x sy_r_name, y INT);
+  3     r rec_t;
+  4 BEGIN
+  5     r.y := 1;
+  6 END;
+  7 /
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP SYNONYM sy_r_name;
+
+Succeed.
+
+SQL> DECLARE
+  2     TYPE rec_t IS RECORD (
+  3         x sy_r_name, y INT
+  4     );
+  5 BEGIN
+  6     NULL;
+  7 END;
+  8 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[3:11] PLC-00828 type SYS.SY_R_NAME does not exist
+
+SQL> DROP TYPE sy_r_obj;
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

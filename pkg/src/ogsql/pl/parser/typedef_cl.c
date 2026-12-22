@@ -2273,8 +2273,8 @@ static status_t plc_bison_parse_global_type_name(pl_compiler_t *compiler, type_w
     return OG_SUCCESS;
 }
 
-static status_t plc_bison_try_find_global_type(pl_compiler_t *compiler, type_word_t *type, plv_decl_t **decl,
-    bool32 *found)
+static status_t plc_bison_try_find_global_type(pl_compiler_t *compiler, type_word_t *type, bool32 report_missing,
+    plv_decl_t **decl, bool32 *found)
 {
     var_udo_t obj;
     char user[OG_NAME_BUFFER_SIZE] = { 0 };
@@ -2297,6 +2297,9 @@ static status_t plc_bison_try_find_global_type(pl_compiler_t *compiler, type_wor
     }
     if (*found) {
         *decl = type_dc.entity->type_spec->decl;
+    } else if (report_missing && pl_unfound_error(compiler->stmt, &obj, NULL, PL_TYPE_SPEC) != OG_SUCCESS) {
+        pl_check_and_set_loc(type->loc);
+        return OG_ERROR;
     }
     return OG_SUCCESS;
 }
@@ -2307,7 +2310,7 @@ static status_t plc_bison_try_compile_global_type(pl_compiler_t *compiler, plv_d
     plv_decl_t *type_recur = NULL;
     bool32 found = OG_FALSE;
 
-    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, &type_recur, &found));
+    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, OG_FALSE, &type_recur, &found));
     if (!found) {
         *result = OG_FALSE;
         return OG_SUCCESS;
@@ -2360,7 +2363,8 @@ static status_t plc_bison_try_compile_global_udt_attr(pl_compiler_t *compiler, t
     plv_decl_t *decl = NULL;
     bool32 found = OG_FALSE;
 
-    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, &decl, &found));
+    /* The record field has already been checked for built-in and local types. */
+    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, OG_TRUE, &decl, &found));
     if (!found) {
         *result = OG_FALSE;
         return OG_SUCCESS;
@@ -2413,7 +2417,7 @@ static status_t plc_bison_try_compile_global_collection(pl_compiler_t *compiler,
     plv_decl_t *type_recur = NULL;
     bool32 found = OG_FALSE;
 
-    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, &type_recur, &found));
+    OG_RETURN_IFERR(plc_bison_try_find_global_type(compiler, type, OG_FALSE, &type_recur, &found));
     if (!found) {
         *result = OG_FALSE;
         return OG_SUCCESS;
