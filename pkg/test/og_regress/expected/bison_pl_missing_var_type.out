@@ -1,0 +1,71 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> DECLARE
+  2     x miXed_missing_type;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:7] PLC-00601 Sql syntax error: datatype expected, but got 'miXed_missing_type'
+
+SQL>
+SQL> DECLARE
+  2     x SYS.missing_var_type;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:7] PLC-00601 Sql syntax error: datatype expected, but got 'SYS'
+
+SQL>
+SQL> CREATE OR REPLACE TYPE sy_v_obj AS OBJECT (id INT);
+  2 /
+
+Succeed.
+
+SQL> CREATE OR REPLACE SYNONYM sy_v_name FOR sy_v_obj;
+
+Succeed.
+
+SQL> DECLARE
+  2     x sy_v_name;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP TYPE sy_v_obj;
+
+Succeed.
+
+SQL> DECLARE
+  2     x sy_v_name;
+  3 BEGIN
+  4     NULL;
+  5 END;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:7] PLC-00601 Sql syntax error: datatype expected, but got 'sy_v_name'
+
+SQL> DROP SYNONYM sy_v_name;
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

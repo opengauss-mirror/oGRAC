@@ -1529,6 +1529,7 @@ status_t plc_bison_compile_type(pl_compiler_t *compiler, pmode_t pmod, typmode_t
     typword.text.len = strlen(type->str);
 
     if (lex_try_match_datatype_bison(&typword, compiler->stmt->session->dbcompatibility) != OG_SUCCESS) {
+        OG_SRC_THROW_ERROR_EX(type->loc, ERR_SQL_SYNTAX_ERROR, "datatype expected, but got '%s'", type->str);
         return OG_ERROR;
     }
 
