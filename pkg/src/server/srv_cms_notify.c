@@ -346,7 +346,6 @@ static status_t srv_cms_build_packet(cs_packet_t *pack, session_t *session, cons
         uint32 port = (uint32)g_instance->lsnr.tcp_service.port;
         const char *host = res->node_ip;
         if (endpoint != NULL) {
-            host = endpoint->host;
             port = (uint32)endpoint->port;
         }
         OG_RETURN_IFERR(srv_cms_put_event(pack, SRV_CMS_EVT_INSTANCE, srv_cms_map_status(res),
