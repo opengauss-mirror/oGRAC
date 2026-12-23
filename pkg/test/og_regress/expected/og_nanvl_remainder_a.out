@@ -650,10 +650,10 @@ SQL> prompt === expected errors ===
 === expected errors ===
 SQL> select nanvl(to_binary_double('NaN'), to_number('bad')) as e01_nanvl_used_bad_replacement from sys.sys_dummy;
 
-OG-00636, Invalid number -- unexpected character
+OG-00636, [1:49]Invalid number -- unexpected character
 SQL> select nanvl(date '2026-08-31', 0) as e02_nanvl_date from sys.sys_dummy;
 
-OG-00614, [1:8]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
+OG-00614, [1:14]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
 SQL> select nanvl(1) as e03_nanvl_arg_count from sys.sys_dummy;
 
 OG-00615, [1:8]Invalid argument number for NANVL, min=2, max=2
@@ -662,10 +662,10 @@ SQL> select remainder(5, 0) as e04_number_zero from sys.sys_dummy;
 OG-00637, [1:8]The divisor was zero
 SQL> select remainder(11, to_number('bad')) as e05_remainder_bad_divisor from sys.sys_dummy;
 
-OG-00636, Invalid number -- unexpected character
+OG-00636, [1:32]Invalid number -- unexpected character
 SQL> select remainder(date '2026-08-31', 2) as e06_remainder_date from sys.sys_dummy;
 
-OG-00614, [1:8]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
+OG-00614, [1:18]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
 SQL> select remainder(1) as e07_remainder_arg_count from sys.sys_dummy;
 
 OG-00615, [1:8]Invalid argument number for REMAINDER, min=2, max=2

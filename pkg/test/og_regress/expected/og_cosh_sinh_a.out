@@ -305,16 +305,16 @@ R04_SINH_NUMBER_MIN
 
 SQL> select cosh(282.57858863455690819872393985054486898) as r05_cosh_positive_overflow from sys.sys_dummy;
 
-OG-01319, [1:8]High-Precision numeric overflow
+OG-01319, [1:13]High-Precision numeric overflow
 SQL> select cosh(-282.57858863455690819872393985054486898) as r06_cosh_negative_overflow from sys.sys_dummy;
 
-OG-01319, [1:8]High-Precision numeric overflow
+OG-01319, [1:13]High-Precision numeric overflow
 SQL> select sinh(282.58006617333443970665056803202391466) as r07_sinh_positive_overflow from sys.sys_dummy;
 
-OG-01319, [1:8]High-Precision numeric overflow
+OG-01319, [1:13]High-Precision numeric overflow
 SQL> select sinh(-282.58006617333443970665056803202391466) as r08_sinh_negative_overflow from sys.sys_dummy;
 
-OG-01319, [1:8]High-Precision numeric overflow
+OG-01319, [1:13]High-Precision numeric overflow
 SQL> 
 SQL> prompt === REAL path and IEEE special values ===
 
@@ -480,10 +480,10 @@ SQL> prompt === expected errors ===
 === expected errors ===
 SQL> select cosh('abc') as e01_invalid_text from sys.sys_dummy;
 
-OG-00636, [1:8]Invalid number -- unexpected character
+OG-00636, [1:13]Invalid number -- unexpected character
 SQL> select sinh(date '2026-08-29') as e02_date from sys.sys_dummy;
 
-OG-00614, [1:8]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
+OG-00614, [1:13]Parameter error: illegal function argument: NUMERIC argument expected - got DATE
 SQL> select cosh() as e03_no_argument from sys.sys_dummy;
 
 OG-00615, [1:8]Invalid argument number for COSH, min=1, max=1

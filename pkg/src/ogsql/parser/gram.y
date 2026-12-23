@@ -388,7 +388,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                locked_rels_list columnref_list opt_siblings_clause replace_set_clause_list index_cluster_list attrs
                opt_trigger_update_columns trigger_column_list
 %type <expr>   ctext_expr a_expr c_expr AexprConst indirection_el columnref case_default case_expr func_application func_expr
-               func_arg_expr func_arg_list expr_elem_list func_expr_common_subexpr substr_list multi_expr_list
+               func_arg_expr func_arg_value func_arg_list expr_elem_list func_expr_common_subexpr substr_list multi_expr_list
                expr_or_implicit_row json_array_args json_array_arg_item json_object_args json_object_arg_item
                pl_call_expr
 %type <table>  insert_target qualified_name delete_target_name delete_target_base relation_expr table_func json_table
@@ -6119,23 +6119,33 @@ func_arg_list:  func_arg_expr
                 }
         ;
 
-func_arg_expr:  a_expr
+func_arg_expr:  func_arg_value
                 {
                     $$ = $1;
                 }
-            | param_name COLON_EQUALS a_expr
+            | param_name COLON_EQUALS func_arg_value
                 {
                     expr_tree_t *arg_expr = $3;
                     arg_expr->arg_name.str = $1;
                     arg_expr->arg_name.len = strlen($1);
                     $$ = arg_expr;
                 }
-            | param_name PARA_EQUALS a_expr
+            | param_name PARA_EQUALS func_arg_value
                 {
                     expr_tree_t *arg_expr = $3;
                     arg_expr->arg_name.str = $1;
                     arg_expr->arg_name.len = strlen($1);
                     $$ = arg_expr;
+                }
+        ;
+
+/* Conversion and validation errors use the start of the argument value, including parentheses. */
+func_arg_value: a_expr
+                {
+                    $$ = $1;
+                    if ($$->loc.line == 0) {
+                        $$->loc = @1.loc;
+                    }
                 }
         ;
 
