@@ -61,7 +61,7 @@ static void ogsql_show_usage(void)
     ogsql_printf("    clsmgr: Cluster administrator.\n");
     ogsql_printf("\n");
     ogsql_printf("  <options> is [-q] [-e] [-w <timeout>] [-a] [-D \"data_home_path\"]\n");
-    ogsql_printf("    -q: Cancels the SSL login authentication. \n");
+    ogsql_printf("    -q: Skips the interactive SSL connection confirmation prompt when no CA certificate is configured. \n");
     ogsql_printf("    -e: When SQL is read from standard input, exit with the statement status.\n");
     ogsql_printf("    -w: Timeout interval for the client to connect to the database.\n");
     ogsql_printf("    <timeout>: Timeout interval (unit: second). The default value is 60s.\n"
