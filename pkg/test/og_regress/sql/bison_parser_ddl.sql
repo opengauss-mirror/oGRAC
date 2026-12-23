@@ -606,6 +606,16 @@ alter tenant bison_ddl_tenant add tablespaces (bison_ddl_ts2);
 alter tenant bison_ddl_tenant default tablespace bison_ddl_ts2;
 drop tenant if exists bison_ddl_tenant cascade;
 
+create tenant bison_ddl_tenant tablespaces (USERS) default tablespace USERS;
+alter session set tenant = bison_ddl_tenant;
+create user bison_tu identified by 'Bison_ddl_123' account lock; -- Keep the user offline for the DROP TENANT check.
+alter session set tenant = tenant$root;
+select count(*) from sys.sys_users u join adm_tenants t on u.tenant_id = t.tenant_id
+where t.name = 'BISON_DDL_TENANT' and u.name = 'BISON_DDL_TENANT$BISON_TU';
+drop tenant bison_ddl_tenant; --error
+drop tenant bison_ddl_tenant cascade;
+select count(*) from sys.sys_users where name = 'BISON_DDL_TENANT$BISON_TU';
+
 -- CREATE/DROP DATABASE and temporary tablespace syntax is environment-sensitive or unsupported.
 -- Keep these samples here to cover the bison grammar paths without executing them in regress.
 create database bison_ddl_db;
