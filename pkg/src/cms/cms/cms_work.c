@@ -1331,6 +1331,7 @@ status_t cms_stop_all_res(cms_packet_head_t* msg, char* err_info, uint32 err_inf
     status_t ret = OG_SUCCESS;
     uint32 node_count = cms_get_gcc_node_count();
     cms_msg_req_stop_res_t* req = (cms_msg_req_stop_res_t*)msg;
+    errno_t err = EOK;
 
     CMS_LOG_INF("begin stop all db res");
     req->scope = CMS_MSG_SCOPE_NODE;
@@ -1339,6 +1340,9 @@ status_t cms_stop_all_res(cms_packet_head_t* msg, char* err_info, uint32 err_inf
     {
         cms_res_t vip_res;
         if (cms_get_res_by_name(req->name, &vip_res) == OG_SUCCESS && cms_res_is_float_ip_res(&vip_res)) {
+            bool32 scan_stop_failed = OG_FALSE;
+            uint32 scan_holder = vip_res.run_node;
+
             CMS_LOG_INF("VIP cluster stop: sweep all nodes, res %s", req->name);
             cms_vip_desired_set(vip_res.res_id, OG_FALSE);
             cms_vip_sticky_clear(vip_res.res_id);
@@ -1350,6 +1354,10 @@ status_t cms_stop_all_res(cms_packet_head_t* msg, char* err_info, uint32 err_inf
                 ret = cms_stop_res_node(msg, err_info, err_info_len);
                 if (ret != OG_SUCCESS) {
                     CMS_LOG_WAR("stop VIP on node %u failed (ignored), res %s", i, req->name);
+                    if (cms_res_is_scanvip_res(&vip_res) &&
+                        (i == g_cms_param->node_id || i == scan_holder)) {
+                        scan_stop_failed = OG_TRUE;
+                    }
                 }
             }
             /*
@@ -1384,6 +1392,26 @@ status_t cms_stop_all_res(cms_packet_head_t* msg, char* err_info, uint32 err_inf
                 }
             }
             (void)cms_set_res_run_node(vip_res.res_id, CMS_RES_INVALID_NODE_ID);
+            if (cms_res_is_scanvip_res(&vip_res)) {
+                cms_vip_conf_t conf;
+
+                cms_scan_listener_refresh();
+                if (cms_vip_load_conf(vip_res.name, &conf) != OG_SUCCESS ||
+                    cms_scan_listener_wait_unbound(conf.vip, 3000) != OG_SUCCESS) {
+                    scan_stop_failed = OG_TRUE;
+                }
+            }
+            if (scan_stop_failed) {
+                err = strcpy_s(err_info, err_info_len, "stop resource failed");
+                if (SECUREC_UNLIKELY(err != EOK)) {
+                    OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
+                    return OG_ERROR;
+                }
+                cms_securec_check(err);
+                CMS_LOG_ERR("stop SCAN res failed, listener still active or holder stop failed, res %s",
+                    req->name);
+                return OG_ERROR;
+            }
             CMS_LOG_INF("stop VIP res sweep done, res %s", req->name);
             return OG_SUCCESS;
         }
@@ -1664,6 +1692,24 @@ static status_t cms_stop_res_local(uint32 res_id, char* err_info)
         if (cms_get_res_by_id(res_id, &res_tmp) == OG_SUCCESS && cms_res_is_float_ip_res(&res_tmp)) {
             (void)cms_res_stopped(res_id);
             (void)cms_res_detect_offline(res_id, NULL);
+            if (cms_res_is_scanvip_res(&res_tmp)) {
+                cms_vip_conf_t conf;
+
+                if (res_tmp.run_node == g_cms_param->node_id) {
+                    (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
+                }
+                cms_scan_listener_refresh();
+                if (cms_vip_load_conf(res_tmp.name, &conf) != OG_SUCCESS ||
+                    cms_scan_listener_wait_unbound(conf.vip, 3000) != OG_SUCCESS) {
+                    err = strcpy_s(err_info, CMS_INFO_BUFFER_SIZE, "stop resource failed");
+                    if (SECUREC_UNLIKELY(err != EOK)) {
+                        OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
+                        return OG_ERROR;
+                    }
+                    cms_securec_check(err);
+                    return OG_ERROR;
+                }
+            }
         }
         return OG_SUCCESS;
     }

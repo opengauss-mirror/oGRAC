@@ -17,6 +17,7 @@
 #include "cm_ip.h"
 #include "cm_text.h"
 #include "cm_utils.h"
+#include <errno.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -974,13 +975,19 @@ static bool32 ogconn_trim_copy(const char *v, char *buf, size_t buf_size)
     return OG_TRUE;
 }
 
+/* Text SCAN values are strings; OG-00502 is numeric, so report the actual text with OG-00501. */
+static void ogconn_throw_invalid_scan_text(clt_conn_t *conn, const char *name, const char *value)
+{
+    CLT_THROW_ERROR(conn, ERR_CLT_INVALID_ATTR, name, (value != NULL) ? value : "");
+}
+
 /* ogsql URL: whole value must be a known toggle; unknown/empty rejects connect. */
 static status_t ogconn_parse_onoff(clt_conn_t *conn, const char *name, const char *v, bool32 *out)
 {
     char tok[OGCONN_SCAN_VALUE_LEN];
 
     if (!ogconn_trim_copy(v, tok, sizeof(tok)) || tok[0] == '\0') {
-        CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, name, (uint32)0);
+        ogconn_throw_invalid_scan_text(conn, name, v);
         return OG_ERROR;
     }
     if (cm_strcmpi(tok, "0") == 0 || cm_strcmpi(tok, "off") == 0 || cm_strcmpi(tok, "false") == 0 ||
@@ -993,28 +1000,58 @@ static status_t ogconn_parse_onoff(clt_conn_t *conn, const char *name, const cha
         *out = OG_TRUE;
         return OG_SUCCESS;
     }
-    CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, name, (uint32)0);
+    ogconn_throw_invalid_scan_text(conn, name, tok);
     return OG_ERROR;
 }
 
-/* Integer text must convert fully and stay in [0, 16]. Same reject style as CONNECT_TIMEOUT. */
+/* Whole value must be an integer. Non-integer text uses OG-00501; out of range uses OG-00502. */
+static bool32 ogconn_scan_retry_is_int_text(const char *tok)
+{
+    const char *p = tok;
+
+    if (p == NULL || *p == '\0') {
+        return OG_FALSE;
+    }
+    if (*p == '+' || *p == '-') {
+        p++;
+    }
+    if (*p == '\0') {
+        return OG_FALSE;
+    }
+    while (*p != '\0') {
+        if (*p < '0' || *p > '9') {
+            return OG_FALSE;
+        }
+        p++;
+    }
+    return OG_TRUE;
+}
+
 static status_t ogconn_parse_scan_retry(clt_conn_t *conn, const char *v, int32 *out)
 {
     char tok[OGCONN_SCAN_VALUE_LEN];
-    int32 n = 0;
+    char *end = NULL;
+    long n;
 
     if (!ogconn_trim_copy(v, tok, sizeof(tok)) || tok[0] == '\0') {
-        CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", (uint32)0);
+        ogconn_throw_invalid_scan_text(conn, "scanRetryCount", v);
         return OG_ERROR;
     }
-    if (cm_str2int(tok, &n) != OG_SUCCESS) {
+    if (!ogconn_scan_retry_is_int_text(tok)) {
+        ogconn_throw_invalid_scan_text(conn, "scanRetryCount", tok);
+        return OG_ERROR;
+    }
+    errno = 0;
+    n = strtol(tok, &end, 10);
+    if (errno == ERANGE || end == tok || (end != NULL && *end != '\0') || n < INT32_MIN || n > INT32_MAX) {
+        ogconn_throw_invalid_scan_text(conn, "scanRetryCount", tok);
         return OG_ERROR;
     }
     if (n < 0 || n > OGCONN_SCAN_RETRY_MAX) {
         CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", (uint32)n);
         return OG_ERROR;
     }
-    *out = n;
+    *out = (int32)n;
     return OG_SUCCESS;
 }
 
@@ -1102,7 +1139,7 @@ static status_t ogconn_apply_scan_url_query(clt_conn_t *conn, clt_options_t *opt
                 cm_strcmpi(tok, "load_balance") == 0 || cm_strcmpi(tok, "scanFailover") == 0 ||
                 cm_strcmpi(tok, "failover") == 0 || cm_strcmpi(tok, "scanRetryCount") == 0 ||
                 cm_strcmpi(tok, "retry_count") == 0) {
-                CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, tok, (uint32)0);
+                ogconn_throw_invalid_scan_text(conn, tok, "");
                 return OG_ERROR;
             }
         }

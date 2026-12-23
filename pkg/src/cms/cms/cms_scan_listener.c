@@ -36,6 +36,7 @@
 #include "cm_thread.h"
 #include "cm_sync.h"
 #include "cm_file.h"
+#include "cm_date.h"
 #include "securec.h"
 
 #include <arpa/inet.h>
@@ -1287,6 +1288,47 @@ void cms_scan_listener_stop(void)
 void cms_scan_listener_refresh(void)
 {
     g_scan.refresh_req = OG_TRUE;
+}
+
+static bool32 cms_scan_listener_ip_bound(const char *ip)
+{
+    uint32 i;
+    bool32 bound = OG_FALSE;
+
+    cm_thread_lock(&g_scan.lock);
+    for (i = 0; i < CMS_SCAN_MAX_VIPS; i++) {
+        if (g_scan.binds[i].active && g_scan.binds[i].sock >= 0 &&
+            cm_strcmpi(g_scan.binds[i].ip, ip) == 0) {
+            bound = OG_TRUE;
+            break;
+        }
+    }
+    cm_thread_unlock(&g_scan.lock);
+    return bound;
+}
+
+status_t cms_scan_listener_wait_unbound(const char *ip, uint32 timeout_ms)
+{
+    uint64 begin;
+    uint32 wait_ms = (timeout_ms == 0) ? 3000 : timeout_ms;
+
+    if (!g_scan.enable || ip == NULL || ip[0] == '\0') {
+        return OG_SUCCESS;
+    }
+
+    begin = cm_now();
+    for (;;) {
+        if (!cms_scan_listener_ip_bound(ip)) {
+            return OG_SUCCESS;
+        }
+        /* Manager closes the socket on its own thread; ask it to sync again. */
+        g_scan.refresh_req = OG_TRUE;
+        if ((cm_now() - begin) > (uint64)wait_ms * MICROSECS_PER_MILLISEC) {
+            CMS_LOG_ERR("SCAN listener still bound after stop, vip=%s timeout_ms=%u", ip, wait_ms);
+            return OG_ERROR;
+        }
+        cm_sleep(20);
+    }
 }
 
 /* Short GET probe: prove the peer speaks SCAN (not a bare ogracd on same port). */

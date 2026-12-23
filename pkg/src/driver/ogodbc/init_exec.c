@@ -17,6 +17,7 @@
 #include "cm_timer.h"
 #include "cm_text.h"
 #include "cm_utils.h"
+#include <errno.h>
 
 #define OGODBC_SCAN_RETRY_MAX 16
 
@@ -1381,12 +1382,22 @@ static SQLRETURN ogodbc_apply_scan_attrs(connection_class *conn, ConnInfo *info)
         }
     }
     if (info->scan_retry_count[0] != '\0') {
-        /* Same as Autobalance PRIORITY suffix: full integer text, reject invalid, no clamp. */
-        if (!ogodbc_trim_copy(info->scan_retry_count, tok, sizeof(tok)) || tok[0] == '\0' ||
-            cm_str2int(tok, &n) != OG_SUCCESS || n < 0 || n > OGODBC_SCAN_RETRY_MAX) {
+        char *end = NULL;
+        long retry = 0;
+
+        /* Same as Autobalance PRIORITY suffix: full integer text via strtol, reject invalid, no clamp. */
+        if (!ogodbc_trim_copy(info->scan_retry_count, tok, sizeof(tok)) || tok[0] == '\0') {
             set_conn_error(conn, "scanRetryCount is invalid.");
             return SQL_ERROR;
         }
+        errno = 0;
+        retry = strtol(tok, &end, 10);
+        if (errno == ERANGE || end == tok || (end != NULL && *end != '\0') ||
+            retry < 0 || retry > OGODBC_SCAN_RETRY_MAX) {
+            set_conn_error(conn, "scanRetryCount is invalid.");
+            return SQL_ERROR;
+        }
+        n = (int32)retry;
         v = (uint32)n;
         if (ogodbc_set_scan_attr(conn, OGCONN_ATTR_SCAN_RETRY_COUNT, v) != SQL_SUCCESS) {
             return SQL_ERROR;

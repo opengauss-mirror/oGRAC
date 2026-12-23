@@ -1072,8 +1072,15 @@ static void rc_sync_cluster_view(knl_session_t *session)
 
 static void rc_check_finished(thread_t *thread)
 {
-    if (!g_rc_callback.finished()) {
-        return;
+    /* Fault reform can finish its own steps while OPEN recovery is still running. */
+    while (!g_rc_callback.finished()) {
+        if (thread->closed) {
+            return;
+        }
+        if (g_rc_callback.rc_reform_cancled != NULL && g_rc_callback.rc_reform_cancled()) {
+            return;
+        }
+        cm_sleep(10);
     }
 
     if (g_rc_callback.release_channel != NULL) {
@@ -1261,17 +1268,11 @@ void rc_reform_proc(thread_t *thread)
 {
     status_t ret = OG_SUCCESS;
     uint32 fail_count = 0;
-    knl_session_t *session = (knl_session_t *)thread->argument;
     while (!thread->closed) {
         if (!reform_mutex_timed_lock(&g_rc_ctx->reform_mutex, RC_REFORM_PROC_WAIT_TIMEOUT)) {
             continue;
         }
         reform_mode_t mode = rc_get_change_mode();
-        while ((mode == REFORM_MODE_OUT_OF_PLAN) && !DB_IS_OPEN(session)) {
-            cm_sleep(RC_WAIT_DB_OPEN_TIME);
-            OG_LOG_RUN_INF("[RC] db is not open, db_status:%u, refrom status:%u", session->kernel->db.status,
-                g_rc_ctx->status);
-        }
         ret = rc_start_reform(mode);
         if (ret == OG_SUCCESS) {
             fail_count = 0;
@@ -1491,6 +1492,11 @@ status_t rc_set_redo_replay_done(knl_session_t *session, reform_info_t *rc_info,
         return OG_SUCCESS;
     }
     if (!DB_CLUSTER_NO_CMS) {
+        /* Join reform may already be DONE before OPEN recovery replays redo. */
+        if (g_rc_ctx->status >= REFORM_RECOVER_DONE) {
+            OG_LOG_RUN_INF("[RC] skip redo replay status, reform status already %u", g_rc_ctx->status);
+            return OG_SUCCESS;
+        }
         knl_panic(g_rc_ctx->status < REFORM_RECOVER_DONE);
     }
     g_rc_ctx->status = REFORM_RECOVER_DONE;

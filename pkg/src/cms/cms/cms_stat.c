@@ -1749,6 +1749,28 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
     return ret;
 }
 
+static status_t cms_scan_wait_listener_unbound(const cms_res_t *res)
+{
+    cms_vip_conf_t conf;
+    uint32 timeout_ms = 3000;
+
+    if (res == NULL || !cms_res_is_scanvip_res(res)) {
+        return OG_SUCCESS;
+    }
+    if (cms_vip_load_conf(res->name, &conf) != OG_SUCCESS || conf.vip[0] == '\0') {
+        CMS_LOG_ERR("SCAN stop cannot load vip conf, res=%s", res->name);
+        return OG_ERROR;
+    }
+    if (res->stop_timeout > 0 && res->stop_timeout < timeout_ms) {
+        timeout_ms = res->stop_timeout;
+    }
+    if (cms_scan_listener_wait_unbound(conf.vip, timeout_ms) != OG_SUCCESS) {
+        CMS_LOG_ERR("SCAN listener not released after stop, res=%s vip=%s", res->name, conf.vip);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
 {
     CMS_LOG_INF("begin exec res stop by force, res_id=%u, need_write_disk=%u.", res_id, need_write_disk);
@@ -1778,14 +1800,17 @@ status_t cms_res_stop_by_force(uint32 res_id, uint8 need_write_disk)
             CMS_LOG_INF("exec stop by force succeed, script=%s, res_id=%u", res.script, res_id);
             if (cms_res_is_float_ip_res(&res) && res.run_node == g_cms_param->node_id) {
                 (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
-                if (cms_res_is_scanvip_res(&res)) {
-                    cms_scan_listener_refresh();
+            }
+            if (cms_res_is_scanvip_res(&res)) {
+                cms_scan_listener_refresh();
+                if (cms_scan_wait_listener_unbound(&res) != OG_SUCCESS) {
+                    ret = OG_ERROR;
                 }
             }
             if (need_write_disk == OG_TRUE) {
                 if (cms_res_is_float_ip_res(&res)) {
                     (void)cms_res_detect_offline(res_id, NULL);
-                } else {
+                } else if (ret == OG_SUCCESS) {
                     ret = cms_res_stopped(res_id);
                 }
             }
@@ -1825,14 +1850,17 @@ status_t cms_res_stop(uint32 res_id, uint8 need_write_disk)
             CMS_LOG_INF("exec stop succeed, script=%s, res_id=%u", res.script, res_id);
             if (cms_res_is_float_ip_res(&res) && res.run_node == g_cms_param->node_id) {
                 (void)cms_set_res_run_node(res_id, CMS_RES_INVALID_NODE_ID);
-                if (cms_res_is_scanvip_res(&res)) {
-                    cms_scan_listener_refresh();
+            }
+            if (cms_res_is_scanvip_res(&res)) {
+                cms_scan_listener_refresh();
+                if (cms_scan_wait_listener_unbound(&res) != OG_SUCCESS) {
+                    ret = OG_ERROR;
                 }
             }
             if (need_write_disk == OG_TRUE) {
                 if (cms_res_is_float_ip_res(&res)) {
                     (void)cms_res_detect_offline(res_id, NULL);
-                } else {
+                } else if (ret == OG_SUCCESS) {
                     ret = cms_res_stopped(res_id);
                 }
             }

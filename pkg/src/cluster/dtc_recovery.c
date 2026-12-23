@@ -15376,7 +15376,10 @@ status_t dtc_recover(knl_session_t *session)
     if (can_recover) {
         // only master node is allowed to execute dtc recovery
         if (DB_IS_PRIMARY(&session->kernel->db) || DB_NOT_READY(session)) {
-            g_rc_ctx->status = REFORM_RECOVERING;
+            /* OPEN recovery can start after join reform has already reached DONE. */
+            if (DB_CLUSTER_NO_CMS || g_rc_ctx->status < REFORM_RECOVER_DONE) {
+                g_rc_ctx->status = REFORM_RECOVERING;
+            }
         }
         instance_list_t *rcy_list = (instance_list_t *)cm_push(session->stack, sizeof(instance_list_t));
         rcy_list->inst_id_count = session->kernel->db.ctrl.core.node_count;
