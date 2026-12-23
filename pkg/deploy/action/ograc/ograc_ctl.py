@@ -890,20 +890,36 @@ def _encrypt_password(plain_password):
 
 
 def _set_user_env(user):
-    """Set user env vars (profile + os.environ)."""
+    """Set user env vars before the interactive guard and in os.environ."""
     user_home = pwd.getpwnam(user).pw_dir
     profile = os.path.join(user_home, ".bashrc")
     if os.path.isfile(profile):
         env_lines = [
-            f'export OGDB_HOME="{install_path}"',
-            f'export PATH="{install_path}/bin":$PATH',
-            f'export LD_LIBRARY_PATH="{install_path}/lib":"{install_path}/add-ons":$LD_LIBRARY_PATH',
-            f'export OGDB_DATA="{data_path}"',
-            f'export OGRAC_LOG="{log_root}"',
+            f'export OGDB_HOME="{install_path}"\n',
+            f'export PATH="{install_path}/bin":$PATH\n',
+            f'export LD_LIBRARY_PATH="{install_path}/lib":"{install_path}/add-ons":$LD_LIBRARY_PATH\n',
+            f'export OGDB_DATA="{data_path}"\n',
+            f'export OGRAC_LOG="{log_root}"\n',
         ]
-        with open(profile, "a") as f:
-            for line in env_lines:
-                f.write(line + os.linesep)
+        with open(profile, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+        for env_line in env_lines:
+            while env_line in lines:
+                lines.remove(env_line)
+
+        insert_pos = 0
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped == "" or stripped.startswith("#") or stripped.startswith("#!/"):
+                insert_pos = i + 1
+            else:
+                break
+        for j, env_line in enumerate(env_lines):
+            lines.insert(insert_pos + j, env_line)
+
+        with open(profile, "w", encoding="utf-8") as f:
+            f.writelines(lines)
 
     os.environ["OGDB_HOME"] = install_path
     os.environ["OGDB_DATA"] = data_path

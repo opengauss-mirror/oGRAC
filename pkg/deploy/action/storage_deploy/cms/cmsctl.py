@@ -1302,7 +1302,7 @@ class CmsCtl(object):
             self.copy_dbstor_config()
             self.prepare_cms_tool_dbstor_config()
 
-        cmd = "sh %s -P install_cms >> %s 2>&1" % (os.path.join(self.cms_scripts, "start_cms.sh"), LOG_FILE)
+        cmd = "bash %s -P install_cms >> %s 2>&1" % (os.path.join(self.cms_scripts, "start_cms.sh"), LOG_FILE)
         run_cmd(cmd, "failed to set cms node information")
 
         self.install_step = 2
@@ -1383,7 +1383,7 @@ class CmsCtl(object):
             LOGGER.info("warning: cms started already")
             LOGGER.info("========================= start cms process successfully ========================")
             return
-        cmd = "sh %s -P start_cms >> %s 2>&1" % (os.path.join(self.cms_scripts, "start_cms.sh"), LOG_FILE)
+        cmd = "bash %s -P start_cms >> %s 2>&1" % (os.path.join(self.cms_scripts, "start_cms.sh"), LOG_FILE)
         run_cmd(cmd, "failed to start cms process")
 
         self.install_step = 3
@@ -1560,7 +1560,7 @@ class CmsCtl(object):
         
         LOGGER.info("======================= init cms process ============================")
         if self.node_id == 0:    
-            cmd = "sh %s -P init_container >> %s 2>&1" %(os.path.join(os.path.dirname(__file__), "start_cms.sh"), LOG_FILE)
+            cmd = "bash %s -P init_container >> %s 2>&1" %(os.path.join(os.path.dirname(__file__), "start_cms.sh"), LOG_FILE)
             run_cmd(cmd, "failed to init cms")
         
         self.install_step = 2

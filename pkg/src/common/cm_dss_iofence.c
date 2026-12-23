@@ -26,7 +26,7 @@ static status_t cm_exec_dss_cmd(const char* arg, uint32 node_id)
     char cmd[OG_MAX_CMD_LEN] = {0};
     char cmd_out[DSS_CMD_OUT_BUFFER_SIZE] = {0};
     ret = sprintf_s(cmd, OG_MAX_CMD_LEN,
-            "echo 'script begin';source ~/.bashrc;timeout %.2f ${DSS_HOME}/%s %s %u;echo $?;echo 'script end\n';",
+            "echo 'script begin';. ~/.bashrc;timeout %.2f ${DSS_HOME}/%s %s %u;echo $?;echo 'script end\n';",
             DSS_CMD_TIOMEOUT_SECOND, DSS_SCRIPT_NAME, arg, node_id);
     PRTS_RETURN_IFERR(ret);
     OG_LOG_RUN_INF("begin exec dss cmd, cmd=%s", cmd);

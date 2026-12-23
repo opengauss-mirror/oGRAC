@@ -2553,7 +2553,7 @@ class Installer:
         if not g_opts.use_gss and not g_opts.use_dbstor:
             return
 
-        cmd = "sh %s -P setcap >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
+        cmd = "bash %s -P setcap >> %s 2>&1" % (INSTALL_SCRIPT, g_opts.log_file)
         ret_code, stdout, stderr = _exec_popen(cmd)
         if ret_code:
             output = stdout + stderr
@@ -2586,7 +2586,7 @@ class Installer:
             start_mode = self.OPEN_MODE
 
         # Start instance, according to running mode can point to ogracd
-        cmd = "sh %s -P ogracd -M %s -T %s >> %s 2>&1" % (
+        cmd = "bash %s -P ogracd -M %s -T %s >> %s 2>&1" % (
             INSTALL_SCRIPT, start_mode, g_opts.running_mode.lower(),
             g_opts.log_file)
         install_log_file = self.status_log

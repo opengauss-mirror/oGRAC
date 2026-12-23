@@ -176,7 +176,7 @@ function rollup_user_input() {
 #  停止ograc, 离线升级不使用，滚动升级预留
 function stop_ograc() {
     logAndEchoInfo "begin to stop ograc"
-    sh "${SOURCE_ACTION_PATH}/stop.sh"
+    bash "${SOURCE_ACTION_PATH}/stop.sh"
     if [ $? -ne 0 ]; then
         logAndEchoError "stop ograc failed"
         exit 1
@@ -290,7 +290,7 @@ function do_backup() {
     for upgrade_module in "${UPGRADE_ORDER[@]}";
     do
         logAndEchoInfo "begin to backup ${upgrade_module}"
-        sh "${CURRENT_PATH}/${upgrade_module}/appctl.sh" upgrade_backup ${dircetory_path}
+        bash "${CURRENT_PATH}/${upgrade_module}/appctl.sh" upgrade_backup ${dircetory_path}
         if [ $? -ne 0 ]; then
             logAndEchoError "${upgrade_module} upgrade_backup failed"
             logAndEchoError "For details, see the /opt/ograc/log/${upgrade_module}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
@@ -406,7 +406,7 @@ function install_ograc()
         echo  "start replace ograc package"
         install_dbstor
         if [ $? -ne 0 ];then
-            sh ${CURRENT_PATH}/uninstall.sh ${config_install_type}
+            bash ${CURRENT_PATH}/uninstall.sh ${config_install_type}
             exit 1
         fi
     fi
@@ -478,7 +478,7 @@ function do_upgrade() {
     for upgrade_module in "${UPGRADE_ORDER[@]}";
     do
         logAndEchoInfo "begin to upgrade ${upgrade_module}"
-        sh "${CURRENT_PATH}/${upgrade_module}/appctl.sh" upgrade ${UPGRADE_MODE} ${dircetory_path} ${SO_PATH}
+        bash "${CURRENT_PATH}/${upgrade_module}/appctl.sh" upgrade ${UPGRADE_MODE} ${dircetory_path} ${SO_PATH}
         if [ $? -ne 0 ]; then
             logAndEchoError "${upgrade_module} upgrade failed"
             logAndEchoError "For details, see the /opt/ograc/log/${upgrade_module}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
@@ -534,7 +534,7 @@ function correct_files_mod() {
 #  启动ograc
 function start_ograc() {
     logAndEchoInfo "begin to start ograc"
-    sh "${SOURCE_ACTION_PATH}/start.sh"
+    bash "${SOURCE_ACTION_PATH}/start.sh"
     if [ $? -ne 0 ]; then
         logAndEchoError "start ograc after upgrade failed"
         stop_ograc
@@ -552,7 +552,7 @@ function start_ograc() {
 ######################################################################
 function start_ogracd_by_cms() {
     logAndEchoInfo "begin to start cms"
-    sh "${SOURCE_ACTION_PATH}"/cms/appctl.sh start
+    bash "${SOURCE_ACTION_PATH}"/cms/appctl.sh start
     if [ $? -ne 0 ]; then
         logAndEchoError "start cms after upgrade failed"
         exit 1
@@ -591,7 +591,7 @@ function check_local_nodes() {
     for check_module in ${POST_UPGRADE_ORDER[@]};
     do
         logAndEchoInfo "begin post upgrade check for ${check_module}"
-        sh "${CURRENT_PATH}/${check_module}/appctl.sh" post_upgrade
+        bash "${CURRENT_PATH}/${check_module}/appctl.sh" post_upgrade
         if [ $? -ne 0 ]; then
             logAndEchoError "${check_module} post upgrade check failed"
             logAndEchoError "For details, see the /opt/ograc/log/${check_module}. [Line:${LINENO}, File:${SCRIPT_NAME}]"
@@ -634,7 +634,7 @@ function modify_sys_tables() {
         fi
         echo ''
         chown "${ograc_user}":"${ograc_group}" "${old_initdb_sql}"
-        echo -e "${ograc_sys_pwd}" | su -s /bin/bash - "${ograc_user}" -c "sh ${systable_home}/upgrade_systable.sh ${node_ip} ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home} ${ograc_port}"
+        echo -e "${ograc_sys_pwd}" | su -s /bin/bash - "${ograc_user}" -c "bash ${systable_home}/upgrade_systable.sh ${node_ip} ${systable_home}/../../../bin ${old_initdb_sql} ${new_initdb_sql} ${systable_home} ${ograc_port}"
         if [ $? -ne 0 ];then
             logAndEchoError "modify sys tables failed"
             touch "${modify_sys_tables_failed}" && chmod 600 "${modify_sys_tables_failed}"
@@ -867,9 +867,9 @@ function do_rollup_upgrade() {
     stop_ograc
     stop_cms
     if [[ "${deploy_mode}" == "dss" ]]; then
-        sh /opt/ograc/action/cms/appctl.sh start
-        sh /opt/ograc/action/dss/appctl.sh start
-        sh /opt/ograc/action/cms/appctl.sh stop
+        bash /opt/ograc/action/cms/appctl.sh start
+        bash /opt/ograc/action/dss/appctl.sh start
+        bash /opt/ograc/action/cms/appctl.sh stop
         sleep 10
     fi
     # 生成调用og_backup成功的标记文件，避免重入调用时失败

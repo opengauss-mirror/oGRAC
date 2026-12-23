@@ -1404,7 +1404,7 @@ class K8sDRContainer:
                                                        stat="running", islocal=islocal):
             node_id = get_node_id(config_map, pod_name)
             LOG.info(f"Ip[{ip}] namespace[{namespace}] pod[{pod_name}] begin to backup pod logs.")
-            cmd = (f"sh /ogdb/ograc_install/ograc_connector/action/docker/log_backup.sh "
+            cmd = (f"bash /ogdb/ograc_install/ograc_connector/action/docker/log_backup.sh "
                    f"{cluster_name} {cluster_id} {node_id} {run_user} {storage_metadata_fs}")
             ret, flag = self.pod_exe_cmd(pod_name, namespace, cmd, ssh_client, islocal=islocal)
             if not flag:

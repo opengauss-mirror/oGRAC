@@ -315,7 +315,7 @@ def update_parameter():
     console_and_log("Successfully to updata dbstor config parameter.")
     # update numa config for dbstor
     current_path = os.path.dirname(os.path.abspath(__file__))
-    cmd = f"sh {os.path.join(current_path, 'check_usr_pwd.sh')} update_numa_config"
+    cmd = f"bash {os.path.join(current_path, 'check_usr_pwd.sh')} update_numa_config"
     logger.info("exec cmd: %s", cmd)
     ret_code, stdout, stderr = _exec_popen(cmd)
     if ret_code:

@@ -397,7 +397,7 @@ function init_start() {
     execute_ograc_numa
 
     # ograc启动前先执行升级流程
-    sh ${CURRENT_PATH}/container_upgrade.sh
+    bash ${CURRENT_PATH}/container_upgrade.sh
     if [ $? -ne 0 ]; then
         rm -rf ${HEALTHY_FILE}
         exit_with_log
@@ -460,7 +460,7 @@ function exit_with_log() {
         fi
     fi
     # 失败后保存日志并删除存活探针
-    sh ${CURRENT_PATH}/log_backup.sh ${cluster_name} ${cluster_id} ${node_id} ${deploy_user} ${storage_metadata_fs}
+    bash ${CURRENT_PATH}/log_backup.sh ${cluster_name} ${cluster_id} ${node_id} ${deploy_user} ${storage_metadata_fs}
     rm -rf ${HEALTHY_FILE}
     tail -f /dev/null
 }
