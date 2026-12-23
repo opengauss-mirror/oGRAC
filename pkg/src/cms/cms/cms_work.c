@@ -633,7 +633,8 @@ static void cms_vip_enqueue_cluster_start(const char *name)
  * Master-only float-IP arbitration:
  *  - holder offline / missing -> cluster start (placement)
  *  - Node VIP failback to home after delay
- *  - SCAN VIP least-load rebalance only after every online SCAN is healthy
+ *  - SCAN VIP least-load rebalance only after every desired-online SCAN is healthy.
+ *    Admin-stopped SCAN (desired OFFLINE) is ignored and does not block rebalance.
  */
 static bool32 cms_scan_cluster_settled(void)
 {
@@ -644,8 +645,9 @@ static bool32 cms_scan_cluster_settled(void)
         if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
             continue;
         }
+        /* Stopped SCAN stays out of the online set; remaining SCAN can still rebalance. */
         if (!cms_vip_desired_is_online(res.res_id)) {
-            return OG_FALSE;
+            continue;
         }
         if (res.run_node == CMS_RES_INVALID_NODE_ID ||
             cms_vip_holder_action(&res, res.run_node) != CMS_VIP_HOLDER_HEALTHY) {
@@ -690,6 +692,9 @@ static void cms_scan_try_rebalance(date_t now_time)
         if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
             continue;
         }
+        if (!cms_vip_desired_is_online(res.res_id)) {
+            continue;
+        }
         if (res.run_node < CMS_MAX_NODE_COUNT) {
             counts[res.run_node]++;
         }
@@ -713,6 +718,9 @@ static void cms_scan_try_rebalance(date_t now_time)
     }
     for (i = 0; i < CMS_MAX_RESOURCE_COUNT; i++) {
         if (cms_get_res_by_id(i, &pick) != OG_SUCCESS || !cms_res_is_scanvip_res(&pick)) {
+            continue;
+        }
+        if (!cms_vip_desired_is_online(pick.res_id)) {
             continue;
         }
         if (pick.run_node == heavy && cms_vip_node_can_hold(&pick, best)) {
