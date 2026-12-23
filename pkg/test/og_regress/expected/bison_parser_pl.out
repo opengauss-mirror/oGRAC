@@ -5253,6 +5253,42 @@ SQL> select to_timestamp(
   2     '2018-7-27 20:02:59', 'YYYY-MM-DD HH12:MI:SS') from sys_dummy;
 
 OG-00146, [2:1]HOUR should be from 1 to 12
+SQL> -- Report the start of the default or update expression, even when it is parenthesized.
+SQL> create table bison_errloc_ds (d interval day(1) to second default
+  2 (interval '12' day));
+
+OG-00674, [2:1]DAY field exceeds the specified precision (1)
+SQL> create table bison_errloc_ds (d interval day(1) to second default (interval '2' day) on update
+  2 (interval '12' day));
+
+OG-00674, [2:1]DAY field exceeds the specified precision (1)
+SQL> create table bison_errloc_ds (d interval day(2) to second default (interval '12' day));
+
+Succeed.
+
+SQL> drop table bison_errloc_ds purge;
+
+Succeed.
+
+SQL> -- Report the invalid argument in SQL and in the innermost PL error.
+SQL> select add_months(c, 1) from (select 'dbcd' c from sys_dummy);
+
+OG-00146, [1:19]YEAR should be from 1 to 9999
+SQL> select unix_timestamp('05-MAY-07') from sys_dummy;
+
+OG-00146, [1:23]MONTH should be from 1 to 12
+SQL> declare
+  2     n number := 10000000;
+  3     v interval day to second;
+  4 begin
+  5     v := numtodsinterval(n, 'DAY');
+  6 end;
+  7 /
+
+OG-00932, [5:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[5:10] PL/SQL(PUBLIC.NUMTODSINTERVAL) terminated with execute errors
+[5:29] OG-00674, DAY field exceeds the specified precision (9999999)
+
 SQL> set serveroutput off;
 
 OFF

@@ -3009,6 +3009,23 @@ end;
 /
 select to_timestamp(
     '2018-7-27 20:02:59', 'YYYY-MM-DD HH12:MI:SS') from sys_dummy;
+-- Report the start of the default or update expression, even when it is parenthesized.
+create table bison_errloc_ds (d interval day(1) to second default
+(interval '12' day));
+create table bison_errloc_ds (d interval day(1) to second default (interval '2' day) on update
+(interval '12' day));
+create table bison_errloc_ds (d interval day(2) to second default (interval '12' day));
+drop table bison_errloc_ds purge;
+-- Report the invalid argument in SQL and in the innermost PL error.
+select add_months(c, 1) from (select 'dbcd' c from sys_dummy);
+select unix_timestamp('05-MAY-07') from sys_dummy;
+declare
+    n number := 10000000;
+    v interval day to second;
+begin
+    v := numtodsinterval(n, 'DAY');
+end;
+/
 set serveroutput off;
 alter system set local_temporary_table_enabled = false scope = memory;
 
