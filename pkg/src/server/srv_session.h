@@ -197,12 +197,14 @@ typedef struct st_cbo_param {
 typedef struct st_session {
     knl_session_t knl_session; // need to be first!
     spinlock_t kill_lock;
+    spinlock_t send_lock; /* serialize SQL response and unsolicited CMS notify */
     uint8 type;        // session_type_e
     uint8 client_kind; // client_kind_t
     uint8 proto_type;  // protocol_type_t
     uint8 auth_status; // auth_status_t
     bool8 priv;
     bool8 priv_upgrade; // if set this to true, when return the session, should set the priv to false and this too
+    bool8 cms_notify_supported; // whether the client declared CMS-notify capability (packet 64)
     uint16 reserved;
     uint32 mem_size;
 
@@ -293,7 +295,9 @@ typedef struct st_session {
     bool8 is_reg; // hit sBit field thread insecure
                   // hit concurrency scenario:when session register the epool, set is_reg = true
                   // reactor receive first proto message, and set is_auth = false.
-    bool8 unused[2];
+    atomic32_t cms_notify_pending; /* CMS push deferred because send_lock was busy */
+    bool8 unused[1];
+    uint64 cms_notify_gen; /* generation of the last CMS status content sent to this session */
     struct {
         param_status_t outer_join_optimization : 2;
         withas_mode_t withas_subquery : 2;

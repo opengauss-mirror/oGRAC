@@ -143,7 +143,7 @@ static status_t cs_read_packet(cs_pipe_t *pipe, cs_packet_t *pack, bool32 cs_cli
     return ret_chk;
 }
 
-static status_t cs_write_packet(cs_pipe_t *pipe, cs_packet_t *pack)
+static status_t cs_write_packet(cs_pipe_t *pipe, cs_packet_t *pack, uint32 timeout)
 {
     uint32 size = pack->head->size;
 
@@ -152,7 +152,7 @@ static status_t cs_write_packet(cs_pipe_t *pipe, cs_packet_t *pack)
         pack->head->flags = cs_reverse_int16(pack->head->flags);
     }
 
-    if (VIO_SEND_TIMED(pipe, pack->buf, size, OG_DEFAULT_NULL_VALUE) != OG_SUCCESS) {
+    if (VIO_SEND_TIMED(pipe, pack->buf, size, timeout) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -562,7 +562,15 @@ status_t cs_write(cs_pipe_t *pipe, cs_packet_t *pack)
     CM_POINTER2(pipe, pack);
     pack->options = pipe->options;
 
-    return cs_write_packet(pipe, pack);
+    return cs_write_packet(pipe, pack, OG_DEFAULT_NULL_VALUE);
+}
+
+status_t cs_write_timeout(cs_pipe_t *pipe, cs_packet_t *pack, uint32 timeout)
+{
+    CM_POINTER2(pipe, pack);
+    pack->options = pipe->options;
+
+    return cs_write_packet(pipe, pack, timeout);
 }
 
 status_t cs_wait(cs_pipe_t *pipe, uint32 wait_for, int32 timeout, bool32 *ready)

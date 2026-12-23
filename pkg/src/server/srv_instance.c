@@ -29,6 +29,7 @@
 #endif
 
 #include "cm_regexp.h"
+#include "srv_cms_notify.h"
 #include "ogsql_serial.h"
 #include "cm_utils.h"
 #include "ogsql_self_func.h"
@@ -2359,6 +2360,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
      */
     cm_ub_fault_init(g_instance != NULL && g_instance->kernel.attr.enable_gbp_rc);
 #endif
+
+    srv_cms_notify_register();
 
     OG_LOG_RUN_INF("instance started, memory usage(%lu)", cm_print_memory_usage());
     printf("%s\n", "instance started");

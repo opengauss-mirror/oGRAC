@@ -12,6 +12,7 @@
 #include "srv_module.h"
 #include "srv_sess_security.h"
 #include "srv_instance.h"
+#include "srv_cms_notify.h"
 #include "cm_license.h"
 #include "knl_user.h"
 #include "dc_tenant.h"
@@ -818,16 +819,20 @@ EXTER_ATTACK status_t srv_process_login(session_t *session)
         return OG_ERROR;
     }
 
-    // 8. client kind
+    // 8. client kind, followed by a reserved int16 reused as the CMS-notify capability flag
     session->client_kind = CLIENT_KIND_UNKNOWN;
+    session->cms_notify_supported = OG_FALSE;
     if (session->call_version >= CS_VERSION_6) {
         int16 value;
-        OG_RETURN_IFERR(cs_get_int16(recv_pack, &value));
+        int16 cms_notify_flag;
+        OG_RETURN_IFERR(cs_get_int16_2(recv_pack, &value));
         if (value < CLIENT_KIND_UNKNOWN || value >= CLIENT_KIND_TAIL) {
             OG_THROW_ERROR(ERR_INVALID_PROTOCOL);
             return OG_ERROR;
         }
         session->client_kind = (client_kind_t)value;
+        OG_RETURN_IFERR(cs_get_int16_2(recv_pack, &cms_notify_flag));
+        session->cms_notify_supported = (cms_notify_flag == 1) ? OG_TRUE : OG_FALSE;
     }
 
     OG_RETURN_IFERR(srv_process_login_priv_resv(session, is_coord));
@@ -976,6 +981,8 @@ EXTER_ATTACK status_t srv_process_login(session_t *session)
         (void)cm_atomic_inc(&g_instance->logined_cumu_count);
         session->is_auth = OG_TRUE;
         session->auth_status = AUTH_STATUS_LOGON;
+        /* defer an initial CMS cluster-status push; flushed after the login response */
+        srv_cms_notify_mark_init(session);
         // attach session to resource control group
         OG_RETURN_IFERR(srv_attach_ctrl_group(session));
     }
