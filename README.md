@@ -198,9 +198,10 @@ docker exec ograc-dev sh -c 'cd /home/regress/ogracKernel && chmod -R 777 output
     su - [user_name] -c 'OGSQL_SSL_QUIET=TRUE ogsql sys/huawei@1234@127.0.0.1:1611 -c "select 1 as v1;"'
     ```
 
-    当需要重启时，可以使用如下命令启动数据库：
+    当需要重启时，如果 `cms` 与 `ogracd` 均已停止，请先启动 `cms`，待其就绪后再启动数据库（一般正常情况下`cms res -stop db`只会停止`ogracd`）：
 
     ```shell
+    cms server -start &
     /home/[user_name]/install/bin/ogracd -D /home/[user_name]/data &
     ```
 

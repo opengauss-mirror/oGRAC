@@ -141,16 +141,17 @@ def check_kernel_parameter(para):
         sys.exit(1)
 
 
-def check_invalid_symbol(para):
+def check_invalid_symbol(para, para_name="parameter"):
     """
     If there is invalid symbol in parameter?
     :param para: parameter's value
+    :param para_name: parameter's name used in diagnostics, avoiding sensitive value exposure
     :return: NA
     """
     symbols = ["|", "&", "$", ">", "<", "\"", "'", "`"]
     for symbol in symbols:
         if para.find(symbol) > -1:
-            print("There is invalid symbol \"%s\" in %s" % (symbol, para))
+            print("There is invalid symbol \"%s\" in %s" % (symbol, para_name))
             sys.exit(1)
 
 
@@ -2247,7 +2248,7 @@ class Installer:
                 self.ogracdConfigs[key] = value
             try:
                 check_kernel_parameter(key)
-                check_invalid_symbol(value)
+                check_invalid_symbol(value, key)
                 # Unit conversion
                 sga_buff_size = self.doUnitConversion(GB, MB, KB, key, value,
                                                              sga_buff_size,
@@ -2541,6 +2542,7 @@ class Installer:
         # 1. Get passed from parameter -C
         # Set passwd of SYS in ogracd.ini by parameter -C
         if len(sys_password) != 0:
+            self.verify_new_passwd(sys_password, 8)
             return
 
         # 2. Get passwd from pipe and interactive input
@@ -2783,8 +2785,12 @@ class Installer:
         # Please input password again:
         # *********
         # eg 'Cipher:         XXXXXXXXXXXXXXXXXXXXXXX'
-        lines = stdout.split(os.linesep)
-        cipher = lines[4].split(":")[1].strip()
+        cipher_lines = [line for line in stdout.splitlines() if line.strip().startswith("Cipher:")]
+        if not cipher_lines:
+            raise OSError("Failed to encrypt password of user [sys]: missing Cipher in ogencrypt output.")
+        cipher = cipher_lines[0].split(":", 1)[1].strip()
+        if not cipher:
+            raise OSError("Failed to encrypt password of user [sys]: empty Cipher in ogencrypt output.")
         return cipher
 
     def set_conf(self, config, file, encrypt_passwd=False):
