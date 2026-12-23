@@ -27,6 +27,9 @@ select count(*) from v$database where current_scn is not null;
 revoke select on v$database from r_stat_v_database;
 drop role r_stat_v_database;
 
+select master_id from v$buf_info where 1 = 0;
+select latch_sid, latch_stat, load_status, ref_num, edp_scn, page_scn from v$buf_ctrl_info where 1 = 0;
+
 select * from v$sysstat where NAME = 'CPU time' and VALUE < 0; -- 0 row
 
 select count(*) from v$sgastat where value like '0x%';

@@ -109,6 +109,21 @@ SQL> drop role r_stat_v_database;
 Succeed.
 
 SQL>
+SQL> select master_id from v$buf_info where 1 = 0;
+
+MASTER_ID
+------------
+
+0 rows fetched.
+
+SQL> select latch_sid, latch_stat, load_status, ref_num, edp_scn, page_scn from v$buf_ctrl_info where 1 = 0;
+
+LATCH_SID    LATCH_STAT   LOAD_STATUS  REF_NUM      EDP_SCN              PAGE_SCN
+------------ ------------ ------------ ------------ -------------------- --------------------
+
+0 rows fetched.
+
+SQL>
 SQL> select * from v$sysstat where NAME = 'CPU time' and VALUE < 0; -- 0 row
 
 STATISTIC#   NAME                                                             CLASS        VALUE               

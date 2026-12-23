@@ -1460,6 +1460,47 @@ SQL> drop tenant if exists bison_ddl_tenant cascade;
 Succeed.
 
 SQL> 
+SQL> create tenant bison_ddl_tenant tablespaces (USERS) default tablespace USERS;
+
+Succeed.
+
+SQL> alter session set tenant = bison_ddl_tenant;
+
+Succeed.
+
+SQL> SQL CONTAINS:CREATE USER OR ROLE
+
+Succeed.
+
+SQL> alter session set tenant = tenant$root;
+
+Succeed.
+
+SQL> select count(*) from sys.sys_users u join adm_tenants t on u.tenant_id = t.tenant_id
+  2 where t.name = 'BISON_DDL_TENANT' and u.name = 'BISON_DDL_TENANT$BISON_TU';
+
+COUNT(*)
+--------------------
+1
+
+1 rows fetched.
+
+SQL> drop tenant bison_ddl_tenant; --error
+
+OG-01395, The tenant BISON_DDL_TENANT is being used, can not drop.
+SQL> drop tenant bison_ddl_tenant cascade;
+
+Succeed.
+
+SQL> select count(*) from sys.sys_users where name = 'BISON_DDL_TENANT$BISON_TU';
+
+COUNT(*)
+--------------------
+0
+
+1 rows fetched.
+
+SQL>
 SQL> -- CREATE/DROP DATABASE and temporary tablespace syntax is environment-sensitive or unsupported.
 SQL> -- Keep these samples here to cover the bison grammar paths without executing them in regress.
 SQL> create database bison_ddl_db;
