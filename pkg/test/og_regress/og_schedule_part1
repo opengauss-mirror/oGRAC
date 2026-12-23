@@ -22,6 +22,7 @@ test: og_exp_imp
 test: bison_parser_1
 test: bison_parenthesized_predicate
 test: bison_operator_sign
+test: bison_function_argument_location
 test: bison_pl_signed_scale
 test: bison_pl_missing_var_type
 test: bison_pl_cursor_arg_type

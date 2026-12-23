@@ -905,10 +905,10 @@ SQL> delete from bison_t1 where regexp_like (a, 'ab');
 
 SQL> delete from bison_t1 where regexp_like (a);  --error
 
-OG-00615, Invalid argument number for REGEXP_LIKE, min=2, max=3
+OG-00615, [1:41]Invalid argument number for REGEXP_LIKE, min=2, max=3
 SQL> delete from bison_t1 where regexp_like (a, 'ab', 'ab', 'ab');  --error
 
-OG-00615, Invalid argument number for REGEXP_LIKE, min=2, max=3
+OG-00615, [1:41]Invalid argument number for REGEXP_LIKE, min=2, max=3
 SQL> 
 SQL> drop table bison_t1;
 
@@ -6018,22 +6018,22 @@ Succeed.
 SQL> 
 SQL> select next_day('9999-12-31 24:59:59', 1) from sys_dummy; --error
 
-OG-00146, [1:8]HOUR should be from 0 to 23
+OG-00146, [1:17]HOUR should be from 0 to 23
 SQL> select next_day('2024-02-29 24:00:00', 1) from sys_dummy; --error
 
-OG-00146, [1:8]HOUR should be from 0 to 23
+OG-00146, [1:17]HOUR should be from 0 to 23
 SQL> select next_day('2024-02-29 99:00:00', 1) from sys_dummy; --error
 
-OG-00146, [1:8]HOUR should be from 0 to 23
+OG-00146, [1:17]HOUR should be from 0 to 23
 SQL> select next_day('2024-02-29 838:00:00', 1) from sys_dummy; --error
 
-OG-00146, [1:8]HOUR should be from 0 to 23
+OG-00146, [1:17]HOUR should be from 0 to 23
 SQL> select next_day('2024-02-29 23:60:00', 1) from sys_dummy; --error
 
-OG-00146, [1:8]MINUTE should be from 0 to 59
+OG-00146, [1:17]MINUTE should be from 0 to 59
 SQL> select next_day('2024-02-29 23:59:60', 1) from sys_dummy; --error
 
-OG-00146, [1:8]SECOND should be from 0 to 59
+OG-00146, [1:17]SECOND should be from 0 to 59
 SQL> select cast('9999-12-31 24:59:59.000000' as timestamp) from sys_dummy; --error
 
 OG-00146, [1:8]HOUR should be from 0 to 23

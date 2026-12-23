@@ -1,0 +1,54 @@
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL>
+SQL> select ln(unhex('7890')) from sys_dummy;
+
+OG-00614, [1:11]Parameter error: illegal function argument: NUMERIC argument expected - got BINARY
+SQL> select log(10, unhex('7890')) from sys_dummy;
+
+OG-00636, [1:16]Invalid number -- unexpected character
+SQL> select log(arg => unhex('7890')) from sys_dummy;
+
+OG-00636, [1:19]Invalid number -- unexpected character
+SQL> select log(arg := unhex('7890')) from sys_dummy;
+
+OG-00636, [1:19]Invalid number -- unexpected character
+SQL> select cos(
+  2     unhex('7890')) from sys_dummy;
+
+OG-00614, [2:1]Parameter error: illegal function argument: NUMERIC argument expected - got BINARY
+SQL> select ln(2/0) from sys_dummy;
+
+OG-00637, [1:12]The divisor was zero
+SQL> select try_get_lock(null) from sys_dummy;
+
+OG-00614, [1:21]Parameter error: Incorrect user-level lock name NULL
+SQL>
+SQL> declare
+  2     v int;
+  3 begin
+  4     execute immediate 'select try_get_lock(:name) from sys_dummy' into v using null;
+  5 exception
+  6     when no_data_found then null;
+  7 end;
+  8 /
+
+OG-00932, [5:1] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[1:21] OG-00614, Parameter error: Incorrect user-level lock name NULL
+
+SQL> select ln(1) as valid_ln, log(10,100) as valid_log from sys_dummy;
+
+VALID_LN                                 VALID_LOG
+---------------------------------------- ----------------------------------------
+0                                        2
+
+1 rows fetched.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

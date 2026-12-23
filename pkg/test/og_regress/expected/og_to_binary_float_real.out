@@ -669,19 +669,19 @@ SQL>
 SQL> -- Expected conversion, type, NLS and parser errors.
 SQL> select to_binary_float('abc') as e01_invalid_text;
 
-OG-00636, [1:8]Invalid number 
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('1.2.3') as e02_multiple_decimal;
 
-OG-00636, [1:8]Invalid number 
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('1E+') as e03_incomplete_exponent;
 
-OG-00636, [1:8]Invalid number 
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('--1') as e04_double_sign;
 
-OG-00636, [1:8]Invalid number 
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('1.0F') as e05_suffix;
 
-OG-00636, [1:8]Invalid number 
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('1', '9D9D9') as e06_invalid_fmt;
 
 OG-01350, [1:8]The input was not of the NUMBER type.
@@ -712,7 +712,7 @@ OG-00601, [1:53]Sql syntax error: DEFAULT ON CONVERSION ERROR is only supported 
 SQL> -- DEFAULT catches value conversion failures, not malformed formats or NLS type errors.
 SQL> select to_binary_float('123', 0) as e15_numeric_fmt_mismatch;
 
-OG-00636, [1:8]Invalid number
+OG-00636, [1:24]Invalid number
 SQL> select to_binary_float('123' default null on conversion error, 123) as e16_bad_numeric_fmt;
 
 OG-01350, [1:8]The input was not of the NUMBER type.
@@ -774,11 +774,11 @@ SQL> -- Both queries must raise a conversion error instead of reusing DEFAULT in
 SQL> select /*+ INDEX(t ix_bf_default) */ id from t_bf_default_idx t
   2 where to_binary_float(txt, '9') = to_binary_float('9') order by id;
 
-OG-00636, Invalid number
+OG-00636, [2:23]Invalid number
 SQL> select /*+ FULL(t) */ id from t_bf_default_idx t
   2 where to_binary_float(txt, '9') = to_binary_float('9') order by id;
 
-OG-00636, Invalid number
+OG-00636, [2:23]Invalid number
 SQL>
 SQL> drop index ix_bf_default;
 

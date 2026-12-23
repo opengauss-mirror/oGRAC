@@ -376,10 +376,10 @@ SQL> prompt === expected errors and explicitly unsupported scope ===
 === expected errors and explicitly unsupported scope ===
 SQL> select to_binary_double('abc') as e01_invalid_text from sys.sys_dummy;
 
-OG-00636, [1:8]Invalid number
+OG-00636, [1:25]Invalid number
 SQL> select to_binary_double('1.2.3') as e02_multiple_decimal from sys.sys_dummy;
 
-OG-00636, [1:8]Invalid number
+OG-00636, [1:25]Invalid number
 SQL> select to_binary_double('1', '9D9D9') as e03_invalid_fmt from sys.sys_dummy;
 
 OG-01350, [1:8]The input was not of the NUMBER type.
@@ -404,7 +404,7 @@ OG-00614, [1:25]Parameter error: illegal function argument: NUMERIC or string ar
 SQL> -- DEFAULT catches value conversion failures, not malformed formats or NLS type errors.
 SQL> select to_binary_double('123', 0) as e10_numeric_fmt_mismatch from sys.sys_dummy;
 
-OG-00636, [1:8]Invalid number
+OG-00636, [1:25]Invalid number
 SQL> select to_binary_double('123' default null on conversion error, 123) as e11_bad_numeric_fmt from sys.sys_dummy;
 
 OG-01350, [1:8]The input was not of the NUMBER type.
@@ -466,11 +466,11 @@ SQL> -- Both queries must raise a conversion error instead of reusing DEFAULT in
 SQL> select /*+ INDEX(t ix_bd_default) */ id from t_bd_default_idx t
   2 where to_binary_double(txt, '9') = to_binary_double('9') order by id;
 
-OG-00636, Invalid number
+OG-00636, [2:24]Invalid number
 SQL> select /*+ FULL(t) */ id from t_bd_default_idx t
   2 where to_binary_double(txt, '9') = to_binary_double('9') order by id;
 
-OG-00636, Invalid number
+OG-00636, [2:24]Invalid number
 SQL>
 SQL> drop index ix_bd_default;
 
