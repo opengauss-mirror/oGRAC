@@ -76,8 +76,6 @@ status_t sql_make_mtrl_group_row(sql_stmt_t *stmt, char *pending_buf, group_plan
 status_t sql_make_mtrl_rs_row(sql_stmt_t *stmt, char *pending_buf, galist_t *columns, char *buf);
 status_t sql_make_mtrl_select_sort_row(sql_stmt_t *stmt, char *pending_buf, sql_cursor_t *cursor, galist_t *sort_items,
     mtrl_rowid_t *rid, char *buf);
-status_t sql_make_mtrl_query_sort_row(sql_stmt_t *stmt, char *pending_buf, galist_t *sort_items, mtrl_rowid_t *rid,
-    char *buf);
 status_t sql_put_row_value(sql_stmt_t *stmt, char *pending_buf, row_assist_t *ra, og_type_t temp_type, variant_t
     *value);
 status_t sql_set_row_value(sql_stmt_t *stmt, row_assist_t *row_ass, og_type_t type, variant_t *value, uint32 col_id);

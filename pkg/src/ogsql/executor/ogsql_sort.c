@@ -15,13 +15,36 @@
 #include "srv_instance.h"
 #include "knl_mtrl.h"
 
+/* Only a single base table can be the target of WHERE CURRENT OF. */
+static inline rowid_t *sql_sort_cursor_rowid(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan)
+{
+    if (stmt->cursor_info.type != PL_EXPLICIT_CURSOR || plan->type != PLAN_NODE_QUERY_SORT ||
+        cursor->table_count != 1 || cursor->tables[0].table->type != NORMAL_TABLE ||
+        !cursor->tables[0].table->for_update) {
+        return NULL;
+    }
+    return &cursor->tables[0].knl_cur->rowid;
+}
+
 status_t sql_fetch_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan, bool32 *eof)
 {
-    if (mtrl_fetch_sort(&stmt->mtrl, &cursor->mtrl.cursor) != OG_SUCCESS) {
-        return OG_ERROR;
+    mtrl_cursor_t *mtrl = &cursor->mtrl.cursor;
+    OG_RETURN_IFERR(mtrl_fetch_sort(&stmt->mtrl, mtrl));
+    *eof = mtrl->eof;
+    if (*eof) {
+        return OG_SUCCESS;
     }
 
-    *eof = cursor->mtrl.cursor.eof;
+    rowid_t *rowid = sql_sort_cursor_rowid(stmt, cursor, plan);
+    if (rowid != NULL) {
+        uint32 size = ((row_head_t *)mtrl->sort.row)->size;
+        if (size < sizeof(row_head_t) + KNL_ROWID_LEN + sizeof(mtrl_rowid_t)) {
+            OG_THROW_ERROR(ERR_INVALID_ROWID);
+            return OG_ERROR;
+        }
+        const char *src = mtrl->sort.row + size - sizeof(mtrl_rowid_t) - KNL_ROWID_LEN;
+        MEMS_RETURN_IFERR(memcpy_s(rowid, KNL_ROWID_LEN, src, KNL_ROWID_LEN));
+    }
     return OG_SUCCESS;
 }
 
@@ -57,15 +80,20 @@ static status_t sql_cmp_with_top_row(mtrl_context_t *ogx, uint32 seg_id, mtrl_ro
     return status;
 }
 
-static status_t sql_make_query_sort_row(char *sort_buf, mtrl_rowid_t rid)
+/* Keep the materialized result locator last for mtrl_fetch_sort, after the optional base ROWID. */
+static status_t sql_finish_query_sort_row(char *sort_buf, mtrl_rowid_t rid, const rowid_t *rowid)
 {
     row_head_t *row = (row_head_t *)sort_buf;
-    if (row->size + sizeof(mtrl_rowid_t) > OG_MAX_ROW_SIZE) {
-        OG_THROW_ERROR(ERR_EXCEED_MAX_ROW_SIZE, row->size + sizeof(mtrl_rowid_t), OG_MAX_ROW_SIZE);
+    uint32 size = row->size + sizeof(mtrl_rowid_t) + (rowid == NULL ? 0 : KNL_ROWID_LEN);
+    if (size > OG_MAX_ROW_SIZE) {
+        OG_THROW_ERROR(ERR_EXCEED_MAX_ROW_SIZE, size, OG_MAX_ROW_SIZE);
         return OG_ERROR;
     }
-    *(mtrl_rowid_t *)(sort_buf + row->size) = rid;
-    row->size += sizeof(mtrl_rowid_t);
+    if (rowid != NULL) {
+        MEMS_RETURN_IFERR(memcpy_s(sort_buf + row->size, OG_MAX_ROW_SIZE - row->size, rowid, KNL_ROWID_LEN));
+    }
+    *(mtrl_rowid_t *)(sort_buf + size - sizeof(mtrl_rowid_t)) = rid;
+    row->size = (uint16)size;
     return OG_SUCCESS;
 }
 
@@ -180,8 +208,7 @@ static status_t sql_save_result_into_page(mtrl_context_t *ogx, uint32 seg_id, mt
     return status;
 }
 
-static status_t sql_mtrl_insert_sort_row(mtrl_context_t *ogx, uint32 seg_id, char *row, mtrl_rowid_t rs_rid,
-    mtrl_rowid_list_t *rowid_list)
+static status_t sql_mtrl_insert_sort_row(mtrl_context_t *ogx, uint32 seg_id, char *row, mtrl_rowid_list_t *rowid_list)
 {
     mtrl_rowid_t rid;
     uint32 pos;
@@ -191,7 +218,6 @@ static status_t sql_mtrl_insert_sort_row(mtrl_context_t *ogx, uint32 seg_id, cha
     uint32 row_size;
     double utilization;
 
-    OG_RETURN_IFERR(sql_make_query_sort_row(row, rs_rid));
     handle_t cmp_items = seg->cmp_items;
     seg->cmp_items = NULL;
     OG_RETURN_IFERR(mtrl_insert_row(ogx, seg_id, row, &rid));
@@ -233,23 +259,19 @@ static inline status_t sql_insert_sort_row(sql_stmt_t *stmt, sql_cursor_t *curso
 
     OG_RETURN_IFERR(mtrl_insert_row(&stmt->mtrl, cursor->mtrl.rs.sid, buf, &rid));
 
-    OG_RETURN_IFERR(sql_mtrl_insert_sort_row(&stmt->mtrl, cursor->mtrl.sort.sid, sort_buf, rid, rowid_list));
+    OG_RETURN_IFERR(sql_finish_query_sort_row(sort_buf, rid, sql_sort_cursor_rowid(stmt, cursor, plan)));
+    OG_RETURN_IFERR(sql_mtrl_insert_sort_row(&stmt->mtrl, cursor->mtrl.sort.sid, sort_buf, rowid_list));
 
     return OG_SUCCESS;
 }
 
-static inline status_t judge_row_is_candidate(sql_stmt_t *stmt, sql_cursor_t *cursor, galist_t *sort_items,
-    char *sort_buf, mtrl_rowid_list_t *rowid_list, bool32 *candidate)
+static inline status_t sql_make_query_sort_key(sql_stmt_t *stmt, sql_cursor_t *cursor, galist_t *sort_items,
+    char *sort_buf)
 {
     row_assist_t ra;
 
     row_init(&ra, sort_buf, OG_MAX_ROW_SIZE, sort_items->count);
-
-    OG_RETURN_IFERR(sql_make_mtrl_sort_row(stmt, cursor->mtrl.sort.buf, sort_items, &ra));
-
-    OG_RETURN_IFERR(sql_cmp_with_top_row(&stmt->mtrl, cursor->mtrl.sort.sid, rowid_list, sort_buf, candidate));
-
-    return OG_SUCCESS;
+    return sql_make_mtrl_sort_row(stmt, cursor->mtrl.sort.buf, sort_items, &ra);
 }
 
 static status_t sql_mtrl_query_sort_by_rownum(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan)
@@ -286,7 +308,8 @@ static status_t sql_mtrl_query_sort_by_rownum(sql_stmt_t *stmt, sql_cursor_t *cu
             break;
         }
 
-        if (judge_row_is_candidate(stmt, cursor, plan->query_sort.items, s_buf, rowid_list, &candidate) != OG_SUCCESS) {
+        if (sql_make_query_sort_key(stmt, cursor, plan->query_sort.items, s_buf) != OG_SUCCESS ||
+            sql_cmp_with_top_row(&stmt->mtrl, cursor->mtrl.sort.sid, rowid_list, s_buf, &candidate) != OG_SUCCESS) {
             OGSQL_RESTORE_STACK(stmt);
             break;
         }
@@ -349,8 +372,8 @@ status_t sql_mtrl_query_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t
             break;
         }
 
-        if (sql_make_mtrl_query_sort_row(stmt, cursor->mtrl.sort.buf, plan->query_sort.items, &rid, buf) !=
-            OG_SUCCESS) {
+        if (sql_make_query_sort_key(stmt, cursor, plan->query_sort.items, buf) != OG_SUCCESS ||
+            sql_finish_query_sort_row(buf, rid, sql_sort_cursor_rowid(stmt, cursor, plan)) != OG_SUCCESS) {
             OGSQL_RESTORE_STACK(stmt);
             status = OG_ERROR;
             break;
