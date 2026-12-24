@@ -963,10 +963,15 @@ stmt_proc_call:
                     pl_line_normal_t *line = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     pl_compiler_t *compiler = (pl_compiler_t*)stmt->pl_compiler;
-                    text_t *src = read_sql_construct_from(@1.offset, ';', 0, 0, 0, 0, 0, yyscanner, NULL);
-                    if (src == NULL) {
+                    int tok = PLSQL_YYLEX(yyscanner);
+                    /* An undeclared name followed by := is an assignment target, not a procedure call. */
+                    if (tok == COLON_EQUALS) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_PL_SYNTAX_ERROR_FMT, "unexpected pl-variant occurs");
                         YYABORT;
                     }
+                    text_t *src = NULL;
+                    BISON_ABORT_IFERR(read_sql_construct_core(@1.offset, tok, ';', 0, 0, 0, 0, 0,
+                        yyscanner, &src, NULL, NULL));
 
                     BISON_ABORT_IFERR(pl_bison_alloc_line(compiler, sizeof(pl_line_normal_t), LINE_SETVAL, @1.loc,
                         (pl_line_ctrl_t **)&line));
@@ -5442,8 +5447,13 @@ static status_t finish_parenthesized_for_start(core_yyscan_t yyscanner, const ch
     int endtoken = 0;
     text_t *bracket_src = NULL;
 
-    OG_RETURN_IFERR(read_sql_construct_core(opening_loc.offset, first_token, ')', 0, 0, 0, 0, 0,
+    /* A cursor SELECT may end in one PL terminator before the closing parenthesis. */
+    int query_term = (first_token == K_SELECT) ? ';' : 0;
+    OG_RETURN_IFERR(read_sql_construct_core(opening_loc.offset, first_token, ')', query_term, 0, 0, 0, 0,
         yyscanner, &bracket_src, &endtoken, NULL));
+    if (endtoken == ';') {
+        endtoken = PLSQL_YYLEX(yyscanner);
+    }
     if (endtoken != ')') {
         return pl_expected_token_error(yyscanner, PLSQL_YYLLOC(yyscanner)->loc, "')'", endtoken);
     }

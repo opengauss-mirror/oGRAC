@@ -998,7 +998,7 @@ SQL> create or replace trigger bison_ddl_252_trig
 Succeed.
 Warning:
 PL/SQL(SYS.BISON_DDL_252_TRIG) terminated with compiling errors
-[4:34] PLC-00601 Sql syntax error: unexpected ':='
+[4:5] PLC-00916 PL/SQL:syntax error(unexpected pl-variant occurs)
 
 
 SQL> select object_name, object_type, status

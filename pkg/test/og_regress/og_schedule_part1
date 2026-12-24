@@ -25,8 +25,11 @@ test: bison_operator_sign
 test: bison_function_argument_location
 test: bison_pl_signed_scale
 test: bison_pl_missing_var_type
+test: bison_pl_empty_args_source
 test: bison_pl_cursor_arg_type
 test: bison_pl_timestamp_tz
+test: bison_pl_cursor_query_term
+test: bison_pl_func_cursor_synonym
 test: bison_keyword_alias
 test: bison_pivot_subquery
 test: og_auto_increment
@@ -87,6 +90,8 @@ test: bison_parser_pl
 test: bison_pl_replace_set
 test: bison_pl_collection_field
 test: bison_pl_missing_record_type
+test: bison_pl_undeclared_assign
+test: bison_pl_trigger_dyn_assign
 test: bison_pkg_trigger_compat
 test: bison_table_cast_qualified
 test: og_cbo_partition_bounds

@@ -1,0 +1,73 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE PUBLIC SYNONYM trgex_std FOR SYS.DBE_STD;
+
+Succeed.
+
+SQL> CREATE TABLE trgex_t (n INT);
+
+Succeed.
+
+SQL> CREATE OR REPLACE TRIGGER trgex_trg AFTER INSERT ON trgex_t AS
+  2     v_ref SYS_REFCURSOR;
+  3 BEGIN
+  4     EXECUTE IMMEDIATE '
+  5     DECLARE
+  6     BEGIN
+  7         a := 1;
+  8     END';
+  9 EXCEPTION
+ 10     WHEN OTHERS THEN
+ 11         DBE_OUTPUT.PRINT_LINE(trgex_std.SQL_ERR_MSG);
+ 12         trgex_std.THROW_EXCEPTION(-20009, 'trgex');
+ 13 END;
+ 14 /
+
+Succeed.
+
+SQL> INSERT INTO trgex_t VALUES(1);
+
+PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[4:9] PLC-00916 PL/SQL:syntax error(unexpected pl-variant occurs)
+
+OG-00932, [12:9] PL/SQL(SYS.TRGEX_TRG) terminated with execute errors
+[12:9] PL/SQL(TRGEX_STD.THROW_EXCEPTION) terminated with execute errors
+[12:35] OG--20009, trgex
+
+SQL> SELECT COUNT(*) AS rows_after_error FROM trgex_t;
+
+ROWS_AFTER_ERROR
+--------------------
+0
+
+1 rows fetched.
+
+SQL> DROP TRIGGER trgex_trg;
+
+Succeed.
+
+SQL> DROP TABLE trgex_t PURGE;
+
+Succeed.
+
+SQL> DROP PUBLIC SYNONYM trgex_std;
+
+Succeed.
+
+SQL>
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>

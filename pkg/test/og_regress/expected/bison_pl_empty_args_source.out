@@ -1,0 +1,91 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
+SQL> CREATE SYNONYM plsrc_std FOR SYS.DBE_STD;
+
+Succeed.
+
+SQL> CREATE OR REPLACE PROCEDURE plsrc_p()
+  2 AS
+  3 BEGIN
+  4     plsrc_std.THROW_EXCEPTION(-20009, 'proc_error');
+  5 END;
+  6 /
+
+Succeed.
+
+SQL> CALL plsrc_p();
+
+OG-00932, [1:6] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[4:5] PL/SQL(SYS.PLSRC_P) terminated with execute errors
+[4:5] PL/SQL(PLSRC_STD.THROW_EXCEPTION) terminated with execute errors
+[4:31] OG--20009, proc_error
+
+SQL> SELECT LOC_LINE FROM TABLE(DBA_PROC_DECODE('SYS', 'PLSRC_P', 'PROCEDURE')) WHERE LINE_TYPE = 'LINE_PROC';
+
+LOC_LINE
+------------
+4
+
+1 rows fetched.
+
+SQL> DROP PROCEDURE plsrc_p;
+
+Succeed.
+
+SQL> DROP SYNONYM plsrc_std;
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE FUNCTION plsrc_f(
+  2 )
+  3 RETURN INT IS
+  4 BEGIN
+  5     DBE_STD.THROW_EXCEPTION(-20009, 'func_error');
+  6     RETURN 1;
+  7 END;
+  8 /
+
+Succeed.
+
+SQL> SELECT plsrc_f() FROM SYS_DUMMY;
+
+OG-00932, [5:5] PL/SQL(SYS.PLSRC_F) terminated with execute errors
+[5:5] PL/SQL(DBE_STD.THROW_EXCEPTION) terminated with execute errors
+[5:29] OG--20009, func_error
+
+SQL> DROP FUNCTION plsrc_f;
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE PROCEDURE plsrc_p AS
+  2 BEGIN
+  3     DBE_STD.THROW_EXCEPTION(-20009, 'no_args');
+  4 END;
+  5 /
+
+Succeed.
+
+SQL> CALL plsrc_p();
+
+OG-00932, [1:6] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[3:5] PL/SQL(SYS.PLSRC_P) terminated with execute errors
+[3:5] PL/SQL(DBE_STD.THROW_EXCEPTION) terminated with execute errors
+[3:29] OG--20009, no_args
+
+SQL> DROP PROCEDURE plsrc_p;
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL>
