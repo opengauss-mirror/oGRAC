@@ -1982,14 +1982,34 @@ status_t dtc_gbp_recovery_analysis_done(knl_session_t *session)
 static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl)
 {
     uint64 lsn = ctrl->page->lsn;
+    uint64 self_timeline = session->kernel->db.ctrl.core.instance_timeline_id[g_gbp_rcy.self] &
+        0xFFFFFFFFFFFFULL;
+    uint32 generation = p->meta->generation;
+    uint64 self_flush_lsn = drc_get_node_flush_lsn(&DRC_RES_CTX->remote_sga, g_gbp_rcy.self);
     remote_page_info_t meta = {0};
+
+    if (generation == 0 || generation == UINT32_MAX) {
+        generation = ctrl->gbp_slot_generation;
+    }
+    if (generation == 0 || generation == UINT32_MAX) {
+        generation = 1;
+    }
+    if (lsn > self_flush_lsn) {
+        /* A recovered image may only be attributed to this node once its own
+         * log flush covers the image LSN. */
+        (void)log_flush(session, NULL, NULL, NULL, NULL);
+    }
     meta.lock_ptr = (uint64)(uintptr_t)p->lock;
     meta.file_id = p->id.file;
     meta.page_id = p->id.page;
     meta.claimed_owner = p->home;
     meta.head_lsn = lsn;
-    meta.xlog_owner_node = GBP_LOG_OWNER_RECOVERED;
-    remote_page_info_set_timeline_id(&meta, g_gbp_rcy.epoch);
+    meta.generation = generation;
+    /* Attribute the recovered image to this node with its persistent timeline
+     * rather than the per-reform recovery epoch, so a later recovery of this
+     * node can still certify the slot. */
+    meta.xlog_owner_node = g_gbp_rcy.self;
+    remote_page_info_set_timeline_id(&meta, self_timeline);
     errno_t err = memcpy_s(p->page, DEFAULT_PAGE_SIZE(session), ctrl->page, DEFAULT_PAGE_SIZE(session));
     knl_securec_check(err);
     err = memcpy_s(p->meta, offsetof(remote_page_info_t, ckpt_flush_state), &meta,
@@ -1999,8 +2019,8 @@ static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_pa
     gbp_ckpt_set_state(p->meta, 0);
     p->recovered_lsn = lsn;
     (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
-    ctrl->gbp_version_owner = GBP_LOG_OWNER_RECOVERED;
-    ctrl->gbp_version_timeline = g_gbp_rcy.epoch;
+    ctrl->gbp_version_owner = g_gbp_rcy.self;
+    ctrl->gbp_version_timeline = self_timeline;
     ctrl->gbp_version_lsn = lsn;
     ctrl->gbp_version_valid = OG_TRUE;
     (void)cm_atomic32_add(&ctrl->gbp_version_seq, 1);
@@ -2008,6 +2028,13 @@ static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_pa
     ctrl->shmem_page_addr = p->page;
     ctrl->is_in_gbp = OG_TRUE;
     ctrl->lock_mode = DRC_LOCK_NULL;
+    ctrl->gbp_slot_generation = generation;
+    /* The published image must become durable through the handoff checkpoint
+     * instead of depending solely on the volatile shared slot. */
+    ctrl->is_dirty = OG_TRUE;
+    if (!ctrl->in_ckpt) {
+        ckpt_enque_one_page(session, ctrl);
+    }
     cm_atomic32_set(&p->state, GBP_SLOT_REPAIRED);
 }
 
