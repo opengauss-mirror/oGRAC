@@ -469,6 +469,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <dev_def> logfile datafile ctrlfile_file
 %type <inode> instance_node
 %type <interval_info> interval_type
+%type <str> pl_parameter_name
 %type <str> profile_name tablespace_name user_name role_or_tenant_name opt_default_tablespace opt_alter_user_replace common_json_func_name
             json_set_func_name opt_subpart_tablespace_option opt_seg_name tablespace field_terminate opt_delimited
 %type <user_opt> user_option alter_user_option
@@ -6169,7 +6170,13 @@ expr_elem_list: a_expr
  * Ideally param_name should be ColId, but that causes too many conflicts.
  */
 param_name: type_function_name
-    ;
+                {
+                    $$ = bison_sql_upper_name(yyscanner, $1, @1.offset);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("copy parameter name failed");
+                    }
+                }
+        ;
 
 opt_sort_clause:
             sort_clause { $$ = $1; }
@@ -7045,8 +7052,9 @@ opt_orajoin:
 columnref:  ColId opt_orajoin
                 {
                     expr_tree_t *expr = NULL;
+                    bool32 quoted = pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @1.offset);
                     if (sql_create_columnref_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $1, NULL, $2 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc) != OG_SUCCESS) {
+                        &expr, $1, NULL, $2 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc, quoted) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init columnref expr failed");
                     }
                     if (expr->root->type == EXPR_NODE_PARAM && yychar == YYEMPTY) {
@@ -7058,8 +7066,9 @@ columnref:  ColId opt_orajoin
             | ColId indirection opt_orajoin
                 {
                     expr_tree_t *expr = NULL;
+                    bool32 quoted = pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @1.offset);
                     if (sql_create_columnref_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $1, $2, $3 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc) != OG_SUCCESS) {
+                        &expr, $1, $2, $3 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc, quoted) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init columnref expr failed");
                     }
                     if (expr->root->type == EXPR_NODE_STAR) {
@@ -15626,8 +15635,18 @@ func_type:
                 }
         ;
 
+pl_parameter_name:
+            ColId
+                {
+                    $$ = bison_sql_upper_name(yyscanner, $1, @1.offset);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("copy parameter name failed");
+                    }
+                }
+        ;
+
 func_arg:
-            ColId func_type
+            pl_parameter_name func_type
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     func_parameter *param = NULL;
@@ -15643,7 +15662,7 @@ func_arg:
                     param->type = $2;
                     $$ = param;
                 }
-            | ColId arg_class func_type
+            | pl_parameter_name arg_class func_type
                 {
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
                     func_parameter *param = NULL;
@@ -19762,7 +19781,7 @@ static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, in
     return text;
 }
 
-/* PROFILE and DIRECTORY retain their own unquoted uppercase policy. */
+/* These identifiers fold to uppercase independently of UPPER_CASE_TABLE_NAMES. */
 static char *bison_sql_upper_name(core_yyscan_t yyscanner, char *parsed_name, int offset)
 {
     const base_yy_raw_parse_state_t *state = &og_yyget_extra(yyscanner)->raw_parse;

@@ -1942,7 +1942,7 @@ status_t sql_create_extract_funccall_expr(sql_stmt_t *stmt, expr_tree_t **expr, 
     }
 
     OG_RETURN_IFERR(sql_create_columnref_expr(stmt, &arg_expr, extract_list->extract_type, NULL,
-        EXPR_NODE_COLUMN, loc));
+        EXPR_NODE_COLUMN, loc, OG_FALSE));
     node->argument = arg_expr;
     node->argument->next = extract_list->arg;
     APPEND_CHAIN(&((*expr)->chain), node);

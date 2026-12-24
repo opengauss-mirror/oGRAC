@@ -179,6 +179,51 @@ V
 
 1 rows fetched.
 
+SQL> create or replace function bison_cs_param(p_count int, p_step in int, "p_step" int) return int as
+  2     v_sum int := "p_step";
+  3 begin
+  4     for i in 1 .. P_COUNT loop
+  5         v_sum := v_sum + p_StEp;
+  6     end loop;
+  7     return v_sum;
+  8 end;
+  9 /
+
+Succeed.
+
+SQL> select cast(bison_cs_param(3, 2, 1) as char(1)) as V from SYS.SYS_DUMMY;
+
+V
+-
+7
+
+1 rows fetched.
+
+SQL> select cast(bison_cs_param(P_COUNT => 3, "p_step" => 1, p_StEp => 2) as char(1)) as V from SYS.SYS_DUMMY;
+
+V
+-
+7
+
+1 rows fetched.
+
+SQL> drop function bison_cs_param;
+
+Succeed.
+
+SQL> create or replace function bison_cs_dup(p_arg int, P_ARG int) return int as begin return 1; end;
+  2 /
+
+Succeed.
+Warning:
+PL/SQL(SYS.bison_cs_dup) terminated with compiling errors
+PLC-00604 Duplicate argument name P_ARG
+
+
+SQL> drop function bison_cs_dup;
+
+Succeed.
+
 SQL> create table sys.bison_cs_schemaMiX(ID int, V int);
 
 Succeed.

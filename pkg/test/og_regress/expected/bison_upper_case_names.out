@@ -127,6 +127,28 @@ V
 
 1 rows fetched.
 
+SQL> create or replace function bison_case_param(p_val int, "p_val" in int) return int as
+  2     v int := p_val;
+  3     "v" int := "p_val";
+  4 begin
+  5     return v * 10 + "v";
+  6 end;
+  7 /
+
+Succeed.
+
+SQL> select cast(bison_case_param("p_val" => 2, p_VaL => 1) as char(2)) as VV from SYS.SYS_DUMMY;
+
+VV
+--
+12
+
+1 rows fetched.
+
+SQL> drop function bison_case_param;
+
+Succeed.
+
 SQL> create table sys.bison_case_schemaMiX(ID int, V int);
 
 Succeed.

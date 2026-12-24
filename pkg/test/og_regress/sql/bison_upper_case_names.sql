@@ -20,6 +20,15 @@ select Last_Value(N ignore nulls) over (order by N) as V from (select 1 as N fro
 select "BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
 select sys."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
 select "sys"."BisonCaseFuncMiX"() as V from SYS.SYS_DUMMY;
+create or replace function bison_case_param(p_val int, "p_val" in int) return int as
+    v int := p_val;
+    "v" int := "p_val";
+begin
+    return v * 10 + "v";
+end;
+/
+select cast(bison_case_param("p_val" => 2, p_VaL => 1) as char(2)) as VV from SYS.SYS_DUMMY;
+drop function bison_case_param;
 create table sys.bison_case_schemaMiX(ID int, V int);
 insert into "sys".bison_case_schemaMiX(ID,V) values(1,10);
 update sys.bison_case_schemaMiX set V=11 where ID=1;
