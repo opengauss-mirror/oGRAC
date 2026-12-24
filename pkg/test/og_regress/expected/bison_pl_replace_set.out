@@ -1,0 +1,70 @@
+
+
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL>
+SQL> create table bison_repl_t (id int primary key, score int);
+
+Succeed.
+
+SQL> insert into bison_repl_t values (1, 80);
+
+1 rows affected.
+
+SQL> create or replace procedure bison_repl_p(p_score int) as
+  2 begin
+  3     replace into bison_repl_t set id = 1, score = p_score;
+  4     replace into bison_repl_t set bison_repl_t.id = 2, score = 90;
+  5     replace into bison_repl_t r set r.id = 3, r.score = 85;
+  6 end;
+  7 /
+
+Succeed.
+
+SQL> call bison_repl_p(95);
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> begin
+  2     replace into bison_repl_t set wrong_t.id = 4;
+  3 end;
+  4 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:49] PLC-00601 Sql syntax error: invalid column name
+
+SQL> begin
+  2     replace into bison_repl_t set wrong_owner.bison_repl_t.id = 5;
+  3 end;
+  4 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[2:66] PLC-00601 Sql syntax error: invalid column name
+
+SQL> select id, score from bison_repl_t order by id;
+
+ID           SCORE
+------------ ------------
+1            95
+2            90
+3            85
+
+3 rows fetched.
+
+SQL> drop procedure bison_repl_p;
+
+Succeed.
+
+SQL> drop table bison_repl_t purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>
