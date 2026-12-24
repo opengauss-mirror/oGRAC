@@ -108,6 +108,7 @@ static status_t lrcv_file_reset_current_rewind(lrcv_context_t *receiver, const l
 static status_t lrcv_file_batch(lrcv_context_t *receiver);
 static status_t lrcv_file_flush_acks(lrcv_context_t *receiver);
 static void lrcv_file_stop_publisher(lrcv_context_t *receiver);
+static void lrcv_takeover_stale_stream(lrcv_context_t *other, uint32 src_node_id);
 
 static status_t lrcv_async_drain(lrcv_context_t *lrcv);
 static status_t lrcv_async_submit_filling(lrcv_context_t *lrcv);
@@ -1159,7 +1160,7 @@ static void lrcv_writer_proc(thread_t *thread)
     cm_set_thread_name("lrcv_writer");
     OG_LOG_RUN_INF("[Log Receiver] async writer thread started");
 
-    while (lrcv->writer_run) {
+    while (lrcv->writer_run && !lrcv->taken_over) {
         cm_spin_lock(&lrcv->wlock, NULL);
         if (!lrcv->wblock_submit) {
             cm_spin_unlock(&lrcv->wlock);
@@ -1184,6 +1185,10 @@ static void lrcv_writer_proc(thread_t *thread)
          * file (or into a changed offset of the same file).
          */
         lrcv_lock_logfile(lrcv);
+        if (lrcv->taken_over) {
+            lrcv_unlock_logfile(lrcv);
+            break;
+        }
         log_file_t *file = &file_set->items[write_file_id];
         int32 handle = (lrcv->stream_bound && lrcv_is_remote_stream(lrcv))
                            ? lrcv->stream_handle[write_file_id]
@@ -1253,6 +1258,9 @@ static void lrcv_writer_proc(thread_t *thread)
 
 static status_t lrcv_async_ensure_writer(lrcv_context_t *lrcv)
 {
+    if (lrcv_preempted(lrcv)) {
+        return OG_ERROR;
+    }
     if (lrcv->writer_run) {
         return OG_SUCCESS;
     }
@@ -1393,21 +1401,16 @@ static status_t lrcv_async_drain(lrcv_context_t *lrcv)
  * after the next handshake. */
 void lrcv_async_writer_stop(lrcv_context_t *lrcv)
 {
-    bool32 need_join = OG_FALSE;
-
     if (lrcv == NULL) {
         return;
     }
 
     cm_spin_lock(&lrcv->wlock, NULL);
-    if (lrcv->writer_run) {
-        lrcv->writer_run = OG_FALSE;
-        need_join = OG_TRUE;
-    }
+    lrcv->writer_run = OG_FALSE;
     cm_spin_unlock(&lrcv->wlock);
 
-    if (need_join) {
-        cm_release_thread(&lrcv->writer_thread);
+    if (lrcv->writer_thread.id != 0) {
+        cm_close_thread(&lrcv->writer_thread);
     }
 
     cm_aligned_free(&lrcv->wbuf[0]);
@@ -1503,6 +1506,9 @@ static status_t lrcv_async_append_batch(lrcv_context_t *lrcv, log_point_t *log_p
 static status_t lrcv_flush_log(lrcv_context_t *lrcv, log_point_t *log_point, void *batch, uint32 size,
                                bool32 dual_cluster)
 {
+    if (lrcv_preempted(lrcv)) {
+        return OG_ERROR;
+    }
     logfile_set_t *file_set = lrcv_get_file_set(lrcv);
     log_file_t *file = &file_set->items[lrcv_get_curr_file(lrcv)];
     log_batch_t *batch_x = (log_batch_t *)batch;
@@ -2316,6 +2322,9 @@ static void lrcv_file_dirty(lrcv_context_t *receiver)
 
 static status_t lrcv_file_save(lrcv_context_t *receiver, redo_mb_snapshot_t *snapshot)
 {
+    if (lrcv_preempted(receiver)) {
+        return OG_ERROR;
+    }
     return receiver->mailbox_writer == NULL ? redo_mailbox_save(receiver->session, snapshot) :
         redo_mailbox_writer_save(receiver->mailbox_writer, snapshot);
 }
@@ -2575,11 +2584,24 @@ static status_t lrcv_file_publish_locked(lrcv_context_t *receiver)
         cm_spin_unlock(&receiver->stream_lock);
     } else {
         bool32 exists = OG_FALSE;
-        if (redo_mailbox_recover(receiver->session, receiver->src_node_id, snapshot, &exists) == OG_SUCCESS && exists &&
-            !(snapshot->flags & REDO_MB_FINAL)) {
+        if (redo_mailbox_recover(receiver->session, receiver->src_node_id, snapshot, &exists) == OG_SUCCESS && exists) {
             cm_spin_lock(&receiver->stream_lock, NULL);
-            receiver->mailbox->sequence = snapshot->sequence;
+            uint64 owner_epoch = receiver->mailbox->owner_epoch;
+            if (!(snapshot->flags & REDO_MB_FINAL)) {
+                receiver->mailbox->sequence = snapshot->sequence;
+            }
             cm_spin_unlock(&receiver->stream_lock);
+            if (snapshot->owner_epoch > owner_epoch) {
+                OG_LOG_RUN_ERR("[Log Receiver] source %u writer ownership lost: local epoch=%llu published epoch=%llu",
+                    receiver->src_node_id, (unsigned long long)owner_epoch,
+                    (unsigned long long)snapshot->owner_epoch);
+                lrcv_mgr_t *mgr = &receiver->session->kernel->lrcv_mgr;
+                cm_spin_lock(&mgr->lock, NULL);
+                if (!receiver->taken_over) {
+                    lrcv_takeover_stale_stream(receiver, receiver->src_node_id);
+                }
+                cm_spin_unlock(&mgr->lock);
+            }
         }
     }
     free(snapshot);
@@ -2591,6 +2613,9 @@ static void lrcv_file_publish_proc(thread_t *thread)
     lrcv_context_t *receiver = (lrcv_context_t *)thread->argument;
     cm_set_thread_name("redo_publish");
     while (__atomic_load_n(&receiver->publish_running, __ATOMIC_ACQUIRE)) {
+        if (receiver->taken_over) {
+            break;
+        }
         cm_spin_lock(&receiver->stream_lock, NULL);
         bool32 dirty = receiver->publish_revision != receiver->published_revision;
         bool32 due = dirty && !receiver->rotation_pending && (receiver->unpublished_bytes >= SIZE_M(4) ||
@@ -2733,6 +2758,9 @@ static status_t lrcv_file_scan_tail(lrcv_context_t *receiver)
 
 static status_t lrcv_file_write_head(lrcv_context_t *receiver, log_file_t *file)
 {
+    if (lrcv_preempted(receiver)) {
+        return OG_ERROR;
+    }
     log_head_set_file_id(&file->head, (uint32)(file - receiver->private_file_set->items));
     aligned_buf_t buffer;
     OG_RETURN_IFERR(cm_aligned_malloc(REDO_MB_HEAD_SIZE, "receiver file head", &buffer));
@@ -2796,6 +2824,10 @@ static status_t lrcv_file_finish_reuse(lrcv_context_t *receiver, redo_mb_snapsho
 
 static status_t lrcv_file_init(lrcv_context_t *receiver)
 {
+    if (DB_STATUS(receiver->session) >= DB_STATUS_MOUNT) {
+        OG_RETURN_IFERR(redo_source_ensure_writer(receiver->session, receiver->src_node_id,
+            receiver->storage_generation));
+    }
     if (receiver->private_file_set != NULL) {
         return OG_SUCCESS;
     }
@@ -4095,6 +4127,9 @@ static status_t lrcv_file_flush_acks(lrcv_context_t *receiver)
 status_t lrcv_file_quiesce(lrcv_context_t *receiver, bool32 seal)
 {
     lrcv_file_stop_publisher(receiver);
+    if (receiver->taken_over) {
+        return OG_ERROR;
+    }
     if (receiver->private_file_set == NULL || receiver->mailbox == NULL) {
         return OG_SUCCESS;
     }
@@ -5055,6 +5090,9 @@ static status_t lrcv_process_batch(lrcv_context_t *lrcv, bool32 dual_cluster)
 
 static status_t lrcv_send_batch_ack(lrcv_context_t *lrcv)
 {
+    if (lrcv_preempted(lrcv)) {
+        return OG_ERROR;
+    }
     bool32 dual_cluster = db_dual_cluster_enabled(lrcv->session);
     char *buf = lrcv->send_buf.read_buf.aligned_buf;
     rep_msg_header_t *rep_msg_header = (rep_msg_header_t *)buf;
@@ -5943,10 +5981,9 @@ static lrcv_context_t *lrcv_bind_stream_locked(lrcv_context_t *lrcv, rep_query_s
         return NULL;
     }
     /*
-     * Same connection re-QUERY (primary polls while BUILD/MOUNT races): keep
-     * the existing writer reservation and re-evaluate file readiness below.
-     * Re-entering begin_write used to drop/upgrade the reservation and fail
-     * with "writer reservation busy", which tore down LRCV mid-OPEN recovery.
+     * Same connection re-QUERY keeps its writer reference and generation.
+     * File initialization upgrades any pre-MOUNT local reservation before
+     * opening the source files; a generation alone does not grant write access.
      */
     if (lrcv->stream_bound && lrcv->src_node_id == src_node_id && lrcv->src_dbid == src_dbid &&
         lrcv->storage_generation != 0) {
@@ -6306,6 +6343,7 @@ static lrcv_context_t *lrcv_bind_stream_internal(lrcv_context_t *lrcv, rep_query
     if (result == NULL) {
         if (lrcv->storage_generation != 0) {
             redo_source_end_write(lrcv->session, lrcv->src_node_id, lrcv->storage_generation);
+            lrcv->storage_generation = 0;
         }
         cm_spin_lock(&mgr->lock, NULL);
         if (lrcv->stream_bound && !lrcv->taken_over && lrcv->src_node_id < OG_MAX_INSTANCES) {

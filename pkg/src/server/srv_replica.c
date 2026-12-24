@@ -115,13 +115,13 @@ static void srv_clear_lrcv_ctx(lrcv_context_t *lrcv)
         } else if (final) {
             OG_LOG_RUN_INF("[CLUSTER SWITCHOVER] final redo frontier published, source %u", lrcv->src_node_id);
         }
+        lrcv->storage_generation = 0;
     }
 
     /* Publish stream identity and session teardown atomically with lookups. */
     cm_spin_lock(&kernel->lrcv_mgr.lock, NULL);
     if (lrcv->stream_bound && !preempted && lrcv->src_node_id < OG_MAX_INSTANCES) {
         kernel->lrcv_mgr.bound_mask &= ~((uint64)1 << lrcv->src_node_id);
-        redo_source_end_write(lrcv->session, lrcv->src_node_id, lrcv->storage_generation);
     }
     lrcv->stream_bound = OG_FALSE;
     lrcv->src_dbid = 0;
