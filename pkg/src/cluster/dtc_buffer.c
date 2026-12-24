@@ -1161,7 +1161,7 @@ static inline bool32 dtc_is_gbp_evict_reuse_eagain(void)
     return (bool32)(cm_get_error_code() == ERR_GBP_MSG_EAGAIN);
 }
 
-static inline bool32 dtc_read_page_retry_after_eagain(knl_session_t *session, buf_ctrl_t *ctrl)
+static inline bool32 dtc_read_page_retry_after_eagain(knl_session_t *session, buf_ctrl_t *ctrl, page_id_t page_id)
 {
     if (!session->kernel->attr.enable_gbp || !dtc_is_gbp_evict_reuse_eagain()) {
         return OG_FALSE;
@@ -1186,6 +1186,15 @@ static inline bool32 dtc_read_page_retry_after_eagain(knl_session_t *session, bu
      * the retire pass bumps slot generations).  Only re-arm the retry; the next
      * loop iteration re-allocates and re-latches the ctrl.
      */
+    if (dtc_gbp_rc_enabled()) {
+        /* The stale-mapping cleanup was deferred so the shared page latch could
+         * be released first.  Try to take an exclusive latch now; if the page is
+         * busy, leave the binding untouched and retry after the normal delay. */
+        status_t retire = dtc_buf_retire_stale_gbp_mapping_exclusive(session, page_id);
+        if (retire != DTC_GBP_RETRY) {
+            clear_busy = OG_FALSE;
+        }
+    }
     cm_reset_error();
     if (clear_busy) {
         cm_sleep(DCS_RESEND_MSG_INTERVAL);
@@ -1291,7 +1300,7 @@ static status_t dtc_read_page_base(knl_session_t *session, buf_read_assist_t *ra
         }
 
         /* -------- only eviction-reuse EAGAIN → remaster; else other condition return -------- */
-        if (dtc_read_page_retry_after_eagain(session, ctrl)) {
+        if (dtc_read_page_retry_after_eagain(session, ctrl, ra->page_id)) {
             continue;
         }
         return ret;

@@ -3203,33 +3203,37 @@ static status_t dcs_ask_master4page_l(knl_session_t *session, buf_ctrl_t *ctrl, 
             return ret;
         }
         case DRC_REQ_OWNER_IN_GBP: {
-            ctrl->shmem_page_addr = result.shmem_page_addr;
+            page_head_t *gbp_page = result.shmem_page_addr;
+            remote_page_info_t *gbp_meta = NULL;
             if (SECUREC_LIKELY(!dtc_gbp_rc_enabled())) {
                 /* Switch-off path: resolve the meta from this node's own pool. */
-                if (gbp_meta_from_page_local(result.shmem_page_addr, &ctrl->shmem_page_meta) != OG_SUCCESS) {
+                if (gbp_meta_from_page_local(gbp_page, &gbp_meta) != OG_SUCCESS) {
                     knl_end_session_wait_ex(session, DCS_REQ_MASTER4PAGE_1WAY, GBP_REQ_OWNER4PAGE);
                     OG_LOG_RUN_ERR("[DCS][%u-%u] failed to resolve meta from gbp page %p", page_id.file,
-                        page_id.page, result.shmem_page_addr);
+                        page_id.page, gbp_page);
                     return OG_ERROR;
                 }
             } else {
                 uint8 home;
                 /* The DRC may still name a departed owner whose pool was unmapped
                  * and deallocated.  Never dereference that address. */
-                if (!dcs_gbp_owner_alive(result.curr_owner_id) ||
-                    !dcs_gbp_addr_mapped(&DRC_RES_CTX->remote_sga, (char *)result.shmem_page_addr)) {
+                if (gbp_page == NULL || !dcs_gbp_owner_alive(result.curr_owner_id) ||
+                    !dcs_gbp_addr_mapped(&DRC_RES_CTX->remote_sga, (char *)gbp_page)) {
                     knl_end_session_wait_ex(session, DCS_REQ_MASTER4PAGE_1WAY, GBP_REQ_OWNER4PAGE);
                     return DTC_GBP_RETRY;
                 }
-                if (gbp_meta_from_page_any(result.shmem_page_addr, &home, &ctrl->shmem_page_meta) != OG_SUCCESS) {
+                if (gbp_meta_from_page_any(gbp_page, &home, &gbp_meta) != OG_SUCCESS) {
                     knl_end_session_wait_ex(session, DCS_REQ_MASTER4PAGE_1WAY, GBP_REQ_OWNER4PAGE);
                     OG_LOG_RUN_ERR("[DCS][%u-%u] failed to resolve meta from gbp page %p", page_id.file,
-                        page_id.page, result.shmem_page_addr);
+                        page_id.page, gbp_page);
                     return OG_ERROR;
                 }
             }
+            /* Commit only after the address/meta pair is fully validated. */
+            ctrl->shmem_page_addr = gbp_page;
+            ctrl->shmem_page_meta = gbp_meta;
             ctrl->is_in_gbp = OG_TRUE;
-            ctrl->gbp_slot_generation = ctrl->shmem_page_meta->generation;
+            ctrl->gbp_slot_generation = gbp_meta->generation;
             dcs_get_page_from_gbp(session, ctrl, result.req_mode);
             if (GBP_STATS_ENABLED(session)) {
                 session->ub_page_req_kind = (uint8)UB_PAGE_REQ_HOT_FIRST_COPY;

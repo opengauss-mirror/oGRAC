@@ -41,6 +41,7 @@
 #include "cm_ubs_mem.h"
 #include "knl_common.h"
 #include "knl_buffer.h"
+#include "knl_buflatch.h"
 #include "pcr_heap.h"
 
 #include "dtc_remote_lock.h"
@@ -2198,7 +2199,12 @@ static status_t dtc_buf_clear_stale_gbp_mapping(knl_session_t *session, buf_ctrl
     ctrl->is_hot = OG_FALSE;
     ctrl->lock_mode = DRC_LOCK_NULL;
     ctrl->force_request = 1;
-    if (ctrl->load_status == (uint8)BUF_NEED_LOAD_FROM_GBP) {
+    if (SECUREC_UNLIKELY(session->kernel->attr.enable_gbp_rc)) {
+        /* BUF_LOAD_FAILED serializes the follow-up DCS re-bind: only one
+         * reader can turn FAILED into NEED_LOAD and enter the remote request
+         * path; the other readers wait in buf_latch_ctrl(). */
+        ctrl->load_status = (uint8)BUF_LOAD_FAILED;
+    } else if (ctrl->load_status == (uint8)BUF_NEED_LOAD_FROM_GBP) {
         ctrl->load_status = (uint8)BUF_LOAD_FAILED;
     }
     return OG_SUCCESS;
@@ -2231,10 +2237,149 @@ static bool32 dtc_buf_gbp_meta_reachable(remote_page_info_t *meta)
 static status_t dtc_buf_retire_stale_gbp_mapping(knl_session_t *session, buf_ctrl_t *ctrl, const char *where)
 {
     (void)where;
+    if (SECUREC_UNLIKELY(dtc_gbp_rc_enabled())) {
+        /* Do not rewrite the binding while this session only holds the shared
+         * page latch.  The EAGAIN retry path releases the latch and performs
+         * the cleanup under an exclusive (try-X) page latch, which excludes
+         * concurrent readers and DCS re-bind writers. */
+        cm_reset_error();
+        OG_THROW_ERROR(ERR_GBP_MSG_EAGAIN, "gbp slot generation changed");
+        return OG_ERROR;
+    }
     (void)dtc_buf_clear_stale_gbp_mapping(session, ctrl);
     cm_reset_error();
     OG_THROW_ERROR(ERR_GBP_MSG_EAGAIN, "gbp slot generation changed");
     return OG_ERROR;
+}
+
+static status_t dtc_buf_classify_stale_gbp_mapping(knl_session_t *session, buf_ctrl_t *ctrl, bool32 *stale)
+{
+    remote_page_info_t *meta = ctrl->shmem_page_meta;
+    page_head_t *page = ctrl->shmem_page_addr;
+    uint32 meta_home;
+    uint16 meta_owner = 0;
+    uint16 meta_file = 0;
+    uint32 meta_page = 0;
+    uint32 meta_gen = 0;
+    uint64 page_timeline = 0;
+    bool32 meta_guarded;
+    bool32 fault = OG_FALSE;
+
+    *stale = OG_FALSE;
+    if (meta == NULL) {
+        return OG_SUCCESS;
+    }
+    if (page == NULL) {
+        /* A half-bound ctrl is itself invalid and can be cleared safely while
+         * the exclusive page latch excludes every reader and writer. */
+        *stale = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    if (!dtc_buf_gbp_meta_reachable(meta)) {
+        return OG_SUCCESS;
+    }
+    meta_home = dtc_gbp_sf_addr_home(meta);
+    if (meta_home >= DTC_UB_POOL_NODES || dtc_gbp_sf_is_down(meta_home) ||
+        dtc_gbp_sf_addr_down(meta)) {
+        /* A down/unreachable home is handled by the detach paths, which keep
+         * the local survivor image; stale-lineage cleanup must not drop it. */
+        return OG_SUCCESS;
+    }
+    meta_guarded = (bool32)(dtc_gbp_sf_enabled() &&
+        meta_home != (uint32)DCS_SELF_INSTID(session));
+    if (meta_guarded && !cm_ub_guard_available()) {
+        return DTC_GBP_RETRY;
+    }
+    {
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        if (meta_guarded) {
+            guard = cm_ub_guard_enter(CM_UB_OBJ_LO(meta), CM_UB_OBJ_HI(meta, sizeof(remote_page_info_t)));
+            if (guard == NULL) {
+                fault = OG_TRUE;
+            } else if (sigsetjmp(guard->jb, 1) != 0) {
+                cm_ub_guard_leave();
+                guard = NULL;
+                fault = OG_TRUE;
+            }
+        }
+        if (!fault) {
+            meta_owner = meta->xlog_owner_node;
+            meta_file = meta->file_id;
+            meta_page = meta->page_id;
+            meta_gen = (uint32)meta->generation;
+            page_timeline = remote_page_info_get_timeline_id(meta);
+        }
+    }
+    if (fault) {
+        dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+        dtc_gbp_sf_mark_down(meta_home, "GBP stale retire recheck SIGBUS");
+        return DTC_GBP_RETRY;
+    }
+    /* Eviction reuse: the slot now belongs to a newer generation or has been
+     * tombstoned.  This is the post_lock EAGAIN path. */
+    if (meta_gen != ctrl->gbp_slot_generation || meta_file == OG_INVALID_ID16 ||
+        meta_page == OG_INVALID_ID32) {
+        *stale = OG_TRUE;
+        return OG_SUCCESS;
+    }
+    if (meta_owner < DTC_UB_POOL_NODES && meta_owner != DCS_SELF_INSTID(session)) {
+        bool32 remote_home = (bool32)(meta_home < DTC_UB_POOL_NODES &&
+            meta_home != DCS_SELF_INSTID(session));
+        remote_sga_t *rsga = &DRC_RES_CTX->remote_sga;
+        bool32 mapped = (bool32)(rsga->map_success[meta_owner] == OG_TRUE &&
+                                 rsga->remote_buf_addr[meta_owner] != NULL);
+        bool32 peer_tl_fault = OG_FALSE;
+        uint64 peer_timeline = mapped ? dtc_gbp_sf_peer_timeline(meta_owner, &peer_tl_fault) : 0;
+
+        if (peer_tl_fault && !dtc_gbp_sf_is_down(meta_owner)) {
+            return DTC_GBP_RETRY;
+        }
+        bool32 old_incarnation = (bool32)(!peer_tl_fault && page_timeline != 0 &&
+            peer_timeline != 0 && page_timeline != peer_timeline);
+        if (old_incarnation || (remote_home && !mapped)) {
+            *stale = OG_TRUE;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+/*
+ * Exclusive stale-binding cleanup, called by the EAGAIN retry path only after
+ * the shared page latch has been released.  buf_try_latch_gbp_recovery() takes
+ * X only when the latch is idle and none of the transfer/reload/checkpoint
+ * lanes own the ctrl; it never blocks on an active reader (no IX wait, no
+ * S->X self-upgrade), so the normal read path carries no new lock ordering.
+ */
+status_t dtc_buf_retire_stale_gbp_mapping_exclusive(knl_session_t *session, page_id_t page_id)
+{
+    buf_ctrl_t *ctrl;
+    status_t ret = OG_SUCCESS;
+    bool32 stale = OG_FALSE;
+
+    if (!dtc_gbp_rc_enabled() || IS_INVALID_PAGID(page_id)) {
+        return OG_SUCCESS;
+    }
+    ctrl = buf_try_latch_gbp_recovery(session, page_id, OG_FALSE);
+    if (ctrl == NULL) {
+        return DTC_GBP_RETRY;
+    }
+    if (ctrl->shmem_page_meta != NULL) {
+        if (ctrl->is_readonly || ctrl->is_marked || ctrl->transfer_status != BUF_TRANS_NONE ||
+            ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress ||
+            cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) != 0 ||
+            cm_atomic32_get(&ctrl->gbp_lock_local.ww_ref) != 0) {
+            ret = DTC_GBP_RETRY;
+        } else {
+            ret = dtc_buf_classify_stale_gbp_mapping(session, ctrl, &stale);
+            if (ret == OG_SUCCESS && stale) {
+                if (dtc_buf_clear_stale_gbp_mapping(session, ctrl) != OG_SUCCESS) {
+                    ret = DTC_GBP_RETRY;
+                }
+            }
+        }
+    }
+    buf_unlatch(session, ctrl, OG_TRUE);
+    return ret;
 }
 
 /*

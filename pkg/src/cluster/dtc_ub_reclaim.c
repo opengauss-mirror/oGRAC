@@ -275,13 +275,22 @@ static bool32 ub_forget_local_bindings(knl_session_t *session, uint32 home)
     return dtc_gbp_recovery_forget_pool(home) == OG_SUCCESS;
 }
 
+static bool32 ub_reclaim_sdk_retryable(int ret)
+{
+    /* IN_USING waits for the peer to drop the old object; NET is a transient
+     * UBSM service/IPC failure.  Neither is evidence that the operation is
+     * permanently invalid, so both must stay retryable instead of parking the
+     * task in sdk_blocked/retain_object forever. */
+    return (bool32)(ret == UBSM_ERR_IN_USING || ret == UBSM_ERR_NET);
+}
+
 static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
 {
     remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
     if (!task->sdk_unmapped) {
         int ret = ubsmem_shmem_unmap(task->base, task->bytes);
         if (ret != UBSM_OK) {
-            if (ret != UBSM_ERR_IN_USING) {
+            if (!ub_reclaim_sdk_retryable(ret)) {
                 task->sdk_blocked = OG_TRUE;
                 task->retain_object = OG_TRUE;
                 task->retention_reason = "SDK unmap result requires inspection";
@@ -305,6 +314,16 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
                            "object cleanup is peer-owned", node, task->name, task->generation);
         }
     }
+    if (dtc_ub_pool_is_down(node)) {
+        /* The backing server is gone; only the local mapping can be safely torn
+         * down here.  The dead object is retained for the peer's next
+         * incarnation / server-fault cleanup, and the process-crash recovery
+         * quarantine must still be released once local teardown is complete.
+         * dtc_gbp_recovery_reset() re-checks handoff/retire/forget/local state,
+         * so it is a no-op for server-fault recovery or an unfinished epoch. */
+        dtc_gbp_recovery_reset();
+        return;
+    }
     if (task->collector != g_instance->kernel.id || task->sdk_deleted || task->retain_object) {
         return;
     }
@@ -317,7 +336,7 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
      */
     bool32 already_absent = (ret == UBSM_ERR_NOT_FOUND && task->sdk_unmapped);
     if (ret != UBSM_OK && !already_absent) {
-        if (ret != UBSM_ERR_IN_USING) {
+        if (!ub_reclaim_sdk_retryable(ret)) {
             task->sdk_blocked = OG_TRUE;
             task->retain_object = OG_TRUE;
             task->retention_reason = "SDK delete result requires inspection";
@@ -418,17 +437,24 @@ void dtc_ub_reclaim_poll(knl_session_t *session)
     pthread_mutex_lock(&g_ub_reclaim_lock);
     for (uint32 node = 0; node < DTC_UB_POOL_NODES; node++) {
         ub_reclaim_task_t *task = &g_ub_tasks[node];
-        if (!task->attached || task->sdk_deleted || task->sdk_blocked) {
+        if (!task->attached || task->sdk_deleted) {
+            continue;
+        }
+        /* A sealed local range is no longer dereferenced: ub_reclaim_sdk()
+         * only tears down the local mapping / object.  A down pool must still
+         * be allowed to finish this local teardown so process-crash recovery
+         * can release its quarantine; only the header-reading paths below need
+         * to skip a down pool. */
+        if (dtc_ub_local_state(node) >= UB_LOCAL_SEALED) {
+            if (!task->sdk_blocked) {
+                ub_reclaim_sdk(task, node); /* Never dereference task->base in this branch. */
+            }
             continue;
         }
         /* A down pool is no longer backed by a live server.  Its task->base
          * header (and every shared word) may fault; the server-fault cleanup
          * owns it and only a rejoin may reset/map it again. */
-        if (dtc_ub_pool_is_down(node)) {
-            continue;
-        }
-        if (dtc_ub_local_state(node) >= UB_LOCAL_SEALED) {
-            ub_reclaim_sdk(task, node); /* Never dereference task->base in this branch. */
+        if (task->sdk_blocked || dtc_ub_pool_is_down(node)) {
             continue;
         }
         ub_pool_header_t *header = (ub_pool_header_t *)task->base;
