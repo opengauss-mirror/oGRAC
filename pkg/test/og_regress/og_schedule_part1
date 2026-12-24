@@ -32,6 +32,7 @@ test: bison_pivot_subquery
 test: og_auto_increment
 test: og_index_unique
 test: og_alter_add_date_default
+test: og_to_date_invalid_calendar
 test: og_modify_column_default
 test: og_explain
 test: og_slowsql
