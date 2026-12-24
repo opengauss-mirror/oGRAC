@@ -8288,11 +8288,14 @@ ReplaceStmt:
                     for (uint32 i = 0; i < insert_ctx->pairs->count; i++) {
                         pair = (column_value_pair_t*)cm_galist_get(insert_ctx->pairs, i);
                         var = pair->column_expr->root->word;
-                        if (var.column.user.value.str != NULL && !cm_text_equal_ins(&var.column.user.value, &insert_ctx->table->user.value)) {
+                        /* PL represents omitted qualifiers as zero-length CM_NULL_TEXT. */
+                        if (!CM_IS_EMPTY(&var.column.user.value) &&
+                            !cm_text_equal_ins(&var.column.user.value, &insert_ctx->table->user.value)) {
                             parser_yyerror("invalid column name");
                         }
-                        if ((var.column.table.value.str != NULL && !cm_text_equal_ins(&var.column.table.value, &insert_ctx->table->name.value)) &&
-                            (var.column.table.value.str != NULL && !cm_text_equal_ins(&var.column.table.value, &insert_ctx->table->alias.value))) {
+                        if (!CM_IS_EMPTY(&var.column.table.value) &&
+                            !cm_text_equal_ins(&var.column.table.value, &insert_ctx->table->name.value) &&
+                            !cm_text_equal_ins(&var.column.table.value, &insert_ctx->table->alias.value)) {
                             parser_yyerror("invalid column name");
                         }
                         pair->column_name = var.column.name;
