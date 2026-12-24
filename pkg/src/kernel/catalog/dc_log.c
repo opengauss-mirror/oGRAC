@@ -367,6 +367,9 @@ static status_t rd_create_table_set_type(knl_session_t *session, table_type_t ty
         case TABLE_TYPE_NOLOGGING:
             entry->type = DICT_TYPE_TABLE_NOLOGGING;
             break;
+        case TABLE_TYPE_EXTERNAL:
+            entry->type = DICT_TYPE_TABLE_EXTERNAL;
+            break;
         default:
             OG_LOG_RUN_ERR("invalid table type %d", type);
             return OG_ERROR;
@@ -495,6 +498,7 @@ static status_t rd_create_table_reform(knl_session_t *session, dc_user_t *user, 
     entry->chg_scn = rd->chg_scn;
 
     if (rd_create_table_set_type(session, rd->type, entry) != OG_SUCCESS) {
+        dc_free_broken_entry(session, user->desc.id, entry->id);
         cm_spin_unlock(&session->kernel->db.replay_logic_lock);
         return OG_ERROR;
     }
