@@ -940,7 +940,8 @@ static status_t og_pred_down_subslct_node(sql_stmt_t *statement, cond_tree_t *co
     CM_POINTER3(statement, tbl, helper);
     select_node_t *slct_node = tbl->select_ctx->root;
     helper->subslct_type = tbl->select_ctx->root->type;
-    OG_RETVALUE_IFTRUE(cond_tree == NULL, OG_SUCCESS);
+    // Filtering the branches before a set-level row limit can change which rows are selected.
+    OG_RETVALUE_IFTRUE(cond_tree == NULL || LIMIT_CLAUSE_OCCUR(&tbl->select_ctx->limit), OG_SUCCESS);
 
     // If the current select node is a query node, attempt to directly push down predicate to its query
     if (slct_node->type == SELECT_NODE_QUERY) {

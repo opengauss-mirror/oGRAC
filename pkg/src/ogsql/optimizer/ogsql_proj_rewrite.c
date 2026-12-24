@@ -101,6 +101,22 @@ static bool32 query_contains_rs_column(sql_table_t *tbl, uint32 col_id)
     return OG_FALSE;
 }
 
+/* A set-level ORDER BY reads the same result column position from every UNION ALL branch. */
+static bool32 select_sort_uses_column(const sql_select_t *select_ctx, uint32 col_id)
+{
+    galist_t *items = select_ctx->select_sort_items;
+    if (items == NULL) {
+        return OG_FALSE;
+    }
+    for (uint32 i = 0; i < items->count; i++) {
+        const select_sort_item_t *item = (select_sort_item_t *)cm_galist_get(items, i);
+        if (item->rs_columns_id == col_id) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
 static bool32 is_reserved_field(rs_column_t *rs_column)
 {
     if (rs_column->type == RS_COL_COLUMN &&
@@ -560,7 +576,7 @@ static status_t eliminate_proj_col_in_query(sql_stmt_t *statement, sql_table_t *
     uint32 old_winsort_cnt = subquery->winsort_list->count;
     uint32 col_id = 0;
     while (col_id < subquery->rs_columns->count) {
-        if (!query_contains_rs_column(tbl, col_id)) {
+        if (!query_contains_rs_column(tbl, col_id) && !select_sort_uses_column(tbl->select_ctx, col_id)) {
             OG_RETURN_IFERR(eliminate_rs_column(statement, subquery, col_id));
         }
         col_id++;
