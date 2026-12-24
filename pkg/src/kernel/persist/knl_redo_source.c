@@ -53,6 +53,33 @@ void redo_source_init(knl_session_t *session)
     }
 }
 
+/* Called and returned with ctx->lock held, including on lock contention. */
+static status_t redo_source_reserve_writer(knl_session_t *session, uint32 node_id, bool32 local)
+{
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    redo_source_state_t *source = &ctx->sources[node_id];
+    if (source->writer_reserved && source->writer_lock_local && !local) {
+        source->writer_reserved = OG_FALSE;
+        cm_spin_unlock(&ctx->writer_lock[node_id].lock);
+    }
+    if (source->writer_reserved || session->kernel->db.ctrl.pages == NULL ||
+        session->kernel->db.ctrlfiles.count == 0) {
+        return OG_SUCCESS;
+    }
+    cm_spin_unlock(&ctx->lock);
+    bool32 acquired = local ? cm_spin_try_lock(&ctx->writer_lock[node_id].lock) :
+        dls_spin_try_lock(session, &ctx->writer_lock[node_id]);
+    cm_spin_lock(&ctx->lock, NULL);
+    if (!acquired) {
+        OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[REDO SOURCE] source %u writer reservation busy, retry bind", node_id);
+        return OG_EAGAIN;
+    }
+    source->writer_reserved = OG_TRUE;
+    source->writer_lock_local = local;
+    return OG_SUCCESS;
+}
+
 static status_t redo_source_begin_write_internal(knl_session_t *session, uint32 node_id, uint64 *generation,
                                                  bool32 handoff, bool32 switchover)
 {
@@ -77,28 +104,14 @@ static status_t redo_source_begin_write_internal(knl_session_t *session, uint32 
         return OG_EAGAIN;
     }
     if (ctx->sources[node_id].writer_reserved && ctx->sources[node_id].writer_lock_local && !local) {
-        /* Pre-MOUNT binds cannot write redo. Retire that local reservation
-         * before acquiring the cluster lock; failure must keep the stream
-         * unready, never authorize writes with a process-local substitute. */
-        ctx->sources[node_id].writer_reserved = OG_FALSE;
+        /* A fresh bind retires the pre-MOUNT writer lifecycle. */
         ctx->sources[node_id].writer_refs = 0;
         __atomic_store_n(&ctx->sources[node_id].writer_active, OG_FALSE, __ATOMIC_RELEASE);
-        cm_spin_unlock(&ctx->writer_lock[node_id].lock);
     }
-    bool32 reserve = !ctx->sources[node_id].writer_reserved && session->kernel->db.ctrl.pages != NULL &&
-        session->kernel->db.ctrlfiles.count != 0;
-    if (reserve) {
+    status_t status = redo_source_reserve_writer(session, node_id, local);
+    if (status != OG_SUCCESS) {
         cm_spin_unlock(&ctx->lock);
-        bool32 acquired = local ? cm_spin_try_lock(&ctx->writer_lock[node_id].lock) :
-            dls_spin_try_lock(session, &ctx->writer_lock[node_id]);
-        if (!acquired) {
-            OG_LOG_RUN_INF_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
-                                 "[REDO SOURCE] source %u writer reservation busy, retry bind", node_id);
-            return OG_EAGAIN;
-        }
-        cm_spin_lock(&ctx->lock, NULL);
-        ctx->sources[node_id].writer_reserved = OG_TRUE;
-        ctx->sources[node_id].writer_lock_local = local;
+        return status;
     }
     redo_source_state_t *source = &ctx->sources[node_id];
     bool32 reconnect = source->writer_refs == 0;
@@ -133,7 +146,6 @@ static status_t redo_source_begin_write_internal(knl_session_t *session, uint32 
     uint64 token = source->file_generation;
     cm_spin_unlock(&ctx->lock);
 
-    status_t status = OG_SUCCESS;
     uint64 runtime_id = ((uint64)session->kernel->db.ctrl.core.dbid << 32) |
         ((uint64)session->kernel->db.ctrl.core.cluster_epoch + 1);
     if (!switchover && DB_IS_CLUSTER(session) && DB_STATUS(session) >= DB_STATUS_MOUNT &&
@@ -179,6 +191,33 @@ status_t redo_source_begin_write_switchover(knl_session_t *session, uint32 node_
     return redo_source_begin_write_internal(session, node_id, generation, OG_TRUE, OG_TRUE);
 }
 
+/* Upgrade a startup bind without adding a reference or replacing its generation. */
+status_t redo_source_ensure_writer(knl_session_t *session, uint32 node_id, uint64 generation)
+{
+    if (node_id >= OG_MAX_INSTANCES || generation == 0) {
+        return OG_ERROR;
+    }
+    redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
+    cm_spin_lock(&ctx->lock, NULL);
+    redo_source_state_t *source = &ctx->sources[node_id];
+    if (source->file_generation != generation || source->writer_refs == 0) {
+        cm_spin_unlock(&ctx->lock);
+        return OG_ERROR;
+    }
+    if (DB_CLUSTER_NO_CMS || !session->kernel->attr.clustered) {
+        cm_spin_unlock(&ctx->lock);
+        return OG_SUCCESS;
+    }
+    if (session->kernel->db.status < DB_STATUS_MOUNT || session->kernel->db.ctrl.pages == NULL ||
+        session->kernel->db.ctrlfiles.count == 0) {
+        cm_spin_unlock(&ctx->lock);
+        return OG_EAGAIN;
+    }
+    status_t status = redo_source_reserve_writer(session, node_id, OG_FALSE);
+    cm_spin_unlock(&ctx->lock);
+    return status;
+}
+
 void redo_source_end_write(knl_session_t *session, uint32 node_id, uint64 generation)
 {
     redo_source_context_t *ctx = &session->kernel->redo_source_ctx;
@@ -186,6 +225,10 @@ void redo_source_end_write(knl_session_t *session, uint32 node_id, uint64 genera
     bool32 local = OG_FALSE;
     cm_spin_lock(&ctx->lock, NULL);
     redo_source_state_t *source = &ctx->sources[node_id];
+    if (generation == 0 || source->file_generation != generation) {
+        cm_spin_unlock(&ctx->lock);
+        return;
+    }
     if (source->writer_refs > 0) {
         source->writer_refs--;
     }

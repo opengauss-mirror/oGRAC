@@ -131,6 +131,7 @@ void redo_source_set_rotation_blocked(knl_session_t *session, uint32 node_id, bo
 status_t redo_source_begin_write(knl_session_t *session, uint32 node_id, uint64 *generation);
 status_t redo_source_begin_write_handoff(knl_session_t *session, uint32 node_id, uint64 *generation);
 status_t redo_source_begin_write_switchover(knl_session_t *session, uint32 node_id, uint64 *generation);
+status_t redo_source_ensure_writer(knl_session_t *session, uint32 node_id, uint64 generation);
 void redo_source_end_write(knl_session_t *session, uint32 node_id, uint64 generation);
 void redo_source_set_drained(knl_session_t *session, uint32 node_id, uint64 generation, bool32 drained);
 status_t redo_source_finish_write(knl_session_t *session, uint32 node_id, uint64 generation, bool32 final);

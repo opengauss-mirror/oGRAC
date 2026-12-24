@@ -3074,34 +3074,40 @@ static void vw_managed_standby_fill_fixed(knl_handle_t session, uint32 idx, mana
     }
 }
 
-/* Number of bound redo streams on this standby. */
-static uint32 vm_managed_standby_stream_count(knl_handle_t session)
+/* Count eligible RFS rows and select the k-th receiver in the same scan. */
+static lrcv_context_t *vm_managed_standby_get_stream(knl_handle_t session, uint32 kth, uint32 *count)
 {
     knl_session_t *se = (knl_session_t *)session;
-    uint32 count = 0;
-    for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
-        if (se->kernel->lrcv_mgr.streams[i].stream_bound) {
-            count++;
-        }
+    lrcv_mgr_t *mgr = &se->kernel->lrcv_mgr;
+    redo_source_context_t *ctx = &se->kernel->redo_source_ctx;
+    bool32 check_writer = db_dual_cluster_enabled(se) && !DB_CLUSTER_NO_CMS;
+    lrcv_context_t *result = NULL;
+    *count = 0;
+    cm_spin_lock(&mgr->lock, NULL);
+    if (check_writer) {
+        cm_spin_lock(&ctx->lock, NULL);
     }
-    return count;
-}
-
-/* The k-th (0-based) bound stream, or NULL. */
-static lrcv_context_t *vm_managed_standby_get_stream(knl_handle_t session, uint32 kth)
-{
-    knl_session_t *se = (knl_session_t *)session;
-    uint32 seen = 0;
     for (uint32 i = 0; i < OG_MAX_INSTANCES; i++) {
-        lrcv_context_t *lrcv = &se->kernel->lrcv_mgr.streams[i];
-        if (lrcv->stream_bound) {
-            if (seen == kth) {
-                return lrcv;
+        lrcv_context_t *lrcv = &mgr->streams[i];
+        if (!lrcv->stream_bound || lrcv->taken_over) {
+            continue;
+        }
+        if (check_writer) {
+            redo_source_state_t *source = &ctx->sources[lrcv->src_node_id];
+            if (!source->writer_reserved || source->writer_lock_local || source->writer_refs == 0 ||
+                lrcv->storage_generation == 0 || source->file_generation != lrcv->storage_generation) {
+                continue;
             }
-            seen++;
+        }
+        if ((*count)++ == kth) {
+            result = lrcv;
         }
     }
-    return NULL;
+    if (check_writer) {
+        cm_spin_unlock(&ctx->lock);
+    }
+    cm_spin_unlock(&mgr->lock);
+    return result;
 }
 
 static status_t vw_para_repl_summary_put(row_assist_t *ra, const para_repl_summary_t *summary)
@@ -3271,10 +3277,10 @@ static status_t vw_managed_standby_fetch(knl_handle_t session, knl_cursor_t *cur
     }
 
     id = cursor->rowid.vmid;
-    stream_count = vm_managed_standby_stream_count(session);
     if (para_log_dual_cluster_enabled((knl_session_t *)session)) {
         return vw_managed_standby_fetch_para((knl_session_t *)session, cursor);
     }
+    lrcv = vm_managed_standby_get_stream(session, (uint32)id, &stream_count);
     if (id >= stream_count + MANAGED_STANDBY_FIXED_ROWS) {
         cursor->eof = OG_TRUE;
         return OG_SUCCESS;
@@ -3284,16 +3290,7 @@ static status_t vw_managed_standby_fetch(knl_handle_t session, knl_cursor_t *cur
     knl_securec_check(err);
     row_init(&ra, (char *)cursor->row, OG_MAX_ROW_SIZE, MANAGED_STANDBY_COLS);
     if (id < stream_count) {
-        lrcv = vm_managed_standby_get_stream(session, (uint32)id);
-        if (lrcv != NULL) {
-            vw_managed_standby_fill_rfs(session, lrcv, &row);
-        } else {
-            row.name = "RFS";
-            row.node_id = -1;
-            row.status[0] = '\0';
-            row.rst_id = OG_INVALID_ASN;
-            row.asn = OG_INVALID_ASN;
-        }
+        vw_managed_standby_fill_rfs(session, lrcv, &row);
     } else {
         vw_managed_standby_fill_fixed(session, (uint32)(id - stream_count), &row);
     }
