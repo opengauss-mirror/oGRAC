@@ -54,6 +54,12 @@ select a%-- comment consumes both minus signs
 b as comment_minus from bison_operator_sign_tab order by id;
 
 -- PL expressions also use the common scanner rules.
+set serveroutput on;
+call dbe_output.print_line(message=>-2+3*4);
+call dbe_output.print_line(message=>+7);
+call dbe_output.print_line(message=>/* argument */-9);
+set serveroutput off;
+
 declare
     result_value integer;
     and_value integer;

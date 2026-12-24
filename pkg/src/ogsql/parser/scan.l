@@ -937,7 +937,8 @@ other            .
                     return COLON_EQUALS;
                 }
 
-{para_equals}    {
+ /* Match the full operator run for precedence, but consume only the named argument separator. */
+{para_equals}/{op_chars}*    {
                     SET_YYLLOC();
                     yyextra->is_hint_str = false;
                     return PARA_EQUALS;
