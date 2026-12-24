@@ -1,0 +1,117 @@
+
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> SET SERVEROUTPUT ON;
+
+ON
+SQL>
+SQL> CREATE OR REPLACE PROCEDURE pl_assign_count AS
+  2     v_cnt INT;
+  3 BEGIN
+  4     SELECT COUNT(*) INTO v_cnt FROM SYS_DUMMY;
+  5     v_cnt := v_cnt + 1;
+  6     DBE_OUTPUT.PRINT_LINE('COUNT_PLUS_ONE=' || v_cnt);
+  7 END;
+  8 /
+
+Succeed.
+
+SQL> CALL pl_assign_count();
+
+COUNT_PLUS_ONE=2
+
+PL/SQL procedure successfully completed.
+
+SQL> DROP PROCEDURE pl_assign_count;
+
+Succeed.
+
+SQL>
+SQL> CREATE TABLE pl_assign_t (n INT);
+
+Succeed.
+
+SQL> CREATE OR REPLACE TRIGGER pl_assign_new
+  2 BEFORE INSERT OR UPDATE ON pl_assign_t FOR EACH ROW
+  3 BEGIN
+  4     :NEW.n := :NEW.n + 1;
+  5 END;
+  6 /
+
+Succeed.
+
+SQL> INSERT INTO pl_assign_t VALUES (10);
+
+1 rows affected.
+
+SQL> SELECT n FROM pl_assign_t;
+
+N
+------------
+11
+
+1 rows fetched.
+
+SQL> UPDATE pl_assign_t SET n = 20;
+
+1 rows affected.
+
+SQL> SELECT n FROM pl_assign_t;
+
+N
+------------
+21
+
+1 rows fetched.
+
+SQL> DROP TRIGGER pl_assign_new;
+
+Succeed.
+
+SQL>
+SQL> CREATE OR REPLACE TRIGGER pl_assign_after
+  2 AFTER INSERT ON pl_assign_t FOR EACH ROW
+  3 BEGIN
+  4     :NEW.n := 1;
+  5 END;
+  6 /
+
+Succeed.
+Warning:
+PL/SQL(SYS.PL_ASSIGN_AFTER) terminated with compiling errors
+[4:5] PLC-00916 PL/SQL:syntax error(':new.' can only modified in before insert/update row trigger, word = :NEW.N)
+
+
+SQL> DROP TRIGGER pl_assign_after;
+
+Succeed.
+
+SQL> DROP TABLE pl_assign_t PURGE;
+
+Succeed.
+
+SQL>
+SQL> ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+
+Succeed.
+
+SQL> DECLARE
+  2     v_cnt INT;
+  3 BEGIN
+  4     SELECT COUNT(*) INTO v_cnt FROM SYS_DUMMY;
+  5     v_cnt := v_cnt + 1;
+  6     DBE_OUTPUT.PRINT_LINE('COUNT_PLUS_ONE=' || v_cnt);
+  7 END;
+  8 /
+
+COUNT_PLUS_ONE=2
+
+PL/SQL procedure successfully completed.
+
+SQL> SET SERVEROUTPUT OFF;
+
+OFF
+SQL>

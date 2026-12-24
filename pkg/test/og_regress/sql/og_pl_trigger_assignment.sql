@@ -1,0 +1,46 @@
+ALTER SYSTEM SET USE_BISON_PARSER = TRUE SCOPE = MEMORY;
+SET SERVEROUTPUT ON;
+
+CREATE OR REPLACE PROCEDURE pl_assign_count AS
+    v_cnt INT;
+BEGIN
+    SELECT COUNT(*) INTO v_cnt FROM SYS_DUMMY;
+    v_cnt := v_cnt + 1;
+    DBE_OUTPUT.PRINT_LINE('COUNT_PLUS_ONE=' || v_cnt);
+END;
+/
+CALL pl_assign_count();
+DROP PROCEDURE pl_assign_count;
+
+CREATE TABLE pl_assign_t (n INT);
+CREATE OR REPLACE TRIGGER pl_assign_new
+BEFORE INSERT OR UPDATE ON pl_assign_t FOR EACH ROW
+BEGIN
+    :NEW.n := :NEW.n + 1;
+END;
+/
+INSERT INTO pl_assign_t VALUES (10);
+SELECT n FROM pl_assign_t;
+UPDATE pl_assign_t SET n = 20;
+SELECT n FROM pl_assign_t;
+DROP TRIGGER pl_assign_new;
+
+CREATE OR REPLACE TRIGGER pl_assign_after
+AFTER INSERT ON pl_assign_t FOR EACH ROW
+BEGIN
+    :NEW.n := 1;
+END;
+/
+DROP TRIGGER pl_assign_after;
+DROP TABLE pl_assign_t PURGE;
+
+ALTER SYSTEM SET USE_BISON_PARSER = FALSE SCOPE = MEMORY;
+DECLARE
+    v_cnt INT;
+BEGIN
+    SELECT COUNT(*) INTO v_cnt FROM SYS_DUMMY;
+    v_cnt := v_cnt + 1;
+    DBE_OUTPUT.PRINT_LINE('COUNT_PLUS_ONE=' || v_cnt);
+END;
+/
+SET SERVEROUTPUT OFF;
