@@ -1079,8 +1079,8 @@ static status_t sql_execute_date_parsing(sql_stmt_t *stmt, const sql_date_func_a
     timezone_info_t tz_offset = 0;
 
     text_t *nls_text = args->nls;
+    variant_t nls_var;
     if (args->arg3 != NULL) {
-        variant_t nls_var;
         SQL_EXEC_FUNC_ARG_EX(args->arg3, &nls_var, result);
         if (!OG_IS_STRING_TYPE(nls_var.type)) {
             OG_SRC_THROW_ERROR(args->arg3->loc, ERR_INVALID_FUNC_PARAMS,
@@ -1143,6 +1143,8 @@ static status_t sql_func_to_date_core(sql_stmt_t *stmt, expr_node_t *func, varia
             OG_SRC_THROW_ERROR(arg2->loc, ERR_INVALID_FUNC_PARAMS, "string argument expected");
             return OG_ERROR;
         }
+        /* keep fmt_var before evaluating arg3, which may overwrite it on the sql stack */
+        sql_keep_stack_variant(stmt, &fmt_var);
     } else if (!is_to_date) {
         OG_RETURN_IFSUC(sql_text2timestamp(stmt, &var1.v_text, result, is_to_date));
         cm_set_error_loc(arg1->loc);
