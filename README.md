@@ -123,7 +123,7 @@ docker exec ograc-dev sh -c 'cd /home/regress/ogracKernel && chmod -R 777 output
     ```
 
     > * **子模块初始化**：仓库使用 `open_source` 子模块提供构建依赖（googletest/protobuf/lz4/openssl/pcre 等），克隆后需执行 `git submodule update --init --depth 1 open_source`。
-    > * **DSS 子模块说明**：仓库 `DSS` 目录为 gitlink，但 `.gitmodules` 中无 DSS 条目，直接 `git submodule update --init`（不带路径）会因 "No url found for submodule path DSS" 中断。**单节点构建默认 `DSSENABLED=FALSE`，不依赖 DSS 目录内容，只需单独初始化 `open_source` 即可**，无需处理 DSS。仅双节点构建才需要 DSS。
+    > * **DSS 构建依赖**：单节点构建默认 `DSSENABLED=FALSE`，无需准备 DSS。需要编译 DSS 时，`build/build_dss.sh` 会复用已有的 `CBB` 和 `DSS` 源码仓库，或在对应目录不存在或为空时自动克隆，无需初始化额外的子模块。
 
     （2）执行 prepare 阶段准备环境依赖：
 
