@@ -360,6 +360,37 @@ static void ub_reclaim_sdk(ub_reclaim_task_t *task, uint32 node)
     dtc_gbp_recovery_reset();
 }
 
+/*
+ * A process-crash recovery that completed its handoff checkpoint may still
+ * lose the peer mapping before the rejoin/release handshake: an OS panic keeps
+ * the peer pool readable while the kernel is stuck, and only the reboot kills
+ * it.  The header is gone at that point, so finish the survivor-owned teardown
+ * locally instead of waiting for a header handshake that can only fault:
+ * once handoff is complete and every binding is retired, drain local users,
+ * drop the bindings, seal and unmap the dead pool.  ub_reclaim_sdk() then
+ * releases the recovery quarantine; the object itself stays peer-owned for
+ * the peer's next incarnation.
+ */
+static void ub_reclaim_down_handoff(knl_session_t *session, ub_reclaim_task_t *task, uint32 node)
+{
+    uint32 home = DTC_UB_POOL_NODES;
+    bool32 leave = OG_FALSE;
+    if (!dtc_gbp_recovery_release_ready(&home, &leave) || home != node) {
+        return;
+    }
+    if (!dtc_ub_local_close(node) || !dtc_ub_local_idle(node) || !dtc_gbp_ckpt_idle()) {
+        return;
+    }
+    shmem_scn_forget_node(node);
+    if (!ub_forget_local_bindings(session, node)) {
+        return;
+    }
+    if (dtc_ub_local_state(node) == UB_LOCAL_DRAINING) {
+        dtc_ub_local_seal(node);
+    }
+    ub_reclaim_sdk(task, node);
+}
+
 status_t dtc_ub_server_fault_unmap(uint32 node)
 {
     remote_sga_t *sga = &DRC_RES_CTX->remote_sga;
@@ -451,10 +482,16 @@ void dtc_ub_reclaim_poll(knl_session_t *session)
             }
             continue;
         }
+        if (task->sdk_blocked) {
+            continue;
+        }
         /* A down pool is no longer backed by a live server.  Its task->base
-         * header (and every shared word) may fault; the server-fault cleanup
-         * owns it and only a rejoin may reset/map it again. */
-        if (task->sdk_blocked || dtc_ub_pool_is_down(node)) {
+         * header (and every shared word) may fault; server-fault cleanup owns
+         * a down pool, except for a process-crash recovery whose handoff was
+         * already completed before the peer rebooted.  Finish that teardown
+         * locally without touching the dead header. */
+        if (dtc_ub_pool_is_down(node)) {
+            ub_reclaim_down_handoff(session, task, node);
             continue;
         }
         ub_pool_header_t *header = (ub_pool_header_t *)task->base;
@@ -635,7 +672,20 @@ void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
     if (task->attached && !task->requested && dtc_ub_local_state(home) == UB_LOCAL_OPEN) {
         ub_pool_header_t *header = (ub_pool_header_t *)task->base;
         uint64 epoch = dtc_gbp_recovery_epoch();
-        if (epoch == info->trigger_version && ub_task_validate(task, home, header) &&
+        bool32 header_fault = OG_FALSE;
+        cm_ub_guard_frame_t *guard __attribute__((cleanup(cm_ub_guard_cleanup))) = NULL;
+        guard = cm_ub_guard_enter(CM_UB_OBJ_LO(header),
+            CM_UB_OBJ_HI(header, sizeof(ub_pool_header_t)));
+        if (guard == NULL) {
+            pthread_mutex_unlock(&g_ub_reclaim_lock);
+            return;
+        }
+        if (sigsetjmp(guard->jb, 1) != 0) {
+            cm_ub_guard_leave();
+            guard = NULL;
+            header_fault = OG_TRUE;
+        }
+        if (!header_fault && epoch == info->trigger_version && ub_task_validate(task, home, header) &&
             header->slots[0].incarnation != 0 && header->slots[1].incarnation != 0) {
             /* Stop the SCN commit fanout from touching the peer SCN slot before the
              * release is published: the slot is embedded in the pool being released. */
@@ -660,6 +710,12 @@ void dtc_ub_reclaim_reform_done(knl_session_t *session, reform_info_t *info)
                 dtc_ub_control_publish(&header->slots[node].request_epoch, epoch);
             }
             task->requested = OG_TRUE;
+        }
+        if (header_fault) {
+            pthread_mutex_unlock(&g_ub_reclaim_lock);
+            dtc_gbp_sf_fault_default_fatal(cm_ub_guard_fault_sig());
+            dtc_gbp_sf_mark_down(home, "UB reclaim release header SIGBUS");
+            return;
         }
     }
     pthread_mutex_unlock(&g_ub_reclaim_lock);
