@@ -675,7 +675,8 @@ status_t sql_verify_als_large_vma_size(void *se, void *lex, void *def)
 
 status_t sql_verify_als_shared_pool_size(void *se, void *lex, void *def)
 {
-    return sql_verify_pool_size(lex, def, OG_MIN_SHARED_POOL_SIZE, OG_MAX_SGA_BUF_SIZE);
+    // cm_check_shared_pool_config checks the lower bound against the pending lock pool under g_config_lock.
+    return sql_verify_pool_size(lex, def, 0, OG_MAX_SGA_BUF_SIZE);
 }
 
 status_t sql_verify_als_sql_pool_fat(void *se, void *lex, void *def)

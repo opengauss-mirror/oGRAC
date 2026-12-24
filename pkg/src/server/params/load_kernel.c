@@ -246,10 +246,17 @@ static status_t srv_get_pool_params(knl_attr_t *attr)
     OG_RETURN_IFERR(srv_get_vma_params(attr));
     OG_RETURN_IFERR(srv_get_pma_params(attr));
 
-    // shared pool buffer
+    // Check the initial pool reservations before adding the page map overhead.
+    OG_RETURN_IFERR(srv_get_param_uint32("INIT_LOCK_POOL_PAGES", &attr->init_lockpool_pages));
+    if (attr->init_lockpool_pages < OG_MIN_LOCK_PAGES || attr->init_lockpool_pages > OG_MAX_LOCK_PAGES) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "INIT_LOCK_POOL_PAGES", (int64)OG_MIN_LOCK_PAGES,
+            (int64)OG_MAX_LOCK_PAGES);
+        return OG_ERROR;
+    }
+    int64 required = CmSharedPoolRequiredSize(attr->init_lockpool_pages);
     OG_RETURN_IFERR(srv_get_param_size_uint64("SHARED_POOL_SIZE", &attr->shared_area_size));
-    if (attr->shared_area_size < OG_MIN_SHARED_POOL_SIZE) {
-        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SHARED_POOL_SIZE", OG_MIN_SHARED_POOL_SIZE);
+    if (attr->shared_area_size < (uint64)required) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SHARED_POOL_SIZE", required);
         return OG_ERROR;
     }
     if (attr->shared_area_size > OG_MAX_SGA_BUF_SIZE) {
@@ -1856,14 +1863,6 @@ status_t srv_load_kernel_params(void)
 
     OG_RETURN_IFERR(srv_get_param_bool32("BUILD_DATAFILE_PARALLEL", &attr->build_datafile_parallel));
     OG_RETURN_IFERR(srv_get_param_bool32("_CHECK_SYSDATA_VERSION", &attr->check_sysdata_version));
-    OG_RETURN_IFERR(srv_get_param_uint32("INIT_LOCK_POOL_PAGES", &num32));
-    if (num32 < OG_MIN_LOCK_PAGES || num32 > OG_MAX_LOCK_PAGES) {
-        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, "INIT_LOCK_POOL_PAGES", (int64)OG_MIN_LOCK_PAGES,
-            (int64)OG_MAX_LOCK_PAGES);
-        return OG_ERROR;
-    }
-
-    attr->init_lockpool_pages = num32;
     OG_RETURN_IFERR(srv_get_param_bool32("ENABLE_TEMP_SPACE_BITMAP", &attr->enable_temp_bitmap));
     OG_RETURN_IFERR(srv_get_param_bool32("BUILD_DATAFILE_PREALLOCATE", &attr->build_datafile_prealloc));
     OG_RETURN_IFERR(srv_get_ctrllog_backup_level_param(attr));

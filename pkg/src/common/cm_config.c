@@ -802,8 +802,39 @@ static bool32 cm_check_config_same(config_item_t *item, const char *value)
     return cm_str_equal(old_value, value);
 }
 
+static status_t cm_check_shared_pool_config(config_t *config, config_item_t *item, const char *value)
+{
+    bool32 set_size = cm_str_equal_ins(item->name, "SHARED_POOL_SIZE");
+    if (!set_size && !cm_str_equal_ins(item->name, "INIT_LOCK_POOL_PAGES")) {
+        return OG_SUCCESS;
+    }
+
+    // Check the next startup configuration under g_config_lock, including pending PFILE changes.
+    text_t name;
+    cm_str2text(set_size ? "INIT_LOCK_POOL_PAGES" : "SHARED_POOL_SIZE", &name);
+    config_item_t *other = cm_get_config_item(config, &name, OG_FALSE);
+    if (other == NULL) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER_NAME, name.str);
+        return OG_ERROR;
+    }
+    const char *pending = other->is_default ? other->default_value : other->pfile_value;
+    int64 size;
+    uint32 pages;
+    OG_RETURN_IFERR(cm_str2size(set_size ? value : pending, &size));
+    OG_RETURN_IFERR(cm_str2uint32(set_size ? pending : value, &pages));
+    int64 required = CmSharedPoolRequiredSize(pages);
+    if (size < required) {
+        OG_THROW_ERROR(ERR_PARAMETER_TOO_SMALL, "SHARED_POOL_SIZE", required);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t cm_alter_config_item(config_t *config, config_item_t *item, const char *value, config_scope_t scope)
 {
+    if (scope != CONFIG_SCOPE_MEMORY) {
+        OG_RETURN_IFERR(cm_check_shared_pool_config(config, item, value));
+    }
     size_t value_len = strlen(value);
     if (value_len >= OG_PARAM_BUFFER_SIZE) {
         OG_THROW_ERROR(ERR_PARAMETER_TOO_LARGE, item->name, (int64)OG_PARAM_BUFFER_SIZE - 1);

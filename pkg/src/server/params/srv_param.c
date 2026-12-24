@@ -2255,8 +2255,8 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
         0, OG_MAX_SEGMENT_PAGES_HOLD),
     SQL_BISON_PARAM("SESSIONS", sql_bison_extra_als_sessions),
     SQL_BISON_PARAM("SHARED_PATH", sql_bison_verify_comm),
-    SQL_BISON_PARAM_RANGE("SHARED_POOL_SIZE", sql_bison_verify_pool_size,
-        OG_MIN_SHARED_POOL_SIZE, OG_MAX_SGA_BUF_SIZE),
+    // The PFILE write checks the dynamic lower bound for both parsers.
+    SQL_BISON_PARAM_RANGE("SHARED_POOL_SIZE", sql_bison_verify_pool_size, 0, OG_MAX_SGA_BUF_SIZE),
     SQL_BISON_PARAM("SLOWSQL_STATS_ENABLE", sql_bison_verify_bool),
     SQL_BISON_PARAM("SQL_COMPAT", sql_bison_extra_als_sql_compat),
     SQL_BISON_PARAM("SQL_STAGE_THRESHOLD", sql_bison_verify_comm),
