@@ -1,0 +1,49 @@
+
+
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL> create table bison_values_width (a int, b int);
+
+Succeed.
+
+SQL> insert into bison_values_width (a, b) values (1, 10), (2); --error
+
+OG-00601, [1:55]Sql syntax error: number of arguments in expressions is not uniform
+SQL> insert into bison_values_width values (3, 30), (4, 40, 41); --error
+
+OG-00601, [1:48]Sql syntax error: number of arguments in expressions is not uniform
+SQL> insert into bison_values_width values (5, 50), (6, 60), (7); --error
+
+OG-00601, [1:57]Sql syntax error: number of arguments in expressions is not uniform
+SQL> select count(*) as row_count from bison_values_width;
+
+ROW_COUNT
+--------------------
+0
+
+1 rows fetched.
+
+SQL> insert into bison_values_width (a, b) values (8, 80), (9, 90);
+
+2 rows affected.
+
+SQL> select a, b from bison_values_width order by a;
+
+A            B
+------------ ------------
+8            80
+9            90
+
+2 rows fetched.
+
+SQL> drop table bison_values_width purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

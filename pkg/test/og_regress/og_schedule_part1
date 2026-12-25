@@ -24,6 +24,7 @@ test: bison_parenthesized_predicate
 test: bison_alter_index_rebuild
 test: bison_operator_sign
 test: bison_function_argument_location
+test: bison_values_width
 test: bison_pl_signed_scale
 test: bison_pl_missing_var_type
 test: bison_pl_empty_args_source
