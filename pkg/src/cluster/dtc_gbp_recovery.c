@@ -1979,7 +1979,7 @@ status_t dtc_gbp_recovery_analysis_done(knl_session_t *session)
 #if USE_ATOMIC_LOCK
 /* The caller holds local X and the slot's recovery X. Publish only a certified
  * complete image; resetting the checkpoint stamp does not claim a disk flush. */
-static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl)
+static status_t gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_page_t *p, buf_ctrl_t *ctrl)
 {
     uint64 lsn = ctrl->page->lsn;
     uint64 self_timeline = session->kernel->db.ctrl.core.instance_timeline_id[g_gbp_rcy.self] &
@@ -1996,8 +1996,15 @@ static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_pa
     }
     if (lsn > self_flush_lsn) {
         /* A recovered image may only be attributed to this node once its own
-         * log flush covers the image LSN. */
-        (void)log_flush(session, NULL, NULL, NULL, NULL);
+         * log flush covers the image LSN.  Do not publish self ownership when
+         * flush fails: a later reload would fail self certification and could
+         * drop the recovered image. */
+        status_t flush_status = log_flush(session, NULL, NULL, NULL, NULL);
+        if (flush_status != OG_SUCCESS) {
+            OG_LOG_RUN_ERR("[GBP-RCY] flush before publish recovered page %u-%u failed: status=%d lsn=%llu",
+                p->id.file, p->id.page, flush_status, lsn);
+            return flush_status;
+        }
     }
     meta.lock_ptr = (uint64)(uintptr_t)p->lock;
     meta.file_id = p->id.file;
@@ -2036,6 +2043,7 @@ static void gbp_publish_recovered_shared(knl_session_t *session, gbp_recovery_pa
         ckpt_enque_one_page(session, ctrl);
     }
     cm_atomic32_set(&p->state, GBP_SLOT_REPAIRED);
+    return OG_SUCCESS;
 }
 
 static status_t gbp_finish_page(knl_session_t *session, gbp_recovery_page_t *p)
@@ -2071,8 +2079,10 @@ static status_t gbp_finish_page(knl_session_t *session, gbp_recovery_page_t *p)
         if (!gbp_take_slot(p, session)) {
             status = DTC_GBP_RETRY;
         } else {
-            gbp_publish_recovered_shared(session, p, ctrl);
-            status = drc_rebuild_gbp_page(session, p->id, p->meta, p->page);
+            status = gbp_publish_recovered_shared(session, p, ctrl);
+            if (status == OG_SUCCESS) {
+                status = drc_rebuild_gbp_page(session, p->id, p->meta, p->page);
+            }
             gbp_release_slot(p, session);
         }
     } else if (status == OG_SUCCESS) {
@@ -2280,7 +2290,12 @@ static status_t gbp_adopt_retiring(knl_session_t *session, gbp_recovery_page_t *
                 ctrl->gbp_lock_mode = DRC_LOCK_NULL;
             } else {
                 if (source == GBP_RETIRE_REPUBLISH_LOCAL) {
-                    gbp_publish_recovered_shared(session, p, ctrl);
+                    status = gbp_publish_recovered_shared(session, p, ctrl);
+                    if (status != OG_SUCCESS) {
+                        gbp_release_slot(p, session);
+                        buf_unlatch(session, ctrl, OG_TRUE);
+                        return status;
+                    }
                 }
                 ctrl->shmem_page_meta = p->meta;
                 ctrl->shmem_page_addr = p->page;

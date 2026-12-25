@@ -1256,8 +1256,17 @@ static status_t dtc_read_page_base(knl_session_t *session, buf_read_assist_t *ra
             }
             ra->rbp_keep_local = dtc_rbp_local_page_valid_for_no_read(session, ra, ctrl);
             ret = dtc_buf_finish(session, ra, ctrl, &temp_stat);
-            if (ret == OG_SUCCESS && gbp_stats && session->kernel->attr.enable_gbp) {
-                dtc_read_page_record_stat(session, cm_monotonic_now() - req_start_time);
+            if (ret == OG_SUCCESS) {
+                if (gbp_stats && session->kernel->attr.enable_gbp) {
+                    dtc_read_page_record_stat(session, cm_monotonic_now() - req_start_time);
+                }
+                return OG_SUCCESS;
+            }
+            /* Recovery force reads can also encounter a stale GBP binding.
+             * The finish path defers cleanup via EAGAIN, so run the exclusive
+             * retire after its latch release and retry the read. */
+            if (dtc_read_page_retry_after_eagain(session, ctrl, ra->page_id)) {
+                continue;
             }
             return ret;
         }

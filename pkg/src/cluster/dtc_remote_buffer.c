@@ -2364,7 +2364,13 @@ status_t dtc_buf_retire_stale_gbp_mapping_exclusive(knl_session_t *session, page
         return DTC_GBP_RETRY;
     }
     if (ctrl->shmem_page_meta != NULL) {
-        if (ctrl->is_readonly || ctrl->is_marked || ctrl->transfer_status != BUF_TRANS_NONE ||
+        /* Mirror buf_try_latch_gbp_recovery(): a replay session may hold a
+         * self-owned readonly pin on a page it left changed in the current
+         * replay group.  Allow that pin through so the session can clear its
+         * stale mapping instead of retrying until the replay wait timeout. */
+        bool32 self_readonly = (bool32)(ctrl->is_readonly && ctrl->latch.xsid == session->id);
+        if ((ctrl->is_readonly && !self_readonly) || ctrl->is_marked ||
+            ctrl->transfer_status != BUF_TRANS_NONE ||
             ctrl->gbp_store_pending || ctrl->gbp_reload_in_progress ||
             cm_atomic32_get(&ctrl->gbp_lock_local.s_ref) != 0 ||
             cm_atomic32_get(&ctrl->gbp_lock_local.ww_ref) != 0) {
