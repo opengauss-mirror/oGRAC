@@ -1180,7 +1180,7 @@ status_t sql_verify_to_timestamp(sql_verifier_t *verf, expr_node_t *func)
 {
     CM_POINTER2(verf, func);
 
-    if (sql_verify_func_node(verf, func, 1, 2, OG_INVALID_ID32) != OG_SUCCESS) {
+    if (sql_verify_func_node(verf, func, DATE_FUNC_MIN_ARGS, DATE_FUNC_MAX_ARGS, OG_INVALID_ID32) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
