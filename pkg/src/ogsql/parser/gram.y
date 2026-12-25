@@ -1765,6 +1765,11 @@ values_clause:
                     galist_t *pairs = $1;
                     column_value_pair_t *pair = NULL;
                     galist_t *row = $3;
+                    if (row->count != pairs->count) {
+                        OG_SRC_THROW_ERROR(@3.loc, ERR_SQL_SYNTAX_ERROR,
+                            "number of arguments in expressions is not uniform");
+                        YYABORT;
+                    }
                     for (uint32 i = 0; i < row->count; i++) {
                         pair = (column_value_pair_t*)cm_galist_get(pairs, i);
                         BISON_ABORT_IFERR(cm_galist_insert(pair->exprs, cm_galist_get(row, i)));
