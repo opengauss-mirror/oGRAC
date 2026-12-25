@@ -2508,7 +2508,17 @@ static void cm_text2date_fixed_init(date_detail_t *datetime)
 
 status_t static cm_is_time_valid(date_detail_t *detail)
 {
+    uint16 month_days;
+
     OG_RETVALUE_IFTRUE(detail == NULL, OG_ERROR);
+
+    if (!cm_is_all_zero_time(detail)) {
+        month_days = g_month_days[IS_LEAP_YEAR(detail->year)][detail->mon - 1];
+        if (detail->day > month_days) {
+            OG_THROW_ERROR(ERR_ILLEGAL_TIME, "DAY", 1, month_days);
+            return OG_ERROR;
+        }
+    }
 
     if (!CM_IS_VALID_HOUR(detail->hour)) {
         OG_THROW_ERROR(ERR_ILLEGAL_TIME, "HOUR", 0, 23); // 23 is the max hour in day

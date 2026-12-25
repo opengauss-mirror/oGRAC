@@ -1,0 +1,45 @@
+
+
+SQL> -- Invalid calendar dates must be rejected instead of rolling into the next month.
+SQL> select to_date('2026-02-30', 'yyyy-mm-dd') from sys_dummy; --error
+
+OG-00146, [1:16]DAY should be from 1 to 28
+SQL> select to_date('2026-04-31', 'yyyy-mm-dd') from sys_dummy; --error
+
+OG-00146, [1:16]DAY should be from 1 to 30
+SQL> select to_date('2026-02-29', 'yyyy-mm-dd') from sys_dummy; --error
+
+OG-00146, [1:16]DAY should be from 1 to 28
+SQL> select to_char(to_date('30-02-2026', 'dd-mm-yyyy'), 'yyyy-mm-dd') from sys_dummy; --error
+
+OG-00146, [1:24]DAY should be from 1 to 28
+SQL> select to_timestamp('2026-02-30 00:00:00', 'yyyy-mm-dd hh24:mi:ss') from sys_dummy; --error
+
+OG-00146, [1:21]DAY should be from 1 to 28
+SQL>
+SQL> -- Valid month boundaries and leap day remain accepted.
+SQL> select to_date('2024-02-29', 'yyyy-mm-dd') from sys_dummy;
+
+TO_DATE('2024-02-29', 'YYYY-MM-DD')
+-----------------------------------
+2024-02-29 00:00:00
+
+1 rows fetched.
+
+SQL> select to_date('2026-04-30', 'yyyy-mm-dd') from sys_dummy;
+
+TO_DATE('2026-04-30', 'YYYY-MM-DD')
+-----------------------------------
+2026-04-30 00:00:00
+
+1 rows fetched.
+
+SQL> select to_timestamp('2024-02-29 23:59:59', 'yyyy-mm-dd hh24:mi:ss') from sys_dummy;
+
+TO_TIMESTAMP('2024-02-29 23:59:59', 'YYYY-MM-DD HH24:MI:SS')
+------------------------------------------------------------
+2024-02-29 23:59:59.000000
+
+1 rows fetched.
+
+SQL>
