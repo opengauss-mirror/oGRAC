@@ -1,0 +1,64 @@
+
+
+SQL> drop table if exists bison_lock_in_t1;
+
+Succeed.
+
+SQL> drop table if exists bison_lock_in_t2;
+
+Succeed.
+
+SQL> create table bison_lock_in_t1(id int);
+
+Succeed.
+
+SQL> create table bison_lock_in_t2(id int);
+
+Succeed.
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> lock table bison_lock_in_t1 share mode;
+
+OG-00601, [1:29]Sql syntax error: IN or '.' or ',' expected but SHARE found
+SQL> lock table bison_lock_in_t1 exclusive mode;
+
+OG-00601, [1:29]Sql syntax error: IN or '.' or ',' expected but EXCLUSIVE found
+SQL> lock table bison_lock_in_t1, bison_lock_in_t2 share mode;
+
+OG-00601, [1:47]Sql syntax error: IN or '.' or ',' expected but SHARE found
+SQL> commit;
+
+Succeed.
+
+SQL> lock table bison_lock_in_t1 in share mode;
+
+Succeed.
+
+SQL> lock table bison_lock_in_t1 in exclusive mode;
+
+Succeed.
+
+SQL> lock table bison_lock_in_t1, bison_lock_in_t2 in share mode;
+
+Succeed.
+
+SQL> commit;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> drop table if exists bison_lock_in_t1;
+
+Succeed.
+
+SQL> drop table if exists bison_lock_in_t2;
+
+Succeed.
+
+SQL>
