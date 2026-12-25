@@ -144,8 +144,23 @@ function check_compatibility_mode() {
 function clean() {
     kill -9 $(pidof ogracd) > /dev/null 2>&1
     kill -9 $(pidof cms) > /dev/null 2>&1
+    if [[ -f "${WORK_DIR}/ograc_data/.dockerenv_created_by_local_install" ]]; then
+        rm -f /.dockerenv
+    fi
     rm -rf ${WORK_DIR}/ograc_data/* /home/${USER}/install /home/${USER}/data /data/data/*
-    sed -i "/${USER}/d" /home/${USER}/.bashrc
+    rm -f "${WORK_DIR}/ograc_data/.dockerenv_created_by_local_install"
+    local install_home="/home/${USER}/install"
+    if [[ -f "/home/${USER}/.bashrc" ]]; then
+        sed -i \
+          -e '/^export RUN_MODE=/d' \
+          -e '/^export OGDB_HOME=/d' \
+          -e '/^export OGDB_DATA=/d' \
+          -e '/^export CMS_HOME=/d' \
+          -e '/^export GCC_HOME=/d' \
+          -e "\|^export PATH=\"${install_home}/bin\":\$PATH$|d" \
+          -e "\|^export LD_LIBRARY_PATH=\"${install_home}/lib\":\"${install_home}/add-ons\":\$LD_LIBRARY_PATH$|d" \
+          "/home/${USER}/.bashrc"
+    fi
 }
 
 function install() {
@@ -155,9 +170,12 @@ function install() {
         useradd -m -s /bin/bash ${USER}
         echo "${USER}:${USER}" | chpasswd
     fi
-    touch /.dockerenv
     clean
     mkdir -p "${WORK_DIR}"/ograc_data -m 755
+    if [[ ! -e /.dockerenv ]]; then
+        touch /.dockerenv
+        touch "${WORK_DIR}/ograc_data/.dockerenv_created_by_local_install"
+    fi
     chown -R ${USER}:${USER} "${WORK_DIR}"/ograc_data
     cd ${CODE_PATH}/oGRAC-DATABASE-*-64bit || exit 1
     mkdir -p /home/${USER}/logs
@@ -236,6 +254,10 @@ function help() {
 
 function main()
 {
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+        help
+        exit 0
+    fi
     mode=$1
     shift
     parse_params "$@"

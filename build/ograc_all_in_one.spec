@@ -79,6 +79,10 @@ import sys
 import tempfile
 
 source_file, state_file = sys.argv[1:3]
+if os.path.exists("/.dockerenv"):
+    raise ValueError("Wrong docker container env option of -d: RPM host install cannot run with /.dockerenv present")
+
+config = {}
 values = {
     "OGDB_USER": "%{ogdb_user}",
     "OGDB_GROUP": "%{ogdb_group}",
@@ -100,6 +104,12 @@ if os.path.exists(source_file):
             raise ValueError("{} must be a string".format(key))
         values[key] = value
 
+sys_password = config.get("SYS_PASSWORD", "") or ""
+if not isinstance(sys_password, str):
+    raise ValueError("SYS_PASSWORD must be a string")
+if sys_password and os.stat(source_file).st_mode & 0o077:
+    raise ValueError("config containing SYS_PASSWORD must not be accessible by group or other users; use chmod 600")
+
 name_pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*[$]?$")
 for key in ("OGDB_USER", "OGDB_GROUP"):
     if not name_pattern.match(values[key]) or values[key] == "root":
@@ -120,6 +130,29 @@ if os.path.commonpath([install_path, data_path]) in (install_path, data_path):
 
 user = values["OGDB_USER"]
 group = values["OGDB_GROUP"]
+
+if sys_password:
+    invalid_symbols = ["|", "&", "$", ">", "<", "\"", "'", "`"]
+    for symbol in invalid_symbols:
+        if symbol in sys_password:
+            raise ValueError("There is invalid symbol {!r} in SYS_PASSWORD".format(symbol))
+    if len(sys_password) < 8 or len(sys_password) > 64:
+        raise ValueError("The length of SYS_PASSWORD must be 8 to 64")
+    if sys_password == user or sys_password == user[::-1]:
+        raise ValueError("SYS_PASSWORD cannot be the same as OGDB_USER or its reverse")
+
+    upper_cases = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    lower_cases = set("abcdefghijklmnopqrstuvwxyz")
+    digits = set("1234567890")
+    special_cases = set(r"""`~!@#$%^&*()-_=+\|[{}]:'",<.>/? """)
+    password_chars = set(sys_password)
+    char_types = sum(bool(password_chars & cases) for cases in (upper_cases, lower_cases, digits, special_cases))
+    if char_types < 3:
+        raise ValueError("SYS_PASSWORD must contain at least three different types of characters")
+    unsupported_chars = password_chars - (upper_cases | lower_cases | digits | special_cases)
+    if unsupported_chars:
+        raise ValueError("SYS_PASSWORD contains unsupported characters")
+
 try:
     user_info = pwd.getpwnam(user)
 except KeyError:
@@ -146,6 +179,11 @@ else:
 values["OGDB_HOME"] = os.path.normpath(home)
 if not values["OGDB_HOME"].strip("/"):
     raise ValueError("OGDB_USER home directory cannot be /")
+user_profile = os.path.join(values["OGDB_HOME"], ".bashrc")
+if os.path.exists(user_profile):
+    with open(user_profile, "r") as profile:
+        if any(re.match(r"^\s*export\s+OGDB_HOME=", line) for line in profile):
+            raise ValueError("Database has been installed already")
 state_dir = os.path.dirname(state_file)
 os.makedirs(state_dir, mode=0o700, exist_ok=True)
 os.chmod(state_dir, 0o700)
@@ -273,7 +311,15 @@ echo "Removing install and data directory."
 rm -rf -- "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}"
 echo "Removing user env."
 if [ -f "${OGDB_HOME}/.bashrc" ]; then
-    sed -i "/${OGDB_USER}/d" "${OGDB_HOME}/.bashrc"
+    sed -i \
+      -e '/^export RUN_MODE=/d' \
+      -e '/^export OGDB_HOME=/d' \
+      -e '/^export OGDB_DATA=/d' \
+      -e '/^export CMS_HOME=/d' \
+      -e '/^export GCC_HOME=/d' \
+      -e "\|^export PATH=\"${OGDB_INSTALL_PATH}/bin\":\$PATH$|d" \
+      -e "\|^export LD_LIBRARY_PATH=\"${OGDB_INSTALL_PATH}/lib\":\"${OGDB_INSTALL_PATH}/add-ons\":\$LD_LIBRARY_PATH$|d" \
+      "${OGDB_HOME}/.bashrc"
 fi
 exit 0
 
