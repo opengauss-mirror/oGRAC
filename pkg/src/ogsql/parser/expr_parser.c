@@ -3844,6 +3844,7 @@ typedef struct st_pl_columnref_expr_arg {
     galist_t *list;
     expr_node_type_t type;
     source_location_t loc;
+    bool32 quoted;
 } pl_columnref_expr_arg_t;
 
 static status_t sql_try_convert_static_pl_var_to_param(sql_stmt_t *stmt, expr_node_t *node)
@@ -4065,7 +4066,7 @@ static status_t sql_try_create_pl_columnref_expr(sql_stmt_t *stmt, expr_tree_t *
     if (arg->type != EXPR_NODE_COLUMN || !sql_is_bison_pl_compile_context(stmt) || stmt->pl_compiler == NULL) {
         return OG_SUCCESS;
     }
-    if (sql_is_nameable_reserved_columnref(arg)) {
+    if (!arg->quoted && sql_is_nameable_reserved_columnref(arg)) {
         return OG_SUCCESS;
     }
 
@@ -4078,8 +4079,8 @@ static status_t sql_try_create_pl_columnref_expr(sql_stmt_t *stmt, expr_tree_t *
     }
 
     word.id = OG_INVALID_ID32;
-    word.type = WORD_TYPE_VARIANT;
-    word.ori_type = WORD_TYPE_VARIANT;
+    word.type = arg->quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT;
+    word.ori_type = word.type;
     word.loc = arg->loc;
     word.text.value.str = (char *)arg->val;
     word.text.value.len = (uint32)strlen(arg->val);
@@ -4132,13 +4133,13 @@ static status_t sql_try_create_pl_columnref_expr(sql_stmt_t *stmt, expr_tree_t *
 }
 
 status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const char* val, galist_t *list,
-    expr_node_type_t type, source_location_t loc)
+    expr_node_type_t type, source_location_t loc, bool32 quoted)
 {
     expr_node_t *node = NULL;
     word_t word;
     bool nameable_reserved_keyword = false;
     bool32 converted = OG_FALSE;
-    pl_columnref_expr_arg_t pl_arg = { val, list, type, loc };
+    pl_columnref_expr_arg_t pl_arg = { val, list, type, loc, quoted };
 
     OG_RETURN_IFERR(sql_try_create_pl_columnref_expr(stmt, expr, &pl_arg, &converted));
     if (converted) {
@@ -4181,11 +4182,11 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
             char name_buf[OG_NAME_BUFFER_SIZE];
             plc_var_type_t type;
 
-            PLC_INIT_VARIANT_NAME(&variant_name, block_name_buf, name_buf, OG_FALSE, types);
+            PLC_INIT_VARIANT_NAME(&variant_name, block_name_buf, name_buf, quoted, types);
             type = PLC_NORMAL_VAR;
             variant_name.block_name.len = 0;
             plc_concat_text_upper_by_type(&variant_name.name, OG_MAX_NAME_LEN, &var->column.name.value,
-                WORD_TYPE_VARIANT);
+                quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT);
 
             if (type == PLC_NORMAL_VAR || type == PLC_TRIGGER_VAR) {
                 plc_find_block_decl(compiler, &variant_name, &decl);

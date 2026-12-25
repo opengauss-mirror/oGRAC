@@ -1628,7 +1628,8 @@ static status_t plc_bison_compile_args(pl_compiler_t *compiler, function_t *func
         decl->arg_type = PLV_NORMAL_ARG;
         decl->vid.block = (int16)compiler->stack.depth;
         decl->vid.id = params->count - 1;
-        plc_check_duplicate(params, &arg_name, OG_FALSE, &result);
+        /* Unquoted parameter names have already been folded by the parser. */
+        plc_check_duplicate(params, &arg_name, OG_TRUE, &result);
 
         if (result) {
             OG_THROW_ERROR(ERR_DUPLICATE_NAME, "argument", func_param->name);

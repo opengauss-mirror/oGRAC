@@ -1621,13 +1621,14 @@ decl_defkey:    COLON_EQUALS
         ;
 
 decl_stmt:
-            decl_varname decl_datatype decl_notnull decl_defval
+            decl_identifier decl_datatype decl_notnull decl_defval
                 {
                     pl_compiler_t *compiler = (pl_compiler_t*)og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_compiler;
                     galist_t *decls = compiler->decls;
                     plv_decl_t *decl = NULL;
                     type_word_t *type = $2;
                     bool32 nullable = $3;
+                    word_type_t name_type = $1.quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT;
                     text_t name_text;
                     bool32 is_sys_refcursor = pl_bison_type_is_sys_refcursor(type);
 
@@ -1639,8 +1640,8 @@ decl_stmt:
                     decl->loc = @1.loc;
                     decl->drct = PLV_DIR_NONE;
                     decl->nullable = (bool8)nullable;
-                    cm_str2text($1, &name_text);
-                    BISON_ABORT_IFERR(pl_copy_name(compiler->entity, &name_text, &decl->name));
+                    cm_str2text($1.ident, &name_text);
+                    BISON_ABORT_IFERR(pl_copy_object_name_ci(compiler->entity, name_type, &name_text, &decl->name));
 
                     if (is_sys_refcursor) {
                         if (!nullable) {

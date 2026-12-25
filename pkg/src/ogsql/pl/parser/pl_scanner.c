@@ -262,28 +262,15 @@ static status_t alloc_var_addr_expr(sql_stmt_t *stmt, plv_decl_t *decl, expr_nod
     return OG_SUCCESS;
 }
 
-static status_t parse_var_ident(sql_stmt_t *stmt, char *ident, expr_node_t **out_expr, bool32 *matched)
+static status_t parse_var_ident(sql_stmt_t *stmt, char *ident, bool32 quoted, expr_node_t **out_expr, bool32 *matched)
 {
-    text_t name;
-    cm_str2text(ident, &name);
-    pl_compiler_t *compiler = (pl_compiler_t*)stmt->pl_compiler;
-    uint32 types = PLV_VARIANT_AND_CUR;
+    word_t word = { 0 };
     plv_decl_t *decl = NULL;
-    plc_variant_name_t variant_name;
-    char block_name_buf[OG_NAME_BUFFER_SIZE];
-    char name_buf[OG_NAME_BUFFER_SIZE];
-    plc_var_type_t type;
 
     *matched = OG_FALSE;
-    PLC_INIT_VARIANT_NAME(&variant_name, block_name_buf, name_buf, OG_FALSE, types);
-    type = PLC_NORMAL_VAR;
-    variant_name.block_name.len = 0;
-    plc_concat_text_upper_by_type(&variant_name.name, OG_MAX_NAME_LEN, &name, WORD_TYPE_VARIANT);
-
-    if (type == PLC_NORMAL_VAR || type == PLC_TRIGGER_VAR) {
-        plc_find_block_decl(compiler, &variant_name, &decl);
-    }
-
+    cm_str2text(ident, &word.text.value);
+    word.type = quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT;
+    plc_find_decl_ex((pl_compiler_t *)stmt->pl_compiler, &word, PLV_VARIANT_AND_CUR, NULL, &decl);
     if (decl == NULL) {
         return OG_SUCCESS;
     }
@@ -495,11 +482,11 @@ int plsql_yylex(YYSTYPE *lvalp, YYLTYPE *llocp, core_yyscan_t yyscanner)
         }
     } else if (token == IDENT) {
         if (yyextra->lookup_variables &&
-            parse_var_ident(stmt, aux.lval.word.ident, &aux.lval.node, &matched) != OG_SUCCESS) {
+            parse_var_ident(stmt, aux.lval.word.ident, aux.ident_quoted, &aux.lval.node, &matched) != OG_SUCCESS) {
             token = LEX_ERROR_TOKEN;
         } else if (matched) {
             token = T_DATUM;
-        } else if ((kwnum = ScanKeywordLookup(aux.lval.word.ident, &UnreservedPLKeywords)) >= 0) {
+        } else if (!aux.ident_quoted && (kwnum = ScanKeywordLookup(aux.lval.word.ident, &UnreservedPLKeywords)) >= 0) {
             aux.lval.keyword = GetScanKeyword(kwnum, &UnreservedPLKeywords);
             token = UnreservedPLKeywordTokens[kwnum];
         } else {
@@ -517,7 +504,7 @@ int plsql_yylex(YYSTYPE *lvalp, YYLTYPE *llocp, core_yyscan_t yyscanner)
         if (plsql_copy_token_word(stmt, &aux, yyscanner) != OG_SUCCESS) {
             token = LEX_ERROR_TOKEN;
         } else if (yyextra->lookup_variables &&
-            parse_var_ident(stmt, aux.lval.word.ident, &aux.lval.node, &matched) != OG_SUCCESS) {
+            parse_var_ident(stmt, aux.lval.word.ident, aux.ident_quoted, &aux.lval.node, &matched) != OG_SUCCESS) {
             token = LEX_ERROR_TOKEN;
         } else if (matched) {
             token = T_DATUM;

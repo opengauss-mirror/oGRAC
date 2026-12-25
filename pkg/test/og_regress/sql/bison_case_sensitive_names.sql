@@ -30,6 +30,21 @@ select /* case_sensitive_names */ Last_Value(N ignore nulls) over (order by N) a
 select /* case_sensitive_names */ "BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
 select /* case_sensitive_names */ sys."BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
 select /* case_sensitive_names */ "sys"."BisonCsFuncMiX"() as V from SYS.SYS_DUMMY;
+create or replace function bison_cs_param(p_count int, p_step in int, "p_step" int) return int as
+    v_sum int := "p_step";
+begin
+    for i in 1 .. P_COUNT loop
+        v_sum := v_sum + p_StEp;
+    end loop;
+    return v_sum;
+end;
+/
+select cast(bison_cs_param(3, 2, 1) as char(1)) as V from SYS.SYS_DUMMY;
+select cast(bison_cs_param(P_COUNT => 3, "p_step" => 1, p_StEp => 2) as char(1)) as V from SYS.SYS_DUMMY;
+drop function bison_cs_param;
+create or replace function bison_cs_dup(p_arg int, P_ARG int) return int as begin return 1; end;
+/
+drop function bison_cs_dup;
 create table sys.bison_cs_schemaMiX(ID int, V int);
 insert into "sys".bison_cs_schemaMiX(ID,V) values(1,10);
 update sys.bison_cs_schemaMiX set V=11 where ID=1;
