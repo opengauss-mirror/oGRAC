@@ -1398,6 +1398,12 @@ status_t cms_wait_res_started(uint32 res_id, uint32 timeout_ms)
                 if (cms_vip_do_check(&res, &chk) == OG_SUCCESS && chk == OG_SUCCESS) {
                     break;
                 }
+                /* A move unbound this holder. Do not bind the address back while move-out is set. */
+                if (cms_vip_move_out(res_id)) {
+                    CMS_LOG_WAR("float-IP start aborted: move-out, res_id=%u name=%s", res_id, res.name);
+                    (void)cms_vip_do_stop(&res);
+                    return OG_ERROR;
+                }
                 if ((poll % 20) == 0) {
                     CMS_LOG_INF("float-IP wait re-bind, res_id=%u name=%s poll=%u", res_id, res.name, poll);
                     (void)cms_vip_do_start(&res);
@@ -1664,10 +1670,26 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
     }
 
     /* A start that waited on the lock must not bind after another healthy node already holds it. */
-    if (cms_res_is_float_ip_res(&res) && cms_vip_peer_holder_healthy(res_id)) {
-        CMS_LOG_INF("float-IP skip stale start, peer holder healthy, res_id=%u name=%s", res_id, res.name);
+    if (cms_res_is_float_ip_res(&res) && cms_vip_move_out(res_id)) {
+        CMS_LOG_WAR("float-IP start skipped: move-out, res_id=%u name=%s", res_id, res.name);
         cms_release_res_start_lock(res_id);
-        return OG_SUCCESS;
+        return OG_ERROR;
+    }
+    if (cms_res_is_float_ip_res(&res) && cms_vip_peer_holder_healthy(res_id)) {
+        status_t local_chk = OG_ERROR;
+        (void)cms_vip_do_check(&res, &local_chk);
+        /*
+         * Local repair may yield to a healthy peer. An explicit start on this
+         * node must not report success while the peer still holds the address.
+         */
+        if (local_chk == OG_SUCCESS || timeout_ms == CMS_RES_RESTART_INTERVAL) {
+            CMS_LOG_INF("float-IP skip stale start, peer holder healthy, res_id=%u name=%s", res_id, res.name);
+            cms_release_res_start_lock(res_id);
+            return OG_SUCCESS;
+        }
+        CMS_LOG_ERR("float-IP explicit start failed, peer still holds, res_id=%u name=%s", res_id, res.name);
+        cms_release_res_start_lock(res_id);
+        return OG_ERROR;
     }
 
     get_cur_res_stat(res_id, &res_stat);
@@ -1716,6 +1738,11 @@ status_t cms_res_start(uint32 res_id, uint32 timeout_ms)
     }
 
     if (cms_res_use_builtin_vip(&res)) {
+        if (cms_vip_move_out(res_id)) {
+            CMS_LOG_WAR("float-IP bind skipped: move-out, res_id=%u name=%s", res_id, res.name);
+            cms_release_res_start_lock(res_id);
+            return OG_ERROR;
+        }
         CMS_LOG_INF("begin built-in VIP start, res_id=%u name=%s", res_id, res.name);
         result = cms_vip_do_start(&res);
         ret = OG_SUCCESS;

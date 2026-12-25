@@ -76,6 +76,8 @@ bool32 cms_vip_peer_holder_healthy(uint32 res_id);
 /* Holder was unbound for a move. Local repair must wait until run_node changes or the mark expires. */
 void cms_vip_move_out_set(uint32 res_id, bool32 on);
 bool32 cms_vip_move_out(uint32 res_id);
+/* Wait briefly until node_id reports the float-IP ONLINE with the address present. */
+bool32 cms_vip_node_holds(uint32 res_id, uint32 node_id);
 
 #ifdef __cplusplus
 }

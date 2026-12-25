@@ -1040,6 +1040,22 @@ bool32 cms_vip_peer_holder_healthy(uint32 res_id)
         (uint64)CMS_VIP_NIC_OK_STALE_MS * MICROSECS_PER_MILLISEC) ? OG_TRUE : OG_FALSE;
 }
 
+bool32 cms_vip_node_holds(uint32 res_id, uint32 node_id)
+{
+    uint32 waited = 0;
+
+    while (waited <= 3000) {
+        cms_res_stat_t st;
+        if (get_res_stat(node_id, res_id, &st) == OG_SUCCESS &&
+            st.cur_stat == CMS_RES_ONLINE && st.vip_addr_stat == CMS_VIP_ADDR_OK) {
+            return OG_TRUE;
+        }
+        cm_sleep(100);
+        waited += 100;
+    }
+    return OG_FALSE;
+}
+
 #define CMS_VIP_MOVE_OUT_MS 20000
 static date_t g_cms_vip_move_out_since[CMS_MAX_RESOURCE_COUNT];
 

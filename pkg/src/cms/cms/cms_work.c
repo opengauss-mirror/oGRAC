@@ -243,6 +243,7 @@ static thread_lock_t g_cms_scan_place_lock;
 static bool32 g_cms_scan_place_lock_inited = OG_FALSE;
 static date_t g_cms_vip_last_scan_rebalance = 0;
 static date_t g_cms_scan_stable_since = 0;
+static uint64 g_cms_scan_online_mask = 0;
 
 static void cms_vip_force_start_init_once(void)
 {
@@ -265,6 +266,8 @@ static void cms_vip_force_start_init_once(void)
 }
 
 /* Prefer home when online; otherwise smallest online survivor. */
+static bool32 cms_vip_wants_online(uint32 res_id, const cms_res_t *res);
+
 static bool32 cms_vip_pick_start_node(const cms_res_t *res, uint32 *target_node)
 {
     uint32 node_count;
@@ -370,7 +373,7 @@ static bool32 cms_scanvip_pick_start_node(const cms_res_t *res, uint32 *target_n
         if (other.res_id == res->res_id) {
             continue;
         }
-        if (!cms_vip_desired_is_online(other.res_id)) {
+        if (!cms_vip_wants_online(other.res_id, &other)) {
             continue;
         }
         if (other.run_node < CMS_MAX_NODE_COUNT) {
@@ -577,13 +580,40 @@ static void cms_vip_sticky_set(uint32 res_id, uint32 node_id)
     g_cms_vip_sticky_node[res_id] = node_id;
 }
 
+/* Admin stop clears TARGET on every slot. Desired is only a local hint. */
+static bool32 cms_vip_any_target_online(uint32 res_id)
+{
+    uint32 node_count = cms_get_gcc_node_count();
+    uint32 i;
+
+    for (i = 0; i < node_count; i++) {
+        cms_res_stat_t st;
+        if (cms_node_is_invalid(i)) {
+            continue;
+        }
+        if (get_res_stat(i, res_id, &st) != OG_SUCCESS) {
+            continue;
+        }
+        if (st.target_stat == CMS_RES_ONLINE) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
 static bool32 cms_vip_wants_online(uint32 res_id, const cms_res_t *res)
 {
     if (res == NULL) {
         return OG_FALSE;
     }
-    /* Desired OFFLINE wins over stale peer TARGET=ONLINE. */
-    return cms_vip_desired_is_online(res_id);
+    if (cms_vip_desired_is_online(res_id)) {
+        return OG_TRUE;
+    }
+    /*
+     * A start handled on another node may leave this node's Desired OFFLINE
+     * after an earlier fence. TARGET ONLINE means the VIP is still wanted.
+     */
+    return cms_vip_any_target_online(res_id);
 }
 
 static void cms_vip_enqueue_cluster_start(const char *name)
@@ -599,7 +629,7 @@ static void cms_vip_enqueue_cluster_start(const char *name)
     }
     if (cms_get_res_by_name(name, &res) == OG_SUCCESS) {
         res_id = res.res_id;
-        if (!cms_vip_desired_is_online(res_id)) {
+        if (!cms_vip_wants_online(res_id, &res)) {
             CMS_LOG_INF("VIP arb: skip start %s, desired OFFLINE", name);
             return;
         }
@@ -624,7 +654,8 @@ static void cms_vip_enqueue_cluster_start(const char *name)
     }
     msg->scope = CMS_MSG_SCOPE_CLUSTER;
     msg->target_node = OG_MAX_UINT16;
-    msg->timeout = CMS_RES_RESTART_INTERVAL;
+    /* Must differ from CMS_RES_RESTART_INTERVAL: that value is local repair only. */
+    msg->timeout = CMS_CMD_START_ALL_TMOUT_MS;
     CMS_LOG_INF("VIP arb: enqueue cluster start %s", name);
     cms_enque(&g_cms_inst->recv_que, node);
 }
@@ -646,7 +677,7 @@ static bool32 cms_scan_cluster_settled(void)
             continue;
         }
         /* Stopped SCAN stays out of the online set; remaining SCAN can still rebalance. */
-        if (!cms_vip_desired_is_online(res.res_id)) {
+        if (!cms_vip_wants_online(res.res_id, &res)) {
             continue;
         }
         if (res.run_node == CMS_RES_INVALID_NODE_ID ||
@@ -655,6 +686,23 @@ static bool32 cms_scan_cluster_settled(void)
         }
     }
     return OG_TRUE;
+}
+
+static uint64 cms_scan_online_mask(void)
+{
+    uint32 i;
+    uint64 mask = 0;
+
+    for (i = 0; i < CMS_MAX_RESOURCE_COUNT && i < 64; i++) {
+        cms_res_t res;
+        if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
+            continue;
+        }
+        if (cms_vip_wants_online(res.res_id, &res)) {
+            mask |= (1ULL << i);
+        }
+    }
+    return mask;
 }
 
 static void cms_scan_try_rebalance(date_t now_time)
@@ -667,10 +715,21 @@ static void cms_scan_try_rebalance(date_t now_time)
     uint32 heavy = CMS_RES_INVALID_NODE_ID;
     uint32 heavy_cnt = 0;
     uint32 pick_res = CMS_MAX_RESOURCE_COUNT;
+    uint64 online_mask;
     cms_res_t pick;
 
     if (!cms_scan_cluster_settled()) {
         g_cms_scan_stable_since = 0;
+        return;
+    }
+    /*
+     * Stopping or starting a SCAN changes the online set. Reset the stable
+     * timer so the remaining SCANs are not migrated in the same second.
+     */
+    online_mask = cms_scan_online_mask();
+    if (online_mask != g_cms_scan_online_mask) {
+        g_cms_scan_online_mask = online_mask;
+        g_cms_scan_stable_since = now_time;
         return;
     }
     if (g_cms_scan_stable_since == 0) {
@@ -692,7 +751,7 @@ static void cms_scan_try_rebalance(date_t now_time)
         if (cms_get_res_by_id(i, &res) != OG_SUCCESS || !cms_res_is_scanvip_res(&res)) {
             continue;
         }
-        if (!cms_vip_desired_is_online(res.res_id)) {
+        if (!cms_vip_wants_online(res.res_id, &res)) {
             continue;
         }
         if (res.run_node < CMS_MAX_NODE_COUNT) {
@@ -720,7 +779,7 @@ static void cms_scan_try_rebalance(date_t now_time)
         if (cms_get_res_by_id(i, &pick) != OG_SUCCESS || !cms_res_is_scanvip_res(&pick)) {
             continue;
         }
-        if (!cms_vip_desired_is_online(pick.res_id)) {
+        if (!cms_vip_wants_online(pick.res_id, &pick)) {
             continue;
         }
         if (pick.run_node == heavy && cms_vip_node_can_hold(&pick, best)) {
@@ -735,6 +794,8 @@ static void cms_scan_try_rebalance(date_t now_time)
         pick.name, heavy, heavy_cnt, best, best_cnt);
     g_cms_vip_last_scan_rebalance = now_time;
     g_cms_scan_stable_since = now_time;
+    /* Rebalance overrides an earlier node-scoped start. Stale sticky must not block later drift. */
+    cms_vip_sticky_clear(pick.res_id);
     cms_vip_force_start_init_once();
     g_cms_vip_force_start_node[pick.res_id] = best;
     cms_vip_enqueue_cluster_start(pick.name);
@@ -789,8 +850,17 @@ static void cms_vip_arbitrate(void)
         if (!holder_ok) {
             uint32 sticky_node = (i < CMS_MAX_RESOURCE_COUNT) ? g_cms_vip_sticky_node[i] : CMS_RES_INVALID_NODE_ID;
 
-            /* Sticky start in flight: wait sticky node; do not relocate to home. */
-            if (g_cms_vip_sticky_run[i] && sticky_node < CMS_MAX_NODE_COUNT &&
+            /*
+             * Sticky only protects an in-flight or pinned start on that node.
+             * If the VIP was later moved elsewhere, the old sticky node must
+             * not block drift after the current holder fails.
+             */
+            if (g_cms_vip_sticky_run[i] && run != CMS_RES_INVALID_NODE_ID &&
+                run < CMS_MAX_NODE_COUNT && run != sticky_node) {
+                CMS_LOG_INF("VIP arb: clear stale sticky %s sticky=%u run=%u",
+                    res.name, sticky_node, run);
+                cms_vip_sticky_clear(i);
+            } else if (g_cms_vip_sticky_run[i] && sticky_node < CMS_MAX_NODE_COUNT &&
                 cms_vip_node_can_hold(&res, sticky_node)) {
                 if (g_cms_vip_unhealthy_cnt[i] == 0 ||
                     (g_cms_vip_unhealthy_cnt[i] % CMS_VIP_UNHEALTHY_THRESHOLD) == 0) {
@@ -870,6 +940,8 @@ status_t cms_start_all_res(cms_packet_head_t* src_msg, char* err_info, uint32 er
     {
         cms_res_t vip_res;
         if (cms_get_res_by_name(req->name, &vip_res) == OG_SUCCESS && cms_res_is_float_ip_res(&vip_res)) {
+            /* Cluster start is not a node pin. Drop sticky left by an earlier res -start -node. */
+            cms_vip_sticky_clear(vip_res.res_id);
             if (!cms_vip_cluster_target_node(req->name, OG_TRUE, &vip_target)) {
                 errno_t err = strcpy_s(err_info, err_info_len, "no online node to start VIP/SCANVIP");
                 if (SECUREC_UNLIKELY(err != EOK)) {
@@ -1198,6 +1270,42 @@ static status_t cms_start_res_remote(cms_packet_head_t* msg, uint32 res_id, char
     return OG_SUCCESS;
 }
 
+/* Tell peers this float-IP is wanted ONLINE. Peers only update Desired. */
+static void cms_vip_push_desired_online(const char *name)
+{
+    uint32 node_count;
+    uint32 i;
+    cms_msg_req_start_res_t req = {0};
+    errno_t err;
+
+    if (name == NULL) {
+        return;
+    }
+    node_count = cms_get_gcc_node_count();
+    req.head.msg_type = CMS_MSG_REQ_START_RES;
+    req.head.msg_version = CMS_MSG_VERSION;
+    req.head.src_node = g_cms_param->node_id;
+    req.head.msg_size = sizeof(cms_msg_req_start_res_t);
+    req.head.msg_seq = cm_now();
+    req.scope = CMS_MSG_SCOPE_FLOATIP_UNFENCE;
+    req.target_node = OG_MAX_UINT16;
+    req.timeout = CMS_CMD_STOP_RES_TMOUT_MS;
+    err = strcpy_s(req.name, CMS_NAME_BUFFER_SIZE, name);
+    if (err != EOK) {
+        return;
+    }
+    for (i = 0; i < node_count; i++) {
+        if (cms_node_is_invalid(i) || i == g_cms_param->node_id) {
+            continue;
+        }
+        req.head.dest_node = (uint16)i;
+        req.target_node = (uint16)i;
+        if (cms_msg_start_res_send_to_other((uint16)i, &req.head, CMS_CMD_STOP_RES_TMOUT_MS) != OG_SUCCESS) {
+            CMS_LOG_WAR("float-IP desired ONLINE push to node %u failed (ignored), res %s", i, name);
+        }
+    }
+}
+
 status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_info_len)
 {
     status_t ret = OG_SUCCESS;
@@ -1234,6 +1342,14 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
         cms_securec_check(err);
         return OG_ERROR;
     }
+    /* Peer only records Desired ONLINE. Do not bind or fan out again. */
+    if (req->scope == CMS_MSG_SCOPE_FLOATIP_UNFENCE) {
+        if (cms_res_is_float_ip_res(&res)) {
+            cms_vip_desired_set(res_id, OG_TRUE);
+            CMS_LOG_INF("float-IP desired ONLINE synced, res %s", req->name);
+        }
+        return OG_SUCCESS;
+    }
     /* Float-IP: remote start first; exclusive/bind only on the local target. */
     if (cms_res_is_float_ip_res(&res)) {
         uint32 keep = (req->target_node != OG_MAX_UINT16) ? (uint32)req->target_node : g_cms_param->node_id;
@@ -1250,9 +1366,19 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
             CMS_LOG_INF("float-IP skip LOCAL_REPAIR start, start already in flight, res %s", req->name);
             return OG_SUCCESS;
         }
+        if (req->timeout == CMS_RES_RESTART_INTERVAL &&
+            req->target_node == g_cms_param->node_id &&
+            cms_vip_move_out(res_id)) {
+            CMS_LOG_INF("float-IP skip LOCAL_REPAIR start, move-out in progress, res %s", req->name);
+            return OG_SUCCESS;
+        }
 
         cms_vip_start_mark(res_id, OG_TRUE);
         cms_vip_desired_set(res_id, OG_TRUE);
+        /* Local repair keeps timeout RESTART_INTERVAL. Cluster/admin start must sync peers. */
+        if (req->timeout != CMS_RES_RESTART_INTERVAL) {
+            cms_vip_push_desired_online(req->name);
+        }
         if (!g_cms_vip_suppress_sticky && req->scope == CMS_MSG_SCOPE_NODE &&
             req->target_node != OG_MAX_UINT16 &&
             req->timeout != CMS_RES_RESTART_INTERVAL) {
@@ -1262,11 +1388,28 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
 
         if (req->target_node != OG_MAX_UINT16 && g_cms_param->node_id != req->target_node) {
             status_t chk = OG_ERROR;
+            bool32 want_sticky = (!g_cms_vip_suppress_sticky && req->scope == CMS_MSG_SCOPE_NODE &&
+                req->timeout != CMS_RES_RESTART_INTERVAL) ? OG_TRUE : OG_FALSE;
 
             ret = cms_start_res_remote(msg, res_id, err_info);
             cms_vip_start_mark(res_id, OG_FALSE);
             if (ret != OG_SUCCESS) {
+                if (want_sticky) {
+                    cms_vip_sticky_clear(res_id);
+                }
                 return ret;
+            }
+            /*
+             * Remote success is not enough. A skipped peer start used to
+             * return success, then this node deleted the only live IP.
+             */
+            if (!cms_vip_node_holds(res_id, (uint32)req->target_node)) {
+                CMS_LOG_ERR("float-IP remote start did not take %s on node %u, keep local IP",
+                    req->name, (uint32)req->target_node);
+                if (want_sticky) {
+                    cms_vip_sticky_clear(res_id);
+                }
+                return OG_ERROR;
             }
             /*
              * Peer start won: only drop residual local IP.
@@ -1280,11 +1423,21 @@ status_t cms_start_res_node(cms_packet_head_t* msg, char* err_info, uint32 err_i
             }
             return OG_SUCCESS;
         }
+        /* Local repair must not clear a move-out mark and bind the address back. */
+        if (req->timeout == CMS_RES_RESTART_INTERVAL && cms_vip_move_out(res_id)) {
+            CMS_LOG_INF("float-IP skip LOCAL_REPAIR bind, move-out in progress, res %s", req->name);
+            cms_vip_start_mark(res_id, OG_FALSE);
+            return OG_SUCCESS;
+        }
         cms_vip_ensure_exclusive(req->name, keep);
         /* This node is taking the address. Drop any previous move-out mark. */
         cms_vip_move_out_set(res_id, OG_FALSE);
         ret = cms_start_res_local(res_id, req->timeout, err_info);
         cms_vip_start_mark(res_id, OG_FALSE);
+        if (ret != OG_SUCCESS && !g_cms_vip_suppress_sticky && req->scope == CMS_MSG_SCOPE_NODE &&
+            req->target_node != OG_MAX_UINT16 && req->timeout != CMS_RES_RESTART_INTERVAL) {
+            cms_vip_sticky_clear(res_id);
+        }
         return ret;
     }
     if (req->target_node != OG_MAX_UINT16 && g_cms_param->node_id != req->target_node) {

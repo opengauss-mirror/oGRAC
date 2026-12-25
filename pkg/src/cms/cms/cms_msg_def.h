@@ -109,6 +109,8 @@ typedef enum en_cms_msg_scope {
     CMS_MSG_SCOPE_NODE_EXCLUSIVE = 4,
     /* Push Desired OFFLINE + local unbind to a peer (no further fan-out). */
     CMS_MSG_SCOPE_FLOATIP_FENCE = 5,
+    /* Push Desired ONLINE to a peer after float-IP start (no bind, no fan-out). */
+    CMS_MSG_SCOPE_FLOATIP_UNFENCE = 6,
 } cms_msg_scope_t;
 
 typedef struct st_cms_msg_req_start_res {
