@@ -1,0 +1,21 @@
+
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> purge partition 'nonexist_rb_sw';
+
+OG-00829, Recyclebin object SYS.NONEXIST_RB_SW does not exist
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> purge partition 'nonexist_rb_sw';
+
+OG-00829, Recyclebin object SYS.NONEXIST_RB_SW does not exist
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>
