@@ -412,6 +412,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                 opt_revoke_cascade opt_with_read_only alter_trigger_enable opt_package_body opt_type_body opt_type_force
 %type <winsort_args> over_clause window_specification
 %type <windowing_args> opt_frame_clause frame_extent
+%type <boolean> frame_is_range
 %type <query_column> target_el
 %type <windowing_border> frame_bound
 %type <array> select_scope
@@ -6368,15 +6369,27 @@ over_clause: OVER window_specification
                 { $$ = NULL; }
         ;
 
-window_specification: '(' opt_partition_clause
-                        opt_sort_clause opt_frame_clause ')'
+window_specification: '(' opt_partition_clause ')'
                 {
-                    winsort_args_t *winsort_args = NULL;
-                    if (sql_build_winsort_node_bison(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &winsort_args,
-                        $2, $3, $4, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("create window sort node failed");
+                    BISON_ABORT_IFERR(sql_build_winsort_node_bison(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                        &$$, $2, NULL, NULL, @1.loc));
+                }
+            | '(' opt_partition_clause sort_clause opt_frame_clause ')'
+                {
+                    BISON_ABORT_IFERR(sql_build_winsort_node_bison(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                        &$$, $2, $3, $4, @1.loc));
+                }
+            | '(' opt_partition_clause frame_is_range frame_extent ')'
+                {
+                    /* An explicit frame requires ORDER BY inside OVER, even with PARTITION BY. */
+                    if ($2 == NULL) {
+                        OG_SRC_THROW_ERROR(@3.loc, ERR_SQL_SYNTAX_ERROR, "partition or order expected");
+                    } else {
+                        const char *unit = og_yyget_extra(yyscanner)->core_yy_extra.scanbuf + @3.offset;
+                        int len = $3 ? sizeof("RANGE") - 1 : sizeof("ROWS") - 1;
+                        OG_SRC_THROW_ERROR_EX(@4.loc, ERR_SQL_SYNTAX_ERROR, "expected end but %.*s found", len, unit);
                     }
-                    $$ = winsort_args;
+                    YYABORT;
                 }
         ;
 
@@ -6394,18 +6407,13 @@ opt_partition_clause: PARTITION BY expr_list            { $$ = $3; }
             | /*EMPTY*/                                 { $$ = NULL; }
         ;
 
-/*
- * For frame clauses, we return a WindowDef, but only some fields are used:
- * frameOptions, startOffset, and endOffset.
- */
-opt_frame_clause: RANGE frame_extent
+frame_is_range: RANGE                                  { $$ = OG_TRUE; }
+            | ROWS                                     { $$ = OG_FALSE; }
+        ;
+
+opt_frame_clause: frame_is_range frame_extent
                 {
-                    windowing_args_t *windowing_args = $2;
-                    windowing_args->is_range = OG_TRUE;
-                    $$ = windowing_args;
-                }
-            | ROWS frame_extent
-                {
+                    $2->is_range = $1;
                     $$ = $2;
                 }
             | /*EMPTY*/

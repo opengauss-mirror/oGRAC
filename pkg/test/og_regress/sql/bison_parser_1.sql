@@ -1735,6 +1735,13 @@ select id, lead(id, 1, -1) over (order by key_val asc nulls first, id desc) as l
 from bison_lead_order_keys order by id;
 drop table bison_lead_order_keys purge;
 
+select sum(1) over (range between 1 preceding and 1 following) from sys_dummy order by 1; --error
+select sum(1) over (partition by 1 rows 1 preceding) from sys_dummy; --error
+select n, sum(n) over () as win_total, sum(n) over (partition by n) as grp_total,
+       sum(n) over (order by n range 1 preceding) as sum_range,
+       sum(n) over (order by n rows 1 preceding) as sum_rows
+from (select 1 n from sys_dummy union all select 3 from sys_dummy) t order by n;
+
 -- The DELETE target alias must not be registered as a source table before FROM/JOIN is parsed.
 drop table if exists bison_delete_alias_t1;
 drop table if exists bison_delete_alias_t2;
