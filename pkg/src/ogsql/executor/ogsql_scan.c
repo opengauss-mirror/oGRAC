@@ -1528,6 +1528,17 @@ static bool32 inline array_is_exist_empty(uint32 flags, sql_table_cursor_t *tabl
     return OG_FALSE;
 }
 
+static bool32 sql_part_values_are_const(galist_t *values)
+{
+    for (uint32 i = 0; i < values->count; i++) {
+        expr_tree_t *expr = (expr_tree_t *)cm_galist_get(values, i);
+        if (!sql_is_const_expr_node(expr->root)) {
+            return OG_FALSE;
+        }
+    }
+    return OG_TRUE;
+}
+
 status_t sql_make_part_scan_keys(sql_stmt_t *stmt, scan_plan_t *plan, sql_table_cursor_t *table_cur,
     sql_cursor_t *sql_cursor, calc_mode_t calc_mode, calc_mode_t finalize_calc_mode,
     scan_part_flags_t* scan_part_flags)
@@ -1535,12 +1546,24 @@ status_t sql_make_part_scan_keys(sql_stmt_t *stmt, scan_plan_t *plan, sql_table_
     galist_t **list = NULL;
     scan_list_array_t part_array = { 0 };
     knl_handle_t handle = table_cur->table->entry->dc.handle;
+    const specify_part_info_t *part_info = &table_cur->table->part_info;
 
     sql_init_part_scan_keys(table_cur);
-    if (table_cur->table->part_info.type != SPECIFY_PART_NONE) {
+    if (part_info->type != SPECIFY_PART_NONE) {
+        if (calc_mode == CALC_IN_PLAN && part_info->type == SPECIFY_PART_VALUE &&
+            !sql_part_values_are_const(part_info->values)) {
+            /* The key selects one partition at execution. Only its candidate range is known to EXPLAIN. */
+            if (scan_part_flags != NULL) {
+                scan_part_flags->scan_part_flags = LIST_EXIST_LIST_ANY;
+            }
+            table_cur->part_set.type = KEY_SET_FULL;
+            table_cur->curr_part.left = 0;
+            table_cur->curr_part.right = knl_part_count(handle);
+            return OG_SUCCESS;
+        }
         OG_RETURN_IFERR(sql_calc_part_id_with_specify(stmt, table_cur));
         if (table_cur->part_set.type != KEY_SET_EMPTY && knl_is_parent_part(handle, table_cur->curr_part.left) &&
-            !table_cur->table->part_info.is_subpart) {
+            !part_info->is_subpart) {
             OG_RETURN_IFERR(sql_make_subpart_scan_keys(stmt, &plan->subpart_array, table_cur->table, &table_cur->vmc,
                 &table_cur->curr_part, calc_mode, scan_part_flags));
             sql_init_subpart_scan_key(table_cur);
