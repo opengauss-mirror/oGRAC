@@ -3219,7 +3219,12 @@ status_t ckpt_prepare_compress(knl_session_t *session, ckpt_context_t *ogx, buf_
         }
 
         if (!ckpt_copy_item(session, curr_ctrl, to_flush_ctrl)) {
+            bool32 stale_eagain = (cm_get_error_code() == ERR_GBP_MSG_EAGAIN);
+            page_id_t stale_pid = to_flush_ctrl->page_id;
             buf_unlatch(session, to_flush_ctrl, OG_FALSE);
+            if (stale_eagain) {
+                (void)dtc_buf_retire_stale_gbp_mapping_exclusive(session, stale_pid);
+            }
             continue;
         }
 
@@ -3341,7 +3346,12 @@ static status_t ckpt_prepare_normal(knl_session_t *session, ckpt_context_t *ogx,
         }
 
         if (!ckpt_copy_item(session, curr_ctrl, to_flush_ctrl)) {
+            bool32 stale_eagain = (cm_get_error_code() == ERR_GBP_MSG_EAGAIN);
+            page_id_t stale_pid = to_flush_ctrl->page_id;
             buf_unlatch(session, to_flush_ctrl, OG_FALSE);
+            if (stale_eagain) {
+                (void)dtc_buf_retire_stale_gbp_mapping_exclusive(session, stale_pid);
+            }
             continue;
         }
 
@@ -5627,7 +5637,13 @@ static status_t ckpt_clean_prepare_normal(knl_session_t *session, ckpt_context_t
         gbp_result = ckpt_gbp_prepare_flush(session, ogx, shift, &gbp_ckpt_lsn, &gbp_claimed_state, &gbp_old_state);
         knl_end_session_wait(session, CKPT_GBP_PREPARE_FLUSH);
         if (gbp_result == CKPT_GBP_PREPARE_RETRY || gbp_result == CKPT_GBP_PREPARE_SKIP) {
+            bool32 stale_eagain = (gbp_result == CKPT_GBP_PREPARE_RETRY &&
+                cm_get_error_code() == ERR_GBP_MSG_EAGAIN);
+            page_id_t stale_pid = shift->page_id;
             buf_unlatch(session, shift, OG_FALSE);
+            if (stale_eagain) {
+                (void)dtc_buf_retire_stale_gbp_mapping_exclusive(session, stale_pid);
+            }
             return OG_SUCCESS;
         }
         if (gbp_result == CKPT_GBP_PREPARE_ERROR) {

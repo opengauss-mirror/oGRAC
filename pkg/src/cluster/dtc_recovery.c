@@ -4118,6 +4118,16 @@ static status_t dtc_rcy_record_page(knl_session_t *session, page_id_t page_id, u
                          ", curr_dirty_lsn=%llu, pcn=%u, node_id=%u, batch_lfn=%llu, item_pcn=%u",
                          page_id.file, page_id.page, hash_id, (uint64)item->first_dirty_lsn,
                          (uint64)item->last_dirty_lsn, (uint64)lsn, pcn, node_id, (uint64)batch_lfn, item->pcn);
+        /*
+         * Batches are analyzed concurrently, so an older record may arrive after a
+         * newer one. The base pcn must always pair with the earliest analyzed record
+         * of the page. Restore/PITR keeps sequential pcn tracking in
+         * dtc_rcy_handle_pcn_discon instead.
+         */
+        if (!session->kernel->db.recover_for_restore && lsn < item->first_dirty_lsn) {
+            item->first_dirty_lsn = lsn;
+            item->pcn = pcn;
+        }
         if (lsn > item->last_dirty_lsn) {
             item->last_dirty_lsn = lsn;
         }

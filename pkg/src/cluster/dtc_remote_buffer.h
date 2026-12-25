@@ -433,6 +433,7 @@ status_t dtc_buf_try_load_from_gbp(knl_session_t *session, buf_ctrl_t *ctrl, lat
 void dtc_buf_free_gbp_copy_temp(knl_session_t *session);
 status_t dtc_buf_try_store_to_gbp(knl_session_t *session, buf_ctrl_t *ctrl, uint64 curr_lsn);
 status_t dtc_buf_check_local_page(knl_session_t *session, buf_ctrl_t *ctrl, latch_mode_t mode, bool32 *is_load);
+status_t dtc_buf_retire_stale_gbp_mapping_exclusive(knl_session_t *session, page_id_t page_id);
 status_t dtc_buf_gbp_wait_reload_done(knl_session_t *session, buf_ctrl_t *ctrl);
 /*
  * Master (switch-off) bodies.  OFF-path callers use these directly so they do
