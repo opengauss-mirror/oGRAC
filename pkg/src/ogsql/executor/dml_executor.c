@@ -216,6 +216,7 @@ static bool32 sql_try_extend_global_cursor(object_t **object)
     uint32 max_sql_cursors = g_instance->attr.reserved_sql_cursors +
         (g_instance->attr.sql_cursors_each_sess * g_instance->session_pool.max_sessions);
     object_pool_t extend_pool;
+    sql_cur_ext_buf_t *ext_buf = NULL;
     errno_t rc_memzero;
 
     if (g_instance->sql_cur_pool.cnt >= max_sql_cursors) {
@@ -241,6 +242,16 @@ static bool32 sql_try_extend_global_cursor(object_t **object)
             CM_FREE_PTR(buffer);
             return OG_FALSE;
         }
+        ext_buf = (sql_cur_ext_buf_t *)malloc(sizeof(sql_cur_ext_buf_t));
+        if (ext_buf == NULL) {
+            cm_spin_unlock(&g_instance->sql_cur_pool.lock);
+            CM_FREE_PTR(buffer);
+            return OG_FALSE;
+        }
+        ext_buf->buf = buffer;
+        ext_buf->buf_size = ext_buf_size;
+        ext_buf->next = g_instance->sql_cur_pool.ext_bufs;
+        g_instance->sql_cur_pool.ext_bufs = ext_buf;
         opool_attach(buffer, ext_buf_size, sql_cur_size, &extend_pool);
         olist_concat(&g_instance->sql_cur_pool.pool.free_objects, &extend_pool.free_objects);
         g_instance->sql_cur_pool.cnt += ext_cnt;

@@ -428,6 +428,10 @@ static char **g_ori_argv;
 static char *g_proctitle_buf = NULL;  // point at argv[0]
 static size_t g_proctitle_buf_size = 0;
 static size_t g_curr_used_len = 0;
+static char **g_saved_argv = NULL;
+static char **g_saved_env = NULL;
+static char **g_owned_env = NULL;
+static char **g_orig_env = NULL;
 
 static void cm_free_secptr(uint16 idex, char **free_ptr)
 {
@@ -435,6 +439,41 @@ static void cm_free_secptr(uint16 idex, char **free_ptr)
         CM_FREE_PTR(free_ptr[i]);
     }
     CM_FREE_PTR(free_ptr);
+}
+
+static bool32 cm_env_value_in_use(char *value)
+{
+    for (char **env = environ; env != NULL && *env != NULL; env++) {
+        if (*env == value) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+static void cm_free_origin_argument(void)
+{
+    if (g_saved_argv != NULL) {
+        for (uint32 i = 0; g_saved_argv[i] != NULL; i++) {
+            CM_FREE_PTR(g_saved_argv[i]);
+        }
+        CM_FREE_PTR(g_saved_argv);
+    }
+
+    if (g_saved_env != NULL && environ == g_saved_env) {
+        environ = g_orig_env;
+        CM_FREE_PTR(g_saved_env);
+    }
+    if (g_owned_env != NULL) {
+        for (uint32 i = 0; g_owned_env[i] != NULL; i++) {
+            if (!cm_env_value_in_use(g_owned_env[i])) {
+                CM_FREE_PTR(g_owned_env[i]);
+            }
+        }
+        CM_FREE_PTR(g_owned_env);
+    }
+    g_saved_env = NULL;
+    g_orig_env = NULL;
 }
 
 /* move arg and environ to another available space.
@@ -449,6 +488,7 @@ status_t save_origin_argument(int argc, char ***argv)
     char *argv_end_pos = NULL;
     char **env_new = NULL;
     char **argv_new = NULL;
+    char **owned_env = NULL;
     char **env_ori = environ;
 
     int32 i;
@@ -504,6 +544,35 @@ status_t save_origin_argument(int argc, char ***argv)
     }
 
     argv_new[i] = NULL;
+    owned_env = (char **)malloc((env_count + 1) * sizeof(char *));
+    if (owned_env == NULL) {
+        environ = env_ori;
+        cm_free_secptr(env_count, env_new);
+        cm_free_secptr((uint16)argc, argv_new);
+        OG_LOG_RUN_ERR("failed to save environment ownership");
+        return OG_ERROR;
+    }
+    for (i = 0; i < env_count; i++) {
+        owned_env[i] = env_new[i];
+    }
+    owned_env[env_count] = NULL;
+
+    g_saved_argv = argv_new;
+    g_saved_env = env_new;
+    g_owned_env = owned_env;
+    g_orig_env = env_ori;
+    if (atexit(cm_free_origin_argument) != 0) {
+        environ = env_ori;
+        cm_free_secptr(env_count, env_new);
+        cm_free_secptr((uint16)argc, argv_new);
+        CM_FREE_PTR(owned_env);
+        g_saved_argv = NULL;
+        g_saved_env = NULL;
+        g_owned_env = NULL;
+        g_orig_env = NULL;
+        OG_LOG_RUN_ERR("failed to register argument cleanup");
+        return OG_ERROR;
+    }
     *argv = argv_new;
 
     return OG_SUCCESS;
