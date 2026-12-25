@@ -44,6 +44,7 @@ typedef struct st_rebuild_info_t {
     knl_parts_locate_t parts_loc;
     uint32 spc_id;
     alter_index_type_t alter_index_type;
+    uint32 pctfree;
 }rebuild_info_t;
 
 typedef struct st_rd_altable_rename_table {

@@ -337,6 +337,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     createdb_instance_node *inode;
     user_option_t       *user_opt;
     alter_index_action_t   *alter_idx_act;
+    rebuild_index_def_t *rebuild_def;
     knl_index_col_def_t *index_col;
     createidx_opt       *idx_opt;
     index_partition_parse_info *part_parse_info;
@@ -510,6 +511,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <limit_item> opt_limit opt_select_limit limit_clause offset_clause select_limit
 %type <expr> limit_expr table_cast_type
 %type <alter_idx_act> alter_index_action
+%type <rebuild_def> alter_index_rebuild_options
 %type <text> subprogram_body pl_as_is_body pl_type_body pl_trigger_block opt_dump_to_file
 %type <text> pl_program_source
 %type <program_body> pl_program_body pl_program_body_complete
@@ -11090,6 +11092,47 @@ alter_index_ignored_invalidation:
                 }
         ;
 
+alter_index_rebuild_options:
+            /*EMPTY*/
+                {
+                    rebuild_index_def_t *rebuild_def = NULL;
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (sql_alloc_mem(stmt->context, sizeof(rebuild_index_def_t), (void **)&rebuild_def) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("alloc mem failed ");
+                    }
+                    sql_init_rebuild_index_def(rebuild_def);
+                    $$ = rebuild_def;
+                }
+            | alter_index_rebuild_options PARALLEL ICONST
+                {
+                    if ($1->parallelism != 0) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, "duplicate %s specification", "PARALLEL");
+                        YYABORT;
+                    }
+                    if ($3 <= 0 || $3 > OG_MAX_REBUILD_INDEX_PARALLELISM) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, "%s must between 1 and %d ", "PARALLEL",
+                            OG_MAX_REBUILD_INDEX_PARALLELISM);
+                        YYABORT;
+                    }
+                    $1->parallelism = (uint32)$3;
+                    $$ = $1;
+                }
+            | alter_index_rebuild_options PCTFREE ICONST
+                {
+                    if ($1->pctfree != OG_INVALID_ID32) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, " duplicate pct_free specification");
+                        YYABORT;
+                    }
+                    if ($3 < 0 || $3 > OG_PCT_FREE_MAX) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, "%s must between 0 and %d ", "PCTFREE",
+                            OG_PCT_FREE_MAX);
+                        YYABORT;
+                    }
+                    $1->pctfree = (uint32)$3;
+                    $$ = $1;
+                }
+        ;
+
 alter_index_action:
             UNUSABLE alter_index_ignored_unusable_option
  	            {
@@ -11134,7 +11177,7 @@ alter_index_action:
  	                alter_idx_act->idx_def.new_name = $3->name;
  	                $$ = alter_idx_act;
  	            }
-            | REBUILD
+            | REBUILD alter_index_rebuild_options
                 {
                     alter_index_action_t *alter_idx_act = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11142,9 +11185,10 @@ alter_index_action:
                         parser_abort_or_yyerror("alloc mem failed ");
                     }
                     alter_idx_act->type = ALINDEX_TYPE_REBUILD;
+                    alter_idx_act->rebuild = *$2;
                     $$ = alter_idx_act;
                 }
-            | REBUILD PARTITION ColId
+            | REBUILD PARTITION ColId alter_index_rebuild_options
                 {
                     alter_index_action_t *alter_idx_act = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11152,12 +11196,14 @@ alter_index_action:
                         parser_abort_or_yyerror("alloc mem failed ");
                     }
                     alter_idx_act->type = ALINDEX_TYPE_REBUILD_PART;
+                    alter_idx_act->rebuild = *$4;
+                    alter_idx_act->rebuild.specified_parts = 1;
                     alter_idx_act->rebuild.part_name[0].str = $3;
                     alter_idx_act->rebuild.part_name[0].len = strlen($3);
                     $$ = alter_idx_act;
                 }
 
-            | REBUILD SUBPARTITION ColId
+            | REBUILD SUBPARTITION ColId alter_index_rebuild_options
                 {
                     alter_index_action_t *alter_idx_act = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -11165,6 +11211,8 @@ alter_index_action:
                         parser_abort_or_yyerror("alloc mem failed ");
                     }
                     alter_idx_act->type = ALINDEX_TYPE_REBUILD_SUBPART;
+                    alter_idx_act->rebuild = *$4;
+                    alter_idx_act->rebuild.specified_parts = 1;
                     alter_idx_act->rebuild.part_name[0].str = $3;
                     alter_idx_act->rebuild.part_name[0].len = strlen($3);
                     $$ = alter_idx_act;
@@ -20798,19 +20846,9 @@ static status_t process_alter_index_action(sql_stmt_t *stmt, alter_index_action_
                 break;
 
             case ALINDEX_TYPE_REBUILD:
-                sql_init_rebuild_index_def(&def->rebuild);
-                break;
-
             case ALINDEX_TYPE_REBUILD_PART:
-                sql_init_rebuild_index_def(&def->rebuild);
-                def->rebuild.specified_parts = 1;
-                def->rebuild.part_name[0] = alter_idx_act->rebuild.part_name[0];
-                break;
-
             case ALINDEX_TYPE_REBUILD_SUBPART:
-                sql_init_rebuild_index_def(&def->rebuild);
-                def->rebuild.specified_parts = 1;
-                def->rebuild.part_name[0] = alter_idx_act->rebuild.part_name[0];
+                def->rebuild = alter_idx_act->rebuild;
                 break;
 
             case ALINDEX_TYPE_MODIFY_PART:
