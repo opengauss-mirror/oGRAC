@@ -1849,25 +1849,36 @@ static status_t sql_extract_hash_residual(sql_stmt_t *stmt, join_plan_t *plan, s
     return sql_extract_filter_cond(stmt, &join->tables, &plan->filter, cond);
 }
 
+static void sql_adjust_hash_build_scans(sql_join_node_t *build)
+{
+    bool32 is_leaf = (build->type == JOIN_TYPE_NONE);
+    for (uint32 i = 0; i < build->tables.count; i++) {
+        sql_table_t *tbl = (sql_table_t *)sql_array_get(&build->tables, i);
+        if (is_leaf) {
+            CM_CLEAN_FLAG(tbl->scan_flag, RBO_INDEX_SORT_FLAG);
+        }
+        if (tbl->scan_mode != SCAN_MODE_INDEX || !INDEX_ONLY_SCAN(tbl->scan_flag) || !tbl->index->is_func) {
+            continue;
+        }
+
+        /* Hash materialization reads base columns that a function index may omit. */
+        CM_CLEAN_FLAG(tbl->scan_flag, RBO_INDEX_ONLY_FLAG);
+        tbl->index_ffs = OG_FALSE;
+        /* A child join may still depend on the index order. */
+        if (tbl->index_full_scan && (is_leaf || tbl->scan_flag == RBO_INDEX_NONE_FLAG)) {
+            tbl->scan_mode = SCAN_MODE_TABLE_FULL;
+            tbl->index = NULL;
+            tbl->index_full_scan = OG_FALSE;
+        }
+    }
+}
+
 static status_t sql_create_hash_join_plan(sql_stmt_t *stmt, plan_assist_t *plan_ass, sql_join_node_t *join_node,
     plan_node_t *plan)
 {
     join_plan_t *jplan = &plan->join_p;
     jplan->hj_pos = plan_ass->hj_pos++;
-    sql_join_node_t *hash_node = join_node->hash_left ? join_node->left : join_node->right;
-    if (hash_node->type == JOIN_TYPE_NONE && hash_node->tables.count > 0) {
-        sql_table_t *tbl = (sql_table_t *)sql_array_get(&hash_node->tables, 0);
-        CM_CLEAN_FLAG(tbl->scan_flag, RBO_INDEX_SORT_FLAG);
-        /* function-index dose not support hash mtrl, so index only is disabled. */
-        if (tbl->scan_mode == SCAN_MODE_INDEX && tbl->index->is_func && INDEX_ONLY_SCAN(tbl->scan_flag)) {
-            CM_CLEAN_FLAG(tbl->scan_flag, RBO_INDEX_ONLY_FLAG);
-            if (tbl->index_full_scan) {
-                tbl->scan_mode = SCAN_MODE_TABLE_FULL;
-                tbl->index = NULL;
-                tbl->index_full_scan = OG_FALSE;
-            }
-        }
-    }
+    sql_adjust_hash_build_scans(join_node->hash_left ? join_node->left : join_node->right);
     OG_RETURN_IFERR(sql_create_base_join_plan(stmt, plan_ass, join_node, &jplan->left, &jplan->right));
     OG_RETURN_IFERR(sql_fill_join_info(stmt, jplan, join_node));
     OG_RETURN_IFERR(sql_create_list(stmt, &(jplan->cmp_list)));

@@ -358,3 +358,47 @@ SQL> DROP TABLE hj_residual PURGE;
 Succeed.
 
 SQL>
+SQL> DROP TABLE IF EXISTS hj_expr_keys PURGE;
+
+Succeed.
+
+SQL> CREATE TABLE hj_expr_keys (k NUMBER);
+
+Succeed.
+
+SQL> CREATE INDEX hj_expr_key_idx ON hj_expr_keys (TO_CHAR(k));
+
+Succeed.
+
+SQL> INSERT INTO hj_expr_keys SELECT ROWNUM
+  2   FROM (SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 128) a,
+  3        (SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 64) b;
+
+8192 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> ANALYZE TABLE hj_expr_keys COMPUTE STATISTICS;
+
+Succeed.
+
+SQL>
+SQL> SELECT COUNT(*)
+  2   FROM hj_expr_keys a, hj_expr_keys b, hj_expr_keys c
+  3  WHERE TO_CHAR(a.k) = '1' AND TO_CHAR(a.k) = TO_CHAR(b.k)
+  4    AND TO_CHAR(b.k) = TO_CHAR(c.k);
+
+COUNT(*)
+--------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> DROP TABLE hj_expr_keys PURGE;
+
+Succeed.
+
+SQL>
