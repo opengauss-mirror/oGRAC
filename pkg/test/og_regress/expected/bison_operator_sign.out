@@ -185,6 +185,31 @@ COMMENT_MINUS
 
 SQL>
 SQL> -- PL expressions also use the common scanner rules.
+SQL> set serveroutput on;
+
+ON
+SQL> call dbe_output.print_line(message=>-2+3*4);
+
+10
+
+PL/SQL procedure successfully completed.
+
+SQL> call dbe_output.print_line(message=>+7);
+
+7
+
+PL/SQL procedure successfully completed.
+
+SQL> call dbe_output.print_line(message=>/* argument */-9);
+
+-9
+
+PL/SQL procedure successfully completed.
+
+SQL> set serveroutput off;
+
+OFF
+SQL>
 SQL> declare
   2     result_value integer;
   3     and_value integer;

@@ -31,6 +31,12 @@
                     return yytext[0];
                 }
 
+{para_equals}/{op_chars}*    {
+                    SET_YYLLOC();
+                    yyextra->is_hint_str = false;
+                    return PARA_EQUALS;
+                }
+
 {operator}        {
                     /*
                      * Check for embedded slash-star or dash-dash; those
