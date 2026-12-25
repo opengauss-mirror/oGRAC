@@ -1311,6 +1311,23 @@ end;
 /
 select id from bison_pl_cursor_attr_t order by id;
 
+declare
+    cursor c is select id from bison_pl_cursor_attr_t order by id desc for update;
+    rc sys_refcursor;
+    n int;
+begin
+    open c;
+    fetch c into n;
+    update bison_pl_cursor_attr_t set id = id + n where current of c;
+    close c;
+    open rc for select id from bison_pl_cursor_attr_t order by id limit 1 for update;
+    fetch rc into n;
+    delete from bison_pl_cursor_attr_t where current of rc;
+    close rc;
+end;
+/
+select id from bison_pl_cursor_attr_t order by id;
+
 create or replace procedure bison_pl_auto_proc is
     pragma autonomous_transaction;
 begin

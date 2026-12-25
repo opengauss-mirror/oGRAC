@@ -1743,6 +1743,33 @@ ID
 2 rows fetched.
 
 SQL>
+SQL> declare
+  2     cursor c is select id from bison_pl_cursor_attr_t order by id desc for update;
+  3     rc sys_refcursor;
+  4     n int;
+  5 begin
+  6     open c;
+  7     fetch c into n;
+  8     update bison_pl_cursor_attr_t set id = id + n where current of c;
+  9     close c;
+ 10     open rc for select id from bison_pl_cursor_attr_t order by id limit 1 for update;
+ 11     fetch rc into n;
+ 12     delete from bison_pl_cursor_attr_t where current of rc;
+ 13     close rc;
+ 14 end;
+ 15 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select id from bison_pl_cursor_attr_t order by id;
+
+ID
+------------
+8
+
+1 rows fetched.
+
+SQL>
 SQL> create or replace procedure bison_pl_auto_proc is
   2     pragma autonomous_transaction;
   3 begin

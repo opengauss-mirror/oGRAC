@@ -864,27 +864,6 @@ status_t sql_make_mtrl_scan_sort_row(sql_stmt_t *stmt, char *pending_buf, galist
     return sql_make_mtrl_sort_row_inner(stmt, pending_buf, sort_items, ra, OG_TRUE);
 }
 
-status_t sql_make_mtrl_query_sort_row(sql_stmt_t *stmt, char *pending_buf, galist_t *sort_items, mtrl_rowid_t *rid,
-    char *buf)
-{
-    row_assist_t ra;
-
-    row_init(&ra, buf, OG_MAX_ROW_SIZE, sort_items->count);
-
-    if (sql_make_mtrl_sort_row(stmt, pending_buf, sort_items, &ra) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
-
-    if (ra.head->size + sizeof(mtrl_rowid_t) > OG_MAX_ROW_SIZE) {
-        OG_THROW_ERROR(ERR_EXCEED_MAX_ROW_SIZE, ra.head->size + sizeof(mtrl_rowid_t), OG_MAX_ROW_SIZE);
-        return OG_ERROR;
-    }
-
-    *(mtrl_rowid_t *)(buf + ra.head->size) = *rid;
-    ra.head->size += sizeof(mtrl_rowid_t);
-    return OG_SUCCESS;
-}
-
 status_t sql_make_mtrl_select_sort_row(sql_stmt_t *stmt, char *pending_buf, sql_cursor_t *cursor, galist_t *sort_items,
     mtrl_rowid_t *rid, char *buf)
 {
