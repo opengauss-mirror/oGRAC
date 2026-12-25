@@ -64,7 +64,6 @@ static bool32 sql_is_gbp_dependent_param(uint32 param_id)
         case PARAM__GBP_PAGE_HOT_TIMEOUT:
         case PARAM__GBP_RECYCLE_SCAN_BUDGET:
         case PARAM__GBP_RECYCLE_NEED_CKPT_EARLY:
-        case PARAM_GBP_UBS_CLUSTER_HOSTS:
         case PARAM_DTC_REMOTE_DATA_BUF_SIZE:
         case PARAM_DTC_REMOTE_BUF_POOL_NUM:
         case PARAM_DTC_REMOTE_SGA_SIZE:

@@ -207,7 +207,7 @@ config_item_t g_parameters[] = {
       NULL, PARAM__TEMPTABLE_SUPPORT_BATCH_INSERT, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool,
       sql_notify_als_temptable_support_batch, sql_notify_als_bool, NULL },
     { "_ENABLE_GBP", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
-      PARAM__ENABLE_GBP, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_bool, sql_notify_als_enable_gbp,
+      PARAM__ENABLE_GBP, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
       sql_notify_als_bool, NULL },
     { "_ENABLE_GBP_RC", OG_TRUE, ATTR_NONE, "FALSE", NULL, NULL, "-", "FALSE,TRUE", "OG_TYPE_BOOLEAN", NULL,
       PARAM__ENABLE_GBP_RC, EFFECT_REBOOT, CFG_INS, sql_verify_als_bool, sql_notify_als_bool,
@@ -230,8 +230,8 @@ config_item_t g_parameters[] = {
     { "_GBP_RECYCLE_NEED_CKPT_EARLY", OG_TRUE, ATTR_NONE, "16", NULL, NULL, "-", "[1,100000]", "OG_TYPE_INTEGER", NULL,
       PARAM__GBP_RECYCLE_NEED_CKPT_EARLY, EFFECT_IMMEDIATELY, CFG_INS, sql_verify_als_gbp_recycle_need_ckpt_early,
       sql_notify_als_gbp_recycle_need_ckpt_early, NULL, NULL },
-    { "GBP_UBS_CLUSTER_HOSTS", OG_TRUE, ATTR_NONE, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
-      PARAM_GBP_UBS_CLUSTER_HOSTS, EFFECT_REBOOT, CFG_INS, NULL, NULL, NULL, NULL },
+    { "GBP_UBS_CLUSTER_HOSTS", OG_TRUE, ATTR_READONLY, "", NULL, NULL, "-", "-", "OG_TYPE_VARCHAR", NULL,
+      PARAM_GBP_UBS_CLUSTER_HOSTS, EFFECT_REBOOT, CFG_INS, sql_verify_als_comm, NULL, NULL, NULL },
     /* *************************************************************************
     agent parameters,
     private area size = (_AGENT_STACK_SIZE
