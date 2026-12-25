@@ -1882,7 +1882,7 @@ status_t sql_parse_table_defs_bison(sql_stmt_t *stmt, lock_tables_def_t *def, ga
         }
 
         OG_RETURN_IFERR(sql_copy_name(stmt->context, &schema, &table->schema));
-        OG_RETURN_IFERR(sql_copy_object_name(stmt->context, WORD_TYPE_VARIANT, &src_table->name, &table->name));
+        OG_RETURN_IFERR(sql_copy_text(stmt->context, &src_table->name, &table->name));
     }
 
     return OG_SUCCESS;
