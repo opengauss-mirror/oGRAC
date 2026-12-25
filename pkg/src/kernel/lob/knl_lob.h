@@ -153,7 +153,7 @@ typedef struct st_lob_alloc_assist {
 } lob_alloc_assist_t;
 
 void lob_init_page(knl_session_t *session, page_id_t page_id, page_type_t type, bool32 init_head);
-void lob_area_init(knl_session_t *session);
+status_t lob_area_init(knl_session_t *session);
 void lob_items_reset(knl_rm_t *rm);
 void lob_items_free(knl_session_t *session);
 void lob_reset_svpt(knl_session_t *session, knl_savepoint_t *savepoint);

@@ -1215,7 +1215,7 @@ static status_t db_mount_to_recovery(knl_session_t *session, db_open_opt_t *opti
     OG_LOG_RUN_INF("[DB OPEN] undo_init finished");
 
     if (lock_area_init(session) != OG_SUCCESS) {
-        knl_panic_log(0, "[DB OPEN] lock_area_init failed");
+        OG_LOG_RUN_ERR("[DB OPEN] lock_area_init failed");
         dls_unlatch(session, ctrl_latch, NULL);
         return OG_ERROR;
     }
@@ -1224,7 +1224,11 @@ static status_t db_mount_to_recovery(knl_session_t *session, db_open_opt_t *opti
     btree_area_init(session);
     OG_LOG_RUN_INF("[DB OPEN] btree_area_init finished");
 
-    lob_area_init(session);
+    if (lob_area_init(session) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DB OPEN] lob_area_init failed");
+        dls_unlatch(session, ctrl_latch, NULL);
+        return OG_ERROR;
+    }
     OG_LOG_RUN_INF("[DB OPEN] lob_area_init finished");
 
     if (tx_area_init(session, 0, core_ctrl->undo_segments) != OG_SUCCESS) {

@@ -413,11 +413,11 @@ status_t mpool_create(memory_area_t *area, const char *name, uint32 page_count, 
         cm_spin_lock(&area->lock, NULL);
         pool->free_pages.first = area->page_hwm;
         pool->free_pages.last = area->page_hwm + page_count - 1;
-        area->maps[pool->free_pages.last] = OG_INVALID_ID32;
         if (marea_alloc_buf(area, page_count, NULL) != OG_SUCCESS) {
             cm_spin_unlock(&area->lock);
             return OG_ERROR;
         }
+        area->maps[pool->free_pages.last] = OG_INVALID_ID32;
         cm_spin_unlock(&area->lock);
     }
 

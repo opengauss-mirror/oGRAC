@@ -587,8 +587,13 @@ typedef enum en_cs_distribute_type {
 #define OG_CKPT_GROUP_SIZE(session) ((session)->kernel->attr.ckpt_group_size)
 #define OG_MAX_BUF_DIRTY_PCT (uint32)75
 #define OG_MIN_LOB_ITEMS_PAGES (uint32)128
-#define OG_MIN_SHARED_POOL_SIZE \
-    (int64)((OG_MIN_LOCK_PAGES + OG_MIN_SQL_PAGES + OG_MIN_DICT_PAGES + OG_MIN_LOB_ITEMS_PAGES) * OG_SHARED_PAGE_SIZE)
+
+static inline int64 CmSharedPoolRequiredSize(uint32 lockPages)
+{
+    int64 pages = (int64)lockPages + OG_MIN_SQL_PAGES + OG_MIN_DICT_PAGES + OG_MIN_LOB_ITEMS_PAGES;
+    return pages * OG_SHARED_PAGE_SIZE;
+}
+
 #define OG_MIN_LARGE_POOL_SIZE (int64) SIZE_M(4)
 #define OG_ARCHIVE_BUFFER_SIZE (int64) SIZE_M(2) /* 2M */
 #define OG_COMPRESS_BUFFER_SIZE (int64) SIZE_M(12)

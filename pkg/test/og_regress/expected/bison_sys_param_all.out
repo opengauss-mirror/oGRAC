@@ -1220,6 +1220,47 @@ SQL> alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile;
 
 Succeed.
 
+SQL> alter system set SHARED_POOL_SIZE = '82M' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 171966464
+SQL> alter system set SHARED_POOL_SIZE = '128M' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 171966464
+SQL> alter system set SHARED_POOL_SIZE = '136M' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 171966464
+SQL> alter system set SHARED_POOL_SIZE = '163M' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 171966464
+SQL> alter system set SHARED_POOL_SIZE = '164M' scope = pfile;
+
+Succeed.
+
+SQL> alter system set INIT_LOCK_POOL_PAGES = '2048' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 205520896
+SQL> alter system set INIT_LOCK_POOL_PAGES = '128' scope = pfile;
+
+Succeed.
+
+SQL> alter system set SHARED_POOL_SIZE = '82M' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 142606336
+SQL> alter system set SHARED_POOL_SIZE = '136M' scope = pfile;
+
+Succeed.
+
+SQL> alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile; --error
+
+OG-00209, The value of parameter "SHARED_POOL_SIZE" is too small, at least 171966464
+SQL> alter system set SHARED_POOL_SIZE = '192M' scope = pfile;
+
+Succeed.
+
+SQL> alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile;
+
+Succeed.
+
 SQL> alter system set _OPTIMIZER_AGGR_PLACEMENT = TRUE scope = pfile;
 
 Succeed.

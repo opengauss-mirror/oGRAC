@@ -310,6 +310,18 @@ alter system set _DISTINCT_PRUNING = ON scope = pfile;
 alter system set _QUERY_TOPN_THRESHOLD = '1000' scope = pfile;
 alter system set _CONNECT_BY_MATERIALIZE = TRUE scope = pfile;
 alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile;
+alter system set SHARED_POOL_SIZE = '82M' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '128M' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '136M' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '163M' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '164M' scope = pfile;
+alter system set INIT_LOCK_POOL_PAGES = '2048' scope = pfile; --error
+alter system set INIT_LOCK_POOL_PAGES = '128' scope = pfile;
+alter system set SHARED_POOL_SIZE = '82M' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '136M' scope = pfile;
+alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile; --error
+alter system set SHARED_POOL_SIZE = '192M' scope = pfile;
+alter system set INIT_LOCK_POOL_PAGES = '1024' scope = pfile;
 alter system set _OPTIMIZER_AGGR_PLACEMENT = TRUE scope = pfile;
 alter system set _OPTIM_OR_EXPANSION = TRUE scope = pfile;
 alter system set _OPTIM_DISTINCT_ELIMINATION = TRUE scope = pfile;

@@ -26,14 +26,14 @@
 status_t lob_temp_alloc_page(knl_session_t *session, knl_cursor_t *cursor, lob_entity_t *lob_entity,
     lob_alloc_assist_t *lob_assist);
 
-void lob_area_init(knl_session_t *session)
+status_t lob_area_init(knl_session_t *session)
 {
     memory_area_t *shared_pool = session->kernel->attr.shared_area;
     lob_area_t *area = &session->kernel->lob_ctx;
     char *buf = NULL;
     uint32 i;
 
-    (void)mpool_create(shared_pool, "lob pool", OG_MIN_LOB_ITEMS_PAGES, MAX_LOB_ITEMS_PAGES, &area->pool);
+    OG_RETURN_IFERR(mpool_create(shared_pool, "lob pool", OG_MIN_LOB_ITEMS_PAGES, MAX_LOB_ITEMS_PAGES, &area->pool));
     buf = marea_page_addr(shared_pool, area->pool.free_pages.first);
     area->lock = 0;
     area->capacity = OG_MIN_LOB_ITEMS_PAGES * LOB_ITEM_PAGE_CAPACITY;
@@ -46,6 +46,7 @@ void lob_area_init(knl_session_t *session)
     for (i = 0; i < OG_MIN_LOB_ITEMS_PAGES; i++) {
         area->pages[i] = buf + i * shared_pool->page_size;
     }
+    return OG_SUCCESS;
 }
 
 static status_t lob_area_extend(knl_session_t *session)
