@@ -27,7 +27,7 @@ void sql_bitmap_setbit(uint32 id, join_tbl_bitmap_t* bms)
 {
     uint32 wordnum = id / BITMAP_WORD_SIZE;
     uint32 bitnum = id % BITMAP_WORD_SIZE;
-    bms->words[wordnum] = (1 << bitnum);
+    bms->words[wordnum] = (1U << bitnum);
 }
 
 void sql_bitmap_make_singleton(uint32 id, join_tbl_bitmap_t* bms)
@@ -50,11 +50,11 @@ void sql_bitmap_union_singleton(uint32 id1, uint32 id2, join_tbl_bitmap_t* bms)
 
     uint32 wordnum = id1 / BITMAP_WORD_SIZE;
     uint32 bitnum = id1 % BITMAP_WORD_SIZE;
-    bms->words[wordnum] |= (1 << bitnum);
+    bms->words[wordnum] |= (1U << bitnum);
 
     wordnum = id2 / BITMAP_WORD_SIZE;
     bitnum = id2 % BITMAP_WORD_SIZE;
-    bms->words[wordnum] |= (1 << bitnum);
+    bms->words[wordnum] |= (1U << bitnum);
 }
 
 
@@ -176,7 +176,7 @@ void sql_bitmap_add_member(uint32 id, join_tbl_bitmap_t* bms)
 {
     uint32 wordnum = id / BITMAP_WORD_SIZE;
     uint32 bitnum = id % BITMAP_WORD_SIZE;
-    bms->words[wordnum] |= (1 << bitnum);
+    bms->words[wordnum] |= (1U << bitnum);
 }
 
 void sql_bitmap_delete_member(uint32 id, join_tbl_bitmap_t* bms)
@@ -205,7 +205,7 @@ bool32 sql_bitmap_exist_member(uint32 id, join_tbl_bitmap_t* bms)
 {
     uint32 wordnum = id / BITMAP_WORD_SIZE;
     uint32 bitnum = id % BITMAP_WORD_SIZE;
-    return bms->words[wordnum] & (1 << bitnum);
+    return bms->words[wordnum] & (1U << bitnum);
 }
 
 
