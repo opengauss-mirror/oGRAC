@@ -17,8 +17,6 @@
 #include "srv_param_common.h"
 #include "cm_io_record.h"
 #include "cm_log.h"
-#include "cm_ub_sdk.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -2273,18 +2271,6 @@ status_t sql_notify_als_shrink_wait_recycled_pages(void *se, void *item, char *v
 status_t sql_notify_als_temptable_support_batch(void *se, void *item, char *value)
 {
     g_instance->kernel.attr.temptable_support_batch = (bool32)value[0];
-    return sql_notify_als_bool(se, item, value);
-}
-
-status_t sql_notify_als_enable_gbp(void *se, void *item, char *value)
-{
-    if (cm_ub_sdk_ready() == OG_TRUE) {
-        g_instance->kernel.attr.enable_gbp = (bool32)value[0];
-    } else {
-        g_instance->kernel.attr.enable_gbp = OG_FALSE;
-        OG_LOG_RUN_WAR("[DRC-GBP] _ENABLE_GBP ignored: UB shared memory library is not loaded");
-    }
-    /* Do not clear enable_scn_ubsmem: SCN-only dedicated UB is independent of GBP. */
     return sql_notify_als_bool(se, item, value);
 }
 

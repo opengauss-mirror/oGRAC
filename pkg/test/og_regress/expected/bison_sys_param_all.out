@@ -972,7 +972,7 @@ Succeed.
 
 SQL> alter system set HAVE_SSL = 'FALSE' scope = pfile; --error
 
-OG-00203, HAVE_SSL is a readonly parameter
+OG-00203, HAVE_SSL is a readonly parameter, cannot be set by ALTER SYSTEM
 SQL> alter system set _ENCRYPTION_ITERATION = '10000' scope = pfile;
 
 Succeed.
@@ -1108,7 +1108,7 @@ Succeed.
 
 SQL> alter system set XA_FORMAT_ID = '247' scope = pfile; --error
 
-OG-00203, XA_FORMAT_ID is a readonly parameter
+OG-00203, XA_FORMAT_ID is a readonly parameter, cannot be set by ALTER SYSTEM
 SQL> alter system set DEGRADE_SEARCH_MAP = TRUE scope = pfile;
 
 Succeed.
@@ -2412,7 +2412,7 @@ SQL> alter system set RECYCLEBIN = 'BISON_INVALID' scope = pfile; --error
 OG-00601, [1:31]Sql syntax error: invalid parameter value
 SQL> alter system set HAVE_SSL = 'FALSE' scope = pfile; --error
 
-OG-00203, HAVE_SSL is a readonly parameter
+OG-00203, HAVE_SSL is a readonly parameter, cannot be set by ALTER SYSTEM
 SQL> alter system set _ENCRYPTION_ITERATION = 'BISON_INVALID' scope = pfile; --error
 
 OG-00636, [1:42]Invalid number, range is [1000,10000000]
@@ -2517,7 +2517,7 @@ SQL> alter system set WORKER_THREADS_SHRINK_THRESHOLD = 'BISON_INVALID' scope = 
 OG-00636, [1:52]Invalid number, range is [0,4000000]
 SQL> alter system set XA_FORMAT_ID = '247' scope = pfile; --error
 
-OG-00203, XA_FORMAT_ID is a readonly parameter
+OG-00203, XA_FORMAT_ID is a readonly parameter, cannot be set by ALTER SYSTEM
 SQL> alter system set DEGRADE_SEARCH_MAP = 'BISON_INVALID' scope = pfile; --error
 
 OG-00601, [1:39]Sql syntax error: invalid parameter value
