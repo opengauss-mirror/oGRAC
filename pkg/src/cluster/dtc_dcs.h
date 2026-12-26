@@ -260,6 +260,15 @@ typedef struct st_msg_arch_set_request {
     char value[OG_PARAM_BUFFER_SIZE];
 } msg_arch_set_request_t;
 
+typedef struct st_msg_check_arch_dest {
+    mes_message_head_t head;
+    char host[OG_HOST_NAME_BUFFER_SIZE];
+    uint16 port;
+} msg_check_arch_dest_t;
+
+status_t dcs_check_archive_dest(knl_session_t *session, const char *host, uint16 port);
+EXTER_ATTACK void dcs_process_check_archive_dest(void *sess, mes_message_t *msg);
+
 #define DCS_RESEND_MSG_INTERVAL (5)     // unit: ms
 #define DCS_WAIT_MSG_TIMEOUT (3600000)  // unit: ms
 /* _ENABLE_GBP_RC: bounded ask-owner retry so one lost reply cannot block a page

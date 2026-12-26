@@ -381,6 +381,10 @@ static status_t dtc_register_proc(void)
                                              "upgrade ctrl version ack"));
     knl_securec_check(
         dtc_register_proc_func(MES_CMD_ARCH_SET_REQ, dcs_process_arch_set_request, OG_TRUE, "arch set req"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_CHECK_ARCH_DEST_REQ, dcs_process_check_archive_dest,
+        OG_TRUE, "check arch dest req"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_CHECK_ARCH_DEST_ACK, mes_process_msg_ack,
+        OG_FALSE, "check arch dest ack"));
     knl_securec_check(
         dtc_register_proc_func(MES_CMD_TIME_BROADCAST, dtc_process_time_broadcast, OG_FALSE, "TIME broadcast"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_SHMEM_SCN_FALLBACK_NOTIFY, NULL, OG_FALSE,

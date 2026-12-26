@@ -18,6 +18,8 @@
 #include "load_others.h"
 #include "srv_param.h"
 #include "knl_archive.h"
+#include "dtc_dcs.h"
+#include "cm_ip.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -416,6 +418,68 @@ void srv_print_params(void)
     }
 }
 
+static status_t srv_archive_dest_ip(const char *host, char *ip)
+{
+    sock_addr_t addr;
+    OG_RETURN_IFERR(cm_ip_to_sockaddr(host, &addr));
+    if (cm_inet_ntop(SOCKADDR(&addr), ip, CM_MAX_IP_LEN) == NULL) {
+        return OG_ERROR;
+    }
+    /* Compare IPv4 and IPv4-mapped IPv6 addresses in the same form. */
+    if (strncmp(ip, "::ffff:", 7) == 0) {
+        (void)memmove(ip, ip + 7, strlen(ip + 7) + 1);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t srv_archive_dest_matches_lsnr(const char *ip, uint16 port, tcp_lsnr_t *lsnr, bool32 *matches)
+{
+    status_t status = OG_SUCCESS;
+    *matches = OG_FALSE;
+    if (lsnr->port == 0 || port != lsnr->port) {
+        return OG_SUCCESS;
+    }
+    for (uint32 i = 0; i < OG_MAX_LSNR_HOST_COUNT; i++) {
+        if (lsnr->host[i][0] == '\0') {
+            continue;
+        }
+        char local_ip[CM_MAX_IP_LEN];
+        if (srv_archive_dest_ip(lsnr->host[i], local_ip) != OG_SUCCESS) {
+            status = OG_EAGAIN;
+            continue;
+        }
+        bool32 wildcard = strcmp(local_ip, "::") == 0 ||
+            (strcmp(local_ip, "0.0.0.0") == 0 && strchr(ip, ':') == NULL);
+        if (strcmp(ip, local_ip) == 0 ||
+            (wildcard && (strncmp(ip, "127.", 4) == 0 || cm_is_local_ip(ip)))) {
+            *matches = OG_TRUE;
+            return OG_SUCCESS;
+        }
+    }
+    return status;
+}
+
+status_t srv_check_archive_dest_local(const char *ip, uint16 port)
+{
+    bool32 matches;
+    status_t status = OG_SUCCESS;
+    tcp_lsnr_t *listeners[] = { &g_instance->lsnr.tcp_service, &g_instance->lsnr.tcp_replica };
+
+    for (uint32 i = 0; i < sizeof(listeners) / sizeof(listeners[0]); i++) {
+        if (srv_archive_dest_matches_lsnr(ip, port, listeners[i], &matches) != OG_SUCCESS) {
+            status = OG_EAGAIN;
+            continue;
+        }
+        if (matches) {
+            OG_THROW_ERROR_EX(ERR_INVALID_OPERATION,
+                ", ARCHIVE_DEST_n service %s:%u conflicts with a database listener in this cluster",
+                ip, (uint32)port);
+            return OG_ERROR;
+        }
+    }
+    return status;
+}
+
 static inline status_t srv_set_single_default_arch(arch_attr_t *log_attr, int slot)
 {
     if (!log_attr->used) {
@@ -710,10 +774,87 @@ static status_t srv_load_arch_single_dest(arch_attr_t *arch_attr, int slot, char
     return OG_SUCCESS;
 }
 
+static status_t srv_check_archive_dest(knl_session_t *session, const char *host, uint16 port)
+{
+    char ip[CM_MAX_IP_LEN];
+    OG_RETURN_IFERR(srv_archive_dest_ip(host, ip));
+    status_t status = srv_check_archive_dest_local(ip, port);
+    if (status == OG_ERROR || !DB_IS_CLUSTER(session) || strncmp(ip, "127.", 4) == 0 || strcmp(ip, "::1") == 0) {
+        return status;
+    }
+
+    OG_RETURN_IFERR(dcs_check_archive_dest(session, ip, port));
+    return status;
+}
+
+static status_t srv_verify_archive_dest(knl_session_t *session, const arch_attr_t *dest)
+{
+    if (!session->kernel->attr.enable_dual_cluster || !dest->used || dest->dest_mode != LOG_ARCH_DEST_SERVICE) {
+        return OG_SUCCESS;
+    }
+    if (cm_check_ip_valid(dest->service.host)) {
+        return srv_check_archive_dest(session, dest->service.host, dest->service.port);
+    }
+
+    struct addrinfo hints = { 0 };
+    struct addrinfo *addrs = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(dest->service.host, NULL, &hints, &addrs) != 0) {
+        OG_THROW_ERROR_EX(ERR_TCP_INVALID_IPADDRESS, "%s", dest->service.host);
+        return OG_ERROR;
+    }
+    status_t status = OG_ERROR;
+    for (struct addrinfo *addr = addrs; addr != NULL; addr = addr->ai_next) {
+        if (addr->ai_family != AF_INET && addr->ai_family != AF_INET6) {
+            continue;
+        }
+        char ip[CM_MAX_IP_LEN];
+        if (cm_inet_ntop(addr->ai_addr, ip, sizeof(ip)) == NULL) {
+            status = OG_ERROR;
+            break;
+        }
+        status = srv_check_archive_dest(session, ip, dest->service.port);
+        if (status != OG_SUCCESS) {
+            break;
+        }
+    }
+    freeaddrinfo(addrs);
+    return status;
+}
+
+status_t srv_notify_archive_dest_pfile(void *se, void *item, char *value)
+{
+    knl_session_t *session = (knl_session_t *)se;
+    if (!session->kernel->attr.enable_dual_cluster) {
+        return OG_SUCCESS;
+    }
+    arch_attr_t dest;
+    uint32 slot = ((config_item_t *)item)->id - PARAM_LOG_ARCHIVE_DEST_1;
+    OG_RETURN_IFERR(srv_load_arch_single_dest(&dest, slot, value));
+    return srv_verify_archive_dest(session, &dest);
+}
+
 static char *srv_arch_pfile_value(config_t *config, uint32 param_id)
 {
     config_item_t *item = &config->items[param_id];
     return item->is_default ? item->default_value : item->pfile_value;
+}
+
+status_t srv_verify_archive_dest_state(void *se, uint32 slot, const char *value, bool32 pfile)
+{
+    knl_session_t *session = (knl_session_t *)se;
+    if (!session->kernel->attr.enable_dual_cluster || !cm_str_equal_ins(value, "ENABLE")) {
+        return OG_SUCCESS;
+    }
+    arch_attr_t dest;
+    if (pfile) {
+        OG_RETURN_IFERR(srv_load_arch_single_dest(&dest, slot,
+            srv_arch_pfile_value(session->kernel->attr.config, PARAM_LOG_ARCHIVE_DEST_1 + slot)));
+    } else {
+        dest = session->kernel->attr.arch_attr[slot];
+    }
+    return srv_verify_archive_dest(session, &dest);
 }
 
 status_t srv_notify_archive_dest_state_pfile(void *se, void *item, char *value)
@@ -731,6 +872,7 @@ status_t srv_notify_archive_dest_state_pfile(void *se, void *item, char *value)
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "archive_dest_state_n");
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(srv_verify_archive_dest_state(se, slot, value, OG_TRUE));
     if (!DB_IS_PRIMARY(&session->kernel->db) || !MODE_MAX_PROTECTION(&session->kernel->db)) {
         return OG_SUCCESS;
     }
@@ -957,7 +1099,7 @@ static status_t verify_run_log_path(void)
 
     return OG_ERROR;
 }
-status_t srv_alter_arch_dest(void *arch_attr, int slot, char *value)
+status_t srv_alter_arch_dest(void *se, void *arch_attr, int slot, char *value)
 {
     knl_attr_t *attr = &g_instance->kernel.attr;
 
@@ -969,6 +1111,7 @@ status_t srv_alter_arch_dest(void *arch_attr, int slot, char *value)
 
     OG_RETURN_IFERR(srv_load_arch_single_dest((arch_attr_t *)arch_attr, slot, value));
     OG_RETURN_IFERR(srv_set_single_default_arch((arch_attr_t *)arch_attr, slot));
+    OG_RETURN_IFERR(srv_verify_archive_dest((knl_session_t *)se, (arch_attr_t *)arch_attr));
 
     return OG_SUCCESS;
 }

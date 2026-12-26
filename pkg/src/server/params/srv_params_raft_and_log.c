@@ -695,7 +695,7 @@ status_t sql_notify_als_archive_dest_n(void *se, void *item, char *value)
     uint32 param_id = it->id - PARAM_LOG_ARCHIVE_DEST_1;
     arch_attr_t arch_attr;
 
-    OG_RETURN_IFERR(srv_alter_arch_dest(&arch_attr, param_id, value));
+    OG_RETURN_IFERR(srv_alter_arch_dest(se, &arch_attr, param_id, value));
     if (arch_attr.dest_mode == LOG_ARCH_DEST_LOCATION) {
         OG_RETURN_IFERR(arch_set_dest(ogx, value + strlen("location="), param_id));
     }
@@ -711,6 +711,7 @@ status_t sql_notify_als_archive_dest_state_n(void *se, void *item, char *value)
     knl_session_t *session = (knl_session_t *)se;
     uint32 param_id = it->id - PARAM_LOG_ARCHIVE_DEST_STATE_1;
 
+    OG_RETURN_IFERR(srv_verify_archive_dest_state(se, param_id, value, OG_FALSE));
     OG_RETURN_IFERR(arch_set_dest_state(session, value, param_id, OG_TRUE));
     lsnd_schedule_rebalance(session);
     return OG_SUCCESS;

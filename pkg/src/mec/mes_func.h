@@ -515,6 +515,8 @@ status_t mes_send_data2(mes_message_head_t *head, const void *body);
 status_t mes_send_data3(mes_message_head_t *head, uint32 head_size, const void *body);
 status_t mes_recv(uint32 sid, mes_message_t *msg, bool32 check_rsn, uint32 expect_rsn, uint32 timeout);
 status_t mes_recv_no_quick_stop(uint32 sid, mes_message_t *msg, bool32 check_rsn, uint32 expect_rsn, uint32 timeout);
+/* Wait only on src_inst; retire the request on timeout or target disconnection. */
+status_t mes_recv_from(uint32 sid, uint32 src_inst, mes_message_t *msg, uint32 expect_rsn, uint32 timeout);
 EXTER_ATTACK void mes_process_msg_ack(void *session, mes_message_t *msg);
 void mes_release_message_buf(const char *msg_buf);
 void mes_broadcast_data3(uint32 sid, mes_message_head_t *head, uint32 head_size, const void *body);
