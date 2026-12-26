@@ -119,6 +119,9 @@ CM_STATIC_ASSERT(CMS_VOTE_DATA_DISK_SIZE > sizeof(cms_cluster_vote_data_t));
 
 void cms_voting_entry(thread_t *thread);
 void cms_detect_voting_entry(thread_t *thread);
+void cms_vote_mes_reconnect_entry(thread_t *thread);
+status_t cms_init_vote_mes_reconnect(void);
+void cms_notify_vote_mes_reconnect(void);
 void cms_trigger_voting(void);
 status_t cms_init_cluster_vote_info(void);
 void cms_init_vote_round(void);

@@ -518,13 +518,13 @@ knl_scn_t shmem_scn_ub_atomic_read(volatile uint64 *p)
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
         knl_scn_t val;
-        g_shmem_scn_sigbus_jump_active = OG_TRUE;
+        SHMEM_SCN_SIGBUS_WINDOW_BEGIN();
         val = (knl_scn_t)ub_atomic_read_u64(p);
         SHMEM_SCN_ESB_BARRIER();
-        g_shmem_scn_sigbus_jump_active = OG_FALSE;
+        SHMEM_SCN_SIGBUS_WINDOW_END();
         return val;
     }
-    g_shmem_scn_sigbus_jump_active = OG_FALSE;
+    SHMEM_SCN_SIGBUS_WINDOW_END();
     OG_LOG_RUN_WAR("[SHMEM-SCN] ub_read catch after SIGBUS longjmp, p=%p rc=%d", (const void *)p, rc);
     shmem_scn_handle_ub_fault("ub_read");
     return KNL_INVALID_SCN;
@@ -549,13 +549,13 @@ void shmem_scn_ub_atomic_raise(volatile uint64 *p, uint64 scn)
     }
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
-        g_shmem_scn_sigbus_jump_active = OG_TRUE;
+        SHMEM_SCN_SIGBUS_WINDOW_BEGIN();
         ub_atomic_raise_u64(p, scn);
         SHMEM_SCN_ESB_BARRIER();
-        g_shmem_scn_sigbus_jump_active = OG_FALSE;
+        SHMEM_SCN_SIGBUS_WINDOW_END();
         return;
     }
-    g_shmem_scn_sigbus_jump_active = OG_FALSE;
+    SHMEM_SCN_SIGBUS_WINDOW_END();
     OG_LOG_RUN_WAR("[SHMEM-SCN] ub_raise catch after SIGBUS longjmp, p=%p scn=%llu rc=%d",
         (const void *)p, (unsigned long long)scn, rc);
     shmem_scn_handle_ub_fault("ub_raise");
@@ -582,13 +582,13 @@ knl_scn_t shmem_scn_ub_atomic_inc(volatile uint64 *p)
     rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
     if (rc == 0) {
         knl_scn_t val;
-        g_shmem_scn_sigbus_jump_active = OG_TRUE;
+        SHMEM_SCN_SIGBUS_WINDOW_BEGIN();
         val = (knl_scn_t)ub_atomic_add_fetch_u64(p, 1);
         SHMEM_SCN_ESB_BARRIER();
-        g_shmem_scn_sigbus_jump_active = OG_FALSE;
+        SHMEM_SCN_SIGBUS_WINDOW_END();
         return val;
     }
-    g_shmem_scn_sigbus_jump_active = OG_FALSE;
+    SHMEM_SCN_SIGBUS_WINDOW_END();
     OG_LOG_RUN_WAR("[SHMEM-SCN] ub_inc catch after SIGBUS longjmp, p=%p rc=%d", (const void *)p, rc);
     shmem_scn_handle_ub_fault("ub_inc");
     return KNL_INVALID_SCN;
@@ -1132,15 +1132,15 @@ void shmem_scn_bind(void)
     {
         int rc = sigsetjmp(g_shmem_scn_sigbus_jump_env, 1);
         if (rc == 0) {
-            g_shmem_scn_sigbus_jump_active = OG_TRUE;
+            SHMEM_SCN_SIGBUS_WINDOW_BEGIN();
             slot->owner_node = self_id;
             ub_scn = ub_atomic_read_u64(&slot->value);
             merged = MAX((uint64)local_scn, ub_scn);
             ub_atomic_raise_u64(&slot->value, merged);
             SHMEM_SCN_ESB_BARRIER();
-            g_shmem_scn_sigbus_jump_active = OG_FALSE;
+            SHMEM_SCN_SIGBUS_WINDOW_END();
         } else {
-            g_shmem_scn_sigbus_jump_active = OG_FALSE;
+            SHMEM_SCN_SIGBUS_WINDOW_END();
             OG_LOG_RUN_WAR("[SHMEM-SCN] bind catch after SIGBUS longjmp, slot=%p rc=%d", (const void *)slot, rc);
             shmem_scn_handle_ub_fault("bind");
             return;

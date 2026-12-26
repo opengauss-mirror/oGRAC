@@ -31,6 +31,10 @@
 
 static vote_ctx_t g_vote_context;
 static vote_ctx_t *g_vote_ctx = &g_vote_context;
+static thread_lock_t g_vote_mes_reconnect_lock;
+static cm_event_t g_vote_mes_reconnect_event;
+static bool8 g_vote_mes_reconnect_pending[CMS_MAX_NODE_COUNT];
+static bool8 g_vote_mes_reconnect_inited = OG_FALSE;
 
 vote_result_ctx_t *get_current_vote_result(void)
 {
@@ -474,8 +478,9 @@ status_t cms_start_new_voting(void)
     return OG_SUCCESS;
 }
 
-static status_t detect_new_vote_round(void)
+static status_t detect_new_vote_round(uint16 *reconnect_node)
 {
+    *reconnect_node = OG_INVALID_ID16;
     for (uint16 i = 0; i < CMS_MAX_NODE_COUNT; i++) {
         if (i == g_cms_param->node_id || cms_node_is_invalid(i)) {
             continue;
@@ -495,11 +500,7 @@ static status_t detect_new_vote_round(void)
             if (detect_vote_round == (g_vote_ctx->vote_data.vote_round + 1)) {
                 g_vote_ctx->detect_vote_round = detect_vote_round;
                 CMS_LOG_INF("cms detect new vote_round(%llu) in node(%u)", detect_vote_round, i);
-                /* Dual-cluster deployments may preserve live MES pipes while
-                 * exchanging votes through GCC. Other deployments keep the original reconnect. */
-                if (!g_cms_param->cms_skip_vote_reconnect) {
-                    (void)mes_reconnect(i);
-                }
+                *reconnect_node = i;
                 return OG_SUCCESS;
             }
             CMS_LOG_ERR("cms missed vote, detect node %u vote round %llu, local node vote round %llu", i,
@@ -511,6 +512,70 @@ static status_t detect_new_vote_round(void)
         }
     }
     return OG_ERROR;
+}
+
+status_t cms_init_vote_mes_reconnect(void)
+{
+    if (g_vote_mes_reconnect_inited) {
+        return OG_SUCCESS;
+    }
+
+    cm_init_thread_lock(&g_vote_mes_reconnect_lock);
+    if (cm_event_init(&g_vote_mes_reconnect_event) != OG_SUCCESS) {
+        CMS_LOG_ERR("cms init vote mes reconnect event failed");
+        return OG_ERROR;
+    }
+    if (memset_s(g_vote_mes_reconnect_pending, sizeof(g_vote_mes_reconnect_pending), 0,
+        sizeof(g_vote_mes_reconnect_pending)) != OG_SUCCESS) {
+        CMS_LOG_ERR("cms init vote mes reconnect pending flags failed");
+        return OG_ERROR;
+    }
+    g_vote_mes_reconnect_inited = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+void cms_notify_vote_mes_reconnect(void)
+{
+    if (!g_vote_mes_reconnect_inited) {
+        return;
+    }
+    cm_event_notify(&g_vote_mes_reconnect_event);
+}
+
+static void cms_request_vote_mes_reconnect(uint16 node_id)
+{
+    /* Dual-cluster deployments may preserve live MES pipes while exchanging votes through GCC. */
+    if (node_id >= CMS_MAX_NODE_COUNT || g_cms_param->cms_skip_vote_reconnect || !g_vote_mes_reconnect_inited) {
+        return;
+    }
+
+    cm_thread_lock(&g_vote_mes_reconnect_lock);
+    g_vote_mes_reconnect_pending[node_id] = OG_TRUE;
+    cm_thread_unlock(&g_vote_mes_reconnect_lock);
+    CMS_LOG_INF("cms request vote mes reconnect, node(%u)", node_id);
+    cm_event_notify(&g_vote_mes_reconnect_event);
+}
+
+void cms_vote_mes_reconnect_entry(thread_t *thread)
+{
+    while (!thread->closed) {
+        (void)cm_event_timedwait(&g_vote_mes_reconnect_event, SLEEP_ONE_SECOND);
+        for (uint16 i = 0; i < CMS_MAX_NODE_COUNT && !thread->closed; i++) {
+            bool8 need_reconnect = OG_FALSE;
+
+            cm_thread_lock(&g_vote_mes_reconnect_lock);
+            need_reconnect = g_vote_mes_reconnect_pending[i];
+            g_vote_mes_reconnect_pending[i] = OG_FALSE;
+            cm_thread_unlock(&g_vote_mes_reconnect_lock);
+            if (!need_reconnect) {
+                continue;
+            }
+
+            CMS_LOG_INF("cms vote mes reconnect start, node(%u)", i);
+            (void)mes_reconnect(i);
+            CMS_LOG_INF("cms vote mes reconnect finish, node(%u)", i);
+        }
+    }
 }
 
 int64 cms_get_round_start_time(uint64 new_round)
@@ -1178,8 +1243,12 @@ void cms_detect_voting_entry(thread_t *thread)
             cms_trigger_voting();
         }
 
-        if (g_vote_ctx->vote_result.vote_stat != VOTE_FROZEN && detect_new_vote_round() == OG_SUCCESS) {
-            cms_trigger_voting();
+        if (g_vote_ctx->vote_result.vote_stat != VOTE_FROZEN) {
+            uint16 reconnect_node = OG_INVALID_ID16;
+            if (detect_new_vote_round(&reconnect_node) == OG_SUCCESS) {
+                cms_trigger_voting();
+                cms_request_vote_mes_reconnect(reconnect_node);
+            }
         }
         cm_sleep(SLEEP_ONE_SECOND);
     }

@@ -639,6 +639,19 @@ class CmsStartup:
             self.setup_cms()
         LOGGER.info("===== install_cms done =====")
 
+    def _dss_home_from_user_env(self):
+        """Load the ograc login environment, then read DSS_HOME."""
+        ret, stdout, stderr = exec_popen(
+            'source ~/.bashrc >/dev/null 2>&1; printf "%s" "${DSS_HOME:-}"'
+        )
+        if ret != 0:
+            LOGGER.error(
+                "load DSS_HOME from ~/.bashrc failed, rc=%s, stdout=%s, stderr=%s",
+                ret, stdout, stderr,
+            )
+            return ""
+        return (stdout or "").strip()
+
     def start_cms(self):
         """Start the CMS server process."""
         LOGGER.info(f"===== start cms node {self.node_id} =====")
@@ -650,12 +663,18 @@ class CmsStartup:
         ensure_file(self.status_log, 0o640)
 
         if self.deploy_mode == "dss":
-            dss_home = os.environ.get("DSS_HOME", "")
-            if dss_home:
-                os.environ["LD_LIBRARY_PATH"] = (
-                    f"{dss_home}/lib:" + os.environ.get("LD_LIBRARY_PATH", "")
-                )
-                run_cmd(f"source ~/.bashrc 2>/dev/null; dsscmd reghl -D {dss_home}")
+            dss_home = self._dss_home_from_user_env()
+            if not dss_home:
+                raise RuntimeError("DSS_HOME is empty after loading ~/.bashrc")
+            os.environ["DSS_HOME"] = dss_home
+            os.environ["LD_LIBRARY_PATH"] = (
+                f"{dss_home}/lib:" + os.environ.get("LD_LIBRARY_PATH", "")
+            )
+            LOGGER.info("start cms with DSS_HOME=%s", dss_home)
+            run_cmd(
+                f"source ~/.bashrc 2>/dev/null; dsscmd reghl -D {dss_home}",
+                "dsscmd reghl failed",
+            )
 
         run_cmd(
             f"source ~/.bashrc 2>/dev/null; "

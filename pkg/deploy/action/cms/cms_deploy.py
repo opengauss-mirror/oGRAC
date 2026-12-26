@@ -109,7 +109,7 @@ class CmsDeploy:
         run_cmd(
             f"chown -h {self.user_and_group} {CUR_DIR}/*.py {CUR_DIR}/appctl.sh 2>/dev/null; "
             f"chmod 400 {CUR_DIR}/*.py {CUR_DIR}/appctl.sh 2>/dev/null; "
-            f"chmod 500 {CUR_DIR}/cms_daemon.py {CUR_DIR}/appctl.sh 2>/dev/null",
+            f"chmod 500 {CUR_DIR}/cms_daemon.py {CUR_DIR}/cms_reg.sh {CUR_DIR}/appctl.sh 2>/dev/null",
             "failed to set script permissions",
         )
 

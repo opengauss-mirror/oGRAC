@@ -20,9 +20,26 @@
 extern "C" {
 #endif
 
+#define CS_TCP_CANCEL_POLL_MS 200
+
+#ifdef WIN32
+static __declspec(thread) volatile bool32 *g_tcp_connect_cancel = NULL;
+#else
+static __thread volatile bool32 *g_tcp_connect_cancel = NULL;
+#endif
 
 static spinlock_t g_tcp_init_lock = 0;
 static volatile bool32 g_tcp_inlockized = 0;
+
+void cs_tcp_set_connect_cancel(volatile bool32 *cancel)
+{
+    g_tcp_connect_cancel = cancel;
+}
+
+static bool32 cs_tcp_connect_canceled(void)
+{
+    return (g_tcp_connect_cancel != NULL && *g_tcp_connect_cancel);
+}
 
 #ifdef WIN32
 #define NEED_RECHECK_TCP(error_no) ((error_no) == EINPROGRESS || (error_no) == EINTR || (error_no) == EWOULDBLOCK ||  \
@@ -294,6 +311,44 @@ static int32 cs_tcp_poll_check(tcp_link_t *link, uint32 wait_for, time_t end_tim
     return cs_socket_poll_check(&fd, 1, tv);
 }
 
+static int32 cs_tcp_cancel_poll(tcp_link_t *link, uint32 wait_for, int32 timeout_ms)
+{
+    struct pollfd fd;
+    int32 waited = 0;
+
+    fd.fd = link->sock;
+    fd.revents = 0;
+    fd.events = (wait_for == CS_WAIT_FOR_WRITE) ? POLLOUT : POLLIN;
+
+    for (;;) {
+        int32 slice;
+        int32 ret;
+
+        if (cs_tcp_connect_canceled()) {
+            return -1;
+        }
+        if (timeout_ms >= 0 && waited >= timeout_ms) {
+            return 0;
+        }
+
+        slice = CS_TCP_CANCEL_POLL_MS;
+        if (timeout_ms >= 0 && (timeout_ms - waited) < slice) {
+            slice = timeout_ms - waited;
+        }
+
+        ret = cs_tcp_poll(&fd, 1, slice);
+        if (ret > 0) {
+            return ret;
+        }
+        if (ret < 0 && errno != EINTR) {
+            return ret;
+        }
+        if (ret == 0) {
+            waited += slice;
+        }
+    }
+}
+
 static status_t cs_tcp_connect_wait(tcp_link_t *link, int32 error_no, time_t end_time)
 {
     int32 ret = -1;
@@ -301,10 +356,22 @@ static status_t cs_tcp_connect_wait(tcp_link_t *link, int32 error_no, time_t end
     int32 opt_len = sizeof(opt_val);
     if (NEED_RECHECK_TCP(error_no)) {
         do {
-            ret = cs_tcp_poll_check(link, CS_WAIT_FOR_WRITE, end_time);
-        } while (ret < 0 && errno == EINTR);
+            if (cs_tcp_connect_canceled()) {
+                return OG_ERROR;
+            }
+            if (g_tcp_connect_cancel == NULL) {
+                ret = cs_tcp_poll_check(link, CS_WAIT_FOR_WRITE, end_time);
+            } else {
+                int32 timeout_ms = -1;
+                time_t now = cm_current_time();
+                if (end_time >= 0) {
+                    timeout_ms = (end_time > now) ? (int32)((end_time - now) * MILLISECS_PER_SECOND) : 0;
+                }
+                ret = cs_tcp_cancel_poll(link, CS_WAIT_FOR_WRITE, timeout_ms);
+            }
+        } while (ret < 0 && errno == EINTR && !cs_tcp_connect_canceled());
     }
-    if (ret <= 0) {
+    if (cs_tcp_connect_canceled() || ret <= 0) {
         return OG_ERROR;
     }
     ret = getsockopt(link->sock, SOL_SOCKET, SO_ERROR, (char *)&opt_val, (socklen_t *)&opt_len);
@@ -455,7 +522,14 @@ status_t cs_tcp_wait(tcp_link_t *link, uint32 wait_for, int32 timeout, bool32 *r
         fd.events = POLLIN;
     }
 
-    ret = cs_tcp_poll(&fd, 1, tv);
+    if (g_tcp_connect_cancel != NULL) {
+        ret = cs_tcp_cancel_poll(link, wait_for, tv);
+        if (cs_tcp_connect_canceled()) {
+            return OG_ERROR;
+        }
+    } else {
+        ret = cs_tcp_poll(&fd, 1, tv);
+    }
     if (ret >= 0) {
         if (ready != NULL) {
             *ready = ((ret == 0 && errno == EINTR) || ret > 0);

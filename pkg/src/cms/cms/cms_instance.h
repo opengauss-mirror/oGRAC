@@ -81,6 +81,7 @@ typedef struct st_cms_instance {
     thread_t                cmd_handle_thread;
     thread_t                voting_thread;
     thread_t                detect_voting_thread;
+    thread_t                vote_mes_reconnect_thread;
     thread_t                detect_disk_error_thread;
     thread_t                judge_disk_error_thread;
     thread_t                disk_usage_thread;
