@@ -41,6 +41,8 @@ status_t cms_scan_listener_start(void);
 void cms_scan_listener_stop(void);
 /* Re-evaluate bind set after scanvip start/stop on this node. */
 void cms_scan_listener_refresh(void);
+/* Wait until this node no longer listens on the SCAN VIP. Used by stop completion. */
+status_t cms_scan_listener_wait_unbound(const char *ip, uint32 timeout_ms);
 
 /*
  * SCAN VIP health (issue F1): IP alone is not enough.
