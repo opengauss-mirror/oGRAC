@@ -1,0 +1,104 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> create table bison_priv_tab(id int);
+
+Succeed.
+
+SQL> create role bison_priv_role;
+
+Succeed.
+
+SQL> grant read, read on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:13]Sql syntax error: duplicate privilege listed
+SQL> grant index,index on table bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:13]Sql syntax error: duplicate privilege listed
+SQL> grant references, REFERENCES on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:19]Sql syntax error: duplicate privilege listed
+SQL> grant update, select, select on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:23]Sql syntax error: duplicate privilege listed
+SQL> grant select /* first */, select on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:27]Sql syntax error: duplicate privilege listed
+SQL> grant read, select, read on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:21]Sql syntax error: duplicate privilege listed
+SQL> grant read on bison_priv_tab to bison_priv_role;
+
+Succeed.
+
+SQL> grant read on bison_priv_tab to bison_priv_role;
+
+Succeed.
+
+SQL> grant select, read, read on bison_priv_tab to bison_priv_role;
+
+OG-00601, [1:21]Sql syntax error: duplicate privilege listed
+SQL> grant index, references on bison_priv_tab to bison_priv_role;
+
+Succeed.
+
+SQL> revoke index, index on bison_priv_tab from bison_priv_role;
+
+OG-00601, [1:15]Sql syntax error: duplicate privilege listed
+SQL> revoke references, references on bison_priv_tab from bison_priv_role;
+
+OG-00601, [1:20]Sql syntax error: duplicate privilege listed
+SQL> revoke read, read on bison_priv_tab from bison_priv_role;
+
+OG-00601, [1:14]Sql syntax error: duplicate privilege listed
+SQL> select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_PRIV_ROLE' and PRIVILEGE = 'SELECT';
+
+V
+-
+0
+
+1 rows fetched.
+
+SQL> revoke read, index, references on bison_priv_tab from bison_priv_role;
+
+Succeed.
+
+SQL> create or replace procedure BISON_PRIV_PROC as begin null; end;
+  2 /
+
+Succeed.
+
+SQL> grant execute, execute on BISON_PRIV_PROC to bison_priv_role;
+
+OG-00601, [1:16]Sql syntax error: duplicate privilege listed
+SQL> grant execute on BISON_PRIV_PROC to bison_priv_role;
+
+Succeed.
+
+SQL> revoke execute, execute on BISON_PRIV_PROC from bison_priv_role;
+
+OG-00601, [1:17]Sql syntax error: duplicate privilege listed
+SQL> revoke execute on BISON_PRIV_PROC from bison_priv_role;
+
+Succeed.
+
+SQL> drop procedure BISON_PRIV_PROC;
+
+Succeed.
+
+SQL> drop role bison_priv_role;
+
+Succeed.
+
+SQL> drop table bison_priv_tab purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

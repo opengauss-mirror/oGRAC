@@ -237,6 +237,24 @@ static void sql_bison_read_word(sql_text_t *sql_text, uint32 *pos, word_t *word)
     word->type = (key_wid == KEY_WORD_0_UNKNOWN) ? WORD_TYPE_VARIANT : WORD_TYPE_KEYWORD;
 }
 
+/* READ and EXECUTE can also be role names. Only an object privilege list ends in ON. */
+bool32 sql_bison_is_obj_priv_list(const char *source, uint32 len, uint32 pos)
+{
+    sql_text_t sql = { .str = (char *)source, .len = len };
+    word_t word;
+
+    while (pos < len && source[pos] == ',') {
+        pos++;
+        sql_bison_read_word(&sql, &pos, &word);
+        if (word.text.len == 0) {
+            return OG_FALSE;
+        }
+        sql_bison_skip_blank_and_comments(&sql.value, &pos);
+    }
+    sql_bison_read_word(&sql, &pos, &word);
+    return cm_text_str_equal_ins(&word.text.value, "ON");
+}
+
 static lang_type_t sql_diag_begin_type_bison(sql_text_t *sql, uint32 pos)
 {
     word_t word;

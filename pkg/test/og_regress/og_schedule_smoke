@@ -15,6 +15,7 @@ test: og_index_unique
 test: og_sequence_restart
 test: og_colsep_long
 test: og_foreign_key
+test: bison_object_privileges
 test: bison_sys_param_all
 test: bison_parser_ddl
 test: bison_list_partition_values

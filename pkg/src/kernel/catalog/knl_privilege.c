@@ -308,6 +308,16 @@ bool32 knl_sys_priv_match(text_t *priv_name, sys_privs_id *spid)
     return OG_FALSE;
 }
 
+status_t knl_get_obj_priv_name(uint32 priv_id, text_t *name)
+{
+    if (priv_id >= OG_OBJ_PRIVS_COUNT) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "object privilege ID");
+        return OG_ERROR;
+    }
+    cm_str2text(g_obj_privs_def[priv_id].name, name);
+    return OG_SUCCESS;
+}
+
 bool32 knl_obj_priv_match(text_t *priv_name, obj_privs_id *opid)
 {
     uint32 i;
