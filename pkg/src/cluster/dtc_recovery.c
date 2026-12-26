@@ -7876,6 +7876,12 @@ static status_t dtc_read_node_log(dtc_rcy_context_t *dtc_rcy, knl_session_t *ses
         return dtc_read_standby_node_log(session, node_id, read_size);
     }
     dtc_rcy_node_t *rcy_node = &dtc_rcy->rcy_nodes[node_id];
+    /* Stop reading once the tail of this source has been reached/ended. */
+    if (DB_IS_PRIMARY(&session->kernel->db) &&
+        !rcy_node->not_finished[rcy_node->read_buf_write_index]) {
+        *read_size = 0;
+        return OG_SUCCESS;
+    }
     // need to read log
     if (dtc_rcy_read_node_log(session, node_id, read_size, NULL) != OG_SUCCESS) {
         OG_LOG_RUN_ERR("[DTC RCY] failed to load redo log of crashed node=%u", rcy_node->node_id);
@@ -7915,6 +7921,10 @@ static status_t dtc_read_node_log(dtc_rcy_context_t *dtc_rcy, knl_session_t *ses
         if (find_max_lsn_and_move_point(node_id, read_size) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[DTC RCY] invalid complete redo batch at source cursor for node=%u", rcy_node->node_id);
             return OG_ERROR;
+        }
+        /* Invalid tail data ends this source's redo; do not re-read it. */
+        if (DB_IS_PRIMARY(&session->kernel->db) && *read_size == 0) {
+            rcy_node->not_finished[rcy_node->read_buf_write_index] = OG_FALSE;
         }
     }
     return OG_SUCCESS;
