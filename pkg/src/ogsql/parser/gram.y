@@ -36,6 +36,7 @@
 #include "ddl_column_parser.h"
 #include "ddl_constraint_parser.h"
 #include "ddl_privilege_parser.h"
+#include "knl_privilege.h"
 #include "ogsql_privilege.h"
 #include "pl_ddl_parser.h"
 #include "cm_utils.h"
@@ -178,7 +179,8 @@ static char *bison_copy_token_text(core_yyscan_t yyscanner, int offset);
 static char *bison_sql_name(core_yyscan_t yyscanner, const char *parsed_name, int offset, bool32 keyword_form);
 static char *bison_sql_upper_name(core_yyscan_t yyscanner, char *parsed_name, int offset);
 static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const char *word);
-static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name);
+static status_t sql_bison_add_obj_priv(sql_stmt_t *stmt, galist_t *list, uint32 priv_id, source_location_t loc);
+static void sql_bison_sys_privilege_text(core_yyscan_t yyscanner, int start_offset, text_t *priv_name);
 static bool32 sql_bison_lookup_role(sql_stmt_t *stmt, text_t *priv_name, char *role_buf, uint32 role_buf_len,
     uint32 *rid);
 static status_t sql_bison_make_all_priv_list(sql_stmt_t *stmt, const char *name, source_location_t loc,
@@ -12309,7 +12311,7 @@ sys_priv_list:
                     knl_priv_def_t *priv_def = NULL;
                     uint32 rid;
                     text_t priv_name;
-                    sql_bison_privilege_text(yyscanner, @1.offset, OG_FALSE, &priv_name);
+                    sql_bison_sys_privilege_text(yyscanner, @1.offset, &priv_name);
                     char role_buf[OG_NAME_BUFFER_SIZE] = { 0 };
                     priv_type_def priv_type;
                     uint32 priv_id;
@@ -12350,7 +12352,7 @@ sys_priv_list:
                     knl_priv_def_t *priv_def = NULL;
                     uint32 rid;
                     text_t priv_name;
-                    sql_bison_privilege_text(yyscanner, @3.offset, OG_FALSE, &priv_name);
+                    sql_bison_sys_privilege_text(yyscanner, @3.offset, &priv_name);
                     char role_buf[OG_NAME_BUFFER_SIZE] = { 0 };
                     priv_type_def priv_type;
                     uint32 priv_id;
@@ -12390,48 +12392,15 @@ sys_priv_list:
 obj_priv_list:
             obj_priv_spec
                 {
-                    galist_t *list = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    knl_priv_def_t *priv_def = NULL;
-                    text_t priv_name;
-                    sql_bison_privilege_text(yyscanner, @1.offset, OG_TRUE, &priv_name);
-
-                    if (sql_create_list(stmt, &list) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("create privilege list failed.");
-                    }
-                    if (cm_galist_new(list, sizeof(knl_priv_def_t), (pointer_t *)&priv_def) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("new priv_def failed.");
-                    }
-                    if (sql_copy_name(stmt->context, &priv_name, &priv_def->priv_name) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("copy name failed.");
-                    }
-                    priv_def->priv_id = $1;
-                    priv_def->priv_type = PRIV_TYPE_OBJ_PRIV;
-                    priv_def->start_loc = @1.loc;
-                    $$ = list;
+                    BISON_ABORT_IFERR(sql_create_list(stmt, &$$));
+                    BISON_ABORT_IFERR(sql_bison_add_obj_priv(stmt, $$, $1, @1.loc));
                 }
             | obj_priv_list ',' obj_priv_spec
                 {
-                    galist_t *list = $1;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    knl_priv_def_t *priv_def = NULL;
-                    text_t priv_name;
-                    sql_bison_privilege_text(yyscanner, @3.offset, OG_TRUE, &priv_name);
-
-                    if (sql_check_privs_duplicated(list, &priv_name, PRIV_TYPE_OBJ_PRIV) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("duplicate privilege listed");
-                    }
-
-                    if (cm_galist_new(list, sizeof(knl_priv_def_t), (pointer_t *)&priv_def) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("new priv_def failed.");
-                    }
-                    if (sql_copy_name(stmt->context, &priv_name, &priv_def->priv_name) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("copy name failed.");
-                    }
-                    priv_def->priv_id = $3;
-                    priv_def->priv_type = PRIV_TYPE_OBJ_PRIV;
-                    priv_def->start_loc = @3.loc;
-                    $$ = list;
+                    BISON_ABORT_IFERR(sql_bison_add_obj_priv(stmt, $1, $3, @3.loc));
+                    $$ = $1;
                 }
         ;
 
@@ -19918,7 +19887,30 @@ static bool32 bison_word_at(const char *source, size_t len, uint32 pos, const ch
     return cm_text_str_equal_ins(&text, word);
 }
 
-static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, bool32 stop_on, text_t *priv_name)
+static status_t sql_bison_add_obj_priv(sql_stmt_t *stmt, galist_t *list, uint32 priv_id, source_location_t loc)
+{
+    knl_priv_def_t *priv_def = NULL;
+    text_t priv_name;
+
+    /* Flex can temporarily replace the comma after a privilege with a NUL. Use the parsed ID. */
+    for (uint32 i = 0; i < list->count; i++) {
+        priv_def = (knl_priv_def_t *)cm_galist_get(list, i);
+        if (priv_def->priv_id == priv_id) {
+            OG_SRC_THROW_ERROR_EX(loc, ERR_SQL_SYNTAX_ERROR, "duplicate privilege listed");
+            return OG_ERROR;
+        }
+    }
+
+    OG_RETURN_IFERR(knl_get_obj_priv_name(priv_id, &priv_name));
+    OG_RETURN_IFERR(cm_galist_new(list, sizeof(knl_priv_def_t), (pointer_t *)&priv_def));
+    OG_RETURN_IFERR(sql_copy_name(stmt->context, &priv_name, &priv_def->priv_name));
+    priv_def->priv_id = priv_id;
+    priv_def->priv_type = PRIV_TYPE_OBJ_PRIV;
+    priv_def->start_loc = loc;
+    return OG_SUCCESS;
+}
+
+static void sql_bison_sys_privilege_text(core_yyscan_t yyscanner, int start_offset, text_t *priv_name)
 {
     core_yy_extra_type *extra = &og_yyget_extra(yyscanner)->core_yy_extra;
     uint32 start = (uint32)start_offset;
@@ -19928,7 +19920,6 @@ static void sql_bison_privilege_text(core_yyscan_t yyscanner, int start_offset, 
         if (extra->scanbuf[end] == ',' ||
             bison_word_at(extra->scanbuf, extra->scanbuflen, end, "to") ||
             bison_word_at(extra->scanbuf, extra->scanbuflen, end, "from") ||
-            (stop_on && bison_word_at(extra->scanbuf, extra->scanbuflen, end, "on")) ||
             bison_word_at(extra->scanbuf, extra->scanbuflen, end, "with")) {
             break;
         }

@@ -130,6 +130,7 @@ typedef struct st_knl_dc_update_proc_tab {
  * fucntion definition
  */
 bool32 knl_sys_priv_match(text_t *priv_name, sys_privs_id *spid);
+status_t knl_get_obj_priv_name(uint32 priv_id, text_t *name);
 bool32 knl_obj_priv_match(text_t *priv_name, obj_privs_id *opid);
 bool32 knl_user_priv_match(text_t *priv_name, user_privs_id *upid);
 

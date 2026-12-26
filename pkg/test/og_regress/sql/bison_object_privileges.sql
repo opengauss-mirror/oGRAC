@@ -1,0 +1,28 @@
+alter system set use_bison_parser = true scope = memory;
+create table bison_priv_tab(id int);
+create role bison_priv_role;
+grant read, read on bison_priv_tab to bison_priv_role;
+grant index,index on table bison_priv_tab to bison_priv_role;
+grant references, REFERENCES on bison_priv_tab to bison_priv_role;
+grant update, select, select on bison_priv_tab to bison_priv_role;
+grant select /* first */, select on bison_priv_tab to bison_priv_role;
+grant read, select, read on bison_priv_tab to bison_priv_role;
+grant read on bison_priv_tab to bison_priv_role;
+grant read on bison_priv_tab to bison_priv_role;
+grant select, read, read on bison_priv_tab to bison_priv_role;
+grant index, references on bison_priv_tab to bison_priv_role;
+revoke index, index on bison_priv_tab from bison_priv_role;
+revoke references, references on bison_priv_tab from bison_priv_role;
+revoke read, read on bison_priv_tab from bison_priv_role;
+select cast(count(*) as char(1)) as V from ADM_TAB_PRIVS where GRANTEE = 'BISON_PRIV_ROLE' and PRIVILEGE = 'SELECT';
+revoke read, index, references on bison_priv_tab from bison_priv_role;
+create or replace procedure BISON_PRIV_PROC as begin null; end;
+/
+grant execute, execute on BISON_PRIV_PROC to bison_priv_role;
+grant execute on BISON_PRIV_PROC to bison_priv_role;
+revoke execute, execute on BISON_PRIV_PROC from bison_priv_role;
+revoke execute on BISON_PRIV_PROC from bison_priv_role;
+drop procedure BISON_PRIV_PROC;
+drop role bison_priv_role;
+drop table bison_priv_tab purge;
+alter system set use_bison_parser = false scope = memory;

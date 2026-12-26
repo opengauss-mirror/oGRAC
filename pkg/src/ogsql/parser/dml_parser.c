@@ -1209,44 +1209,6 @@ static int base_yylex_filtered(YYSTYPE* lvalp, YYLTYPE* llocp, core_yyscan_t yys
             }
             break;
         case EXECUTE:
-            get_next_token(lookahead_len, lookaheads, &next_token, &next_yyleng, lvalp, llocp, yyscanner, scanbuf,
-                &cur_yylval, &cur_yylloc, yylex_func);
-            core_yystype_1 = cur_yylval;
-            cur_yylloc_1 = cur_yylloc;
-            cur_yyleng_1 = cur_yyleng;
-            next_token_1 = next_token;
-            next_yyleng_1 = next_yyleng;
-            switch (next_token) {
-                case ON:
-                    get_next_token(lookahead_len, lookaheads, &next_token, &next_yyleng, lvalp, llocp, yyscanner,
-                        scanbuf, &cur_yylval, &cur_yylloc, yylex_func);
-                    core_yystype_2 = cur_yylval;
-                    cur_yylloc_2 = cur_yylloc;
-                    next_token_2 = next_token;
-                    next_yyleng_2 = next_yyleng;
-                    switch (next_token) {
-                        case DIRECTORY:
-                            cur_token = EXECUTE_ON_DIRECTORY;
-                            break;
-                        default:
-                            cur_token = EXECUTE_KEY;
-                            set_lookahead_two_token(lookahead_len, lookaheads, lvalp, llocp, next_token_1,
-                                next_token_2, core_yystype_1, core_yystype_2, next_yyleng_1, next_yyleng_2,
-                                cur_yylloc_1, cur_yylloc_2, scanbuf, cur_yyleng_1);
-                            break;
-                    }
-                    break;
-                default:
-                    /* save the lookahead token for next time */
-                    set_lookahead_token(lookahead_len, lookaheads, &next_token, lvalp, llocp, &next_yyleng,
-                        &cur_yylloc, scanbuf, cur_yyleng);
-                    /* and back up the output info to cur_token */
-                    lvalp->core_yystype = cur_yylval;
-                    *llocp = cur_yylloc;
-                    scanbuf[cur_yylloc.offset + cur_yyleng] = '\0';
-                    break;
-            }
-            break;
         case READ:
             get_next_token(lookahead_len, lookaheads, &next_token, &next_yyleng, lvalp, llocp, yyscanner, scanbuf,
                 &cur_yylval, &cur_yylloc, yylex_func);
@@ -1265,28 +1227,23 @@ static int base_yylex_filtered(YYSTYPE* lvalp, YYLTYPE* llocp, core_yyscan_t yys
                     next_yyleng_2 = next_yyleng;
                     switch (next_token) {
                         case DIRECTORY:
-                            cur_token = READ_ON_DIRECTORY;
+                            cur_token = first_token == READ ? READ_ON_DIRECTORY : EXECUTE_ON_DIRECTORY;
                             break;
                         default:
-                            cur_token = READ_KEY;
+                            cur_token = first_token == READ ? READ_KEY : EXECUTE_KEY;
                             set_lookahead_two_token(lookahead_len, lookaheads, lvalp, llocp, next_token_1,
                                 next_token_2, core_yystype_1, core_yystype_2, next_yyleng_1, next_yyleng_2,
                                 cur_yylloc_1, cur_yylloc_2, scanbuf, cur_yyleng_1);
                             break;
                     }
                     break;
-                case ',':
-                    if (og_yyget_extra(yyscanner)->raw_parse.statement_lead_token == GRANT ||
-                        og_yyget_extra(yyscanner)->raw_parse.statement_lead_token == REVOKE) {
-                        cur_token = READ_KEY;
-                    }
-                    set_lookahead_token(lookahead_len, lookaheads, &next_token, lvalp, llocp, &next_yyleng,
-                        &cur_yylloc, scanbuf, cur_yyleng);
-                    lvalp->core_yystype = cur_yylval;
-                    *llocp = cur_yylloc;
-                    scanbuf[cur_yylloc.offset + cur_yyleng] = '\0';
-                    break;
                 default:
+                    if (next_token == ',' && (state->statement_lead_token == GRANT ||
+                        state->statement_lead_token == REVOKE) &&
+                        sql_bison_is_obj_priv_list(state->sourcebuf, (uint32)state->sourcebuflen,
+                            (uint32)llocp->offset)) {
+                        cur_token = first_token == READ ? READ_KEY : EXECUTE_KEY;
+                    }
                     /* save the lookahead token for next time */
                     set_lookahead_token(lookahead_len, lookaheads, &next_token, lvalp, llocp, &next_yyleng,
                         &cur_yylloc, scanbuf, cur_yyleng);
@@ -1325,6 +1282,10 @@ int base_yylex_common(YYSTYPE* lvalp, YYLTYPE* llocp, core_yyscan_t yyscanner, c
             state->statement_lead_token = token;
         } else if (token == ';') {
             state->statement_lead_token = ';';
+        }
+        /* Comments after DML keywords in a privilege list are ordinary comments. */
+        if (state->statement_lead_token == GRANT || state->statement_lead_token == REVOKE) {
+            core_extra->is_hint_str = false;
         }
         state->prev_returned_token_offset = state->last_returned_token_offset;
         state->last_returned_token_offset = llocp->offset;
