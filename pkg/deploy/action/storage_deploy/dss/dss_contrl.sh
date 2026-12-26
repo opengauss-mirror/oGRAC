@@ -141,10 +141,29 @@ log_ps_diagnostic()
     fi
 }
 
+program_pids()
+{
+    local bin_path
+    local proc_pid
+    local exe_path
+
+    bin_path=$(readlink -f "${BIN_PATH}/${DSS_BIN}" 2>/dev/null)
+    if [[ -z "${bin_path}" ]]; then
+        bin_path="${BIN_PATH}/${DSS_BIN}"
+    fi
+
+    for proc_pid in $(ps -u "${USER}" -o pid=,comm= 2>/dev/null | awk -v comm="${DSS_BIN}" '$2 == comm {print $1}'); do
+        exe_path=$(readlink -f "/proc/${proc_pid}/exe" 2>/dev/null)
+        if [[ "${exe_path}" == "${bin_path}" ]]; then
+            echo "${proc_pid}"
+        fi
+    done
+}
+
 program_pid()
 {
-    pid=`ps -f f -u ${USER} | grep -w ${DSS_BIN} | grep ${DSS_HOME} | grep -v grep | grep -v ${SCRIPT_NAME} | awk '{print $2}' | tail -1`
-    echo ${pid}
+    pid=$(program_pids | tail -1)
+    echo "${pid}"
 }
 
 program_status()
@@ -290,34 +309,29 @@ function stop_dss() {
 
 function stop_dss_by_force() {
     local pid
-	res_count=`ps -u ${USER} | grep ${DSS_BIN}|grep -v grep |wc -l`
-	echo "res_count = ${res_count}"
+    local pids
+    local res_count
+
+    pids=$(program_pids)
+    res_count=0
+    for pid in ${pids}; do
+        res_count=$((res_count + 1))
+    done
+    echo "res_count = ${res_count}"
     log "[STOP_FORCE]dssserver count=${res_count}, user=${USER}, dss_home=${DSS_HOME}"
-	if [ "$res_count" -eq "0" ]; then
+    if [[ ${res_count} -eq 0 ]]; then
         log "[STOP_FORCE]no dssserver process found"
-		return 0
-	elif [ "$res_count" -eq "1" ]; then
-        pid=`ps -u ${USER} | grep ${DSS_BIN}|grep -v grep | awk '{print $1}'`
+        return 0
+    elif [[ ${res_count} -eq 1 ]]; then
+        pid=$(echo "${pids}" | head -n 1)
         log "[STOP_FORCE]kill dssserver pid=${pid}"
-		ps -u ${USER} | grep ${DSS_BIN}|grep -v grep | awk '{print "kill -9 " $1}' |sh
-		return 0
-	else
-		res_count=`ps -fu ${USER} | grep ${DSS_BIN} | grep ${DSS_HOME} | grep -v grep | wc -l`
-		echo "res_count is ${res_count}"
-        log "[STOP_FORCE]multiple dssserver, filtered count=${res_count}"
-		if [ "$res_count" -eq "0" ]; then
-			return 0
-		elif [ "$res_count" -eq "1" ]; then
-            pid=`ps -fu ${USER} | grep ${DSS_BIN} | grep ${DSS_HOME} | grep -v grep | awk '{print $2}'`
-            log "[STOP_FORCE]kill filtered dssserver pid=${pid}"
-			ps -fu ${USER} | grep ${DSS_BIN} | grep ${DSS_HOME} | grep -v grep | awk '{print "kill -9 " $2}' |sh
-			return 0
-		else
-            log "[STOP_FORCE]stop by force failed, ambiguous process count=${res_count}"
-            echo "res_count is ${res_count}, stop by force failed"
-			return 1
-		fi
-	fi
+        kill -9 "${pid}" 2>/dev/null
+        return 0
+    else
+        log "[STOP_FORCE]stop by force failed, ambiguous process count=${res_count}"
+        echo "res_count is ${res_count}, stop by force failed"
+        return 1
+    fi
 }
 
 function reg()
