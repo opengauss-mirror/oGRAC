@@ -6,6 +6,11 @@ select 6 precision, 7 timestamp, 8 interval, 9 boolean, 10 text from sys_dummy;
 select 11 leading, 12 trailing, 13 both, 14 escape from sys_dummy;
 select 15 over, 16 partition, 17 range, 18 preceding, 19 following from sys_dummy;
 
+-- END can follow a complete CASE as an alias, but cannot terminate it twice inside an expression.
+select case 1 when case 1 when 1 then 1 end then 100 else 200 end end from sys_dummy;
+select (1 + case when 1=1 then 7 end end) from sys_dummy; --error
+select t.name from (select count(b.name) name from (select 1 as name from sys_dummy) b) t;
+
 -- INT can be a datatype, a bare alias, and an ORDER BY reference.
 select cast(20 as int) int from sys_dummy order by int;
 select distinct dbe_util.edit_distance_similarity(520,521) id, dbe_util.edit_distance(null,1122) int from sys_dummy order by 1;
