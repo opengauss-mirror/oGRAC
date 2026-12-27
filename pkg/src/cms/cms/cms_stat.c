@@ -664,7 +664,7 @@ status_t cms_init_stat(void)
                                        g_cms_param->node_id, &g_cms_inst->master_lock, NULL, 0, OG_TRUE));
     // init dss master lock
     if (g_cms_param->gcc_type == CMS_DEV_TYPE_LUN || g_cms_param->gcc_type == CMS_DEV_TYPE_SD) {
-        OG_RETURN_IFERR(cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, "_dss_master_lock",
+        OG_RETURN_IFERR(cms_disk_lock_init(g_cms_param->gcc_type, g_cms_param->gcc_home, CMS_DSS_MASTER_LOCK_NAME,
                                            CMS_DSS_MASTER_LOCK_POS, 0, 0, g_cms_param->node_id,
                                            &g_cms_inst->dss_master_lock, NULL, 0, OG_FALSE));
     }    // init cluster stat head lock

@@ -99,6 +99,7 @@ typedef union u_cms_master_info_t {
 
 #define CMS_STAT_LOCK_MAGIC   (*((uint64*)"CMS_LOCK"))
 #define CMS_DISK_LOCK_TIMEOUT 10
+#define CMS_DSS_MASTER_LOCK_NAME "_dss_master_lock"
 #define CMS_DISK_LOCK_LUN_TIMEOUT_MS 1000
 #define CMS_EXIT_NUM 128
 #define CMS_EXIT_COUNT_MAX 20

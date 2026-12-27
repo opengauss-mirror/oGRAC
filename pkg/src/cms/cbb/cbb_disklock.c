@@ -12,6 +12,8 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -39,6 +41,26 @@
 static inline date_t cm_dl_shared_now(void)
 {
     return cm_utc_now();
+}
+
+unsigned int cm_dl_get_dss_master_lease_sec(unsigned int default_sec)
+{
+    const char *value = getenv(CM_DL_DSS_MASTER_LEASE_ENV);
+    if (value == NULL || value[0] == '\0') {
+        return default_sec;
+    }
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long lease = strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' ||
+        lease < CM_DL_DSS_MASTER_LEASE_MIN_SEC || lease > CM_DL_DSS_MASTER_LEASE_MAX_SEC) {
+        LOG("DL:invalid %s=%s, expected [%u, %u], use default %u.",
+            CM_DL_DSS_MASTER_LEASE_ENV, value, CM_DL_DSS_MASTER_LEASE_MIN_SEC,
+            CM_DL_DSS_MASTER_LEASE_MAX_SEC, default_sec);
+        return default_sec;
+    }
+    return (unsigned int)lease;
 }
 
 typedef enum e_lockstatus { LS_NO_LOCK = 0, LS_PRE_LOCK = 1, LS_LOCKED = 2 } lockstatus_t;

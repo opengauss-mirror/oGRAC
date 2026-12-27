@@ -27,8 +27,9 @@
 #define GCC_HOME_ENV "GCC_HOME"
 #define DSS_RES_DATA_LOCK_POS (1073741824)
 /* Heartbeat every 500ms (DSS recovery thread); a dead owner is reclaimable
- * after this lease.  Keep it well under the CMS io-fence retry window. */
-#define DSS_CM_LEASE_SEC 5
+ * after this lease.  The lease defaults to 5s and can be overridden by
+ * DSS_CM_LEASE_SEC, which must match the value used by CMS for the same
+ * dss_master_lock slot. */
 
 unsigned int g_lock_id = 0;
 static unsigned int g_local_inst_id = CM_MAX_INST_COUNT;
@@ -41,14 +42,15 @@ int CmInit(unsigned int instance_id, const char *res_name, cm_notify_func_t func
         gcc_home = GCC_DEFAULT_PATH;
     }
 
-    int ret = cm_dl_alloc_lease(gcc_home, DSS_RES_DATA_LOCK_POS, instance_id, DSS_CM_LEASE_SEC);
+    unsigned int lease_sec = cm_dl_get_dss_master_lease_sec(CM_DL_DSS_MASTER_LEASE_DEFAULT_SEC);
+    int ret = cm_dl_alloc_lease(gcc_home, DSS_RES_DATA_LOCK_POS, instance_id, lease_sec);
     if (ret == CM_INVALID_LOCK_ID) {
         LOG("cm_dl_alloc_lease failed with ret: %d", ret);
         return OG_ERROR;
     }
     g_lock_id = ret;
     g_local_inst_id = instance_id;
-    LOG("CmInit completed, g_lock_id: %u, lease_sec: %u", g_lock_id, (unsigned int)DSS_CM_LEASE_SEC);
+    LOG("CmInit completed, g_lock_id: %u, lease_sec: %u", g_lock_id, lease_sec);
     return OG_SUCCESS;
 }
 
