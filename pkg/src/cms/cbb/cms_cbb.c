@@ -42,7 +42,11 @@ int CmInit(unsigned int instance_id, const char *res_name, cm_notify_func_t func
         gcc_home = GCC_DEFAULT_PATH;
     }
 
-    unsigned int lease_sec = cm_dl_get_dss_master_lease_sec(CM_DL_DSS_MASTER_LEASE_DEFAULT_SEC);
+    unsigned int lease_sec = 0;
+    if (cm_dl_get_dss_master_lease_sec(&lease_sec) != OG_SUCCESS) {
+        LOG("invalid %s, refuse to init DSS CM lock.", CM_DL_DSS_MASTER_LEASE_ENV);
+        return OG_ERROR;
+    }
     int ret = cm_dl_alloc_lease(gcc_home, DSS_RES_DATA_LOCK_POS, instance_id, lease_sec);
     if (ret == CM_INVALID_LOCK_ID) {
         LOG("cm_dl_alloc_lease failed with ret: %d", ret);
