@@ -39,9 +39,28 @@
 #define CM_INVALID_LOCK_ID ((unsigned int)-1)
 #define CM_INVALID_INST_ID ((unsigned long long)-1)
 
+/* Shared lease configuration for the DSS master lock (DSS CM lock and CMS
+ * dss_master_lock are the same on-disk lock).  CMS previously used
+ * CMS_DISK_LOCK_TIMEOUT (10s) for this lock; both sides now default to 5s
+ * so expired-owner checks use the same lease window. */
+#define CM_DL_DSS_MASTER_LEASE_ENV "DSS_CM_LEASE_SEC"
+#define CM_DL_DSS_MASTER_LEASE_DEFAULT_SEC (5)
+#define CM_DL_DSS_MASTER_LEASE_MIN_SEC (5)
+#define CM_DL_DSS_MASTER_LEASE_MAX_SEC (3600)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * Get the DSS master lock lease from DSS_CM_LEASE_SEC environment variable.
+ * When the env var is unset, the default lease is returned. When it is set,
+ * it must be a decimal integer in [MIN_SEC, MAX_SEC], otherwise startup fails.
+ * @param [out] lease_sec: configured lease in seconds
+ * @return OG_SUCCESS success
+ * @return OG_ERROR invalid env var value
+ */
+int cm_dl_get_dss_master_lease_sec(unsigned int *lease_sec);
 
 /**
  * Allocate a disk lock: reserve CM_MAX_INST_COUNT*(BLOCK_SIZE + 1) for the disk lock area.

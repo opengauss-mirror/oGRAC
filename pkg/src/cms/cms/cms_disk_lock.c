@@ -11,6 +11,7 @@
  */
 #include "cms_log_module.h"
 #include <time.h>
+#include <string.h>
 #include "cm_file.h"
 #include "cm_date.h"
 #include "cm_malloc.h"
@@ -28,11 +29,26 @@ cms_flock_t *g_invalid_lock = NULL;
 cms_master_info_t *g_master_info = NULL;
 spinlock_t g_exit_num_lock = 0;
 
-static status_t cms_disk_lock_init_lun(cms_disk_lock_t* lock, const char* dev,
-                                       uint64 offset, int64 inst_id, uint32 flag)
+static status_t cms_disk_lock_get_lease_sec(const char *name, uint32 *lease_sec)
 {
-    unsigned int lock_id = cm_dl_alloc_lease(dev, lock->offset, (uint64)lock->inst_id,
-                                             CMS_DISK_LOCK_TIMEOUT);
+    if (name != NULL && strcmp(name, CMS_DSS_MASTER_LOCK_NAME) == 0) {
+        unsigned int configured_sec = 0;
+        if (cm_dl_get_dss_master_lease_sec(&configured_sec) != OG_SUCCESS) {
+            CMS_LOG_ERR("invalid %s, refuse to init lock %s.", CM_DL_DSS_MASTER_LEASE_ENV, name);
+            return OG_ERROR;
+        }
+        *lease_sec = configured_sec;
+        CMS_LOG_INF("cms disk lock %s init with lease_sec %u.", name, *lease_sec);
+        return OG_SUCCESS;
+    }
+    *lease_sec = CMS_DISK_LOCK_TIMEOUT;
+    return OG_SUCCESS;
+}
+
+static status_t cms_disk_lock_init_lun(cms_disk_lock_t* lock, const char* dev,
+                                       uint64 offset, int64 inst_id, uint32 flag, uint32 lease_sec)
+{
+    unsigned int lock_id = cm_dl_alloc_lease(dev, lock->offset, (uint64)lock->inst_id, lease_sec);
     if (lock_id == CM_INVALID_LOCK_ID) {
         CMS_LOG_ERR("failed to alloc lock");
         return OG_ERROR;
@@ -264,7 +280,11 @@ status_t cms_disk_lock_init(cms_dev_type_t type, const char *dev, const char *fi
         ret = cms_disk_lock_init_dbs(lock, dev, file, l_start, l_len, inst_id, is_write);
     }
     if (type == CMS_DEV_TYPE_LUN) {
-        ret = cms_disk_lock_init_lun(lock, dev, offset, inst_id, flag);
+        uint32 lease_sec = 0;
+        ret = cms_disk_lock_get_lease_sec(file, &lease_sec);
+        if (ret == OG_SUCCESS) {
+            ret = cms_disk_lock_init_lun(lock, dev, offset, inst_id, flag, lease_sec);
+        }
     }
     if (ret != OG_SUCCESS) {
         CMS_LOG_ERR("cms disk lock init file failed, ret %d, dev %s, offset %llu, inst_id %lld, type %d",

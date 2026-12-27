@@ -12,6 +12,8 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -39,6 +41,43 @@
 static inline date_t cm_dl_shared_now(void)
 {
     return cm_utc_now();
+}
+
+int cm_dl_get_dss_master_lease_sec(unsigned int *lease_sec)
+{
+    if (lease_sec == NULL) {
+        LOG("DL:invalid lease_sec output pointer.");
+        return OG_ERROR;
+    }
+
+    const char *value = getenv(CM_DL_DSS_MASTER_LEASE_ENV);
+    if (value == NULL) {
+        *lease_sec = CM_DL_DSS_MASTER_LEASE_DEFAULT_SEC;
+        return OG_SUCCESS;
+    }
+
+    unsigned long lease = 0;
+    int valid = (value[0] != '\0');
+    for (const char *p = value; valid && *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            valid = 0;
+            break;
+        }
+        unsigned long digit = (unsigned long)(*p - '0');
+        if (lease > ((unsigned long)CM_DL_DSS_MASTER_LEASE_MAX_SEC - digit) / 10) {
+            valid = 0;
+            break;
+        }
+        lease = lease * 10 + digit;
+    }
+    if (!valid || lease < CM_DL_DSS_MASTER_LEASE_MIN_SEC) {
+        LOG("DL:invalid %s=%s, expected integer in [%u, %u].",
+            CM_DL_DSS_MASTER_LEASE_ENV, value, CM_DL_DSS_MASTER_LEASE_MIN_SEC,
+            CM_DL_DSS_MASTER_LEASE_MAX_SEC);
+        return OG_ERROR;
+    }
+    *lease_sec = (unsigned int)lease;
+    return OG_SUCCESS;
 }
 
 typedef enum e_lockstatus { LS_NO_LOCK = 0, LS_PRE_LOCK = 1, LS_LOCKED = 2 } lockstatus_t;
