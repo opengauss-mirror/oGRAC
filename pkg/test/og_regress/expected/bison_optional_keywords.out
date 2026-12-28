@@ -1,0 +1,89 @@
+
+
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL> -- Use a named unique index to avoid shifting generated constraint names in later tests.
+SQL> create table bison_repl_opt (id int not null, v int);
+
+Succeed.
+
+SQL> create unique index bison_repl_opt_uq on bison_repl_opt(id);
+
+Succeed.
+
+SQL> replace bison_repl_opt (id, v) values (1, 10);
+
+1 rows affected.
+
+SQL> select id, v from bison_repl_opt;
+
+ID           V
+------------ ------------
+1            10
+
+1 rows fetched.
+
+SQL> replace into bison_repl_opt values (1, 11);
+
+2 rows affected.
+
+SQL> replace bison_repl_opt values (2, 20);
+
+1 rows affected.
+
+SQL> replace bison_repl_opt (v, id) select 20, 3 from sys_dummy;
+
+1 rows affected.
+
+SQL> replace /*+ THROW_DUPLICATE */ bison_repl_opt select 4, 40 from sys_dummy;
+
+1 rows affected.
+
+SQL> replace bison_repl_opt r set r.id = 4, r.v = 11;
+
+2 rows affected.
+
+SQL> select id, v from bison_repl_opt order by id;
+
+ID           V
+------------ ------------
+1            11
+2            20
+3            20
+4            11
+
+4 rows fetched.
+
+SQL> select group_concat(all dummy) from sys_dummy;
+
+GROUP_CONCAT(ALL DUMMY)
+----------------------------------------------------------------
+X
+
+1 rows fetched.
+
+SQL> select group_concat(all v order by v separator '|') as with_all,
+  2        group_concat(v order by v separator '|') as by_default,
+  3        group_concat(distinct v order by v separator '|') as dedup
+  4 from bison_repl_opt;
+
+WITH_ALL                                                         BY_DEFAULT                                                       DEDUP
+---------------------------------------------------------------- ---------------------------------------------------------------- ----------------------------------------------------------------
+11|11|20|20                                                      11|11|20|20                                                      11|20
+
+1 rows fetched.
+
+SQL> select group_concat(distinct all dummy) from sys_dummy; --error
+
+OG-00601, [1:30]Sql syntax error: unexpected ALL
+SQL> drop table bison_repl_opt purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

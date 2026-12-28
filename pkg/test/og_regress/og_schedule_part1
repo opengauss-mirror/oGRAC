@@ -26,6 +26,7 @@ test: bison_operator_sign
 test: bison_function_argument_location
 test: bison_values_width
 test: bison_insert_using_alias
+test: bison_optional_keywords
 test: bison_pl_signed_scale
 test: bison_pl_missing_var_type
 test: bison_pl_empty_args_source
