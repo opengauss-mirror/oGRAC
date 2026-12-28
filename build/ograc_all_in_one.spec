@@ -127,6 +127,11 @@ install_path = values["OGDB_INSTALL_PATH"]
 data_path = values["OGDB_DATA_PATH"]
 if os.path.commonpath([install_path, data_path]) in (install_path, data_path):
     raise ValueError("OGDB_INSTALL_PATH and OGDB_DATA_PATH cannot overlap")
+if os.path.lexists(data_path):
+    if os.path.islink(data_path) or not os.path.isdir(data_path):
+        raise ValueError("OGDB_DATA_PATH must be a directory")
+    if os.listdir(data_path):
+        raise ValueError("OGDB_DATA_PATH must be empty or not exist")
 
 user = values["OGDB_USER"]
 group = values["OGDB_GROUP"]
@@ -215,7 +220,17 @@ if ! id -u "${OGDB_USER}" > /dev/null 2>&1; then
 fi
 
 OGDB_LOG_DIR=$(dirname "${OGDB_LOG_PATH}")
-mkdir -p "${OGDB_HOME}" "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}" "${OGDB_LOG_DIR}"
+mkdir -p "${OGDB_HOME}" "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}"
+if [ ! -d "${OGDB_LOG_DIR}" ]; then
+    if [ -e "${OGDB_LOG_DIR}" ]; then
+        echo "OGDB_LOG_PATH parent must be a directory: ${OGDB_LOG_DIR}" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "${OGDB_LOG_DIR}")"
+    mkdir "${OGDB_LOG_DIR}"
+    chmod 700 "${OGDB_LOG_DIR}"
+    chown "${OGDB_USER}:${OGDB_GROUP}" "${OGDB_LOG_DIR}"
+fi
 # 用户已存在时 useradd -m 不会重跑，家目录可能缺少 shell profile；
 # install.py 需要读取 ~/.bashrc，缺失会直接报错，这里按 /etc/skel 补齐。
 for f in .bashrc .profile; do
@@ -227,9 +242,9 @@ for f in .bashrc .profile; do
         fi
     fi
 done
-chmod 700 "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}" "${OGDB_LOG_DIR}"
+chmod 700 "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}"
 chown "${OGDB_USER}:${OGDB_GROUP}" "${OGDB_HOME}/.bashrc" "${OGDB_HOME}/.profile"
-chown -R "${OGDB_USER}:${OGDB_GROUP}" "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}" "${OGDB_LOG_DIR}"
+chown -R "${OGDB_USER}:${OGDB_GROUP}" "${OGDB_INSTALL_PATH}" "${OGDB_DATA_PATH}"
 
 exit 0
 
@@ -272,9 +287,10 @@ fi
 # RPM 在宿主机使用本地文件系统目录，不传容器模式的 -d，数据和 GCC 目录直接创建在数据目录下。
 # 非容器默认配置不生成地址，且 SHARED_PATH 默认为 +vg1，这里按单节点本地文件系统显式设置。
 # 保留集群建库模板需要的两个地址，--single-node 使 CMS 仅注册 node0。
-python3 install.py -U "${OGDB_USER}:${OGDB_GROUP}" -R "${OGDB_INSTALL_PATH}" -D "${OGDB_DATA_PATH}" \
+# 密码通过标准输入传递，避免出现在进程命令行和 RPM 回显中。
+printf '%s\n' "${SYS_PASSWORD}" | python3 install.py -U "${OGDB_USER}:${OGDB_GROUP}" -R "${OGDB_INSTALL_PATH}" -D "${OGDB_DATA_PATH}" \
     -l "${OGDB_LOG_PATH}" -M %{ogdb_run_mode} --single-node -N %{ogdb_node_id} -W 192.168.0.1 -g withoutroot -c \
-    --COMPATIBILITY_MODE=%{ogdb_compatibility} -Z "_SYS_PASSWORD=${SYS_PASSWORD}" -Z SESSIONS=1000 \
+    --COMPATIBILITY_MODE=%{ogdb_compatibility} -Z SESSIONS=1000 \
     -Z _LOG_LEVEL=255 -Z "INTERCONNECT_ADDR=127.0.0.1;192.168.86.2" -Z LSNR_ADDR=127.0.0.1 \
     -Z "SHARED_PATH=${OGDB_DATA_PATH}/data" -C "SHARED_PATH=${OGDB_DATA_PATH}/data"
 
