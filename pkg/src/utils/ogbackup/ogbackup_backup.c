@@ -375,14 +375,27 @@ status_t ogbak_do_ogsql_backup(char *path, char *params[], bool32 *retry, bool32
         ogbak_check_backup_output(output, &need_retry);
     }
     (void)fclose(fp);
-    close(pipe_stdout[PARENT_ID]);
-    int32 wait = waitpid(child_pid, &status, 0);
-    if (wait == child_pid && WIFEXITED((unsigned int)status) && WEXITSTATUS((unsigned int)status) != 0) {
-        printf("[ogbackup]child process exec backup failed, ret=%d, try to check oGRAC stat.\n", status);
-        if (need_retry == OG_TRUE &&
-            ogbak_check_ogsql_online(OGBAK_BACKUP_CECHK_ONLINE_TIME) == OG_SUCCESS) {
-            *retry = OG_TRUE;
+    pid_t result;
+    do {
+        result = waitpid(child_pid, &status, 0);
+    } while (result == -1 && errno == EINTR);
+    if (result != child_pid) {
+        printf("[ogbackup]waitpid for ogsql failed: %s\n", strerror(errno));
+        return OG_ERROR;
+    }
+    if (!WIFEXITED(status)) {
+        if (WIFSIGNALED(status)) {
+            printf("[ogbackup]error: ogsql terminated by signal %d\n", WTERMSIG(status));
+            printf("[ogbackup]warning: unable to confirm the server-side backup result. "
+                "Check the backup status before cleanup.\n");
+        } else {
+            printf("[ogbackup]backup failed: unexpected ogsql status %d\n", status);
         }
+        return OG_ERROR;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        printf("[ogbackup]child process exec backup failed, exit code=%d\n", WEXITSTATUS(status));
+        *retry = need_retry;
         return OG_ERROR;
     }
     printf("[ogbackup]%s execute success and exit with: %d\n", "oGRAC backup", WEXITSTATUS((unsigned int)status));
@@ -451,7 +464,8 @@ status_t ogbak_do_backup(ogbak_param_t* ogbak_param)
             free_input_params(ogbak_param);
             return OG_SUCCESS;
         }
-        if (retry != OG_TRUE) {
+        if (retry != OG_TRUE || retry_num + 1 >= OGBAK_BACKUP_RETRY_MAX_NUM ||
+            ogbak_check_ogsql_online(OGBAK_BACKUP_CECHK_ONLINE_TIME) != OG_SUCCESS) {
             break;
         }
         printf("[ogbackup]call ogbak_do_backup_ograc failed, clear targer dir and retry again!\n");
