@@ -127,20 +127,62 @@ static status_t sql_create_minus_columns(sql_stmt_t *stmt, minus_plan_t *minus_p
 */
 static status_t sql_create_select_plan(sql_stmt_t *stmt, select_node_t *node, plan_node_t **node_plan,
                                        plan_assist_t *parent);
+typedef status_t (*set_plan_visit_func_t)(sql_stmt_t *stmt, select_node_t *node, void *context);
+
+static status_t sql_walk_set_plan_tree(sql_stmt_t *stmt, select_node_t *node, uint32 expand_types,
+    set_plan_visit_func_t visit, void *context)
+{
+    vmc_t memory;
+    galist_t pending;
+    uint32 depth = 0;
+    status_t status = OG_SUCCESS;
+
+    vmc_init(&stmt->session->vmp, &memory);
+    cm_galist_init(&pending, &memory, vmc_alloc_mem);
+    for (;;) {
+        while ((node->type & expand_types) != 0) {
+            // Keep right siblings in temporary memory and visit left children first.
+            if (depth == pending.count) {
+                status = cm_galist_insert(&pending, node->right);
+                if (status != OG_SUCCESS) {
+                    goto done;
+                }
+            } else {
+                cm_galist_set(&pending, depth, node->right);
+            }
+            depth++;
+            node = node->left;
+        }
+        status = visit(stmt, node, context);
+        if (status != OG_SUCCESS || depth == 0) {
+            break;
+        }
+        node = (select_node_t *)cm_galist_get(&pending, --depth);
+    }
+
+done:
+    vmc_free(&memory);
+    return status;
+}
+
+typedef struct st_union_all_plan_visitor {
+    set_plan_t *set_plan;
+    plan_assist_t *parent;
+} union_all_plan_visitor_t;
+
+static status_t sql_append_union_all_child(sql_stmt_t *stmt, select_node_t *node, void *context)
+{
+    union_all_plan_visitor_t *visitor = (union_all_plan_visitor_t *)context;
+    plan_node_t *plan = NULL;
+    OG_RETURN_IFERR(sql_create_select_plan(stmt, node, &plan, visitor->parent));
+    return cm_galist_insert(visitor->set_plan->list, plan);
+}
+
 static status_t sql_create_union_all_plan(sql_stmt_t *stmt, select_node_t *node, set_plan_t *set_plan,
     plan_assist_t *parent)
 {
-    plan_node_t *plan = NULL;
-
-    if (node->type == SELECT_NODE_UNION_ALL) {
-        OG_RETURN_IFERR(sql_create_union_all_plan(stmt, node->left, set_plan, parent));
-        OG_RETURN_IFERR(sql_create_union_all_plan(stmt, node->right, set_plan, parent));
-    } else {
-        OG_RETURN_IFERR(sql_create_select_plan(stmt, node, &plan, parent));
-        OG_RETURN_IFERR(cm_galist_insert(set_plan->list, plan));
-    }
-
-    return OG_SUCCESS;
+    union_all_plan_visitor_t visitor = { set_plan, parent };
+    return sql_walk_set_plan_tree(stmt, node, SELECT_NODE_UNION_ALL, sql_append_union_all_child, &visitor);
 }
 
 static status_t sql_create_select_plan(sql_stmt_t *stmt, select_node_t *node, plan_node_t **node_plan,
@@ -148,6 +190,7 @@ static status_t sql_create_select_plan(sql_stmt_t *stmt, select_node_t *node, pl
 {
     set_plan_t *set_plan = NULL;
 
+    OG_RETURN_IFERR(sql_stack_safe(stmt));
     if (node->type == SELECT_NODE_QUERY) {
         return sql_create_query_plan(stmt, node->query, SQL_SELECT_NODE, node_plan, parent);
     }
@@ -399,14 +442,15 @@ static void clear_query_cbo_extra_attr(sql_query_t *sql_query)
     sql_query->vmc = NULL;
 }
 
-static inline void clear_select_cbo_extra_attr(select_node_t *select_node)
+static status_t clear_set_query_cbo_extra_attr(sql_stmt_t *stmt, select_node_t *node, void *context)
 {
-    if (select_node->type == SELECT_NODE_QUERY) {
-        clear_query_cbo_extra_attr(select_node->query);
-    } else {
-        clear_select_cbo_extra_attr(select_node->left);
-        clear_select_cbo_extra_attr(select_node->right);
-    }
+    clear_query_cbo_extra_attr(node->query);
+    return OG_SUCCESS;
+}
+
+static status_t clear_select_cbo_extra_attr(sql_stmt_t *stmt, select_node_t *node)
+{
+    return sql_walk_set_plan_tree(stmt, node, ~(uint32)SELECT_NODE_QUERY, clear_set_query_cbo_extra_attr, NULL);
 }
 
 status_t sql_generate_select_plan(sql_stmt_t *stmt, sql_select_t *select_ctx, plan_assist_t *plan_ass)
@@ -414,8 +458,7 @@ status_t sql_generate_select_plan(sql_stmt_t *stmt, sql_select_t *select_ctx, pl
     select_plan_t *select_p = NULL;
 
     if (select_ctx->plan != NULL || select_ctx->type == SELECT_AS_SET) {
-        clear_select_cbo_extra_attr(select_ctx->root);
-        return OG_SUCCESS;
+        return clear_select_cbo_extra_attr(stmt, select_ctx->root);
     }
 
     OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(plan_node_t), (void **)&select_ctx->plan));
@@ -436,7 +479,7 @@ status_t sql_generate_select_plan(sql_stmt_t *stmt, sql_select_t *select_ctx, pl
     if (select_ctx->type == SELECT_AS_TABLE) {
         OG_RETURN_IFERR(sql_create_mtrl_plan_rs_columns(stmt, select_ctx->first_query, &select_p->rs_columns));
     }
-    clear_select_cbo_extra_attr(select_ctx->root);
+    OG_RETURN_IFERR(clear_select_cbo_extra_attr(stmt, select_ctx->root));
     (void)sql_estimate_node_cost(stmt, select_ctx->plan);
     return OG_SUCCESS;
 }
