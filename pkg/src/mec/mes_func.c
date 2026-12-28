@@ -1093,9 +1093,9 @@ static inline void mes_protect_when_timeout(mes_waiting_room_t *room)
     cm_spin_lock(&room->lock, NULL);
     (void)cm_atomic32_inc((atomic32_t *)(&room->rsn));
     if (pthread_mutex_trylock(&room->mutex) == 0) {  // trylock to avoid mutex has been unlocked.
-        mes_release_message_buf(room->msg_buf);
         DTC_MES_LOG_INF("[mes]%s: mutex has unlock, rsn=%u, room rsn=%u.", (char *)__func__,
                         ((mes_message_head_t *)room->msg_buf)->rsn, room->rsn);
+        mes_release_message_buf(room->msg_buf);
     }
     cm_spin_unlock(&room->lock);
 }
@@ -1114,7 +1114,7 @@ static status_t mes_check_connect_ready(void)
 }
 
 static status_t mes_recv_impl(uint32 sid, mes_message_t *msg, bool32 check_rsn, uint32 expect_rsn, uint32 timeout,
-                       bool8 quick_stop_check)
+                       bool8 quick_stop_check, uint32 src_inst)
 {
     uint32 timeout_time = 0;
     uint64 start_stat_time = 0;
@@ -1127,7 +1127,11 @@ static status_t mes_recv_impl(uint32 sid, mes_message_t *msg, bool32 check_rsn, 
     cm_spin_unlock(&room->lock);
 
     for (;;) {
-        if (mes_check_connect_ready() != OG_SUCCESS) {
+        if ((src_inst == OG_INVALID_ID32 && mes_check_connect_ready() != OG_SUCCESS) ||
+            (src_inst != OG_INVALID_ID32 && !mes_connection_ready(src_inst))) {
+            if (src_inst != OG_INVALID_ID32) {
+                mes_protect_when_timeout(room);
+            }
             MES_LOGGING_WAR(MES_LOGGING_UNMATCH_MSG, "[mes]%s:Network connection interrupted.", (char *)__func__);
             return OG_ERROR;
         }
@@ -1171,12 +1175,17 @@ static status_t mes_recv_impl(uint32 sid, mes_message_t *msg, bool32 check_rsn, 
 
 status_t mes_recv(uint32 sid, mes_message_t *msg, bool32 check_rsn, uint32 expect_rsn, uint32 timeout)
 {
-    return mes_recv_impl(sid, msg, check_rsn, expect_rsn, timeout, OG_TRUE);
+    return mes_recv_impl(sid, msg, check_rsn, expect_rsn, timeout, OG_TRUE, OG_INVALID_ID32);
 }
 
 status_t mes_recv_no_quick_stop(uint32 sid, mes_message_t *msg, bool32 check_rsn, uint32 expect_rsn, uint32 timeout)
 {
-    return mes_recv_impl(sid, msg, check_rsn, expect_rsn, timeout, OG_FALSE);
+    return mes_recv_impl(sid, msg, check_rsn, expect_rsn, timeout, OG_FALSE, OG_INVALID_ID32);
+}
+
+status_t mes_recv_from(uint32 sid, uint32 src_inst, mes_message_t *msg, uint32 expect_rsn, uint32 timeout)
+{
+    return mes_recv_impl(sid, msg, OG_TRUE, expect_rsn, timeout, OG_TRUE, src_inst);
 }
 
 void mes_process_msg_ack(void *session, mes_message_t *msg)

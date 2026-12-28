@@ -5235,6 +5235,63 @@ static void dcs_send_arch_set_ack(mes_message_t *msg, status_t status)
     }
 }
 
+status_t dcs_check_archive_dest(knl_session_t *session, const char *host, uint16 port)
+{
+    msg_check_arch_dest_t req = { 0 };
+    MEMS_RETURN_IFERR(strcpy_s(req.host, sizeof(req.host), host));
+    req.port = port;
+    for (uint32 i = 0; i < session->kernel->db.ctrl.core.node_count; i++) {
+        if (i == session->kernel->id || !mes_connection_ready(i)) {
+            continue;
+        }
+        mes_message_t msg;
+        mes_init_send_head(&req.head, MES_CMD_CHECK_ARCH_DEST_REQ, sizeof(req), OG_INVALID_ID32,
+            session->kernel->id, i, session->id, OG_INVALID_ID16);
+        /* Availability is not a prerequisite for changing an archive destination. */
+        if (mes_send_data(&req) != OG_SUCCESS) {
+            /* Retire the request even if a failed send was partially delivered. */
+            if (mes_recv_from(session->id, i, &msg, req.head.rsn, 0) == OG_SUCCESS) {
+                mes_release_message_buf(msg.buffer);
+            }
+            cm_reset_error();
+            continue;
+        }
+        if (mes_recv_from(session->id, i, &msg, req.head.rsn, 5000) != OG_SUCCESS) {
+            cm_reset_error();
+            continue;
+        }
+        bool32 rejected = msg.head->cmd == MES_CMD_CHECK_ARCH_DEST_ACK &&
+            msg.head->size == sizeof(mes_message_head_t) && msg.head->src_inst == i &&
+            msg.head->status == OG_ERROR;
+        mes_release_message_buf(msg.buffer);
+        if (rejected) {
+            OG_THROW_ERROR_EX(ERR_INVALID_OPERATION,
+                ", ARCHIVE_DEST_n service %s:%u conflicts with a database listener in this cluster",
+                host, (uint32)port);
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+void dcs_process_check_archive_dest(void *sess, mes_message_t *msg)
+{
+    knl_session_t *session = (knl_session_t *)sess;
+    msg_check_arch_dest_t *req = (msg_check_arch_dest_t *)msg->buffer;
+    status_t status = OG_EAGAIN;
+    if (msg->head->size == sizeof(msg_check_arch_dest_t) &&
+        memchr(req->host, '\0', sizeof(req->host)) != NULL) {
+        status = srv_check_archive_dest_local(req->host, req->port);
+    }
+    mes_message_head_t ack = { 0 };
+    mes_init_ack_head(msg->head, &ack, MES_CMD_CHECK_ARCH_DEST_ACK, sizeof(ack), session->id);
+    ack.status = (int8)status;
+    mes_release_message_buf(msg->buffer);
+    if (mes_send_data(&ack) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR("[DCS] failed to send archive destination check ack");
+    }
+}
+
 status_t dcs_alter_set_param(knl_session_t *session, const char *param, const char *value, config_scope_t scope)
 {
     msg_arch_set_request_t req = { 0 };
