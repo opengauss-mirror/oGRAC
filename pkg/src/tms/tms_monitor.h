@@ -78,6 +78,8 @@ tms_monitor_handle tms_sig_event_reg(const char *monitor_event_name, tms_monitor
 
 status_t tms_monitor_init(void);
 
+void tms_monitor_deinit(void);
+
 #ifdef __cplusplus
 }
 #endif

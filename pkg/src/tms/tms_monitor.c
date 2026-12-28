@@ -298,3 +298,15 @@ status_t tms_monitor_init(void)
 
     return OG_SUCCESS;
 }
+
+void tms_monitor_deinit(void)
+{
+    cm_close_thread(&g_tms->monitor_thread);
+
+    cm_spin_lock(&g_tms->monitor_lock, NULL);
+    for (uint32 index = 0; index < g_tms->monitor_event_num; index++) {
+        CM_FREE_PTR(g_tms->monitor_event[index]);
+    }
+    g_tms->monitor_event_num = 0;
+    cm_spin_unlock(&g_tms->monitor_lock);
+}
