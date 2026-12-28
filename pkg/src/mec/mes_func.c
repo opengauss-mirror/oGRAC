@@ -621,9 +621,9 @@ static status_t mes_init(void)
 
 void mes_clean(void)
 {
-    free_dtc_mq_instance();
-
     mes_disconnect_by_profile();
+
+    free_dtc_mq_instance();
 
     mes_clean_session_mutex(OG_MAX_MES_ROOMS);
 
