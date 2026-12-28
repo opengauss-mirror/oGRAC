@@ -566,7 +566,8 @@ typedef enum st_hash_table_status {
 } hash_table_status_t;
 
 typedef struct st_idx_func_cache_t {
-    expr_node_t *node; // key
+    expr_node_t *node;
+    const knl_index_desc_t *index;
     uint16 tab;
     uint16 col;
 } idx_func_cache_t;

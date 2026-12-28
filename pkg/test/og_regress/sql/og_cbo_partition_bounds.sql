@@ -26,4 +26,19 @@ from cbo_part_bound_t
 group by id
 order by id;
 
+-- Resolve a nonconstant key at execution, including partitions after the first.
+analyze table cbo_part_bound_t compute statistics;
+explain select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t));
+select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t));
+select id from cbo_part_bound_t partition for ((select min(id) from cbo_part_bound_t))
+where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t))
+where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+
+-- A physical row address cannot override a named partition or subpartition.
+select id from cbo_part_bound_t partition (p1)
+where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+select id from cbo_part_bound_t subpartition (sp64)
+where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 1 limit 1);
+
 drop table cbo_part_bound_t;

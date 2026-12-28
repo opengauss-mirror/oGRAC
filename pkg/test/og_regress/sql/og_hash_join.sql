@@ -93,4 +93,21 @@ SELECT COUNT(*)
  WHERE TO_CHAR(a.k) = '1' AND TO_CHAR(a.k) = TO_CHAR(b.k)
    AND TO_CHAR(b.k) = TO_CHAR(c.k);
 
+-- The same expressions occupy opposite positions in the two OR branches.
+create table hj_labels (label varchar(200));
+insert into hj_labels select lpad(to_char(k), 120, 'x') from hj_expr_keys;
+create index hj_upper_idx on hj_labels(upper(label), lower(label));
+create index hj_lower_idx on hj_labels(lower(label), upper(label));
+analyze table hj_labels compute statistics;
+
+select substr(upper(label), 1, 1) as upper_char, substr(lower(label), 1, 1) as lower_char
+from hj_labels
+where upper(label) = lpad('3', 120, 'X') or lower(label) = lpad('42', 120, 'x');
+
+select count(*) as matched from hj_labels a, hj_labels b
+where (upper(b.label) = lpad('3', 120, 'X') or lower(b.label) = lpad('42', 120, 'x'))
+  and upper(a.label) = upper(b.label);
+
+drop table hj_labels purge;
+
 DROP TABLE hj_expr_keys PURGE;

@@ -489,9 +489,6 @@ other            .
 
 %%
 
- /* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
- /*$$include "scan-dialect-rule.l"*/
-
 {whitespace_only}    {
                     /* ignore */
                 }
@@ -520,6 +517,9 @@ other            .
                         LEX_RETURN_IFERR(addlit(yytext, yyleng, yyscanner));
                     }
         }
+
+ /* Comment openers must win ties with dialect-specific operator rules. */
+ /*$$include "scan-dialect-rule.l"*/
 
 <xc>{xcstart}    {
                     if (!COMMENT_DELIMITER_ESCAPED())

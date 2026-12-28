@@ -397,6 +397,56 @@ COUNT(*)
 1 rows fetched.
 
 SQL>
+SQL> -- The same expressions occupy opposite positions in the two OR branches.
+SQL> create table hj_labels (label varchar(200));
+
+Succeed.
+
+SQL> insert into hj_labels select lpad(to_char(k), 120, 'x') from hj_expr_keys;
+
+8192 rows affected.
+
+SQL> create index hj_upper_idx on hj_labels(upper(label), lower(label));
+
+Succeed.
+
+SQL> create index hj_lower_idx on hj_labels(lower(label), upper(label));
+
+Succeed.
+
+SQL> analyze table hj_labels compute statistics;
+
+Succeed.
+
+SQL>
+SQL> select substr(upper(label), 1, 1) as upper_char, substr(lower(label), 1, 1) as lower_char
+  2 from hj_labels
+  3 where upper(label) = lpad('3', 120, 'X') or lower(label) = lpad('42', 120, 'x');
+
+UPPER_CHAR                                                       LOWER_CHAR
+---------------------------------------------------------------- ----------------------------------------------------------------
+X                                                                x
+X                                                                x
+
+2 rows fetched.
+
+SQL>
+SQL> select count(*) as matched from hj_labels a, hj_labels b
+  2 where (upper(b.label) = lpad('3', 120, 'X') or lower(b.label) = lpad('42', 120, 'x'))
+  3   and upper(a.label) = upper(b.label);
+
+MATCHED
+--------------------
+2
+
+1 rows fetched.
+
+SQL>
+SQL> drop table hj_labels purge;
+
+Succeed.
+
+SQL>
 SQL> DROP TABLE hj_expr_keys PURGE;
 
 Succeed.

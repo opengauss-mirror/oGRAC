@@ -53,6 +53,8 @@ select a%-- the second minus starts a comment
 select a%-- comment consumes both minus signs
 b as comment_minus from bison_operator_sign_tab order by id;
 
+select abs(arg=>/* signed value */-13) as named_abs, abs(arg=>/**/+7) as empty_comment from sys_dummy;
+
 -- PL expressions also use the common scanner rules.
 set serveroutput on;
 call dbe_output.print_line(message=>-2+3*4);

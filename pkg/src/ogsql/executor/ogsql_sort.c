@@ -18,7 +18,8 @@
 /* Only a single base table can be the target of WHERE CURRENT OF. */
 static inline rowid_t *sql_sort_cursor_rowid(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan)
 {
-    if (stmt->cursor_info.type != PL_EXPLICIT_CURSOR || plan->type != PLAN_NODE_QUERY_SORT ||
+    if (stmt->cursor_info.type != PL_EXPLICIT_CURSOR ||
+        (plan->type != PLAN_NODE_QUERY_SORT && plan->type != PLAN_NODE_WINDOW_SORT) ||
         cursor->table_count != 1 || cursor->tables[0].table->type != NORMAL_TABLE ||
         !cursor->tables[0].table->for_update) {
         return NULL;
@@ -81,8 +82,10 @@ static status_t sql_cmp_with_top_row(mtrl_context_t *ogx, uint32 seg_id, mtrl_ro
 }
 
 /* Keep the materialized result locator last for mtrl_fetch_sort, after the optional base ROWID. */
-static status_t sql_finish_query_sort_row(char *sort_buf, mtrl_rowid_t rid, const rowid_t *rowid)
+status_t sql_finish_sort_row(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan, char *sort_buf,
+    mtrl_rowid_t rid)
 {
+    const rowid_t *rowid = sql_sort_cursor_rowid(stmt, cursor, plan);
     row_head_t *row = (row_head_t *)sort_buf;
     uint32 size = row->size + sizeof(mtrl_rowid_t) + (rowid == NULL ? 0 : KNL_ROWID_LEN);
     if (size > OG_MAX_ROW_SIZE) {
@@ -259,7 +262,7 @@ static inline status_t sql_insert_sort_row(sql_stmt_t *stmt, sql_cursor_t *curso
 
     OG_RETURN_IFERR(mtrl_insert_row(&stmt->mtrl, cursor->mtrl.rs.sid, buf, &rid));
 
-    OG_RETURN_IFERR(sql_finish_query_sort_row(sort_buf, rid, sql_sort_cursor_rowid(stmt, cursor, plan)));
+    OG_RETURN_IFERR(sql_finish_sort_row(stmt, cursor, plan, sort_buf, rid));
     OG_RETURN_IFERR(sql_mtrl_insert_sort_row(&stmt->mtrl, cursor->mtrl.sort.sid, sort_buf, rowid_list));
 
     return OG_SUCCESS;
@@ -373,7 +376,7 @@ status_t sql_mtrl_query_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t
         }
 
         if (sql_make_query_sort_key(stmt, cursor, plan->query_sort.items, buf) != OG_SUCCESS ||
-            sql_finish_query_sort_row(buf, rid, sql_sort_cursor_rowid(stmt, cursor, plan)) != OG_SUCCESS) {
+            sql_finish_sort_row(stmt, cursor, plan, buf, rid) != OG_SUCCESS) {
             OGSQL_RESTORE_STACK(stmt);
             status = OG_ERROR;
             break;

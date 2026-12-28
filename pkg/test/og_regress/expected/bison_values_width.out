@@ -10,13 +10,21 @@ Succeed.
 
 SQL> insert into bison_values_width (a, b) values (1, 10), (2); --error
 
-OG-00601, [1:55]Sql syntax error: number of arguments in expressions is not uniform
+OG-00601, [1:57]Sql syntax error: number of arguments in expressions is not uniform
 SQL> insert into bison_values_width values (3, 30), (4, 40, 41); --error
 
-OG-00601, [1:48]Sql syntax error: number of arguments in expressions is not uniform
+OG-00601, [1:54]Sql syntax error: number of arguments in expressions is not uniform
 SQL> insert into bison_values_width values (5, 50), (6, 60), (7); --error
 
-OG-00601, [1:57]Sql syntax error: number of arguments in expressions is not uniform
+OG-00601, [1:59]Sql syntax error: number of arguments in expressions is not uniform
+SQL> insert into bison_values_width values (10, 11),
+  2     (12); --error
+
+OG-00601, [2:4]Sql syntax error: number of arguments in expressions is not uniform
+SQL> insert into bison_values_width values (13, 14),
+  2     (15, 16, 17); --error
+
+OG-00601, [2:8]Sql syntax error: number of arguments in expressions is not uniform
 SQL> select count(*) as row_count from bison_values_width;
 
 ROW_COUNT

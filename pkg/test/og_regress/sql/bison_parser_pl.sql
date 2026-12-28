@@ -1311,6 +1311,25 @@ end;
 /
 select id from bison_pl_cursor_attr_t order by id;
 
+-- The outer sort reverses the window order. Both operations must target the fetched base row.
+savepoint before_window_dml;
+declare
+    cursor c is select id, row_number() over (order by id desc)
+        from bison_pl_cursor_attr_t order by id for update;
+    n int;
+    pos int;
+begin
+    open c;
+    fetch c into n, pos;
+    update bison_pl_cursor_attr_t set note = to_char(pos) where current of c;
+    fetch c into n, pos;
+    delete from bison_pl_cursor_attr_t where current of c;
+    close c;
+end;
+/
+select id, note from bison_pl_cursor_attr_t order by id;
+rollback to before_window_dml;
+
 declare
     cursor c is select id from bison_pl_cursor_attr_t order by id desc for update;
     rc sys_refcursor;

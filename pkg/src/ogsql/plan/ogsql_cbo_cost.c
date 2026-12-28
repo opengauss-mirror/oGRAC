@@ -4957,6 +4957,82 @@ static void match_conds_to_index(plan_assist_t *pa, sql_table_t *table, index_t 
     }
 }
 
+static inline bool32 sql_is_covering_func_index(sql_table_t *table)
+{
+    return table->scan_mode == SCAN_MODE_INDEX && INDEX_ONLY_SCAN(table->scan_flag) && table->index->is_func;
+}
+
+static inline double sql_concat_branch_cost(sql_table_t *table, sql_table_t *branch)
+{
+    return branch->cost + table->card * (CBO_DEFAULT_CPU_HASH_BUILD_COST + CBO_DEFAULT_CPU_HASH_CALC_COST);
+}
+
+/* Hash materialization needs the base columns, even when an index covers all expressions. */
+static status_t sql_adjust_hash_scan(plan_assist_t *pa, sql_table_t *table, bool32 direct)
+{
+    if (direct) {
+        CM_CLEAN_FLAG(table->scan_flag, RBO_INDEX_SORT_FLAG);
+    }
+    if (!sql_is_covering_func_index(table)) {
+        return OG_SUCCESS;
+    }
+
+    CM_CLEAN_FLAG(table->scan_flag, RBO_INDEX_ONLY_FLAG);
+    table->index_ffs = OG_FALSE;
+    sql_stmt_t *stmt = pa->stmt;
+    dc_entity_t *entity = DC_ENTITY(&table->entry->dc);
+    /* Keep ordered scans needed by a child join and the individual ranges of an OR scan. */
+    if (table->index_full_scan && (direct || table->scan_flag == RBO_INDEX_NONE_FLAG) &&
+        table->sub_tables == NULL && !table->is_sub_table) {
+        cond_tree_t *saved = pa->cond;
+        pa->cond = table->cond;
+        table->scan_mode = SCAN_MODE_TABLE_FULL;
+        table->index = NULL;
+        table->index_full_scan = OG_FALSE;
+        table->startup_cost = 0;
+        table->cost = sql_seq_scan_cost(stmt, pa, entity, table);
+        pa->cond = saved;
+        return OG_SUCCESS;
+    }
+
+    index_t *index = DC_TABLE_INDEX(&entity->table, table->index->slot);
+    cbo_index_choose_assist_t ca = { .index = table->index, .scan_flag = table->scan_flag };
+    galist_t *idx_cond_array[OG_MAX_INDEX_COLUMNS];
+    bool32 matched = OG_FALSE;
+    OGSQL_SAVE_STACK(stmt);
+    RET_AND_RESTORE_STACK_IFERR(init_idx_cond_array(stmt, idx_cond_array), stmt);
+    if (table->cond != NULL && table->cond->root != NULL) {
+        match_conds_to_index(pa, table, index, table->cond->root, idx_cond_array, &matched);
+    }
+    table->cost = sql_estimate_index_scan_cost(stmt, &ca, entity, index, idx_cond_array, NULL, table);
+    table->startup_cost = ca.startup_cost;
+    OGSQL_RESTORE_STACK(stmt);
+    return OG_SUCCESS;
+}
+
+status_t sql_adjust_hash_build_scans(plan_assist_t *pa, sql_join_node_t *leaf, bool32 direct)
+{
+    sql_table_t *table = TABLE_OF_JOIN_LEAF(leaf);
+    bool32 recost = sql_is_covering_func_index(table);
+    double cost = table->cost;
+    double startup = table->startup_cost;
+    OG_RETURN_IFERR(sql_adjust_hash_scan(pa, table, direct));
+    if (table->sub_tables != NULL) {
+        /* The first scan also carries the cost of the other branches and concatenation. */
+        for (uint32 i = 0; i < table->sub_tables->count; i++) {
+            sql_table_t *sub = cm_galist_get(table->sub_tables, i);
+            double old_cost = sub->cost;
+            OG_RETURN_IFERR(sql_adjust_hash_scan(pa, sub, direct));
+            table->cost += recost ? sql_concat_branch_cost(table, sub) : sub->cost - old_cost;
+        }
+    }
+    if (cost != table->cost || startup != table->startup_cost) {
+        leaf->cost.cost = CBO_COST_SAFETY_RET(table->cost);
+        leaf->cost.startup_cost = CBO_COST_SAFETY_RET(table->startup_cost);
+    }
+    return OG_SUCCESS;
+}
+
 static bool32 match_cond_to_table_col(plan_assist_t *pa, sql_table_t *table, cmp_node_t *cmp, uint32 column_count,
     uint32 *id)
 {
@@ -6034,8 +6110,7 @@ void cbo_try_choose_multi_index(sql_stmt_t *stmt, plan_assist_t *pa, sql_table_t
          * and the concatenate operation.
          */
         if (left_table->sub_tables != NULL) {
-            left_table->cost += right_table->cost + table->card *
-                (CBO_DEFAULT_CPU_HASH_BUILD_COST + CBO_DEFAULT_CPU_HASH_CALC_COST);
+            left_table->cost += sql_concat_branch_cost(table, right_table);
         }
 
         if (table->cost > left_table->cost) {
