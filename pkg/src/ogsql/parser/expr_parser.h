@@ -75,6 +75,7 @@ typedef struct st_type_word {
     };
     int array_size;
     bool8 is_array;
+    bool8 is_unsigned;
     bool32 name_sensitive;
     bool32 name_sensitive_set;
 } type_word_t;
@@ -330,6 +331,7 @@ status_t sql_generate_expr(expr_tree_t *expr);
 status_t sql_parse_typmode(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword);
 status_t sql_parse_datatype(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword);
 status_t sql_parse_datatype_typemode(lex_t *lex, pmode_t pmod, typmode_t *typmod, word_t *typword, word_t *tword);
+datatype_wid_t sql_bison_unsigned_integer(uint32 id);
 status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword);
 status_t sql_parse_case_expr(sql_stmt_t *stmt, word_t *word, expr_node_t *node);
 status_t sql_parse_datetime_precision_bison(galist_t *typemode, source_location_t loc, int32 *val_int32,

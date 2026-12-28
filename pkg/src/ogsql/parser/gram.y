@@ -429,7 +429,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <cond_node> cond_node positioned_cond
 %type <cond_tree> where_clause where_or_current_clause cond_tree_expr having_clause opt_merge_where_condition
 %type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength DialectAType
-                  ConstDatetime ConstInterval JsonType SignedInteger func_type
+                  ConstDatetime ConstInterval JsonType IntegerType func_type
 %type <type_word> opt_column_type
 %type <timezone_type> opt_timezone
 %type <trim_list> trim_list trim_args
@@ -7218,21 +7218,38 @@ opt_signed:
 /*
  * SQL numeric data types
  */
-Numeric:     NoSignedInteger
+IntegerType: NoSignedInteger            { $$ = $1; }
+            | BIGINT
+                {
+                    BISON_ABORT_IFERR(make_type_word(yyscanner, &$$, "bigint", NULL, @1.loc));
+                }
+        ;
+
+Numeric:    IntegerType %prec TYPE_NAME_END  { $$ = $1; }
+            | IntegerType opt_signed
                 {
                     $$ = $1;
+                    $$->is_unsigned = !$2;
                 }
-            | BIGINT %prec TYPE_NAME_END
+            | IDENT opt_signed
                 {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, "bigint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
+                    /* Quoted names and aliases such as SHORT reach the grammar as identifiers. */
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    word_t word = { 0 };
+                    cm_str2text($1, &word.text.value);
+                    bool32 matched = lex_try_match_datatype_bison(&word, stmt->session->dbcompatibility) == OG_SUCCESS;
+                    /* The native type check rejects UBIGINT before it examines a trailing qualifier. */
+                    if (matched && word.id == DTYP_UBIGINT && USE_NATIVE_DATATYPE) {
+                        OG_SRC_THROW_ERROR(@1.loc, ERR_CAPABILITY_NOT_SUPPORT, "datatype");
+                        YYABORT;
                     }
-                    $$ = type;
-                }
-            | SignedInteger
-                {
-                    $$ = $1;
+                    if (!matched || sql_bison_unsigned_integer(word.id) == DTYP__SIZE_) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, "unexpected %s",
+                            $2 ? "SIGNED" : "UNSIGNED");
+                        YYABORT;
+                    }
+                    BISON_ABORT_IFERR(make_type_word(yyscanner, &$$, $1, NULL, @1.loc));
+                    $$->is_unsigned = !$2;
                 }
             | BINARY_DOUBLE
                 {
@@ -7352,64 +7369,6 @@ NoSignedInteger:  INT_P %prec TYPE_NAME_END
                 {
                     type_word_t *type = NULL;
                     if (make_type_word(yyscanner, &type, "binary_bigint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-        ;
-
-SignedInteger:  INT_P opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "int" : "uint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | INTEGER opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "int" : "uint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | SMALLINT opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "smallint" : "usmallint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | BINARY_INTEGER opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "binary_integer" : "binary_uint32", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | TINYINT opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "tinyint" : "utinyint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | BINARY_BIGINT opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "binary_bigint" : "ubigint", NULL, @1.loc) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("make type failed");
-                    }
-                    $$ = type;
-                }
-            | BIGINT opt_signed
-                {
-                    type_word_t *type = NULL;
-                    if (make_type_word(yyscanner, &type, $2 ? "bigint" : "ubigint", NULL, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("make type failed");
                     }
                     $$ = type;
@@ -7661,7 +7620,7 @@ ColId:      IDENT                   { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE
 
 /* Type/function identifier --- names that can be type or function names.
  */
-type_function_name:    IDENT                        { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
+type_function_name:    IDENT %prec TYPE_NAME_END    { BISON_SQL_NAME($$, $1, @1.offset, OG_FALSE); }
                        | unreserved_keyword         { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
     ;
 

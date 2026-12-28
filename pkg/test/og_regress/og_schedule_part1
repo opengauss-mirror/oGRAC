@@ -81,6 +81,9 @@ test: og_order_by_down
 test: og_aggr_down
 test: bison_parser_datatype1
 test: bison_parser_datatype2
+test: bison_short_sign
+test: bison_quoted_int
+test: add_quoted_type
 test: og_rowid_insert
 test: bison_parser_dcl
 test: bison_object_privileges

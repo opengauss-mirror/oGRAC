@@ -1840,10 +1840,36 @@ static status_t sql_parse_native_typmod_bison(char *user, type_word_t *type, pmo
     }
 }
 
+/* Match the integer suffixes handled by lex_match_datatype, including the distinct binary types. */
+datatype_wid_t sql_bison_unsigned_integer(uint32 id)
+{
+    switch (id) {
+        case DTYP_TINYINT:
+            return DTYP_UTINYINT;
+        case DTYP_SMALLINT:
+            return DTYP_USMALLINT;
+        case DTYP_INTEGER:
+            return DTYP_UINTEGER;
+        case DTYP_BIGINT:
+            return DTYP_UBIGINT;
+        case DTYP_BINARY_INTEGER:
+            return DTYP_BINARY_UINTEGER;
+        case DTYP_BINARY_BIGINT:
+            return DTYP_BINARY_UBIGINT;
+        default:
+            return DTYP__SIZE_;
+    }
+}
+
 status_t sql_parse_typmode_bison(char *user, type_word_t *type, pmode_t pmod, typmode_t *typmod, word_t *typword)
 {
     status_t status;
     typmode_t tmode = { 0 };
+
+    typword->loc = type->loc;
+    if (type->is_unsigned) {
+        typword->id = sql_bison_unsigned_integer(typword->id);
+    }
 
     if (USE_NATIVE_DATATYPE) {
         status = sql_parse_native_typmod_bison(user, type, pmod, &tmode, typword);
