@@ -28,6 +28,59 @@ SQL> commit;
 Succeed.
 
 SQL>
+SQL> -- A keyword following an integer must not lose its first letter to a size suffix.
+SQL> select id from bison_operator_sign_tab group by id having 895778763between 0and 878877 order by id;
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> select id from bison_operator_sign_tab group by id having 895778763not between 0and 878877 order by id;
+
+ID
+------------
+1
+2
+
+2 rows fetched.
+
+SQL> select count(*) as in_range from sys_dummy where 2147483648BeTwEeN 0 and 2147483648;
+
+IN_RANGE
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select case when 1=1then 7 else 0 end as val from sys_dummy where 1=1group by dummy;
+
+VAL
+------------
+7
+
+1 rows fetched.
+
+SQL> select 1 as val from sys_dummy where 1=1minus select 2 from sys_dummy;
+
+VAL
+------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) from sys_dummy where 1between0 and 2; --error
+
+OG-00601, [1:38]Sql syntax error: unexpected B
+SQL> create table bison_size_suffix (id int) storage (initial 65536B next 64K maxsize 1M);
+
+Succeed.
+
+SQL> drop table bison_size_suffix purge;
+
+Succeed.
+
+SQL>
 SQL> -- Unary signs on either side of each operator, including NULL operands.
 SQL> select a%-b as rhs_minus, a%+b as rhs_plus, -a%b as lhs_minus, -a%-b as both_minus
   2 from bison_operator_sign_tab order by id;

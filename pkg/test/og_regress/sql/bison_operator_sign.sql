@@ -8,6 +8,16 @@ insert into bison_operator_sign_tab values (1, 1, 2, 3, -2, -3);
 insert into bison_operator_sign_tab values (2, null, null, null, null, null);
 commit;
 
+-- A keyword following an integer must not lose its first letter to a size suffix.
+select id from bison_operator_sign_tab group by id having 895778763between 0and 878877 order by id;
+select id from bison_operator_sign_tab group by id having 895778763not between 0and 878877 order by id;
+select count(*) as in_range from sys_dummy where 2147483648BeTwEeN 0 and 2147483648;
+select case when 1=1then 7 else 0 end as val from sys_dummy where 1=1group by dummy;
+select 1 as val from sys_dummy where 1=1minus select 2 from sys_dummy;
+select count(*) from sys_dummy where 1between0 and 2; --error
+create table bison_size_suffix (id int) storage (initial 65536B next 64K maxsize 1M);
+drop table bison_size_suffix purge;
+
 -- Unary signs on either side of each operator, including NULL operands.
 select a%-b as rhs_minus, a%+b as rhs_plus, -a%b as lhs_minus, -a%-b as both_minus
 from bison_operator_sign_tab order by id;
