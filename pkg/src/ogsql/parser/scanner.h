@@ -195,6 +195,7 @@ typedef struct column_parse_info {
     text_t owner;
     text_t table;
     text_t col_name;
+    source_location_t loc;
 } column_parse_info;
 
 typedef struct swcb_clause {

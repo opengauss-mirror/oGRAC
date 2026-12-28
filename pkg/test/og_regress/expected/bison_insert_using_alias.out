@@ -1,0 +1,114 @@
+
+
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL> create table bison_using_src (id int);
+
+Succeed.
+
+SQL> create table bison_using_dst (id int);
+
+Succeed.
+
+SQL> insert into bison_using_src values (1), (2);
+
+2 rows affected.
+
+SQL> insert into bison_using_dst using select id from bison_using_src;
+
+2 rows affected.
+
+SQL> select count(*) as cnt, sum(id) as total from bison_using_dst;
+
+CNT                  TOTAL
+-------------------- --------------------
+2                    3
+
+1 rows fetched.
+
+SQL> delete from bison_using_dst;
+
+2 rows affected.
+
+SQL> insert into bison_using_dst using select id from bison_using_src union all select id from bison_using_src;
+
+4 rows affected.
+
+SQL> select count(*) as cnt, sum(id) as total from bison_using_dst;
+
+CNT                  TOTAL
+-------------------- --------------------
+4                    6
+
+1 rows fetched.
+
+SQL> delete from bison_using_dst;
+
+4 rows affected.
+
+SQL> insert into bison_using_dst using with src as (select id from bison_using_src union all select id from bison_using_src) select id from src;
+
+4 rows affected.
+
+SQL> select count(*) as cnt, sum(id) as total from bison_using_dst;
+
+CNT                  TOTAL
+-------------------- --------------------
+4                    6
+
+1 rows fetched.
+
+SQL> delete from bison_using_dst;
+
+4 rows affected.
+
+SQL> insert into bison_using_dst as using (using.id) values (3);
+
+1 rows affected.
+
+SQL> replace into bison_using_dst using select 4 from sys_dummy;
+
+1 rows affected.
+
+SQL> merge into bison_using_dst using bison_using_src s on (bison_using_dst.id = s.id)
+  2 when not matched then insert (id) values (s.id);
+
+2 rows affected.
+
+SQL> insert into bison_using_dst using (using.id) select 5 from sys_dummy;
+
+1 rows affected.
+
+SQL> insert into bison_using_dst (using.id) select 6 from sys_dummy;
+
+OG-00601, [1:30]Sql syntax error: invalid column name
+SQL> select id from bison_using_dst order by id;
+
+ID
+------------
+1
+2
+3
+4
+5
+
+5 rows fetched.
+
+SQL> insert into bison_using_dst d using select id from bison_using_src;
+
+OG-00601, [1:31]Sql syntax error: SELECT or VALUES or WITH or '(' expected but USING found
+SQL> drop table bison_using_dst purge;
+
+Succeed.
+
+SQL> drop table bison_using_src purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

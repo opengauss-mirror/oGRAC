@@ -1,0 +1,24 @@
+alter system set use_bison_parser = true scope=memory;
+create table bison_using_src (id int);
+create table bison_using_dst (id int);
+insert into bison_using_src values (1), (2);
+insert into bison_using_dst using select id from bison_using_src;
+select count(*) as cnt, sum(id) as total from bison_using_dst;
+delete from bison_using_dst;
+insert into bison_using_dst using select id from bison_using_src union all select id from bison_using_src;
+select count(*) as cnt, sum(id) as total from bison_using_dst;
+delete from bison_using_dst;
+insert into bison_using_dst using with src as (select id from bison_using_src union all select id from bison_using_src) select id from src;
+select count(*) as cnt, sum(id) as total from bison_using_dst;
+delete from bison_using_dst;
+insert into bison_using_dst as using (using.id) values (3);
+replace into bison_using_dst using select 4 from sys_dummy;
+merge into bison_using_dst using bison_using_src s on (bison_using_dst.id = s.id)
+when not matched then insert (id) values (s.id);
+insert into bison_using_dst using (using.id) select 5 from sys_dummy;
+insert into bison_using_dst (using.id) select 6 from sys_dummy;
+select id from bison_using_dst order by id;
+insert into bison_using_dst d using select id from bison_using_src;
+drop table bison_using_dst purge;
+drop table bison_using_src purge;
+alter system set use_bison_parser = false scope=memory;

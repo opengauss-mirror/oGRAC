@@ -122,7 +122,8 @@ typedef struct st_pl_bison_trigger_events {
 static void base_yyerror(YYLTYPE *yylloc, core_yyscan_t yyscanner,
                          const char *msg);
 static status_t bison_init_rank_sort_items(sql_stmt_t *stmt, expr_node_t *node);
-static status_t column_list_to_column_pairs(sql_stmt_t *stmt, galist_t *colname_list, galist_t **pairs);
+static bool32 insert_column_matches_target(const column_parse_info *column, const sql_table_t *table);
+static status_t column_list_to_column_pairs(sql_stmt_t *stmt, galist_t *colname_list, sql_insert_t *insert_ctx);
 static status_t make_type_word(core_yyscan_t yyscanner, type_word_t **type, char *str,
     galist_t *typemode, source_location_t loc);
 static status_t make_type_modifiers(core_yyscan_t yyscanner, galist_t **list, int64 val, source_location_t loc);
@@ -394,13 +395,16 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                func_arg_expr func_arg_value func_arg_list expr_elem_list func_expr_common_subexpr substr_list multi_expr_list
                expr_or_implicit_row json_array_args json_array_arg_item json_object_args json_object_arg_item
                pl_call_expr
-%type <table>  insert_target qualified_name delete_target_name delete_target_base relation_expr table_func json_table
+%type <table>  insert_target dml_target qualified_name delete_target_name delete_target_base relation_expr
+               table_func json_table
 %type <table>  snapshot_relation snapshot_table table_source pivot_table
 %type <str> opt_snapshot_alias
 %type <keyword> snapshot_alias_keyword
 %type <boolean> snapshot_partition_for
 %type <case_pair> when_expr_clause when_cond_clause
-%type <column> insert_column_item
+%type <list>   merge_column_list
+%type <column> insert_column_item insert_target_column
+%type <str>    using_name insert_using_alias
 %type <cmp_type> quantified_compare_op
 %type <table_attr> table_attr
 %type <column_attr> column_attr_cons column_attr
@@ -1060,11 +1064,7 @@ insert_body:
             }
             for (uint32 i = 0; i < insert_context->pairs->count; i++) {
                 column = (column_parse_info*)cm_galist_get(columns, i);
-                if (column->owner.str != NULL && !cm_text_equal_ins(&column->owner, &insert_context->table->user.value)) {
-                    parser_yyerror("invalid column name");
-                }
-                if ((column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_context->table->name.value)) &&
-                    (column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_context->table->alias.value))) {
+                if (!insert_column_matches_target(column, insert_context->table)) {
                     parser_yyerror("invalid column name");
                 }
 
@@ -1107,7 +1107,7 @@ insert_body:
             }
             insert_context->flags |= INSERT_COLS_SPECIFIED;
             insert_context->table = $5;
-            if (column_list_to_column_pairs(stmt, $7, &insert_context->pairs)) {
+            if (column_list_to_column_pairs(stmt, $7, insert_context)) {
                 parser_abort_or_yyerror("create column pairs failed.");
             }
             insert_context->select_ctx = $9;
@@ -1157,11 +1157,7 @@ insert_body:
             }
             for (uint32 i = 0; i < insert_context->pairs->count; i++) {
                 column = (column_parse_info*)cm_galist_get(columns, i);
-                if (column->owner.str != NULL && !cm_text_equal_ins(&column->owner, &insert_context->table->user.value)) {
-                    parser_yyerror("invalid column name");
-                }
-                if ((column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_context->table->name.value)) &&
-                    (column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_context->table->alias.value))) {
+                if (!insert_column_matches_target(column, insert_context->table)) {
                     parser_yyerror("invalid column name");
                 }
 
@@ -1228,7 +1224,7 @@ insert_body:
             }
             insert_context->flags |= INSERT_COLS_SPECIFIED;
             insert_context->table = $5;
-            if (column_list_to_column_pairs(stmt, $7, &insert_context->pairs)) {
+            if (column_list_to_column_pairs(stmt, $7, insert_context)) {
                 parser_abort_or_yyerror("create column pairs failed.");
             }
             insert_context->select_ctx = $9;
@@ -1429,11 +1425,7 @@ all_insert_into:
             }
             for (uint32 i = 0; i < into_item->pairs->count; i++) {
                 column = (column_parse_info*)cm_galist_get(columns, i);
-                if (column->owner.str != NULL && !cm_text_equal_ins(&column->owner, &into_item->table->user.value)) {
-                    parser_yyerror("invalid column name");
-                }
-                if ((column->table.str != NULL && !cm_text_equal_ins(&column->table, &into_item->table->name.value)) &&
-                    (column->table.str != NULL && !cm_text_equal_ins(&column->table, &into_item->table->alias.value))) {
+                if (!insert_column_matches_target(column, into_item->table)) {
                     parser_yyerror("invalid column name");
                 }
 
@@ -1445,18 +1437,33 @@ all_insert_into:
         }
 
 insert_column_list:
-        insert_column_item
+        insert_target_column
         {
             galist_t *list = NULL;
             BISON_ABORT_IFERR(sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &list));
             BISON_ABORT_IFERR(cm_galist_insert(list, $1));
             $$ = list;
         }
-        | insert_column_list ',' insert_column_item
+        | insert_column_list ',' insert_target_column
         {
             galist_t *list = $1;
             BISON_ABORT_IFERR(cm_galist_insert(list, $3));
             $$ = list;
+        }
+        ;
+
+/* Only target column lists can qualify a column with the USING alias. */
+insert_target_column:
+        insert_column_item
+        | using_name '.' ColId
+        {
+            sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+            column_parse_info *column = NULL;
+            BISON_ABORT_IFERR(sql_alloc_mem(stmt->context, sizeof(column_parse_info), (void **)&column));
+            column->loc = @1.loc;
+            BISON_ABORT_IFERR(sql_bison_copy_cstr_if_present(stmt, $1, &column->table));
+            BISON_ABORT_IFERR(sql_bison_copy_cstr_if_present(stmt, $3, &column->col_name));
+            $$ = column;
         }
         ;
 
@@ -1468,6 +1475,7 @@ insert_column_item:
                     if (sql_alloc_mem(stmt->context, sizeof(column_parse_info), (void **)&column) != OG_SUCCESS) {
                         parser_abort_or_yyerror("init list failed");
                     }
+                    column->loc = @1.loc;
                     if ($2 == NULL) {
                         if (sql_bison_copy_cstr_if_present(stmt, $1, &column->col_name) != OG_SUCCESS) {
                             parser_abort_or_yyerror("copy column name failed");
@@ -1726,24 +1734,33 @@ alias_without_as:
         | unreserved_keyword        { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
         ;
 
-insert_target:
-        qualified_name          %prec UMINUS
+/* MERGE needs USING to introduce its source, not to name its target. */
+dml_target:
+        qualified_name %prec UMINUS
+        | qualified_name alias_clause
         {
+            $1->alias.value.str = $2;
+            $1->alias.value.len = strlen($2);
             $$ = $1;
         }
-        | qualified_name alias_without_as
+    ;
+
+using_name:
+        USING                       { BISON_SQL_NAME($$, $1, @1.offset, OG_TRUE); }
+    ;
+
+insert_using_alias:
+        using_name
+        | AS using_name             { $$ = $2; }
+    ;
+
+insert_target:
+        dml_target
+        | qualified_name insert_using_alias
         {
-            sql_table_t *table = $1;
-            table->alias.value.str = $2;
-            table->alias.value.len = strlen($2);
-            $$ = table;
-        }
-        | qualified_name AS ColId
-        {
-            sql_table_t *table = $1;
-            table->alias.value.str = $3;
-            table->alias.value.len = strlen($3);
-            $$ = table;
+            $1->alias.value.str = $2;
+            $1->alias.value.len = strlen($2);
+            $$ = $1;
         }
     ;
 
@@ -8011,8 +8028,24 @@ merge_update:
                 }
         ;
 
+merge_column_list:
+        insert_column_item
+        {
+            galist_t *list = NULL;
+            BISON_ABORT_IFERR(sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &list));
+            BISON_ABORT_IFERR(cm_galist_insert(list, $1));
+            $$ = list;
+        }
+        | merge_column_list ',' insert_column_item
+        {
+            galist_t *list = $1;
+            BISON_ABORT_IFERR(cm_galist_insert(list, $3));
+            $$ = list;
+        }
+        ;
+
 merge_insert:
-            INSERT hint_string '(' insert_column_list ')' values_clause
+            INSERT hint_string '(' merge_column_list ')' values_clause
                 {
                     sql_insert_t *insert_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8108,7 +8141,7 @@ merge_when_list:
         ;
 
 MergeStmt:
-            MERGE hint_string INTO insert_target
+            MERGE hint_string INTO dml_target
             USING table_ref
             ON '(' cond_tree_expr ')'
             merge_when_list
@@ -8198,11 +8231,7 @@ ReplaceStmt:
                     }
                     for (uint32 i = 0; i < insert_ctx->pairs->count; i++) {
                         column = (column_parse_info*)cm_galist_get(columns, i);
-                        if (column->owner.str != NULL && !cm_text_equal_ins(&column->owner, &insert_ctx->table->user.value)) {
-                            parser_yyerror("invalid column name");
-                        }
-                        if ((column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_ctx->table->name.value)) &&
-                            (column->table.str != NULL && !cm_text_equal_ins(&column->table, &insert_ctx->table->alias.value))) {
+                        if (!insert_column_matches_target(column, insert_ctx->table)) {
                             parser_yyerror("invalid column name");
                         }
 
@@ -8233,7 +8262,7 @@ ReplaceStmt:
                     }
                     insert_ctx->table = $4;
                     insert_ctx->flags |= INSERT_COLS_SPECIFIED;
-                    if (column_list_to_column_pairs(stmt, $6, &insert_ctx->pairs)) {
+                    if (column_list_to_column_pairs(stmt, $6, insert_ctx)) {
                         parser_abort_or_yyerror("create column pairs failed.");
                     }
                     insert_ctx->select_ctx = $8;
@@ -19200,15 +19229,28 @@ static status_t bison_prepare_withas_factor(core_yyscan_t yyscanner, char *name,
     return OG_SUCCESS;
 }
 
-static status_t column_list_to_column_pairs(sql_stmt_t *stmt, galist_t *colname_list, galist_t **pairs)
+static bool32 insert_column_matches_target(const column_parse_info *column, const sql_table_t *table)
 {
-    OG_RETURN_IFERR(sql_create_list(stmt, pairs));
+    if (column->owner.str != NULL && !cm_text_equal_ins(&column->owner, &table->user.value)) {
+        return OG_FALSE;
+    }
+    return column->table.str == NULL || cm_text_equal_ins(&column->table, &table->name.value) ||
+        cm_text_equal_ins(&column->table, &table->alias.value);
+}
+
+static status_t column_list_to_column_pairs(sql_stmt_t *stmt, galist_t *colname_list, sql_insert_t *insert_ctx)
+{
+    OG_RETURN_IFERR(sql_create_list(stmt, &insert_ctx->pairs));
 
     column_value_pair_t *pair = NULL;
     column_parse_info *column = NULL;
     for (uint32 i = 0; i < colname_list->count; i++) {
         column = (column_parse_info*)cm_galist_get(colname_list, i);
-        OG_RETURN_IFERR(cm_galist_new(*pairs, sizeof(column_value_pair_t), (pointer_t *)&pair));
+        if (!insert_column_matches_target(column, insert_ctx->table)) {
+            OG_SRC_THROW_ERROR(column->loc, ERR_SQL_SYNTAX_ERROR, "invalid column name");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(cm_galist_new(insert_ctx->pairs, sizeof(column_value_pair_t), (pointer_t *)&pair));
         pair->column_name.value = column->col_name;
     }
     return OG_SUCCESS;
