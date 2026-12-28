@@ -6656,11 +6656,11 @@ func_expr_common_subexpr:
                     expr->root->dis_info.need_distinct = OG_TRUE;
                     $$ = expr;
                 }
-            | GROUP_CONCAT '(' func_arg_list opt_sort_clause opt_separator ')'
+            | GROUP_CONCAT '(' opt_all func_arg_list opt_sort_clause opt_separator ')'
                 {
                     expr_tree_t *expr = NULL;
                     if (sql_create_groupconcat_funccall_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                        &expr, $3, $4, $5, @1.loc) != OG_SUCCESS) {
+                        &expr, $4, $5, $6, @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create group_concat func expr failed");
                     }
                     $$ = expr;
@@ -8208,7 +8208,7 @@ MergeStmt:
         ;
 
 ReplaceStmt:
-            REPLACE hint_string INTO insert_target '(' insert_column_list ')' values_clause
+            REPLACE hint_string opt_into insert_target '(' insert_column_list ')' values_clause
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8248,7 +8248,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target '(' insert_column_list ')' subquery_select
+            | REPLACE hint_string opt_into insert_target '(' insert_column_list ')' subquery_select
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8276,7 +8276,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target values_clause
+            | REPLACE hint_string opt_into insert_target values_clause
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8300,7 +8300,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target subquery_select
+            | REPLACE hint_string opt_into insert_target subquery_select
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -8324,7 +8324,7 @@ ReplaceStmt:
                     }
                     $$ = replace_ctx;
                 }
-            | REPLACE hint_string INTO insert_target SET replace_set_clause_list
+            | REPLACE hint_string opt_into insert_target SET replace_set_clause_list
                 {
                     sql_replace_t *replace_ctx = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
