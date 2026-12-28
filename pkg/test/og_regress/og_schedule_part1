@@ -99,6 +99,7 @@ test: bison_pl_collection_field
 test: bison_pl_missing_record_type
 test: bison_pl_undeclared_assign
 test: bison_pl_trigger_dyn_assign
+test: og_pl_trigger_assignment
 test: bison_pkg_trigger_compat
 test: bison_table_cast_qualified
 test: og_cbo_partition_bounds

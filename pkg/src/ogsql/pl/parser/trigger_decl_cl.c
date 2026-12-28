@@ -25,12 +25,16 @@
 
 status_t plc_verify_trigger_modified_var(pl_compiler_t *compiler, plv_decl_t *decl)
 {
-    pl_entity_t *entity = (pl_entity_t *)compiler->entity;
-    trig_desc_t *trig_desc = &entity->trigger->desc;
-
     if (!PLC_IS_TRIGGER_CONTEXT(compiler)) {
         return OG_SUCCESS;
     }
+
+    pl_entity_t *entity = (pl_entity_t *)compiler->entity;
+    if (entity == NULL || entity->trigger == NULL) {
+        OG_SRC_THROW_ERROR(decl->loc, ERR_GENERIC_INTERNAL_ERROR, "missing trigger metadata");
+        return OG_ERROR;
+    }
+    trig_desc_t *trig_desc = &entity->trigger->desc;
 
     if (decl->trig_type == PLV_OLD_COL) {
         OG_SRC_THROW_ERROR_EX(decl->loc, ERR_PL_SYNTAX_ERROR_FMT,
