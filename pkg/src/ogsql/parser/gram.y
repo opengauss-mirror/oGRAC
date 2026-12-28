@@ -4280,6 +4280,7 @@ target_alias_keyword:
             | COLUMNS     { $$ = "COLUMNS"; }
             | COUNT       { $$ = "COUNT"; }
             | DENSE_RANK  { $$ = "DENSE_RANK"; }
+            | END_P       { $$ = "END"; }
             | ESCAPE      { $$ = "ESCAPE"; }
             | FOLLOWING   { $$ = "FOLLOWING"; }
             | FORMAT      { $$ = "FORMAT"; }
@@ -4298,6 +4299,7 @@ target_alias_keyword:
             | JSONB       { $$ = "JSONB"; }
             | KEY         { $$ = "KEY"; }
             | LEADING     { $$ = "LEADING"; }
+            | NAME_P      { $$ = "NAME"; }
             | OVER_ALIAS  { $$ = "OVER"; }
             | OWNER       { $$ = "OWNER"; }
             | PARTITION   { $$ = "PARTITION"; }
