@@ -1769,12 +1769,12 @@ static status_t sql_group_calc_pivot(group_ctx_t *ogx, const char *new_buf, cons
     return OG_SUCCESS;
 }
 
-#define CHECK_AGGR_RESERVE_SIZE(ra, sz)                                   \
-    do {                                                                  \
-        if (SECUREC_UNLIKELY((sz) + (ra)->head->size > (ra)->max_size)) { \
-            OG_THROW_ERROR(ERR_TOO_MANY_ARRG);                            \
-            return OG_ERROR;                                              \
-        }                                                                 \
+#define CHECK_AGGR_RESERVE_SIZE(ra, sz)                    \
+    do {                                                   \
+        if (SECUREC_UNLIKELY((sz) > (ra)->max_size)) {     \
+            OG_THROW_ERROR(ERR_TOO_MANY_ARRG);             \
+            return OG_ERROR;                               \
+        }                                                  \
     } while (0)
 
 
