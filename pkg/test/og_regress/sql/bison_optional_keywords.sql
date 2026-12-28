@@ -1,5 +1,7 @@
 alter system set use_bison_parser = true scope=memory;
-create table bison_repl_opt (id int primary key, v int);
+-- Use a named unique index to avoid shifting generated constraint names in later tests.
+create table bison_repl_opt (id int not null, v int);
+create unique index bison_repl_opt_uq on bison_repl_opt(id);
 replace bison_repl_opt (id, v) values (1, 10);
 select id, v from bison_repl_opt;
 replace into bison_repl_opt values (1, 11);
