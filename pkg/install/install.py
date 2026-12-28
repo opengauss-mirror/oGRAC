@@ -94,6 +94,8 @@ class Options(object):
         # program running mode
         self.running_mode = OGRACD
 
+        self.single_node = False
+
         # node id, even not in cluster mode, still given value 0
         self.node_id = 0
 
@@ -432,6 +434,7 @@ Common options:
             ogracd: running ogracd in single mode;
             ogracd_in_cluster: running ogracd in cluster mode;
   -N        node id, value is [0, 1]
+  --single-node  register only node0 in CMS, requires -N 0
   -O        only install database program, and omit other optional parameters
   -D        location of the database cluster storage area
   -g        run install script without root privilege,
@@ -520,7 +523,7 @@ def parse_parameter():
         # Parameters are passed into argv. After parsing, they are stored
         # in opts as binary tuples. Unresolved parameters are stored in args.
         opts, args = getopt.getopt(sys.argv[1:],
-                                   "U:R:M:N:OD:Z:C:G:W:cg:sdl:Ppf:m:S:r", ["help", "dbstor", "linktype=", "COMPATIBILITY_MODE="])
+                                   "U:R:M:N:OD:Z:C:G:W:cg:sdl:Ppf:m:S:r", ["help", "dbstor", "linktype=", "COMPATIBILITY_MODE=", "single-node"])
         if args:
             print("Parameter input error: " + str(args[0]))
             exit(1)
@@ -543,6 +546,8 @@ def parse_parameter():
                 g_opts.running_mode = _value.strip()
             elif _key == "-N":
                 g_opts.node_id = int(_value.strip())
+            elif _key == "--single-node":
+                g_opts.single_node = True
             elif _key == "-W":
                 g_opts.white_list = _value.strip()
             elif _key == "-s":
@@ -659,6 +664,9 @@ def check_parameter():
             print(str(ex))
             sys.exit(1)
     # Check running mode
+    if g_opts.single_node and g_opts.node_id != 0:
+        print("--single-node requires node id 0")
+        sys.exit(1)
     if len(g_opts.running_mode) == 0 or g_opts.running_mode.lower() not in VALID_RUNNING_MODE:
         print("Invalid running mode: " + g_opts.running_mode)
         sys.exit(1)
@@ -1694,7 +1702,7 @@ class Installer:
                 self.gssConfigs[_value[0].strip().upper()] = _value[1].strip()
             elif key == "-P":
                 pass  # Compatibility parameter
-            elif key in ["-g", "-l", "-U", "-M", "-W", "-s", "-N", "-d", "-p", "--dbstor", "--linktype"]:
+            elif key in ["-g", "-l", "-U", "-M", "-W", "-s", "-N", "-d", "-p", "--dbstor", "--linktype", "--single-node"]:
                 pass
             elif key == "-f":
                 self.create_db_file = value.strip()
@@ -2836,7 +2844,7 @@ class Installer:
             raise Exception("Can not write the %s, command: %s,"
                             " output: %s" % (conf_file, cmd, stderr))
         size = CLUSTER_SIZE
-        if g_opts.running_mode in [OGRACD]:
+        if g_opts.running_mode in [OGRACD] or g_opts.single_node:
             size = 1
         node_ip = re.split(r"[;,]", self.ogracdConfigs["INTERCONNECT_ADDR"])
         if len(node_ip) == 1:

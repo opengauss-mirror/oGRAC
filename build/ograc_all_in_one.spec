@@ -271,9 +271,9 @@ fi
 
 # RPM 在宿主机使用本地文件系统目录，不传容器模式的 -d，数据和 GCC 目录直接创建在数据目录下。
 # 非容器默认配置不生成地址，且 SHARED_PATH 默认为 +vg1，这里按单节点本地文件系统显式设置。
-# 与非 RPM 本地安装一致，保留第二个占位地址，避免 CMS 将 node0/node1 添加为同一地址和端口。
+# 保留集群建库模板需要的两个地址，--single-node 使 CMS 仅注册 node0。
 python3 install.py -U "${OGDB_USER}:${OGDB_GROUP}" -R "${OGDB_INSTALL_PATH}" -D "${OGDB_DATA_PATH}" \
-    -l "${OGDB_LOG_PATH}" -M %{ogdb_run_mode} -N %{ogdb_node_id} -W 192.168.0.1 -g withoutroot -c \
+    -l "${OGDB_LOG_PATH}" -M %{ogdb_run_mode} --single-node -N %{ogdb_node_id} -W 192.168.0.1 -g withoutroot -c \
     --COMPATIBILITY_MODE=%{ogdb_compatibility} -Z "_SYS_PASSWORD=${SYS_PASSWORD}" -Z SESSIONS=1000 \
     -Z _LOG_LEVEL=255 -Z "INTERCONNECT_ADDR=127.0.0.1;192.168.86.2" -Z LSNR_ADDR=127.0.0.1 \
     -Z "SHARED_PATH=${OGDB_DATA_PATH}/data" -C "SHARED_PATH=${OGDB_DATA_PATH}/data"
