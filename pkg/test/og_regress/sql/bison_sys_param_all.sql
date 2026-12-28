@@ -1107,6 +1107,20 @@ alter system debug mode _MRP_RES_LOGSIZE = 64T; --error
 alter system debug mode _MRP_RES_LOGSIZE = 0;
 select count(*) debug_value_match from dv_debug_parameters
  where name = '_MRP_RES_LOGSIZE' and current_value = '0';
+alter system debug mode _PAGE_PROTECT_CHECK = 0;
+alter system debug mode _PAGE_PROTECT_CHECK = '+0';
+alter system debug mode _PAGE_PROTECT_CHECK = 4; --error
+alter system debug mode _PAGE_PROTECT_CHECK = +0; --error
+select count(*) debug_value_match from dv_debug_parameters
+ where name = '_PAGE_PROTECT_CHECK' and current_value = '0';
+create table t_debug_checkpoint as
+select rpad('a', 1500, 'a') as pad
+from (select level from sys_dummy connect by level <= 64) a
+cross join (select level from sys_dummy connect by level <= 64) b;
+alter system debug mode _PAGE_PROTECT_CHECK = 1;
+alter system checkpoint local;
+alter system debug mode _PAGE_PROTECT_CHECK = 0;
+drop table t_debug_checkpoint purge;
 
 -- ALTER SESSION Bison adapters use the native parameter table and preserve native results.
 alter session set commit_wait = "WAIT";

@@ -2448,6 +2448,7 @@ static const sql_bison_sys_param_verifier_t g_bison_sys_param_verifiers[] = {
     SQL_BISON_PARAM_RANGE("_OPT_CBO_STAT_SAMPLING_LEVEL", sql_bison_verify_uint32_range,
         0, CBO_MAX_DYN_SAMPLING_LEVEL),
     SQL_BISON_PARAM("_OUTER_JOIN_OPTIMIZATION", sql_bison_verify_onoff),
+    SQL_BISON_PARAM("_PAGE_PROTECT_CHECK", sql_bison_extra_als_page_protect_check),
     SQL_BISON_PARAM_RANGE("_PREFETCH_ROWS", sql_bison_verify_uint32_range,
         1, OG_INVALID_ID32),
     SQL_BISON_PARAM_RANGE("_PRIVATE_KEY_LOCKS", sql_bison_verify_uint32_range,

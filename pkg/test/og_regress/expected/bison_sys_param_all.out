@@ -3710,6 +3710,52 @@ DEBUG_VALUE_MATCH
 
 1 rows fetched.
 
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = 0;
+
+Succeed.
+
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = '+0';
+
+Succeed.
+
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = 4; --error
+
+OG-00211, The value of parameter "_PAGE_PROTECT_CHECK" should be in [0, 3]
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = +0; --error
+
+OG-00601, Sql syntax error: Convert uint32 failed, text = +
+SQL> select count(*) debug_value_match from dv_debug_parameters
+  2  where name = '_PAGE_PROTECT_CHECK' and current_value = '0';
+
+DEBUG_VALUE_MATCH
+--------------------
+1
+
+1 rows fetched.
+
+SQL> create table t_debug_checkpoint as
+  2 select rpad('a', 1500, 'a') as pad
+  3 from (select level from sys_dummy connect by level <= 64) a
+  4 cross join (select level from sys_dummy connect by level <= 64) b;
+
+Succeed.
+
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = 1;
+
+Succeed.
+
+SQL> alter system checkpoint local;
+
+Succeed.
+
+SQL> alter system debug mode _PAGE_PROTECT_CHECK = 0;
+
+Succeed.
+
+SQL> drop table t_debug_checkpoint purge;
+
+Succeed.
+
 SQL> 
 SQL> -- ALTER SESSION Bison adapters use the native parameter table and preserve native results.
 SQL> alter session set commit_wait = "WAIT";

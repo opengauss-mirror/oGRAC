@@ -192,6 +192,7 @@ status_t sql_bison_extra_als_ip(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_lob_max_exec_size(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_log_archive_config(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_node_lock_status(SQL_BISON_VERIFY_ARGS);
+status_t sql_bison_extra_als_page_protect_check(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_quorum_any(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_reserved_sql_cursors(SQL_BISON_VERIFY_ARGS);
 status_t sql_bison_extra_als_sql_compat(SQL_BISON_VERIFY_ARGS);
