@@ -429,7 +429,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <cond_node> cond_node positioned_cond
 %type <cond_tree> where_clause where_or_current_clause cond_tree_expr having_clause opt_merge_where_condition
 %type <type_word> GenericType Typename SimpleTypename Numeric NoSignedInteger Character CharacterWithLength CharacterWithoutLength DialectAType
-                  ConstDatetime ConstInterval JsonType IntegerType func_type
+                  ConstDatetime ConstInterval JsonType IntegerType SignedTypeAlias func_type
 %type <type_word> opt_column_type
 %type <timezone_type> opt_timezone
 %type <trim_list> trim_list trim_args
@@ -6574,6 +6574,15 @@ func_expr_common_subexpr:
                     }
                     $$ = expr;
                 }
+            | CAST '(' a_expr AS SignedTypeAlias ')'
+                {
+                    expr_tree_t *expr = NULL;
+                    if (sql_create_cast_convert_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                        &expr, $3, $5, "cast", @1.loc) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("create cast func expr failed");
+                    }
+                    $$ = expr;
+                }
             | CONVERT_P '(' a_expr ',' Typename ')'
                 {
                     expr_tree_t *expr = NULL;
@@ -6588,6 +6597,15 @@ func_expr_common_subexpr:
                     expr_tree_t *expr = NULL;
                     if (sql_create_cast_convert_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
                         &expr, $3, $6, "convert", @1.loc) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("create convert func expr failed");
+                    }
+                    $$ = expr;
+                }
+            | CONVERT_P '(' a_expr ',' SignedTypeAlias ')'
+                {
+                    expr_tree_t *expr = NULL;
+                    if (sql_create_cast_convert_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                        &expr, $3, $5, "convert", @1.loc) != OG_SUCCESS) {
                         parser_abort_or_yyerror("create convert func expr failed");
                     }
                     $$ = expr;
@@ -7322,6 +7340,20 @@ Numeric:    IntegerType %prec TYPE_NAME_END  { $$ = $1; }
                         parser_abort_or_yyerror("make type failed");
                     }
                     $$ = type;
+                }
+        ;
+
+SignedTypeAlias: SIGNED IDENT
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    word_t word = { 0 };
+                    cm_str2text($2, &word.text.value);
+                    bool32 matched = lex_try_match_datatype_bison(&word, stmt->session->dbcompatibility) == OG_SUCCESS;
+                    if (!matched || sql_bison_unsigned_integer(word.id) == DTYP__SIZE_) {
+                        OG_SRC_THROW_ERROR_EX(@2.loc, ERR_SQL_SYNTAX_ERROR, "datatype expected, but got '%s'", $2);
+                        YYABORT;
+                    }
+                    BISON_ABORT_IFERR(make_type_word(yyscanner, &$$, $2, NULL, @2.loc));
                 }
         ;
 
