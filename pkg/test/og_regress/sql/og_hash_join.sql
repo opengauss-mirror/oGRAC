@@ -94,3 +94,23 @@ SELECT COUNT(*)
    AND TO_CHAR(b.k) = TO_CHAR(c.k);
 
 DROP TABLE hj_expr_keys PURGE;
+
+-- Switching drivers after an empty full join input must preserve hash matches.
+CREATE TABLE hj_mixed_p (id INT);
+CREATE TABLE hj_mixed_o (id INT, val INT);
+CREATE TABLE hj_mixed_a (id INT);
+CREATE TABLE hj_mixed_b (id INT);
+INSERT INTO hj_mixed_p SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 32;
+INSERT INTO hj_mixed_o VALUES (1, 10), (1, 20);
+COMMIT;
+
+SELECT COUNT(*) AS total_rows, COUNT(o.val) AS matched_rows, SUM(o.val) AS total_val
+  FROM hj_mixed_p p
+  LEFT JOIN hj_mixed_o o ON o.id = p.id
+  FULL JOIN hj_mixed_a a ON a.id = p.id
+  LEFT JOIN hj_mixed_b b ON b.id = p.id;
+
+DROP TABLE hj_mixed_p PURGE;
+DROP TABLE hj_mixed_o PURGE;
+DROP TABLE hj_mixed_a PURGE;
+DROP TABLE hj_mixed_b PURGE;

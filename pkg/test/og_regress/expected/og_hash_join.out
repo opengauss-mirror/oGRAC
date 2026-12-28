@@ -402,3 +402,63 @@ SQL> DROP TABLE hj_expr_keys PURGE;
 Succeed.
 
 SQL>
+SQL> -- Switching drivers after an empty full join input must preserve hash matches.
+SQL> CREATE TABLE hj_mixed_p (id INT);
+
+Succeed.
+
+SQL> CREATE TABLE hj_mixed_o (id INT, val INT);
+
+Succeed.
+
+SQL> CREATE TABLE hj_mixed_a (id INT);
+
+Succeed.
+
+SQL> CREATE TABLE hj_mixed_b (id INT);
+
+Succeed.
+
+SQL> INSERT INTO hj_mixed_p SELECT LEVEL FROM sys_dummy CONNECT BY LEVEL <= 32;
+
+32 rows affected.
+
+SQL> INSERT INTO hj_mixed_o VALUES (1, 10), (1, 20);
+
+2 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL>
+SQL> SELECT COUNT(*) AS total_rows, COUNT(o.val) AS matched_rows, SUM(o.val) AS total_val
+  2   FROM hj_mixed_p p
+  3   LEFT JOIN hj_mixed_o o ON o.id = p.id
+  4   FULL JOIN hj_mixed_a a ON a.id = p.id
+  5   LEFT JOIN hj_mixed_b b ON b.id = p.id;
+
+TOTAL_ROWS           MATCHED_ROWS         TOTAL_VAL
+-------------------- -------------------- --------------------
+33                   2                    30
+
+1 rows fetched.
+
+SQL>
+SQL> DROP TABLE hj_mixed_p PURGE;
+
+Succeed.
+
+SQL> DROP TABLE hj_mixed_o PURGE;
+
+Succeed.
+
+SQL> DROP TABLE hj_mixed_a PURGE;
+
+Succeed.
+
+SQL> DROP TABLE hj_mixed_b PURGE;
+
+Succeed.
+
+SQL>
