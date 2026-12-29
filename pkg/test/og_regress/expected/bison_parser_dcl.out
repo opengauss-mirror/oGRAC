@@ -168,6 +168,14 @@ SQL> create table bison_lock_t2(id int);
 
 Succeed.
 
+SQL> drop table if exists "bison_lock_lower";
+
+Succeed.
+
+SQL> create table "bison_lock_lower"(id int);
+
+Succeed.
+
 SQL> lock table bison_lock_t1 in share mode;
 
 Succeed.
@@ -185,6 +193,34 @@ SQL> lock table bison_lock_t1 in share mode nowait;
 Succeed.
 
 SQL> -- lock table bison_lock_t1 in exclusive mode wait 10;
+SQL> lock table "bison_lock_lower" in share mode;
+
+Succeed.
+
+SQL> lock table "bison_lock_t1" in share mode;
+
+OG-00843, The table or view SYS.bison_lock_t1 does not exist.
+SQL> lock table "sys"."bison_lock_t1" in share mode;
+
+OG-00843, The table or view SYS.bison_lock_t1 does not exist.
+SQL> lock table "SYS"."bison_lock_t1" in share mode;
+
+OG-00843, The table or view SYS.bison_lock_t1 does not exist.
+SQL> lock table sys."bison_lock_t1" in share mode;
+
+OG-00843, The table or view SYS.bison_lock_t1 does not exist.
+SQL> lock table "BISON_LOCK_T1" in share mode;
+
+Succeed.
+
+SQL> lock table "SYS"."BISON_LOCK_T1" in share mode;
+
+Succeed.
+
+SQL> lock table "sys"."BISON_LOCK_T1" in share mode;
+
+Succeed.
+
 SQL> commit;
 
 Succeed.
@@ -194,6 +230,10 @@ SQL> drop table if exists bison_lock_t1;
 Succeed.
 
 SQL> drop table if exists bison_lock_t2;
+
+Succeed.
+
+SQL> drop table if exists "bison_lock_lower";
 
 Succeed.
 
