@@ -3934,15 +3934,17 @@ status_t dc_load_distribute_rule(knl_session_t *session, dc_context_t *ogx)
 
 static bool32 dc_recycle_precheck(knl_session_t *session, space_t *space, page_id_t entry)
 {
-    datafile_t *df = &session->kernel->db.datafiles[entry.file];
-    if (!SPACE_IS_ONLINE(space) || !space->ctrl->used) {
-        return OG_FALSE;
-    }
-    if (entry.page >= space->head->hwms[df->file_no]) {  // the datafile may be shrinked or dropprd
+    // A partition may not have a segment yet. Validate its entry before looking up the datafile.
+    if (IS_INVALID_PAGID(entry) || !SPACE_IS_ONLINE(space) || !space->ctrl->used || space->head == NULL) {
         return OG_FALSE;
     }
 
-    return OG_TRUE;
+    uint32 file_no = DATAFILE_GET(session, entry.file)->file_no;
+    if (file_no >= OG_MAX_SPACE_FILES) {
+        return OG_FALSE;
+    }
+
+    return entry.page < space->head->hwms[file_no];
 }
 
 static void dc_recycle_compart_heap_segment(knl_session_t *session, part_table_t *part_table,
