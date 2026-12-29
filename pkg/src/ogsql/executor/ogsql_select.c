@@ -714,8 +714,10 @@ status_t sql_fetch_query(sql_stmt_t *stmt, sql_cursor_t *cur, plan_node_t *plan,
         return OG_SUCCESS;
     }
 
-    /* reset cached sequence */
-    sql_reset_sequence(stmt);
+    /* A subquery fetch must not invalidate the sequence values of the current MERGE row. */
+    if (stmt->v_sequences != NULL && stmt->context->type != OGSQL_TYPE_MERGE) {
+        sql_reset_sequence(stmt);
+    }
 
     CM_TRACE_BEGIN;
 

@@ -1,0 +1,133 @@
+SQL> drop table if exists merge_seq_dst purge;
+
+Succeed.
+
+SQL> drop table if exists merge_seq_src purge;
+
+Succeed.
+
+SQL> drop sequence if exists merge_seq;
+
+Succeed.
+
+SQL> create sequence merge_seq start with 100;
+
+Succeed.
+
+SQL> create table merge_seq_dst (id int primary key, k int, n int, v int, m int);
+
+Succeed.
+
+SQL> create table merge_seq_src (k int);
+
+Succeed.
+
+SQL> insert into merge_seq_dst values (1, 1, 0, 0, 0);
+
+1 rows affected.
+
+SQL> insert into merge_seq_src values (1), (2), (3);
+
+3 rows affected.
+
+SQL> commit;
+
+Succeed.
+
+SQL>
+SQL> -- One update and two inserts advance the sequence three times.
+SQL> merge into merge_seq_dst t using merge_seq_src s on (t.k = s.k)
+  2 when matched then update set t.n = s.k
+  3 when not matched then insert (id, k, n, m) values (merge_seq.nextval, s.k, merge_seq.nextval, merge_seq.currval);
+
+3 rows affected.
+
+SQL> select k, n from merge_seq_dst where k = 1;
+
+K            N
+------------ ------------
+1            1
+
+1 rows fetched.
+
+SQL> select count(*) as inserted from merge_seq_dst where k > 1 and id = n and n = m;
+
+INSERTED
+--------------------
+2
+
+1 rows fetched.
+
+SQL> select merge_seq.currval from sys_dummy;
+
+CURRVAL
+--------------------
+102
+
+1 rows fetched.
+
+SQL>
+SQL> -- A scalar subquery must not split one row into two sequence evaluations.
+SQL> merge into merge_seq_dst t using merge_seq_src s on (t.k >= s.k and t.k <= s.k)
+  2 when matched then update set t.n = merge_seq.nextval, t.v = (select 9 from sys_dummy), t.m = merge_seq.nextval
+  3 where s.k > 1;
+
+2 rows affected.
+
+SQL> select count(distinct n) as updated from merge_seq_dst where v = 9 and n = m;
+
+UPDATED
+--------------------
+2
+
+1 rows fetched.
+
+SQL> select merge_seq.currval from sys_dummy;
+
+CURRVAL
+--------------------
+104
+
+1 rows fetched.
+
+SQL> rollback;
+
+Succeed.
+
+SQL>
+SQL> -- Filtered rows consume nothing. CURRVAL alone must not advance the sequence.
+SQL> merge into merge_seq_dst t using merge_seq_src s on (t.k = s.k)
+  2 when matched then update set t.n = merge_seq.currval
+  3 when not matched then insert (id, k) values (s.k, s.k) where s.k < 0;
+
+1 rows affected.
+
+SQL> select n from merge_seq_dst;
+
+N
+------------
+104
+
+1 rows fetched.
+
+SQL> select merge_seq.currval from sys_dummy;
+
+CURRVAL
+--------------------
+104
+
+1 rows fetched.
+
+SQL> drop table merge_seq_dst purge;
+
+Succeed.
+
+SQL> drop table merge_seq_src purge;
+
+Succeed.
+
+SQL> drop sequence merge_seq;
+
+Succeed.
+
+SQL>
