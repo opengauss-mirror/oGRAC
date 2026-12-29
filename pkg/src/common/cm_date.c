@@ -1809,6 +1809,32 @@ static inline void cm_init_nls_params(date_nls_params_t *params)
 static const text_t g_nls_language   = { .len = 17, .str = (char *)"NLS_DATE_LANGUAGE" };
 static const text_t g_nls_territory   = { .len = 13, .str = (char *)"NLS_TERRITORY" };
 
+/* Validate the language even when the timestamp mask contains only numeric fields. */
+static status_t cm_parse_timestamp_nls(const text_t *nls_text, date_nls_params_t *params)
+{
+    text_t key;
+    text_t language;
+
+    cm_split_text(nls_text, '=', 0, &key, &language);
+    cm_trim_text(&key);
+    bool32 is_date_language = cm_text_equal_ins(&key, &g_nls_language);
+    if (language.len == 0 || (!is_date_language && !cm_text_equal_ins(&key, &g_nlsparam_items[NLS_LANGUAGE].key))) {
+        return OG_ERROR;
+    }
+    cm_trim_text(&language);
+    if (CM_IS_ENCLOSED_WITH_CHAR(&language, '\'')) {
+        CM_REMOVE_ENCLOSED_CHAR(&language);
+    }
+    if (!cm_text_equal_ins(&language, &g_nls_american) && !cm_text_equal_ins(&language, &g_nls_english)) {
+        return OG_ERROR;
+    }
+    if (is_date_language) {
+        params->language = language;
+        params->is_set = OG_TRUE;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t cm_parse_nls_params(const text_t *nls_text, date_nls_params_t *params)
 {
     text_t remaining;
@@ -2328,6 +2354,9 @@ static status_t cm_text2date_detail(const text_t *text, const text_t *fmt,
                                     date_detail_t *datetime, uint32 datetype)
 {
     format_item_t *fmt_item = NULL;
+    format_item_t local_item;
+    bool32 plain_meridian = datetype == OG_TYPE_TIMESTAMP && nls_params != NULL &&
+        cm_text_equal_ins(&nls_params->language, &g_nls_english);
     uint32 mask;
     text_t fmt_text;
     text_t date_text;
@@ -2357,6 +2386,12 @@ static status_t cm_text2date_detail(const text_t *text, const text_t *fmt,
             break;
         }
 
+        /* English uses AM/PM for both masks. American keeps the mask's punctuation. */
+        if (plain_meridian && (fmt_item->id == FMT_AM_INDICATOR || fmt_item->id == FMT_PM_INDICATOR)) {
+            local_item = *fmt_item;
+            cm_str2text(fmt_item->id == FMT_AM_INDICATOR ? "AM" : "PM", &local_item.name);
+            fmt_item = &local_item;
+        }
         if (cm_get_date_item(&date_text, fmt_item, &fmt_extra, datetime, &mask, nls_params) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -2584,15 +2619,18 @@ status_t cm_text2date_fixed_nls(const date_parse_params_t *params, date_t *date,
 
     if (has_nls) {
         cm_init_nls_params(&nls_params);
-        if (cm_parse_nls_params(params->nls, &nls_params) != OG_SUCCESS) {
+        status_t status = params->is_date_fmt ? cm_parse_nls_params(params->nls, &nls_params) :
+            cm_parse_timestamp_nls(params->nls, &nls_params);
+        if (status != OG_SUCCESS) {
             OG_THROW_ERROR(ERR_INVALID_PARAMETER, "invalid NLS parameter format");
             return OG_ERROR;
         }
     }
 
     cm_text2date_fixed_init(&detail);
+    uint32 datetype = params->is_date_fmt ? OG_TYPE_DATE : OG_TYPE_TIMESTAMP;
     if (cm_text2date_detail(params->text, params->fmt, has_nls ? &nls_params : NULL,
-                            &detail, OG_TYPE_DATE) != OG_SUCCESS) {
+                            &detail, datetype) != OG_SUCCESS) {
         OG_SET_DATETIME_FMT_ERROR;
         return OG_ERROR;
     }
