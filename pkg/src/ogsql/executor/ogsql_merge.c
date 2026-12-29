@@ -15,6 +15,26 @@
 #include "ogsql_mtrl.h"
 #include "ogsql_concate.h"
 
+/* Each affected row advances every NEXTVAL in the MERGE, even if only the other branch references it. */
+static status_t sql_prepare_merge_sequences(sql_stmt_t *stmt)
+{
+    if (stmt->v_sequences == NULL) {
+        return OG_SUCCESS;
+    }
+
+    for (uint32 i = 0; i < stmt->context->sequences->count; ++i) {
+        sql_seq_t *item = &stmt->v_sequences[i];
+        item->processed = OG_FALSE;
+        if (item->flags & SEQ_NEXT_VALUE) {
+            var_seq_t seq = item->seq;
+            variant_t value;
+            seq.mode = SEQ_NEXT_VALUE;
+            OG_RETURN_IFERR(sql_get_sequence_value(stmt, &seq, &value));
+        }
+    }
+    return OG_SUCCESS;
+}
+
 static status_t sql_execute_merge_update(sql_stmt_t *stmt, sql_cursor_t *cursor)
 {
     sql_merge_t *merge_context = NULL;
@@ -38,6 +58,7 @@ static status_t sql_execute_merge_update(sql_stmt_t *stmt, sql_cursor_t *cursor)
         return OG_SUCCESS;
     }
 
+    OG_RETURN_IFERR(sql_prepare_merge_sequences(stmt));
     cursor->total_rows++;
     object = (upd_object_t *)cm_galist_get(merge_context->update_ctx->objects, 0);
     merge_to_table = (sql_table_t *)sql_array_get(&merge_context->query->tables, 0);
@@ -65,6 +86,7 @@ static status_t sql_execute_merge_insert(sql_stmt_t *stmt, sql_cursor_t *cursor)
         return OG_SUCCESS;
     }
 
+    OG_RETURN_IFERR(sql_prepare_merge_sequences(stmt));
     if (sql_alloc_cursor(stmt, &sub_cur) != OG_SUCCESS) {
         return OG_ERROR;
     }
