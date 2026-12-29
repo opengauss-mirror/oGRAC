@@ -386,7 +386,10 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
             }
             if (waited >= DRC_STALE_POOL_WAIT_SECONDS) {
                 OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s still exists after cleanup (%us), "
-                    "refuse reuse; node_id=%u host=%s size=%llu",
+                    "refuse reuse; INSTANCE_ID=%u host=%s size=%llu. "
+                    "INSTANCE_ID already exists in the cluster, duplicate INSTANCE_ID; "
+                    "or leftover GBP shm from a previous crash. "
+                    "Check INSTANCE_ID configuration, destroy leftover GBP shm if needed, then restart.",
                     data_buf_name, (uint32)DRC_STALE_POOL_WAIT_SECONDS, node_id, provider.host_name,
                     remote_sga->remote_total_pool_size);
                 return OG_ERROR;
@@ -404,7 +407,10 @@ static status_t drc_alloc_mmap_remote_buffer_pool(remote_sga_t *remote_sga)
     if (ret == UBSM_ERR_ALREADY_EXIST) {
         remote_sga->data_buf_fresh = OG_FALSE;
         OG_LOG_RUN_ERR("[DRC][UBSM-PROVIDER] data buffer %s already exist (ret=%d), refuse reuse; "
-            "destroy GBP shm then restart. node_id=%u host=%s size=%llu",
+            "INSTANCE_ID=%u host=%s size=%llu. "
+            "INSTANCE_ID already exists in the cluster, duplicate INSTANCE_ID; "
+            "or leftover GBP shm from a previous crash. "
+            "Check INSTANCE_ID configuration, destroy leftover GBP shm if needed, then restart.",
             data_buf_name, ret, node_id, provider.host_name, remote_sga->remote_total_pool_size);
         return OG_ERROR;
     } else if (ret != UBSM_OK) {
