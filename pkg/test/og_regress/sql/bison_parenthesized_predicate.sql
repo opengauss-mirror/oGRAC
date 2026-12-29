@@ -17,5 +17,11 @@ select count(*) as paren_not_like_column from bison_paren_t where (a || '') not 
 select count(*) as paren_in_subquery from sys_dummy where (1) in (select 1 from sys_dummy);
 select count(*) as paren_between from sys_dummy where (1) between 1 and 2;
 select count(*) as paren_comparison from sys_dummy where (1) > 0;
+select count(*) as nested_cmp from sys_dummy where ((1+2)*2) > 5;
+select count(*) as nested_miss from sys_dummy where ((1+2)*2) > 6;
+select count(*) as nested_precedence from sys_dummy where (((1+2)*2+3*4)) = 18;
+select count(*) as nested_product from sys_dummy where (((1+2)*2+3)*4) = 36;
+select count(*) as nested_subquery from sys_dummy where (((select count(*) from sys_dummy) + (select count(*) from sys_dummy))*2) > 3;
+select count(*) as nested_predicate from bison_paren_t where ((length(a)+1)*2) between 13 and 15;
 drop table bison_paren_t;
 alter system set use_bison_parser = false scope = memory;
