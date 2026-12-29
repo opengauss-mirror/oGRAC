@@ -1,0 +1,64 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> select cast(1 as short signed) from sys_dummy;
+
+CAST(1 AS SHORT SIGNED)
+-----------------------
+1
+
+1 rows fetched.
+
+SQL> select cast(1 as short unsigned) from sys_dummy;
+
+CAST(1 AS SHORT UNSIGNED)
+-------------------------
+1
+
+1 rows fetched.
+
+SQL> select convert(1, short signed) from sys_dummy;
+
+CONVERT(1, SHORT SIGNED)
+------------------------
+1
+
+1 rows fetched.
+
+SQL> select convert(1, short unsigned) from sys_dummy;
+
+CONVERT(1, SHORT UNSIGNED)
+--------------------------
+1
+
+1 rows fetched.
+
+SQL> select cast(1 as signed short) from sys_dummy;
+
+CAST(1 AS SIGNED SHORT)
+-----------------------
+1
+
+1 rows fetched.
+
+SQL> select cast(1 as short) from sys_dummy;
+
+CAST(1 AS SHORT)
+----------------
+1
+
+1 rows fetched.
+
+SQL> select cast(1 as int signed) from sys_dummy;
+
+CAST(1 AS INT SIGNED)
+---------------------
+1
+
+1 rows fetched.
+
+SQL>
