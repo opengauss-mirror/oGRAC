@@ -1,0 +1,59 @@
+
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> create table bison_short_sign (s short signed, u short unsigned);
+
+Succeed.
+
+SQL> insert into bison_short_sign values (-1, 4294967295);
+
+1 rows affected.
+
+SQL> insert into bison_short_sign values (1, -1); --error
+
+OG-00659, UNSIGNED INTEGER out of range
+SQL> savepoint short;
+
+Succeed.
+
+SQL> insert into bison_short_sign values (2, 3);
+
+1 rows affected.
+
+SQL> rollback to short;
+
+Succeed.
+
+SQL> select s short, u from bison_short_sign;
+
+SHORT        U
+------------ ------------
+-1           4294967295
+
+1 rows fetched.
+
+SQL> with q as (select s from bison_short_sign) select short.v from q short(v);
+
+V
+------------
+-1
+
+1 rows fetched.
+
+SQL> drop table bison_short_sign purge;
+
+Succeed.
+
+SQL> create table bison_short_sign (s ushort signed); --error
+
+OG-00601, [1:41]Sql syntax error: unexpected SIGNED
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

@@ -1,0 +1,68 @@
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> create table add_quoted_type (id int);
+
+Succeed.
+
+SQL> alter table add_quoted_type add column u /* type */ "INT" unsigned;
+
+Succeed.
+
+SQL> alter table add_quoted_type add (s "Short" signed default -1, n "INT");
+
+Succeed.
+
+SQL> insert into add_quoted_type (id, u, n) values (1, 4294967295, -2);
+
+1 rows affected.
+
+SQL> insert into add_quoted_type (id, u) values (2, -1); --error
+
+OG-00659, UNSIGNED INTEGER out of range
+SQL> select id, u, s, n from add_quoted_type;
+
+ID           U            S            N
+------------ ------------ ------------ ------------
+1            4294967295   -1           -2
+
+1 rows fetched.
+
+SQL>
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> alter table add_quoted_type add (b "BINARY_INTEGER" unsigned, v "VARCHAR2"(8));
+
+Succeed.
+
+SQL> insert into add_quoted_type (id, b, v) values (3, 4294967295, 'ok');
+
+1 rows affected.
+
+SQL> select id, s, b, v from add_quoted_type where id = 3;
+
+ID           S            B            V
+------------ ------------ ------------ --------
+3            -1           4294967295   ok
+
+1 rows fetched.
+
+SQL> alter table add_quoted_type add z "no_such_type"; --error
+
+OG-00601, [1:35]Sql syntax error: datatype expected, but got 'no_such_type'
+SQL> alter table add_quoted_type add z; --error
+
+OG-00601, [1:34]Sql syntax error: missing datatype
+SQL> drop table add_quoted_type purge;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

@@ -1,0 +1,57 @@
+
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> create table bison_quoted_int (
+  2     i "INT" unsigned, j "InTeGeR" signed, k "tinyint" unsigned,
+  3     l "SMALLINT" signed, m "short" unsigned, n "BINARY_INTEGER" unsigned,
+  4     p "BIGINT" signed, q "BINARY_BIGINT" signed
+  5 );
+
+Succeed.
+
+SQL> insert into bison_quoted_int values (4294967295, -1, 1, -2, 2, 3, -4294967296, 4294967296);
+
+1 rows affected.
+
+SQL> insert into bison_quoted_int (i) values (-1); --error
+
+OG-00659, UNSIGNED INTEGER out of range
+SQL> select i, j, k, l, m, n, p, q from bison_quoted_int;
+
+I            J            K            L            M            N            P                    Q
+------------ ------------ ------------ ------------ ------------ ------------ -------------------- --------------------
+4294967295   -1           1            -2           2            3            -4294967296          4294967296
+
+1 rows fetched.
+
+SQL> select cast(i as integer unsigned) as u, j::int signed as s from bison_quoted_int;
+
+U            S
+------------ ------------
+4294967295   -1
+
+1 rows fetched.
+
+SQL> drop table bison_quoted_int purge;
+
+Succeed.
+
+SQL>
+SQL> create table bison_quoted_int (i "BIGINT" unsigned); --error
+
+OG-00101, [1:34]Capability: datatype not supported
+SQL> create table bison_quoted_int (i "BINARY_BIGINT" unsigned); --error
+
+OG-00101, [1:34]Capability: datatype not supported
+SQL> create table bison_quoted_int (i "UINT" signed); --error
+
+OG-00601, [1:41]Sql syntax error: unexpected SIGNED
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

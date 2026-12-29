@@ -54,6 +54,23 @@ static status_t sql_parse_column_datatype(lex_t *lex, knl_column_def_t *column, 
 {
     word_t typword;
 
+    /* ADD requires a type. Resolve quoted names as CREATE and MODIFY do. */
+    OG_RETURN_IFERR(lex_skip_comments(lex, NULL));
+    if (LEX_CURR(lex) == '"') {
+        bool32 found = OG_FALSE;
+        uint32 flags = lex->flags;
+        lex->flags = LEX_SINGLE_WORD;
+        status_t status = lex_fetch(lex, word);
+        lex->flags = flags;
+        OG_RETURN_IFERR(status);
+        OG_RETURN_IFERR(sql_try_parse_column_datatype(lex, column, word, &found));
+        if (!found) {
+            OG_SRC_THROW_ERROR_EX(word->loc, ERR_SQL_SYNTAX_ERROR, "datatype expected, but got '%s'", W2S(word));
+            return OG_ERROR;
+        }
+        return OG_SUCCESS;
+    }
+
     if (sql_parse_datatype(lex, PM_NORMAL, &column->typmod, &typword) != OG_SUCCESS) {
         return OG_ERROR;
     }
