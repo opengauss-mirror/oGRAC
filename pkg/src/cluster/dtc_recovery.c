@@ -13685,34 +13685,82 @@ static void dtc_rcy_checkpoint_local_copy(knl_session_t *session, buf_ctrl_t *ct
     }
 }
 
-static rbp_ack_page_state_t dtc_rcy_rbp_checkpoint_ack_page(knl_session_t *session, const rcy_set_item_t *item)
+static rbp_ack_page_state_t dtc_rcy_rbp_ack_state(knl_session_t *session, const rcy_set_item_t *item,
+    buf_ctrl_t *ctrl, uint32 transfer)
 {
     page_id_t id = item->page_id;
-    buf_bucket_t *bucket = buf_find_bucket(session, id);
-    rbp_ack_page_state_t state = RBP_ACK_PAGE_NEEDS_REPLAY;
-    cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
-    buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, id);
-    if (ctrl == NULL) {
-        cm_spin_unlock(&bucket->lock);
-        return state;
+    /* A grant can precede the actual load. Do not dirty a frame awaiting buf_load_page().
+     * A departing owner may still have a non-null lock until the send completes. */
+    if (ctrl->load_status == BUF_NEED_LOAD || transfer == BUF_TRANS_REL_OWNER) {
+        return RBP_ACK_PAGE_UNCERTAIN;
+    }
+    bool32 gbp = session->kernel->attr.enable_gbp || session->kernel->attr.enable_gbp_rc;
+    if (gbp && (ctrl->force_request || transfer != BUF_TRANS_NONE ||
+        ctrl->gbp_reload_in_progress || ctrl->gbp_store_pending)) {
+        return RBP_ACK_PAGE_UNCERTAIN;
+    }
+    if (gbp && ctrl->is_in_gbp && (ctrl->shmem_page_meta == NULL || ctrl->shmem_page_addr == NULL)) {
+        return RBP_ACK_PAGE_NEEDS_REPLAY;
+    }
+    if (ctrl->load_status != BUF_IS_LOADED || ctrl->page == NULL ||
+        !IS_SAME_PAGID(AS_PAGID(ctrl->page->id), id) ||
+        PAGE_IS_HARD_DAMAGE(ctrl->page) || PAGE_IS_SOFT_DAMAGE(ctrl->page)) {
+        return RBP_ACK_PAGE_NEEDS_REPLAY;
     }
 
-    bool32 idle = (bool32)(ctrl->latch.stat == LATCH_STATUS_IDLE && !BUF_IN_USE(ctrl));
-    if (!idle || ctrl->is_readonly || ctrl->is_marked || ctrl->load_status == BUF_NEED_LOAD ||
-        ctrl->force_request || ctrl->transfer_status != BUF_TRANS_NONE) {
-        state = RBP_ACK_PAGE_UNCERTAIN;
+    /* A frame with no version cannot certify a skipped range. Only the original
+     * primary ACK carries DRC's skip decision. After replay verify the version. */
+    uint64 page_lsn = DB_GET_LSN((atomic_t *)&ctrl->page->lsn);
+    if (page_lsn == OG_INVALID_LSN) {
+        return RBP_ACK_PAGE_NEEDS_REPLAY;
     }
-    if (ctrl->load_status == BUF_IS_LOADED && DCS_BUF_CTRL_IS_OWNER(session, ctrl) && !ctrl->force_request &&
-        ctrl->transfer_status == BUF_TRANS_NONE && ctrl->page != NULL &&
-        IS_SAME_PAGID(AS_PAGID(ctrl->page->id), id) &&
-        !PAGE_IS_HARD_DAMAGE(ctrl->page) && !PAGE_IS_SOFT_DAMAGE(ctrl->page)) {
-        uint64 page_lsn = DB_GET_LSN((atomic_t *)&ctrl->page->lsn);
-        if (page_lsn != OG_INVALID_LSN && item->last_dirty_lsn != 0 && page_lsn >= item->last_dirty_lsn) {
-            dtc_rcy_checkpoint_local_copy(session, ctrl);
-            state = RBP_ACK_PAGE_COVERED;
+    bool32 local_ack = !item->rbp_checkpoint_required && !item->need_replay &&
+        DB_IS_PRIMARY(&session->kernel->db) && !gbp;
+    if (ctrl->is_edp) {
+        /* An ACKed S copy awaiting SHARE_ACTION already has a checkpoint entry. */
+        if (local_ack && ctrl->lock_mode == DRC_LOCK_SHARE && ctrl->is_dirty && ctrl->in_ckpt) {
+            return RBP_ACK_PAGE_COVERED;
+        }
+        return RBP_ACK_PAGE_NEEDS_REPLAY;
+    }
+    if (!local_ack) {
+        uint64 target = gbp ? MAX(item->last_dirty_lsn, ctrl->disk_expect_lsn) : item->last_dirty_lsn;
+        if (item->last_dirty_lsn == 0 || page_lsn < target) {
+            return RBP_ACK_PAGE_NEEDS_REPLAY;
         }
     }
+    return RBP_ACK_PAGE_COVERED;
+}
+
+/* A NULL item is the ordinary ENTER_PAGE path. An ACKed page still owned locally
+ * has the same checkpoint obligation when RBP skips that ENTER_PAGE. */
+static rbp_ack_page_state_t dtc_rcy_checkpoint_ack_page(knl_session_t *session, page_id_t id,
+    const rcy_set_item_t *item)
+{
+    buf_bucket_t *bucket = buf_find_bucket(session, id);
+    rbp_ack_page_state_t state = RBP_ACK_PAGE_NEEDS_REPLAY;
+    bool32 x_need_load = OG_FALSE;
+    uint32 transfer = BUF_TRANS_NONE;
+    cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
+    buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, id);
+    if (ctrl == NULL || ctrl->lock_mode == DRC_LOCK_NULL) {
+        goto done;
+    }
+
+    x_need_load = ctrl->lock_mode == DRC_LOCK_EXCLUSIVE && ctrl->load_status == BUF_NEED_LOAD;
+    transfer = ctrl->transfer_status;
+    state = item == NULL ? RBP_ACK_PAGE_COVERED : dtc_rcy_rbp_ack_state(session, item, ctrl, transfer);
+    if (state == RBP_ACK_PAGE_COVERED) {
+        dtc_rcy_checkpoint_local_copy(session, ctrl);
+    }
+done:
     cm_spin_unlock(&bucket->lock);
+    if (x_need_load) {
+        OG_LOG_RUN_WAR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[DTC RCY] ACK X+NEED_LOAD page=%u-%u path=%s transfer=%u",
+            id.file, id.page, item == NULL ? "enter_page" : (item->rbp_checkpoint_required ? "finish" : "prepare"),
+            transfer);
+    }
     return state;
 }
 
@@ -13796,13 +13844,17 @@ static status_t dtc_rcy_rbp_prepare_ack_pages(knl_session_t *session)
         if (item->need_replay || !dtc_rcy_rbp_ack_intersects_plan(dtc_rcy, item)) {
             continue;
         }
-        rbp_ack_page_state_t state = dtc_rcy_rbp_checkpoint_ack_page(session, item);
+        if (item->gbp_force_replay || (session->kernel->attr.enable_gbp_rc && dtc_gbp_recovery_force(item->page_id))) {
+            item->need_replay = OG_TRUE;
+            continue;
+        }
+        rbp_ack_page_state_t state = dtc_rcy_checkpoint_ack_page(session, item->page_id, item);
         if (state == RBP_ACK_PAGE_UNCERTAIN) {
             uint64 disk_lsn = OG_INVALID_LSN;
             if (dtc_rcy_rbp_ack_page_on_disk(session, item, &disk_lsn)) {
                 continue;
             }
-            state = dtc_rcy_rbp_checkpoint_ack_page(session, item);
+            state = dtc_rcy_checkpoint_ack_page(session, item->page_id, item);
         }
         if (state == RBP_ACK_PAGE_COVERED) {
             local_count++;
@@ -13877,11 +13929,11 @@ static status_t dtc_rcy_rbp_finish_ack_pages(knl_session_t *session)
     for (rcy_set_item_t *item = ctx->checkpoint_head; item != NULL; item = item->merge_next) {
         count++;
         if (!item->rbp_checkpoint_covered &&
-            dtc_rcy_rbp_checkpoint_ack_page(session, item) != RBP_ACK_PAGE_COVERED) {
+            dtc_rcy_checkpoint_ack_page(session, item->page_id, item) != RBP_ACK_PAGE_COVERED) {
             uint64 disk_lsn = OG_INVALID_LSN;
             disk_checks++;
             if (!dtc_rcy_rbp_ack_page_on_disk(session, item, &disk_lsn) &&
-                dtc_rcy_rbp_checkpoint_ack_page(session, item) != RBP_ACK_PAGE_COVERED) {
+                dtc_rcy_checkpoint_ack_page(session, item->page_id, item) != RBP_ACK_PAGE_COVERED) {
                 OG_LOG_RUN_WAR("[DTC RCY][RBP][partial] ACK page %u-%u not covered: expect_lsn=%llu disk_lsn=%llu",
                     item->page_id.file, item->page_id.page, item->last_dirty_lsn, disk_lsn);
                 return OG_ERROR;
@@ -15534,20 +15586,11 @@ status_t dtc_add_dirtypage_for_recovery(knl_session_t *session, page_id_t page_i
         2) after recovery the redo log of crashed node is truncated
         3) later the partial recovery node crash afterwards.
     */
-    buf_bucket_t *bucket = buf_find_bucket(session, page_id);
-    cm_spin_lock(&bucket->lock, &session->stat->spin_stat.stat_bucket);
-    buf_ctrl_t *ctrl = buf_find_from_bucket(bucket, page_id);
-    if (!ctrl || ctrl->lock_mode == DRC_LOCK_NULL) {
-        /* If the page is not in memory or lock mode is null, the partial recovery for that page can't be skipped,
-           as the page on disk may be not the latest one. */
-        cm_spin_unlock(&bucket->lock);
+    if (dtc_rcy_checkpoint_ack_page(session, page_id, NULL) != RBP_ACK_PAGE_COVERED) {
         OG_LOG_RUN_WAR("[DTC RCY] can't skip enter page [%u-%u] due to it's not in memory or not usable", page_id.file,
                        page_id.page);
         return OG_ERROR;
     }
-
-    dtc_rcy_checkpoint_local_copy(session, ctrl);
-    cm_spin_unlock(&bucket->lock);
     return OG_SUCCESS;
 }
 
