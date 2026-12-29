@@ -17774,7 +17774,7 @@ SyncPointStmt:
         ;
 
 LockTableStmt:
-            LOCK_P TABLE_P any_name_list opt_lock_table_in lock_mode MODE opt_wait_time
+            LOCK_P TABLE_P any_name_list IN_P lock_mode MODE opt_wait_time
                 {
                     lock_tables_def_t *def = NULL;
                     sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
@@ -17798,11 +17798,6 @@ LockTableStmt:
                     }
                     $$ = def;
                 }
-        ;
-
-opt_lock_table_in:
-            IN_P
-            | /* EMPTY */
         ;
 
 lock_mode:

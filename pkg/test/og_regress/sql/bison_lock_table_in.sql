@@ -1,0 +1,16 @@
+drop table if exists bison_lock_in_t1;
+drop table if exists bison_lock_in_t2;
+create table bison_lock_in_t1(id int);
+create table bison_lock_in_t2(id int);
+alter system set use_bison_parser = true scope = memory;
+lock table bison_lock_in_t1 share mode;
+lock table bison_lock_in_t1 exclusive mode;
+lock table bison_lock_in_t1, bison_lock_in_t2 share mode;
+commit;
+lock table bison_lock_in_t1 in share mode;
+lock table bison_lock_in_t1 in exclusive mode;
+lock table bison_lock_in_t1, bison_lock_in_t2 in share mode;
+commit;
+alter system set use_bison_parser = false scope = memory;
+drop table if exists bison_lock_in_t1;
+drop table if exists bison_lock_in_t2;
