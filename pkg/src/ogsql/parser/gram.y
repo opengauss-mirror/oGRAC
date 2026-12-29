@@ -156,7 +156,6 @@ static status_t attach_pending_subselects_to_query(sql_query_t *query, sql_array
 static status_t sql_parse_table_cast_type(sql_stmt_t *stmt, expr_tree_t **expr, const name_with_owner *type_name);
 static status_t bison_set_pl_param_range(core_yyscan_t yyscanner, expr_tree_t *expr, int offset,
     int next_token);
-static void bison_keep_set_target(sql_stmt_t *stmt, expr_tree_t *expr);
 static status_t bison_json_column_error(core_yyscan_t yyscanner, lex_location_t start, int json_end,
     lex_location_t target, const char *message);
 static expr_tree_t *bison_cond_node_to_bare_expr(cond_node_t *node);
@@ -399,7 +398,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <expr>   ctext_expr a_expr c_expr AexprConst indirection_el columnref case_default case_expr func_application func_expr
                func_arg_expr func_arg_value func_arg_list expr_elem_list func_expr_common_subexpr substr_list multi_expr_list
                expr_or_implicit_row json_array_args json_array_arg_item json_object_args json_object_arg_item
-               pl_call_expr
+               pl_call_expr set_target
 %type <table>  insert_target dml_target qualified_name delete_target_name delete_target_base relation_expr
                table_func json_table
 %type <table>  snapshot_relation snapshot_table table_source pivot_table
@@ -1293,10 +1292,19 @@ set_clause:
             | multiple_set_clause                   { $$ = $1; }
         ;
 
+/* SET targets always name SQL columns, even when a PL input has the same name. */
+set_target:
+            ColId opt_indirection opt_orajoin
+            {
+                sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                BISON_ABORT_IFERR(sql_create_set_target_expr(stmt, &$$, $1, $2,
+                    $3 ? EXPR_NODE_JOIN : EXPR_NODE_COLUMN, @1.loc));
+            }
+        ;
+
 single_set_clause:
-            columnref '=' ctext_expr
+            set_target '=' ctext_expr
                 {
-                    bison_keep_set_target(og_yyget_extra(yyscanner)->core_yy_extra.stmt, $1);
                     column_value_pair_t *pair = NULL;
                     if (sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, sizeof(column_value_pair_t), (void **)&pair)) {
                         parser_abort_or_yyerror("init column pair failed");
@@ -1354,9 +1362,8 @@ multiple_set_clause:
         ;
 
 set_target_list:
-            columnref
+            set_target
             {
-                bison_keep_set_target(og_yyget_extra(yyscanner)->core_yy_extra.stmt, $1);
                 column_value_pair_t *pair = NULL;
                 if (sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, sizeof(column_value_pair_t), (void **)&pair)) {
                     parser_abort_or_yyerror("init column pair failed");
@@ -1364,9 +1371,8 @@ set_target_list:
                 pair->column_expr = $1;
                 $$ = pair;
             }
-            | set_target_list ',' columnref
+            | set_target_list ',' set_target
             {
-                bison_keep_set_target(og_yyget_extra(yyscanner)->core_yy_extra.stmt, $3);
                 column_value_pair_t *pair = $1;
                 expr_tree_t *arg_tree = pair->column_expr;
                 expr_tree_t **temp = &arg_tree->next;
@@ -20000,19 +20006,6 @@ static status_t sql_bison_make_all_priv_list(sql_stmt_t *stmt, const char *name,
     priv_def->priv_type = PRIV_TYPE_ALL_PRIV;
     priv_def->start_loc = loc;
     return OG_SUCCESS;
-}
-
-static void bison_keep_set_target(sql_stmt_t *stmt, expr_tree_t *expr)
-{
-    pl_compiler_t *compiler = (pl_compiler_t *)stmt->pl_compiler;
-    if (compiler == NULL || compiler->last_line == NULL || compiler->last_line->type != LINE_SQL ||
-        !((pl_line_sql_t *)compiler->last_line)->is_dynamic_sql || expr->root->type != EXPR_NODE_PARAM) {
-        return;
-    }
-    /* SET targets name table columns even when a PL variable has the same name. */
-    sql_param_mark_t *mark = (sql_param_mark_t *)cm_galist_get(stmt->context->params,
-        VALUE(uint32, &expr->root->value));
-    mark->offset = OG_INVALID_ID32;
 }
 
 /* Retain original spelling when PL inputs are rewritten for deferred SQL execution. */

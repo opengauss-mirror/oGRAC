@@ -1,0 +1,122 @@
+
+
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL>
+SQL> create table bison_upd_t (id int, v varchar2(10), n int);
+
+Succeed.
+
+SQL> insert into bison_upd_t values (1, 'a', 10), (2, 'b', 20);
+
+2 rows affected.
+
+SQL>
+SQL> declare
+  2     v int;
+  3 begin
+  4     update bison_upd_t set v = 'X' where id = 1;
+  5 end;
+  6 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select * from bison_upd_t order by id;
+
+ID           V          N
+------------ ---------- ------------
+1            X          10
+2            b          20
+
+2 rows fetched.
+
+SQL>
+SQL> declare
+  2     v int;
+  3 begin
+  4     update bison_upd_t set (id, v) = (select 3, 'M' from sys_dummy) where id = 1;
+  5 end;
+  6 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select * from bison_upd_t order by id;
+
+ID           V          N
+------------ ---------- ------------
+2            b          20
+3            M          10
+
+2 rows fetched.
+
+SQL>
+SQL> create or replace procedure bison_upd_p(k int) is
+  2     v varchar2(10) := 'P';
+  3     n int := 8;
+  4 begin
+  5     update bison_upd_t set v = v, n = n + 1 where id = k;
+  6 end;
+  7 /
+
+Succeed.
+
+SQL> call bison_upd_p(3);
+
+PL/SQL procedure successfully completed.
+
+SQL> select * from bison_upd_t order by id;
+
+ID           V          N
+------------ ---------- ------------
+2            b          20
+3            P          9
+
+2 rows fetched.
+
+SQL>
+SQL> declare
+  2     v varchar2(10) := 'Y';
+  3 begin
+  4     update bison_upd_t t set (v, n) = (select v, 11 from sys_dummy) where t.id = 2;
+  5     update bison_upd_t t set t.v = 'T' where t.id = 3;
+  6 end;
+  7 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select * from bison_upd_t order by id;
+
+ID           V          N
+------------ ---------- ------------
+2            Y          11
+3            T          9
+
+2 rows fetched.
+
+SQL>
+SQL> declare
+  2     missing_col int;
+  3 begin
+  4     update bison_upd_t set missing_col = 1;
+  5 end;
+  6 /
+
+OG-00944, PL/SQL(SYS.ANONYMOUS BLOCK) terminated with compiling errors
+[4:28] PLC-00618 The column 'MISSING_COL' was invalid
+
+SQL> drop procedure bison_upd_p;
+
+Succeed.
+
+SQL> drop table bison_upd_t purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

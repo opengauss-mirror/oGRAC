@@ -104,6 +104,7 @@ test: bison_indexcluster_limit
 test: bison_parser_explain
 test: bison_parser_pl
 test: bison_pl_replace_set
+test: bison_pl_update_set
 test: bison_pl_collection_field
 test: bison_pl_missing_record_type
 test: bison_pl_undeclared_assign

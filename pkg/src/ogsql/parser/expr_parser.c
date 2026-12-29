@@ -4158,19 +4158,15 @@ static status_t sql_try_create_pl_columnref_expr(sql_stmt_t *stmt, expr_tree_t *
     return OG_SUCCESS;
 }
 
-status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const char* val, galist_t *list,
-    expr_node_type_t type, source_location_t loc, bool32 quoted)
+static status_t sql_build_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const pl_columnref_expr_arg_t *arg,
+    pl_compiler_t *compiler)
 {
+    const char *val = arg->val;
+    galist_t *list = arg->list;
+    expr_node_type_t type = arg->type;
     expr_node_t *node = NULL;
     word_t word;
     bool nameable_reserved_keyword = false;
-    bool32 converted = OG_FALSE;
-    pl_columnref_expr_arg_t pl_arg = { val, list, type, loc, quoted };
-
-    OG_RETURN_IFERR(sql_try_create_pl_columnref_expr(stmt, expr, &pl_arg, &converted));
-    if (converted) {
-        return OG_SUCCESS;
-    }
 
     if (type == EXPR_NODE_COLUMN && list == NULL) {
         word.namable = OG_FALSE;
@@ -4183,7 +4179,7 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
         }
     }
 
-    if (sql_init_expr_node(stmt, expr, &node, OG_TYPE_COLUMN, type, loc) != OG_SUCCESS) {
+    if (sql_init_expr_node(stmt, expr, &node, OG_TYPE_COLUMN, type, arg->loc) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -4199,8 +4195,7 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
         var->column.ss_start = OG_INVALID_ID32;
         var->column.ss_end = OG_INVALID_ID32;
 
-        if (sql_is_bison_pl_compile_context(stmt) && stmt->pl_compiler != NULL) {
-            pl_compiler_t *compiler = stmt->pl_compiler;
+        if (compiler != NULL) {
             uint32 types = PLV_TYPE | PLV_VARIANT_AND_CUR;
             plv_decl_t *decl = NULL;
             plc_variant_name_t variant_name;
@@ -4208,11 +4203,11 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
             char name_buf[OG_NAME_BUFFER_SIZE];
             plc_var_type_t type;
 
-            PLC_INIT_VARIANT_NAME(&variant_name, block_name_buf, name_buf, quoted, types);
+            PLC_INIT_VARIANT_NAME(&variant_name, block_name_buf, name_buf, arg->quoted, types);
             type = PLC_NORMAL_VAR;
             variant_name.block_name.len = 0;
             plc_concat_text_upper_by_type(&variant_name.name, OG_MAX_NAME_LEN, &var->column.name.value,
-                quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT);
+                arg->quoted ? WORD_TYPE_DQ_STRING : WORD_TYPE_VARIANT);
 
             if (type == PLC_NORMAL_VAR || type == PLC_TRIGGER_VAR) {
                 plc_find_block_decl(compiler, &variant_name, &decl);
@@ -4239,6 +4234,27 @@ status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const c
     APPEND_CHAIN(&((*expr)->chain), node);
     sql_generate_expr(*expr);
     return OG_SUCCESS;
+}
+
+status_t sql_create_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, const char *val, galist_t *list,
+    expr_node_type_t type, source_location_t loc, bool32 quoted)
+{
+    bool32 converted = OG_FALSE;
+    pl_columnref_expr_arg_t pl_arg = { val, list, type, loc, quoted };
+
+    OG_RETURN_IFERR(sql_try_create_pl_columnref_expr(stmt, expr, &pl_arg, &converted));
+    if (converted) {
+        return OG_SUCCESS;
+    }
+    pl_compiler_t *compiler = sql_is_bison_pl_compile_context(stmt) ? stmt->pl_compiler : NULL;
+    return sql_build_columnref_expr(stmt, expr, &pl_arg, compiler);
+}
+
+status_t sql_create_set_target_expr(sql_stmt_t *stmt, expr_tree_t **expr, const char *val, galist_t *list,
+    expr_node_type_t type, source_location_t loc)
+{
+    pl_columnref_expr_arg_t target = { val, list, type, loc, OG_FALSE };
+    return sql_build_columnref_expr(stmt, expr, &target, NULL);
 }
 
 status_t sql_create_indices_expr(sql_stmt_t *stmt, expr_tree_t **expr, int32 start, int32 end, source_location_t loc)

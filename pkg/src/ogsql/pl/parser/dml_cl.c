@@ -817,9 +817,6 @@ static status_t pl_bison_make_dynamic_sql(sql_stmt_t *stmt, text_t *src, pl_biso
     OG_RETURN_IFERR(cm_galist_sort(params, pl_bison_param_order));
     for (uint32 i = 0; i < params->count; i++) {
         sql_param_mark_t *mark = (sql_param_mark_t *)cm_galist_get(params, i);
-        if (mark->offset == OG_INVALID_ID32) {
-            continue; /* SET targets are SQL column names, even when a PL variable has the same name. */
-        }
         if (mark->len == 0 || mark->offset < offset || mark->offset > src->len ||
             mark->len > src->len - mark->offset || mark->pnid >= arg->input->count) {
             OG_SRC_THROW_ERROR(*arg->loc, ERR_SQL_SYNTAX_ERROR, "invalid deferred SQL parameter range");
