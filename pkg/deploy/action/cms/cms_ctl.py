@@ -130,7 +130,7 @@ def _build_cms_config():
         "_LOG_MAX_FILE_SIZE": "60M",
         "_DETECT_DISK_TIMEOUT": 100,
         "_DISK_DETECT_FILE": "gcc_file_detect_disk,",
-        "_STOP_RERUN_CMS_SCRIPT": os.path.join(_cfg.paths.cms_scripts, "cms_daemon.py"),
+        "_STOP_RERUN_CMS_SCRIPT": os.path.join(_cfg.paths.cms_scripts, "cms_reg.sh"),
         "_EXIT_NUM_COUNT_FILE": os.path.join(_cfg.paths.cms_cfg_dir, "exit_num.txt"),
         "_CMS_NODE_FAULT_THRESHOLD": "6",
         "_CMS_MES_THREAD_NUM": "5",

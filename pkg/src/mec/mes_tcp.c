@@ -754,11 +754,13 @@ static void mes_channel_entry(thread_t *thread)
 
     while (!thread->closed) {
         if (!channel->send_pipe_active) {
+            cs_tcp_set_connect_cancel(&thread->closed);
             if (!g_mes.profile.use_ssl) {
                 mes_tcp_try_connect(channel);
             } else {
                 mes_ssl_try_connect(channel);
             }
+            cs_tcp_set_connect_cancel(NULL);
         }
 
         cm_thread_lock(&channel->recv_pipe_lock);

@@ -46,7 +46,7 @@ extern "C" {
 #define SHMEM_SCN_UB_ESB_SIGBUS_REDIRECT_MARKER 0x55425201
 
 extern __thread sigjmp_buf g_shmem_scn_sigbus_jump_env;
-extern __thread bool8 g_shmem_scn_sigbus_jump_active;
+extern __thread volatile sig_atomic_t g_shmem_scn_sigbus_jump_active;
 
 /* Last SIGBUS snapshot (filled in handler; read after longjmp for OG_LOG). */
 extern volatile sig_atomic_t g_shmem_scn_sigbus_hit_count;
@@ -68,6 +68,23 @@ extern volatile uint64 g_shmem_scn_sigbus_last_pc;
         __asm__ __volatile__("esb" ::: "memory");        \
     } while (0)
 
+/*
+ * Compiler barrier around jump_active. Without it GCC may hoist the volatile
+ * UB load/store ahead of the non-ordered TLS flag write, so a synchronous
+ * SIGBUS on that access arrives with jump_active still 0.
+ */
+#define SHMEM_SCN_SIGBUS_WINDOW_BEGIN()                  \
+    do {                                                 \
+        g_shmem_scn_sigbus_jump_active = 1;              \
+        __asm__ __volatile__("" ::: "memory");           \
+    } while (0)
+
+#define SHMEM_SCN_SIGBUS_WINDOW_END()                    \
+    do {                                                 \
+        __asm__ __volatile__("" ::: "memory");           \
+        g_shmem_scn_sigbus_jump_active = 0;              \
+    } while (0)
+
 status_t shmem_scn_sigbus_register(void);
 /* Reinstall if blackbox/sigcap overwrote SIGBUS after first register. */
 status_t shmem_scn_sigbus_ensure_registered(void);
@@ -77,6 +94,8 @@ void shmem_scn_sigbus_log_last_to_runlog(const char *site);
 #else
 
 #define SHMEM_SCN_ESB_BARRIER() ((void)0)
+#define SHMEM_SCN_SIGBUS_WINDOW_BEGIN() ((void)0)
+#define SHMEM_SCN_SIGBUS_WINDOW_END() ((void)0)
 
 static inline status_t shmem_scn_sigbus_register(void)
 {

@@ -207,6 +207,13 @@ static status_t cms_create_voting_threads(void)
     }
     OG_RETURN_IFERR(cms_vote_disk_init());
     if (g_cms_param->split_brain == CMS_OPEN_WITH_SPLIT_BRAIN) {
+        OG_RETURN_IFERR(cms_init_vote_mes_reconnect());
+        if (cm_create_thread(cms_vote_mes_reconnect_entry, OG_DFLT_THREAD_STACK_SIZE, NULL,
+            &g_cms_inst->vote_mes_reconnect_thread) != OG_SUCCESS) {
+            CMS_LOG_ERR("cms create vote mes reconnect thread failed");
+            return OG_ERROR;
+        }
+
         if (cm_create_thread(cms_voting_entry, OG_DFLT_THREAD_STACK_SIZE, NULL,
             &g_cms_inst->voting_thread) != OG_SUCCESS) {
             CMS_LOG_ERR("cms create voting entry thread failed");
@@ -380,6 +387,7 @@ static status_t cms_close_threads(void)
     if (g_cms_param->split_brain == CMS_OPEN_WITH_SPLIT_BRAIN) {
         cm_close_thread(&g_cms_inst->voting_thread);
         cm_close_thread(&g_cms_inst->detect_voting_thread);
+        cm_close_thread(&g_cms_inst->vote_mes_reconnect_thread);
     }
     
     return OG_SUCCESS;
@@ -603,6 +611,8 @@ void cms_shutdown(void)
     if (g_cms_param->split_brain == CMS_OPEN_WITH_SPLIT_BRAIN) {
         g_cms_inst->voting_thread.closed = OG_TRUE;
         g_cms_inst->detect_voting_thread.closed = OG_TRUE;
+        g_cms_inst->vote_mes_reconnect_thread.closed = OG_TRUE;
+        cms_notify_vote_mes_reconnect();
     }
     g_cms_inst->judge_disk_error_thread.closed = OG_TRUE;
     g_cms_inst->detect_disk_error_thread.closed = OG_TRUE;

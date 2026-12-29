@@ -28,7 +28,7 @@ extern volatile bool8 g_shmem_scn_degraded;
 extern volatile uint64 *g_ub_global_scn;
 
 __thread sigjmp_buf g_shmem_scn_sigbus_jump_env;
-__thread bool8 g_shmem_scn_sigbus_jump_active = OG_FALSE;
+__thread volatile sig_atomic_t g_shmem_scn_sigbus_jump_active = 0;
 
 static struct sigaction g_shmem_scn_old_sigbus_act;
 static volatile sig_atomic_t g_shmem_scn_old_sigbus_act_valid = 0;

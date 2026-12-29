@@ -1004,7 +1004,8 @@ static status_t ogconn_parse_onoff(clt_conn_t *conn, const char *name, const cha
     return OG_ERROR;
 }
 
-/* Whole value must be an integer. Non-integer text uses OG-00501; out of range uses OG-00502. */
+/* Whole value must be an integer. Non-integer and negative values use OG-00501 so the
+ * original text is kept. Values above the retry max use OG-00502. */
 static bool32 ogconn_scan_retry_is_int_text(const char *tok)
 {
     const char *p = tok;
@@ -1047,7 +1048,11 @@ static status_t ogconn_parse_scan_retry(clt_conn_t *conn, const char *v, int32 *
         ogconn_throw_invalid_scan_text(conn, "scanRetryCount", tok);
         return OG_ERROR;
     }
-    if (n < 0 || n > OGCONN_SCAN_RETRY_MAX) {
+    if (n < 0) {
+        ogconn_throw_invalid_scan_text(conn, "scanRetryCount", tok);
+        return OG_ERROR;
+    }
+    if (n > OGCONN_SCAN_RETRY_MAX) {
         CLT_THROW_ERROR(conn, ERR_CLT_INVALID_VALUE, "scanRetryCount", (uint32)n);
         return OG_ERROR;
     }

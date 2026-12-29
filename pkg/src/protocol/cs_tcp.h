@@ -97,6 +97,7 @@ int cs_get_numaid(socket_t sock, int *cpuid);
 status_t cs_create_socket(int ai_family, socket_t *sock);
 status_t cs_tcp_connect(const char *host, uint16 port, tcp_link_t *link, const char *bind_host, socket_attr_t
     *sock_attr);
+void cs_tcp_set_connect_cancel(volatile bool32 *cancel);
 bool32 cs_tcp_try_connect(const char *host, uint16 port);
 void cs_tcp_disconnect(tcp_link_t *link);
 void cs_shutdown_socket(socket_t sock);
