@@ -16,6 +16,7 @@
 #include "ogsql_sort.h"
 #include "ogsql_union.h"
 #include "ogsql_proj.h"
+#include "pl_context.h"
 #include "ogsql_group.h"
 #include "ogsql_sort_group.h"
 #include "ogsql_index_group.h"
@@ -1480,6 +1481,9 @@ status_t sql_execute_select(sql_stmt_t *stmt)
         return OG_SUCCESS;
     }
     OG_RETURN_IFERR(sql_make_result_set(stmt, cursor));
+    if (stmt->into_values != NULL && cursor->eof && stmt->batch_rows == 1) {
+        OG_RETURN_IFERR(pl_assign_into_row(stmt));
+    }
     CM_TRACE_END(stmt, select->plan->plan_id);
     return OG_SUCCESS;
 }

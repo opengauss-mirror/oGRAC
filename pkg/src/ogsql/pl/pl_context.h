@@ -45,6 +45,7 @@ status_t pl_send_exec_begin(sql_stmt_t *stmt);
 status_t pl_send_fetch_begin(sql_stmt_t *stmt);
 status_t pl_send_returning_begin(sql_stmt_t *stmt);
 status_t pl_send_row_entire(sql_stmt_t *stmt, char *row, bool32 *is_full);
+status_t pl_assign_into_row(sql_stmt_t *stmt);
 status_t pl_send_row_begin(sql_stmt_t *stmt, uint32 column_count);
 status_t pl_send_column_null(sql_stmt_t *stmt, uint32 type);
 status_t pl_send_column_uint32(sql_stmt_t *stmt, uint32 v);
