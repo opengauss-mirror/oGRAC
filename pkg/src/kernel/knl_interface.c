@@ -2725,23 +2725,14 @@ static status_t knl_verify_ref_cons(knl_session_t *session, knl_cursor_t *cursor
     return OG_SUCCESS;
 }
 
-static status_t knl_verify_check_cons(knl_session_t *session, knl_cursor_t *cursor, check_cons_t *check)
+status_t knl_verify_check_condition(void *stmt, knl_cursor_t *cursor, void *condition)
 {
     status_t ret;
     cond_result_t cond_result;
 
-    if (!check->cons_state.is_enable) {
-        return OG_SUCCESS;
-    }
-
-    if (cursor->stmt == NULL || check->condition == NULL) {
-        OG_LOG_RUN_WAR("[DC] could not decode check cond %s or stmt is null", T2S(&check->check_text));
-        return OG_SUCCESS;
-    }
-
-    g_knl_callback.set_stmt_check(cursor->stmt, cursor, OG_TRUE);
-    ret = g_knl_callback.match_cond_tree((void *)cursor->stmt, check->condition, &cond_result);
-    g_knl_callback.set_stmt_check(cursor->stmt, NULL, OG_FALSE);
+    g_knl_callback.set_stmt_check(stmt, cursor, OG_TRUE);
+    ret = g_knl_callback.match_cond_tree(stmt, condition, &cond_result);
+    g_knl_callback.set_stmt_check(stmt, NULL, OG_FALSE);
     if (ret != OG_SUCCESS) {
         return OG_ERROR;
     }
@@ -2752,6 +2743,20 @@ static status_t knl_verify_check_cons(knl_session_t *session, knl_cursor_t *curs
     }
 
     return OG_SUCCESS;
+}
+
+static status_t knl_verify_check_cons(knl_session_t *session, knl_cursor_t *cursor, check_cons_t *check)
+{
+    if (!check->cons_state.is_enable) {
+        return OG_SUCCESS;
+    }
+
+    if (cursor->stmt == NULL || check->condition == NULL) {
+        OG_LOG_RUN_WAR("[DC] could not decode check cond %s or stmt is null", T2S(&check->check_text));
+        return OG_SUCCESS;
+    }
+
+    return knl_verify_check_condition(cursor->stmt, cursor, check->condition);
 }
 
 status_t knl_delete_or_update_set_null(knl_session_t *session, knl_cursor_t *cursor, cons_dep_t *dep)

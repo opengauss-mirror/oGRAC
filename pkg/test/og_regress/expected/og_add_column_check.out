@@ -1,0 +1,168 @@
+SQL> DROP TABLE IF EXISTS t_add_ck PURGE;
+
+Succeed.
+
+SQL> CREATE TABLE t_add_ck (id INT, n INT);
+
+Succeed.
+
+SQL> INSERT INTO t_add_ck VALUES (1, 10);
+
+1 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> -- A failed backfill must leave the original row and its columns intact.
+SQL> ALTER TABLE t_add_ck ADD COLUMN v INT DEFAULT -1 CHECK (v > 0);
+
+OG-01127, Check constraint violated
+SQL> SELECT * FROM t_add_ck;
+
+ID           N
+------------ ------------
+1            10
+
+1 rows fetched.
+
+SQL> UPDATE t_add_ck SET n = 20 WHERE id = 1;
+
+1 rows affected.
+
+SQL> ALTER TABLE t_add_ck ADD (v INT DEFAULT 1 CHECK (v > 0));
+
+Succeed.
+
+SQL> SELECT * FROM t_add_ck;
+
+ID           N            V
+------------ ------------ ------------
+1            20           1
+
+1 rows fetched.
+
+SQL> UPDATE t_add_ck SET v = -1 WHERE id = 1;
+
+OG-01127, Check constraint violated
+SQL> DROP TABLE t_add_ck PURGE;
+
+Succeed.
+
+SQL>
+SQL> CREATE TABLE t_add_ck (id INT);
+
+Succeed.
+
+SQL> INSERT INTO t_add_ck VALUES (1);
+
+1 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> -- The second new column has an update slot beyond the old row's column count.
+SQL> ALTER TABLE t_add_ck ADD (a INT DEFAULT 1 CHECK (a > 0), b INT DEFAULT -1 CHECK (b > 0));
+
+OG-01127, Check constraint violated
+SQL> SELECT * FROM t_add_ck;
+
+ID
+------------
+1
+
+1 rows fetched.
+
+SQL> -- An implicit NULL fails IS NOT NULL but satisfies a CHECK that evaluates to UNKNOWN.
+SQL> ALTER TABLE t_add_ck ADD v INT CHECK (v IS NOT NULL);
+
+OG-01127, Check constraint violated
+SQL> ALTER TABLE t_add_ck ADD v INT CHECK (v > 0);
+
+Succeed.
+
+SQL> SELECT id, v FROM t_add_ck;
+
+ID           V
+------------ ------------
+1
+
+1 rows fetched.
+
+SQL> UPDATE t_add_ck SET v = -1;
+
+OG-01127, Check constraint violated
+SQL> DROP TABLE t_add_ck PURGE;
+
+Succeed.
+
+SQL>
+SQL> -- No existing row to validate. The default is checked on subsequent inserts.
+SQL> CREATE TABLE t_add_ck (id INT);
+
+Succeed.
+
+SQL> ALTER TABLE t_add_ck ADD v INT DEFAULT -1 CHECK (v > 0);
+
+Succeed.
+
+SQL> INSERT INTO t_add_ck (id) VALUES (1);
+
+OG-01127, Check constraint violated
+SQL> INSERT INTO t_add_ck VALUES (1, 2);
+
+1 rows affected.
+
+SQL> SELECT * FROM t_add_ck;
+
+ID           V
+------------ ------------
+1            2
+
+1 rows fetched.
+
+SQL> DROP TABLE t_add_ck PURGE;
+
+Succeed.
+
+SQL>
+SQL> -- Only the third generated value fails. Earlier rows must roll back as well.
+SQL> CREATE TABLE t_add_ck (id INT);
+
+Succeed.
+
+SQL> INSERT INTO t_add_ck VALUES (1), (2), (3);
+
+3 rows affected.
+
+SQL> COMMIT;
+
+Succeed.
+
+SQL> ALTER TABLE t_add_ck ADD (v INT UNIQUE AUTO_INCREMENT CHECK (v < 3));
+
+OG-01127, Check constraint violated
+SQL> SELECT * FROM t_add_ck ORDER BY id;
+
+ID
+------------
+1
+2
+3
+
+3 rows fetched.
+
+SQL> SELECT COUNT(*) AS cnt FROM MY_CONSTRAINTS WHERE TABLE_NAME = 'T_ADD_CK';
+
+CNT
+--------------------
+0
+
+1 rows fetched.
+
+SQL> DROP TABLE t_add_ck PURGE;
+
+Succeed.
+
+SQL>

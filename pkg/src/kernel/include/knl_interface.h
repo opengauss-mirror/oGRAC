@@ -582,7 +582,7 @@ extern knl_callback_t g_knl_callback;
 
 #define CURSOR_UPDATE_COLUMN_DATA(cursor, id) ((char *)(cursor)->update_info.data + (cursor)->update_info.offsets[id])
 #define CURSOR_UPDATE_COLUMN_SIZE(cursor, id) \
-    ((id) >= (uint32)ROW_COLUMN_COUNT((cursor)->row) ? OG_NULL_VALUE_LEN : (cursor)->update_info.lens[id])
+    ((uint32)(id) >= (cursor)->update_info.count ? OG_NULL_VALUE_LEN : (cursor)->update_info.lens[id])
 
 #define CURSOR_COLUMN_DATA(cursor, id) ((char *)(cursor)->row + (cursor)->offsets[id])
 #define CURSOR_COLUMN_SIZE(cursor, id) \
@@ -722,6 +722,7 @@ status_t knl_cursor_use_vm(knl_handle_t handle, knl_cursor_t *cursor, bool32 rep
 status_t knl_update_trig_table_flag(knl_handle_t session, knl_table_desc_t *desc, bool32 has_trig);
 
 void knl_get_system_name(knl_handle_t session, constraint_type_t type, char *name, uint32 name_len);
+status_t knl_verify_check_condition(void *stmt, knl_cursor_t *cursor, void *condition);
 status_t knl_match_cond(knl_handle_t session, knl_cursor_t *cursor, bool32 *matched);
 status_t knl_flush_table_monitor(knl_handle_t session);
 status_t knl_get_index_par_schedule(knl_handle_t handle, knl_dictionary_t *dc, knl_idx_paral_info_t paral_info,
