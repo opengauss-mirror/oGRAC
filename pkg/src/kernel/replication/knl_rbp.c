@@ -55,6 +55,7 @@ static void rbp_queue_notify_reset_point_one(knl_session_t *session, uint32 queu
 
 #define RBP_PAGE_WRITE_ASSEMBLE_DIAG_US   1000000
 #define RBP_PAGE_WRITE_LOG_INTERVAL_US    (5 * MICROSECS_PER_SECOND)
+#define RBP_YIELD_REASON_LEN              64
 #define RBP_READ_BATCH_SLOW_US            200000
 #define RBP_READ_BATCH_SLOW_INTERVAL_US   (5 * MICROSECS_PER_SECOND)
 #define RBP_READ_SAMPLE_LIMIT             5
@@ -116,6 +117,7 @@ typedef struct st_rbp_assemble_diag {
 
 static date_t g_rbp_heartbeat_fail_last_log[OG_RBP_SESSION_COUNT] = { 0 };
 static date_t g_rbp_page_write_fail_last_log[OG_RBP_SESSION_COUNT] = { 0 };
+static date_t g_rbp_page_write_io_fail_last_log[OG_RBP_SESSION_COUNT] = { 0 };
 
 static inline bool32 rbp_rate_loggable(date_t *last_log_time, date_t now, date_t interval_us)
 {
@@ -1716,7 +1718,7 @@ static status_t rbp_knl_wait_response(cs_pipe_t *pipe, char *resp_buf, int32 buf
 
 /* The DTC epoch remains active through verification and temporary pipe close.
  * PAGE_WRITE suspension also covers analysis/prepare before that epoch. */
-static bool32 rbp_heartbeat_should_yield(void *arg)
+static bool32 rbp_io_should_yield(void *arg)
 {
     knl_session_t *session = (knl_session_t *)arg;
     rbp_context_t *ctx = &session->kernel->rbp_context;
@@ -1726,13 +1728,55 @@ static bool32 rbp_heartbeat_should_yield(void *arg)
         ctx->page_write_suspended || ctx->dtc_read_active || KNL_RECOVERY_WITH_RBP(session->kernel));
 }
 
-static status_t rbp_notify_msg(knl_session_t *session, rbp_notify_msg_e msg, uint32 rbp_proc_id, rbp_msg_ack_t *ack)
+static void rbp_io_yield_reason_str(knl_session_t *session, char *reason, uint32 reason_size)
 {
-    rbp_context_t *rbp_context = &session->kernel->rbp_context;
+    rbp_context_t *ctx = &session->kernel->rbp_context;
+    bool32 killed;
+    bool32 rbp_off;
+    bool32 suspended;
+    bool32 dtc_read_active;
+    bool32 recovery;
+    int32 ret;
+
+    CM_MFENCE;
+    killed = (bool32)(session->killed != 0);
+    rbp_off = (bool32)(KNL_RBP_OFF_TRIGGERED(session->kernel) != 0);
+    suspended = (bool32)(ctx->page_write_suspended != 0);
+    dtc_read_active = (bool32)(ctx->dtc_read_active != 0);
+    recovery = (bool32)(KNL_RECOVERY_WITH_RBP(session->kernel) != 0);
+    ret = snprintf_s(reason, reason_size, reason_size - 1, "%s%s%s%s%s",
+                     killed ? "killed," : "", rbp_off ? "rbp_off," : "", suspended ? "suspended," : "",
+                     dtc_read_active ? "dtc_read_active," : "", recovery ? "recovery," : "");
+    if (ret < 0) {
+        reason[0] = '\0';
+    }
+}
+
+static const char *rbp_stream_stage_name(cs_stream_end_stage_t stage)
+{
+    switch (stage) {
+        case CS_STREAM_STAGE_DONE:
+            return "done";
+        case CS_STREAM_STAGE_CANCEL:
+            return "cancel";
+        case CS_STREAM_STAGE_SEND_ERROR:
+            return "send_error";
+        case CS_STREAM_STAGE_WAIT_ERROR:
+            return "wait_error";
+        case CS_STREAM_STAGE_TIMEOUT:
+            return "timeout";
+        default:
+            return "none";
+    }
+}
+
+static status_t rbp_notify_msg_on_manager(knl_session_t *session, rbp_notify_msg_e msg,
+                                          rbp_buf_manager_t *manager, rbp_msg_ack_t *ack)
+{
     rbp_attr_t *rbp_attr = &session->kernel->rbp_attr;
     database_t *db = &session->kernel->db;
     bool32 temp_pipe = ((msg == MSG_RBP_READ_BEGIN) || (msg == MSG_RBP_READ_END));
-    cs_pipe_t *pipe = rbp_get_client_pipe(rbp_context, rbp_proc_id, temp_pipe);
+    cs_pipe_t *pipe = temp_pipe ? &manager->pipe_temp : &manager->pipe_const;
     rbp_notify_req_t request;
     errno_t ret;
 
@@ -1747,7 +1791,7 @@ static status_t rbp_notify_msg(knl_session_t *session, rbp_notify_msg_e msg, uin
 
     if ((temp_pipe ?
         rbp_knl_send_request_timeout(pipe, (char *)&request, NULL, RBP_MAX_READ_WAIT_TIME) :
-        rbp_knl_send_request(pipe, (char *)&request, &rbp_context->rbp_buf_manager[rbp_proc_id])) != OG_SUCCESS) {
+        rbp_knl_send_request(pipe, (char *)&request, manager)) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -1757,7 +1801,7 @@ static status_t rbp_notify_msg(knl_session_t *session, rbp_notify_msg_e msg, uin
     if (msg == MSG_RBP_HEART_BEAT) {
         int32 received = 0;
         if (cs_read_stream_cancelable(pipe, (char *)response, RBP_MAX_READ_WAIT_TIME, sizeof(*response), &received,
-            rbp_heartbeat_should_yield, session) != OG_SUCCESS) {
+            rbp_io_should_yield, session) != OG_SUCCESS) {
             return OG_ERROR;
         }
         if (received != (int32)sizeof(*response) || response->header.msg_length != sizeof(*response)) {
@@ -1777,6 +1821,12 @@ static status_t rbp_notify_msg(knl_session_t *session, rbp_notify_msg_e msg, uin
     return OG_SUCCESS;
 }
 
+static status_t rbp_notify_msg(knl_session_t *session, rbp_notify_msg_e msg, uint32 rbp_proc_id, rbp_msg_ack_t *ack)
+{
+    return rbp_notify_msg_on_manager(session, msg,
+                                     &session->kernel->rbp_context.rbp_buf_manager[rbp_proc_id], ack);
+}
+
 /* primary or statndy send heart beat to RBP */
 static void rbp_timed_heart_beat(knl_session_t *session)
 {
@@ -1784,7 +1834,7 @@ static void rbp_timed_heart_beat(knl_session_t *session)
     uint32 rbp_proc_id = session->rbp_queue_index - 1;
     rbp_buf_manager_t *rbp_buf_manager = &rbp_context->rbp_buf_manager[rbp_proc_id];
 
-    if (!KNL_RBP_ENABLE(session->kernel) || !rbp_buf_manager->is_connected || rbp_heartbeat_should_yield(session)) {
+    if (!KNL_RBP_ENABLE(session->kernel) || !rbp_buf_manager->is_connected || rbp_io_should_yield(session)) {
         return;
     }
 
@@ -1793,7 +1843,7 @@ static void rbp_timed_heart_beat(knl_session_t *session)
     }
 
     cm_spin_lock(&rbp_buf_manager->fisrt_pipe_lock, NULL);
-    if (!rbp_buf_manager->is_connected || rbp_heartbeat_should_yield(session)) {
+    if (!rbp_buf_manager->is_connected || rbp_io_should_yield(session)) {
         cm_spin_unlock(&rbp_buf_manager->fisrt_pipe_lock);
         return;
     }
@@ -1804,7 +1854,7 @@ static void rbp_timed_heart_beat(knl_session_t *session)
         cs_disconnect(&rbp_buf_manager->pipe_const);
         CM_MFENCE;
         rbp_buf_manager->is_connected = OG_FALSE;
-        if (rbp_heartbeat_should_yield(session)) {
+        if (rbp_io_should_yield(session)) {
             OG_LOG_RUN_INF("[RBP] heartbeat interrupted for recovery/stop: queue=%u", rbp_proc_id);
         } else if (rbp_rate_loggable(&g_rbp_heartbeat_fail_last_log[rbp_proc_id % OG_RBP_SESSION_COUNT], g_timer()->now,
                               RBP_PAGE_WRITE_LOG_INTERVAL_US)) {
@@ -4207,7 +4257,8 @@ static void rbp_init_page_write_request(rbp_write_req_t *request, cs_pipe_t *pip
     RBP_SET_MSG_HEADER(request, RBP_REQ_PAGE_WRITE, sizeof(rbp_write_req_t), cs_get_socket_fd(pipe));
 }
 
-static status_t rbp_send_page_write_request(cs_pipe_t *pipe, rbp_buf_manager_t *rbp_mgr, rbp_write_req_t *request,
+static status_t rbp_send_page_write_request(knl_session_t *session, cs_pipe_t *pipe,
+                                            rbp_buf_manager_t *rbp_mgr, rbp_write_req_t *request,
                                             uint64 *send_us, uint64 *send_lock_us, uint64 *send_stream_us)
 {
     date_t step_begin;
@@ -4216,6 +4267,8 @@ static status_t rbp_send_page_write_request(cs_pipe_t *pipe, rbp_buf_manager_t *
     uint64 lock_us = 0;
     uint64 stream_us = 0;
     bool32 measure_timing = (bool32)(send_us != NULL || send_lock_us != NULL || send_stream_us != NULL);
+    cs_stream_io_stats_t stream_stats;
+    bool32 connected_before;
 
     if (measure_timing) {
         step_begin = g_timer()->now;
@@ -4224,9 +4277,39 @@ static status_t rbp_send_page_write_request(cs_pipe_t *pipe, rbp_buf_manager_t *
     cm_spin_lock(&rbp_mgr->fisrt_pipe_lock, NULL);
     if (measure_timing) {
         lock_us = (uint64)(g_timer()->now - lock_begin);
-        stream_begin = g_timer()->now;
     }
-    if (rbp_knl_send_request(pipe, (char *)request, rbp_mgr) != OG_SUCCESS) {
+    stream_begin = g_timer()->now;
+    connected_before = rbp_mgr->is_connected;
+    if (cs_write_stream_cancelable(pipe, (char *)request, request->header.msg_length, OG_REPL_SEND_TIMEOUT,
+                                  rbp_io_should_yield, session, &stream_stats) != OG_SUCCESS) {
+        uint64 fail_us = (uint64)(g_timer()->now - stream_begin);
+        int32 err_code = 0;
+        const char *err_msg = NULL;
+        int32 sock_fd = (int32)cs_get_socket_fd(pipe);
+        cm_get_error(&err_code, &err_msg, NULL);
+        /* Even a canceled send may have written a partial frame. Close under the
+         * owner lock before publishing disconnected; the caller marks the gap. */
+        cs_disconnect(pipe);
+        CM_MFENCE;
+        rbp_mgr->is_connected = OG_FALSE;
+        if (rbp_io_should_yield(session)) {
+            char reason[RBP_YIELD_REASON_LEN];
+            rbp_io_yield_reason_str(session, reason, sizeof(reason));
+            OG_LOG_RUN_INF("[RBP] PAGE_WRITE interrupted for recovery/stop: queue=%u type=%u fd=%d reason=%s "
+                           "stage=%s sent=%u/%u wait_rounds=%u elapsed_us=%llu",
+                           rbp_mgr->queue_id, request->header.msg_type, sock_fd, reason,
+                           rbp_stream_stage_name(stream_stats.end_stage), stream_stats.sent_bytes,
+                           (uint32)request->header.msg_length, stream_stats.wait_rounds, fail_us);
+        } else if (rbp_rate_loggable(&g_rbp_page_write_io_fail_last_log[rbp_mgr->queue_id % OG_RBP_SESSION_COUNT],
+                                     g_timer()->now, RBP_PAGE_WRITE_LOG_INTERVAL_US)) {
+            OG_LOG_RUN_WAR("[RBP] failed to send PAGE_WRITE request: queue=%u type=%u fd=%d err_code=%d "
+                           "err_msg=%s stage=%s sent=%u/%u wait_rounds=%u elapsed_us=%llu connected=%u",
+                           rbp_mgr->queue_id, request->header.msg_type, sock_fd, err_code,
+                           (err_msg == NULL) ? "" : err_msg,
+                           rbp_stream_stage_name(stream_stats.end_stage), stream_stats.sent_bytes,
+                           (uint32)request->header.msg_length, stream_stats.wait_rounds, fail_us,
+                           (uint32)connected_before);
+        }
         cm_spin_unlock(&rbp_mgr->fisrt_pipe_lock);
         return OG_ERROR;
     }
@@ -4325,7 +4408,7 @@ static status_t rbp_send_ckpt_purge_if_due(knl_session_t *session, thread_t *thr
     request_reset_point.lsn = rbp_reset_lsn;
     rbp_init_page_write_request(request, pipe);
     rbp_prepare_ckpt_reset_request(session, request, rbp_queue, &request_reset_point);
-    if (rbp_send_page_write_request(pipe, rbp_mgr, request, &send_us, NULL, NULL) != OG_SUCCESS) {
+    if (rbp_send_page_write_request(session, pipe, rbp_mgr, request, &send_us, NULL, NULL) != OG_SUCCESS) {
         return OG_ERROR;
     }
 
@@ -4514,7 +4597,7 @@ static status_t rbp_knl_write_to_rbp(knl_session_t *session, thread_t *thread)
             break;
         }
 
-        if (rbp_send_page_write_request(pipe, rbp_mgr, request, &send_us, &send_lock_us, &send_stream_us) !=
+        if (rbp_send_page_write_request(session, pipe, rbp_mgr, request, &send_us, &send_lock_us, &send_stream_us) !=
             OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -4680,8 +4763,21 @@ static void rbp_handle_page_write_failure(knl_session_t *session, uint32 rbp_pro
     queue->has_gap = OG_TRUE;
     if (rbp_rate_loggable(&g_rbp_page_write_fail_last_log[rbp_proc_id % OG_RBP_SESSION_COUNT],
                           g_timer()->now, RBP_PAGE_WRITE_LOG_INTERVAL_US)) {
-        OG_LOG_RUN_WAR("[RBP] set gap after PAGE_WRITE failure: queue=%u connected=%u queued_pages=%u",
-                       rbp_proc_id, (uint32)rbp_buf_manager->is_connected, queue->count);
+        if (rbp_io_should_yield(session)) {
+            char reason[RBP_YIELD_REASON_LEN];
+            rbp_io_yield_reason_str(session, reason, sizeof(reason));
+            OG_LOG_RUN_WAR("[RBP] set gap after PAGE_WRITE failure: queue=%u connected=%u queued_pages=%u "
+                           "reason=%s",
+                           rbp_proc_id, (uint32)rbp_buf_manager->is_connected, queue->count, reason);
+        } else {
+            int32 err_code = 0;
+            const char *err_msg = NULL;
+            cm_get_error(&err_code, &err_msg, NULL);
+            OG_LOG_RUN_WAR("[RBP] set gap after PAGE_WRITE failure: queue=%u connected=%u queued_pages=%u "
+                           "err_code=%d err_msg=%s",
+                           rbp_proc_id, (uint32)rbp_buf_manager->is_connected, queue->count, err_code,
+                           (err_msg == NULL) ? "" : err_msg);
+        }
     }
     cm_reset_error();
 }
@@ -6136,6 +6232,15 @@ static void rbp_stop_temp_connection(knl_session_t *session, rbp_context_t *rbp_
 {
     rbp_buf_manager_t *manager = NULL;
 
+    for (uint32 node = 0; node < OG_MAX_INSTANCES; node++) {
+        manager = rbp_context->dtc_control_managers[node];
+        if (manager != NULL) {
+            cs_disconnect(&manager->pipe_temp);
+            free(manager);
+            rbp_context->dtc_control_managers[node] = NULL;
+        }
+    }
+
     for (uint32 id = 0; id < OG_RBP_SESSION_COUNT; id++) {
         manager = &rbp_context->rbp_buf_manager[id];
         rbp_stop_one_temp_pipe(manager, &manager->pipe_temp, &manager->fisrt_pipe_lock,
@@ -6150,24 +6255,61 @@ static void rbp_stop_temp_connection(knl_session_t *session, rbp_context_t *rbp_
 static status_t rbp_notify_dtc_node_read_phase(knl_session_t *session, uint32 node_id, rbp_notify_msg_e msg)
 {
     rbp_context_t *rbp_context = &session->kernel->rbp_context;
-    rbp_buf_manager_t *mgr = &rbp_context->rbp_buf_manager[0];
+    rbp_buf_manager_t *mgr;
     rbp_msg_ack_t ack;
+    char host[RDMA_HOST_PREFIX_LEN + OG_HOST_NAME_BUFFER_SIZE] = { 0 };
+    uint16 port = session->kernel->rbp_attr.lsnr_port;
+    date_t begin = cm_now();
+    status_t status;
 
-    cm_spin_lock(&mgr->fisrt_pipe_lock, NULL);
-    if (rbp_ensure_temp_connection_by_node(session, mgr, node_id) != OG_SUCCESS) {
-        cm_spin_unlock(&mgr->fisrt_pipe_lock);
-        OG_LOG_RUN_WAR("[RBP] failed to connect node %u RBP for DTC read phase msg %u", node_id, (uint32)msg);
+    if (node_id >= OG_MAX_INSTANCES) {
+        OG_LOG_RUN_WAR("[RBP] failed to notify node %u RBP read phase msg %u: invalid node id",
+                       node_id, (uint32)msg);
         return OG_ERROR;
     }
-    if (rbp_notify_msg(session, msg, 0, &ack) != OG_SUCCESS) {
+    mgr = rbp_context->dtc_control_managers[node_id];
+    if (mgr == NULL) {
+        if (msg != MSG_RBP_READ_BEGIN) {
+            OG_LOG_RUN_WAR("[RBP] failed to notify node %u RBP read phase msg %u: no independent control connection",
+                           node_id, (uint32)msg);
+            return OG_ERROR;
+        }
+        if (rbp_get_server_host_by_node(session, node_id, host, sizeof(host)) != OG_SUCCESS) {
+            OG_LOG_RUN_WAR("[RBP] failed to connect node %u RBP for DTC read phase msg %u: resolve host failed, "
+                           "port=%u", node_id, (uint32)msg, (uint32)port);
+            return OG_ERROR;
+        }
+        mgr = (rbp_buf_manager_t *)calloc(1, sizeof(*mgr));
+        if (mgr == NULL) {
+            OG_LOG_RUN_WAR("[RBP] failed to connect node %u RBP for DTC read phase msg %u: alloc manager failed, "
+                           "host=%s port=%u", node_id, (uint32)msg, host, (uint32)port);
+            return OG_ERROR;
+        }
+        mgr->queue_id = 0;
+        if (rbp_init_connection(session, mgr, host, port, OG_TRUE) != OG_SUCCESS) {
+            OG_LOG_RUN_WAR("[RBP] failed to connect node %u RBP for DTC read phase msg %u: host=%s port=%u",
+                           node_id, (uint32)msg, host, (uint32)port);
+            free(mgr);
+            return OG_ERROR;
+        }
+        rbp_context->dtc_control_managers[node_id] = mgr;
+    }
+    /* Only the recovery owner uses this manager. Never take a PAGE_WRITE lock.
+     * Keep the owner socket alive: RBPS ends its read window on owner disconnect. */
+    status = rbp_notify_msg_on_manager(session, msg, mgr, &ack);
+    if (status != OG_SUCCESS) {
+        OG_LOG_RUN_WAR("[RBP] failed to notify node %u RBP read phase msg %u: status=%d elapsed_us=%llu",
+                       node_id, (uint32)msg, status, (uint64)(cm_now() - begin));
+    } else {
+        OG_LOG_RUN_INF("[RBP] independent control notify: node=%u msg=%u elapsed_us=%llu status=%d",
+                       node_id, (uint32)msg, (uint64)(cm_now() - begin), status);
+    }
+    if (status != OG_SUCCESS || msg == MSG_RBP_READ_END) {
         cs_disconnect(&mgr->pipe_temp);
-        mgr->temp_connected_node = OG_INVALID_ID32;
-        cm_spin_unlock(&mgr->fisrt_pipe_lock);
-        OG_LOG_RUN_WAR("[RBP] failed to notify node %u RBP read phase msg %u", node_id, (uint32)msg);
-        return OG_ERROR;
+        free(mgr);
+        rbp_context->dtc_control_managers[node_id] = NULL;
     }
-    cm_spin_unlock(&mgr->fisrt_pipe_lock);
-    return OG_SUCCESS;
+    return status;
 }
 
 static status_t rbp_notify_dtc_read_phase(knl_session_t *session, rbp_notify_msg_e msg)
