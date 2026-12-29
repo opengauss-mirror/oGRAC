@@ -653,11 +653,12 @@ static status_t cm_get_key(char *buff, uint32 buff_size)
                              (char)0x92, (char)0x7B, (char)0x6D, (char)0x68 };
     init_vector[0] = (char)init_vector[0] ^ (char)init_vector[15];
     init_vector[1] = (char)init_vector[9] | (char)init_vector[11];
-    init_vector[2] = (char)init_vector[2] << (char)init_vector[7];
+    /* Retain the legacy 32-bit shift semantics without exceeding the shift width. */
+    init_vector[2] = (char)(uint8)((uint32)(uint8)init_vector[2] << ((uint8)init_vector[7] & 0x1F));
     init_vector[3] = (char)init_vector[9] ^ (char)init_vector[13];
     init_vector[4] = (char)init_vector[15] | (char)init_vector[3];
-    init_vector[5] = (char)init_vector[6] << (char)init_vector[2];
-    init_vector[6] = (char)init_vector[14] << (char)init_vector[6];
+    init_vector[5] = (char)(uint8)((uint32)(uint8)init_vector[6] << ((uint8)init_vector[2] & 0x1F));
+    init_vector[6] = (char)(uint8)((uint32)(uint8)init_vector[14] << ((uint8)init_vector[6] & 0x1F));
     init_vector[7] = (char)init_vector[14] | (char)init_vector[4];
     init_vector[8] = (char)init_vector[3] + (char)init_vector[15];
     init_vector[9] = (char)init_vector[7] ^ (char)init_vector[1];
