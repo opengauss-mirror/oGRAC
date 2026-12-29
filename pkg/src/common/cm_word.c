@@ -844,6 +844,11 @@ status_t lex_match_keyword(struct st_lex *lex, word_t *word)
         }
     }
 
+    return lex_match_builtin_keyword(word);
+}
+
+status_t lex_match_builtin_keyword(word_t *word)
+{
     if (lex_match_subset((key_word_t *)g_reserved_words, RESERVED_WORDS_COUNT, word)) {
         word->type = WORD_TYPE_RESERVED;
         return OG_SUCCESS;

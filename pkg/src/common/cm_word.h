@@ -313,6 +313,7 @@ typedef union un_var_word {
 struct st_lex;
 void lex_init_keywords(void);
 status_t lex_match_keyword(struct st_lex *lex, word_t *word);
+status_t lex_match_builtin_keyword(word_t *word);
 status_t lex_match_hint_keyword(struct st_lex *lex, word_t *word);
 bool32 lex_match_subset(key_word_t *word_set, int32 count, word_t *word);
 bool32 lex_match_datetime_unit(word_t *word);
