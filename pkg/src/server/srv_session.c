@@ -58,15 +58,43 @@ void srv_free_session_memory(session_t *session)
     CM_FREE_PTR(session);
 }
 
-static void srv_release_session_sql_curs(session_t *session)
+static bool32 srv_global_sql_cur_contains(object_t *object)
+{
+    sql_cur_pool_t *pool = &g_instance->sql_cur_pool;
+    char *cursor = (char *)object;
+
+    if (pool->pool.buf != NULL && cursor >= pool->pool.buf && cursor < pool->pool.buf + pool->pool.buf_size) {
+        return OG_TRUE;
+    }
+
+    for (sql_cur_ext_buf_t *ext_buf = pool->ext_bufs; ext_buf != NULL; ext_buf = ext_buf->next) {
+        if (cursor >= ext_buf->buf && cursor < ext_buf->buf + ext_buf->buf_size) {
+            return OG_TRUE;
+        }
+    }
+    return OG_FALSE;
+}
+
+void srv_release_session_sql_curs(session_t *session)
 {
     if (session == NULL || session->sql_cur_pool.free_objects.count == 0) {
         return;
     }
 
-    cm_spin_lock(&g_instance->sql_cur_pool.lock, NULL);
-    opool_free_list(&g_instance->sql_cur_pool.pool, &session->sql_cur_pool.free_objects);
-    cm_spin_unlock(&g_instance->sql_cur_pool.lock);
+    sql_cur_pool_t *pool = &g_instance->sql_cur_pool;
+    object_t *object = session->sql_cur_pool.free_objects.first;
+    object_t *next = NULL;
+    cm_spin_lock(&pool->lock, NULL);
+    while (object != NULL) {
+        next = object->next;
+        if (srv_global_sql_cur_contains(object)) {
+            olist_concat_single(&pool->pool.free_objects, object);
+        } else {
+            CM_FREE_PTR(object);
+        }
+        object = next;
+    }
+    cm_spin_unlock(&pool->lock);
     olist_init(&session->sql_cur_pool.free_objects);
 }
 
@@ -105,6 +133,7 @@ static void srv_destroy_new_session(session_t *session)
     vmp_destory(&session->vmp);
     vmp_destory(&session->vms);
     srv_release_session_sql_curs(session);
+    cm_oamap_destroy(&session->cursor_map);
     if (session->knl_session.rmid != OG_INVALID_ID16) {
         srv_release_rm(session->knl_session.rmid);
     }
@@ -348,6 +377,25 @@ status_t srv_init_sql_cur_pools(void)
     opool_attach(buf, mem_size, sql_cur_size, &g_instance->sql_cur_pool.pool);
     g_instance->sql_cur_pool.cnt += init_sql_cursors;
     return OG_SUCCESS;
+}
+
+void srv_destroy_sql_cur_pools(void)
+{
+    sql_cur_pool_t *cur_pool = &g_instance->sql_cur_pool;
+    sql_cur_ext_buf_t *ext_buf = cur_pool->ext_bufs;
+    sql_cur_ext_buf_t *next = NULL;
+
+    while (ext_buf != NULL) {
+        next = ext_buf->next;
+        CM_FREE_PTR(ext_buf->buf);
+        CM_FREE_PTR(ext_buf);
+        ext_buf = next;
+    }
+    cur_pool->ext_bufs = NULL;
+    CM_FREE_PTR(cur_pool->pool.buf);
+    cur_pool->pool.buf_size = 0;
+    cur_pool->cnt = 0;
+    olist_init(&cur_pool->pool.free_objects);
 }
 
 static status_t srv_init_session_sql_curs(session_t *session)
@@ -1995,13 +2043,23 @@ void srv_free_dbg_ctl(session_t *session)
 void srv_destory_session()
 {
     session_t *session = NULL;
+    agent_t *agent = NULL;
     uint32 i;
 
     for (i = g_instance->kernel.reserved_sessions; i < g_instance->session_pool.hwm; i++) {
         session = g_instance->session_pool.sessions[i];
         if (session != NULL) {
             knl_destroy_session(&g_instance->kernel, i);
-            if (session->type == SESSION_TYPE_EMERG) {
+            srv_release_session_sql_curs(session);
+            cm_oamap_destroy(&session->cursor_map);
+            if (session->agent != NULL) {
+                agent = session->agent;
+                srv_unbind_sess_agent(session, agent);
+                srv_free_agent_res(agent, OG_TRUE);
+                CM_FREE_PTR(agent);
+            }
+            if (session->type == SESSION_TYPE_EMERG || session->type == SESSION_TYPE_DTC ||
+                session->type == SESSION_TYPE_SQL_PAR) {
                 CM_FREE_PTR(session->stack);
             }
             srv_free_session_memory(session);
@@ -2083,7 +2141,8 @@ static status_t srv_alloc_resv_sess_core(session_t *session, char *buf, sess_buf
     MEMS_RETURN_IFERR(strncpy_s(session->curr_schema, OG_NAME_BUFFER_SIZE, session->db_user, strlen(session->db_user)));
 
     session->curr_schema_id = 0;
-    knl_init_session(&g_instance->kernel, &session->knl_session, 0, plog_buf, stack);
+    session->knl_session.stack = stack;
+    session->knl_session.log_buf = plog_buf;
     session->knl_session.id = sid;
     knl_init_sess_ex(&g_instance->kernel, &session->knl_session);
 

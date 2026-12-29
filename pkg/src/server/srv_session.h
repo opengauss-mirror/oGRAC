@@ -372,10 +372,17 @@ typedef struct st_sql_par_pool {
     sql_par_stat_t par_stat;
 } sql_par_pool_t;
 
+typedef struct st_sql_cur_ext_buf {
+    struct st_sql_cur_ext_buf *next;
+    char *buf;
+    uint32 buf_size;
+} sql_cur_ext_buf_t;
+
 typedef struct st_sql_cur_pool {
     spinlock_t lock;
     uint32 cnt;
     object_pool_t pool;
+    sql_cur_ext_buf_t *ext_bufs;
 } sql_cur_pool_t;
 
 /* * ALTSES_SET: alter session set type */
@@ -523,6 +530,8 @@ void *srv_stack_mem_alloc(size_t size);
 void srv_stack_mem_free(void *ptr);
 
 status_t srv_init_sql_cur_pools(void);
+void srv_destroy_sql_cur_pools(void);
+void srv_release_session_sql_curs(session_t *session);
 void srv_mark_user_sess_killed(session_t *session, bool32 force, uint32 serial_id);
 void srv_expire_unauth_timeout_session(void);
 

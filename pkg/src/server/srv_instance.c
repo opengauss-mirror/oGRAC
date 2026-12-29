@@ -75,6 +75,7 @@ static const char *g_lock_file = "ogracd.lck";
 static status_t srv_wait_agents_done(void);
 static void srv_close_threads(bool32 knl_flag);
 static void srv_deinit_resource(void);
+static void srv_destroy_session_resources(void);
 static status_t init_job_manager(void);
 static void SrvProcessDssLost(void);
 
@@ -140,6 +141,8 @@ static void srv_destory_reserved_session(void)
         session = g_instance->session_pool.sessions[i];
         if (session != NULL) {
             knl_destroy_session(&g_instance->kernel, i);
+            srv_release_session_sql_curs(session);
+            cm_oamap_destroy(&session->cursor_map);
             CM_FREE_PTR(session->stack);
             srv_free_session_memory(session);
             g_instance->session_pool.sessions[i] = NULL;
@@ -308,11 +311,13 @@ static status_t srv_init_session_pool(void)
     // init sql cursor pools for all sessions
     g_instance->sql_cur_pool.lock = 0;
     g_instance->sql_cur_pool.cnt = 0;
+    g_instance->sql_cur_pool.ext_bufs = NULL;
     OG_RETURN_IFERR(srv_init_sql_cur_pools());
     // init system sessions
     for (i = 0; i < g_instance->kernel.reserved_sessions; i++) {
         if (srv_alloc_reserved_session(&id) != OG_SUCCESS) {
             srv_destory_reserved_session();
+            srv_destroy_sql_cur_pools();
             return OG_ERROR;
         }
     }
@@ -2239,8 +2244,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
 
     if (srv_kernel_startup(is_coordinator) != OG_SUCCESS) {
         knl_shutdown(NULL, &g_instance->kernel, OG_FALSE);
+        srv_destroy_session_resources();
         srv_destroy_sga();
-        srv_destory_reserved_session();
         CM_FREE_PTR(g_instance);
         OG_LOG_RUN_ERR("failed to startup kernel");
         return OG_ERROR;
@@ -2250,8 +2255,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
      in knl_init_attr */
     if (srv_init_par_sessions() != OG_SUCCESS) {
         knl_shutdown(NULL, &g_instance->kernel, OG_FALSE);
+        srv_destroy_session_resources();
         srv_destroy_sga();
-        srv_destory_reserved_session();
         CM_FREE_PTR(g_instance);
         OG_LOG_RUN_ERR("failed to init parallel sessions");
         return OG_ERROR;
@@ -2261,8 +2266,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
           in knl_init_attr */
     if (srv_init_emerg_sessions() != OG_SUCCESS) {
         knl_shutdown(NULL, &g_instance->kernel, OG_FALSE);
+        srv_destroy_session_resources();
         srv_destroy_sga();
-        srv_destory_reserved_session();
         CM_FREE_PTR(g_instance);
         OG_LOG_RUN_ERR("failed to init emerg sessions");
         return OG_ERROR;
@@ -2273,8 +2278,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
     // create reactor thread pool if in shared mode
     if (reactor_create_pool() != OG_SUCCESS) {
         knl_shutdown(NULL, &g_instance->kernel, OG_FALSE);
+        srv_destroy_session_resources();
         srv_destroy_sga();
-        srv_destory_reserved_session();
         CM_FREE_PTR(g_instance);
         OG_LOG_RUN_ERR("failed to create reactor pool");
         return OG_ERROR;
@@ -2283,8 +2288,8 @@ status_t srv_instance_startup(db_startup_phase_t phase, bool32 is_coordinator, b
     if (srv_start_lsnr() != OG_SUCCESS) {
         knl_shutdown(NULL, &g_instance->kernel, OG_FALSE);
         reactor_destroy_pool();
+        srv_destroy_session_resources();
         srv_destroy_sga();
-        srv_destory_reserved_session();
         CM_FREE_PTR(g_instance);
         OG_LOG_RUN_ERR("failed to start lsnr");
         return OG_ERROR;
@@ -2493,6 +2498,18 @@ static void srv_close_threads(bool32 knl_flag)
     }
 }
 
+static void srv_destroy_session_resources(void)
+{
+    OG_LOG_RUN_INF("begin to destory reserved session.");
+    srv_destory_reserved_session();
+
+    OG_LOG_RUN_INF("begin to destory user session.");
+    srv_destory_session();
+
+    OG_LOG_RUN_INF("begin to free global sql cursor pool.");
+    srv_destroy_sql_cur_pools();
+}
+
 static void srv_deinit_resource()
 {
     // free ssl context
@@ -2502,11 +2519,7 @@ static void srv_deinit_resource()
         g_instance->ssl_acceptor_fd = NULL;
     }
 
-    OG_LOG_RUN_INF("begin to destory reserved session.");
-    srv_destory_reserved_session();
-
-    OG_LOG_RUN_INF("begin to destory user session.");
-    srv_destory_session();
+    srv_destroy_session_resources();
 
     OG_LOG_RUN_INF("begin to destory sequence pool.");
 
