@@ -51,6 +51,8 @@ static status_t og_hash_join_alloc_cursor(sql_stmt_t *statement, sql_cursor_t *s
         OG_LOG_RUN_ERR("Failed to allocate mtrl cursor");
         return OG_ERROR;
     }
+    /* A nested-loop full join may have ended the build side before switching drivers. */
+    sql_reset_cursor_eof(sql_cur, hj_info, OG_FALSE);
     (*hash_sql_cur)->hash_table_status = HASH_TABLE_STATUS_CREATE;
     sql_cur->hash_mtrl.hj_tables[join_plan->hj_pos] = *hash_sql_cur;
     if (init_hash_join_ctx(*hash_sql_cur, join_plan->cond) != OG_SUCCESS) {
