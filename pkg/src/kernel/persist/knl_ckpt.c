@@ -72,12 +72,23 @@ static bool32 ckpt_switchover_pp_chase(knl_session_t *session)
 static uint8 g_page_clean_finish_flag[PAGE_CLEAN_MAX_BYTES] = {0};
 bool32 g_crc_verify = 0;
 
-static inline void ckpt_verify_written_page(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page,
-                                            const char *reason)
+static inline void ckpt_verify_written_page(knl_session_t *session, dbwr_context_t *dbwr, buf_ctrl_t *ctrl,
+    page_head_t *page, const char *reason)
 {
-    if (SECUREC_UNLIKELY(g_page_protect_check & PAGE_PROTECT_CHECK_CKPT)) {
-        buf_verify_page_on_disk(session, ctrl, page, reason);
+    if (SECUREC_LIKELY((g_page_protect_check & PAGE_PROTECT_CHECK_CKPT) == 0)) {
+        return;
     }
+
+    /* DBWR workers share a session. Keep readback storage and file handles private to each writer. */
+    if (dbwr->verify_buf.aligned_buf == NULL &&
+        cm_aligned_malloc(DEFAULT_PAGE_SIZE(session), "DBWR page verification", &dbwr->verify_buf) != OG_SUCCESS) {
+        OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+            "[PAGE_PROTECT] cannot allocate DBWR readback buffer, skipping check for page %u-%u",
+            AS_PAGID(page->id).file, AS_PAGID(page->id).page);
+        cm_reset_error();
+        return;
+    }
+    buf_verify_page_on_disk(session, ctrl, page, dbwr->datafiles, dbwr->verify_buf.aligned_buf, reason);
 }
 
 void ckpt_proc(thread_t *thread);
@@ -840,6 +851,7 @@ static status_t dbwr_init(knl_session_t *session)
         dbwr = &ogx->dbwr[i];
         dbwr->dbwr_trigger = OG_FALSE;
         dbwr->session = kernel->sessions[sid];
+        dbwr->verify_buf = (aligned_buf_t){ 0 };
         ret = memset_sp(&dbwr->datafiles, OG_MAX_DATA_FILES * sizeof(int32), 0xFF, OG_MAX_DATA_FILES * sizeof(int32));
         knl_securec_check(ret);
 #ifdef WIN32
@@ -3841,7 +3853,7 @@ static status_t dbwr_flush_async_io(knl_session_t *session, dbwr_context_t *dbwr
         if (!group->items[i].need_punch) {
             buf_id = group->items[i].buf_id;
             page = (page_head_t *)(group->buf + ((uint64)buf_id) * DEFAULT_PAGE_SIZE(session));
-            ckpt_verify_written_page(session, group->items[i].ctrl, page, "ckpt_aio_write");
+            ckpt_verify_written_page(session, dbwr, group->items[i].ctrl, page, "ckpt_aio_write");
         }
     }
     ckpt_unlatch_datafiles(asyncio_ctx->datafiles, latch_cnt, DEFAULT_PAGE_SIZE(session));
@@ -3904,7 +3916,7 @@ static status_t dbwr_async_io_write_dbs(knl_session_t *session, ckpt_context_t *
             uint32 group_index = ogx->ckpt_part_group[dbwr->id].item_index[i];
             buf_id = group->items[group_index].buf_id;
             page = (page_head_t *)(group->buf + ((uint64)buf_id) * size);
-            ckpt_verify_written_page(session, group->items[group_index].ctrl, page, "ckpt_dbs_write");
+            ckpt_verify_written_page(session, dbwr, group->items[group_index].ctrl, page, "ckpt_dbs_write");
             group->items[group_index].ctrl->is_marked = 0;
             ckpt_finish_flushed_item(session, &group->items[group_index]);
         }
@@ -4683,7 +4695,7 @@ status_t dbwr_save_page(knl_session_t *session, dbwr_context_t *dbwr, page_head_
         OG_LOG_RUN_ERR("[CKPT] failed to write datafile %s", df->ctrl->name);
         return OG_ERROR;
     }
-    ckpt_verify_written_page(session, NULL, page, "ckpt_dbwr_save_page");
+    ckpt_verify_written_page(session, dbwr, NULL, page, "ckpt_dbwr_save_page");
 
     if (!dbwr->flags[page_id->file]) {
         dbwr->flags[page_id->file] = OG_TRUE;
@@ -4788,7 +4800,7 @@ static status_t dbwr_save_page_by_id(knl_session_t *session, dbwr_context_t *dbw
             return OG_ERROR;
         }
 
-        ckpt_verify_written_page(session, ctrl, page, "ckpt_sync_write");
+        ckpt_verify_written_page(session, dbwr, ctrl, page, "ckpt_sync_write");
         ctrl->is_marked = 0;
     }
 
@@ -4863,6 +4875,7 @@ static status_t dbwr_flush(knl_session_t *session, dbwr_context_t *dbwr)
 
 void dbwr_end(knl_session_t *session, dbwr_context_t *dbwr)
 {
+    cm_aligned_free(&dbwr->verify_buf);
     for (uint32 i = 0; i < OG_MAX_DATA_FILES; i++) {
         datafile_t *df = DATAFILE_GET(session, i);
         cm_close_device(df->ctrl->type, &dbwr->datafiles[i]);

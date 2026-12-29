@@ -590,7 +590,8 @@ static bool32 buf_gbp_can_expire_shmem(buf_ctrl_t *ctrl, buf_expire_type_t expir
     return OG_FALSE;
 }
 
-void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page, const char *reason)
+void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page, int32 *datafiles,
+    char *read_buf, const char *reason)
 {
     page_id_t page_id = (ctrl != NULL) ? ctrl->page_id : AS_PAGID(page->id);
     if (page_compress(session, page_id) || page->type == PAGE_TYPE_PUNCH_PAGE || PAGE_SIZE(*page) == 0) {
@@ -598,13 +599,11 @@ void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head
     }
 
     datafile_t *df = DATAFILE_GET(session, page_id.file);
-    int32 *handle = DATAFILE_FD(session, page_id.file);
+    int32 *handle = &datafiles[page_id.file];
     int64 offset = (int64)page_id.page * DEFAULT_PAGE_SIZE(session);
-    char *buf = (char *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session) + OG_MAX_ALIGN_SIZE_4K);
-    page_head_t *diskPage = (page_head_t *)cm_aligned_buf(buf);
+    page_head_t *diskPage = (page_head_t *)read_buf;
 
     if (spc_read_datafile(session, df, handle, offset, diskPage, DEFAULT_PAGE_SIZE(session)) != OG_SUCCESS) {
-        cm_pop(session->stack);
         knl_panic_log(0, "[PAGE_PROTECT][DISK_CHECK_LOAD_FAIL] reason=%s page=%u-%u mem_lsn=%llu mem_pcn=%u "
                       "offset=%lld dirty=%u remote_dirty=%u edp=%u marked=%u in_ckpt=%u lock=%u ctrl=%p datafile=%s",
                       reason, page_id.file, page_id.page, (uint64)page->lsn, (uint32)page->pcn, offset,
@@ -639,7 +638,6 @@ void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head
                       (ctrl != NULL) ? (uint64)ctrl->lastest_lfn : 0,
                       (void *)ctrl, !same_page ? "page_id" : (lsn_regress ? "lsn" : "pcn"), df->ctrl->name);
     }
-    cm_pop(session->stack);
 }
 
 static inline void buf_expire_compress_remove(buf_bucket_t **bucket_visited, uint32 bucket_visisted_num,
@@ -1631,7 +1629,15 @@ static void buf_get_ctrl(knl_session_t *session, buf_set_t *set, uint32 options,
 
     if (SECUREC_UNLIKELY((g_page_protect_check & PAGE_PROTECT_CHECK_EVICT) &&
         item->load_status == (uint8)BUF_IS_LOADED)) {
-        buf_verify_page_on_disk(session, item, item->page, "evict_reuse");
+        char *buf = (char *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session) + OG_MAX_ALIGN_SIZE_4K);
+        if (buf != NULL) {
+            buf_verify_page_on_disk(session, item, item->page, session->datafiles, cm_aligned_buf(buf), "evict_reuse");
+            cm_pop(session->stack);
+        } else {
+            OG_LOG_RUN_ERR_LIMIT(LOG_PRINT_INTERVAL_SECOND_20,
+                "[PAGE_PROTECT] cannot allocate eviction readback buffer, skipping check for page %u-%u",
+                item->page_id.file, item->page_id.page);
+        }
     }
     buf_init_ctrl(session, set, item, OG_FALSE, options);
     *ctrl = item;

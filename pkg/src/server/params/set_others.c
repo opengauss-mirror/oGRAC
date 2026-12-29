@@ -2234,6 +2234,20 @@ status_t sql_notify_als_rbp_assemble_max_scan(void *se, void *item, char *value)
 
 /* Bison ALTER SYSTEM verifier adapters. */
 
+status_t sql_bison_extra_als_page_protect_check(SQL_BISON_VERIFY_ARGS)
+{
+    knl_alter_sys_def_t *sys_def = (knl_alter_sys_def_t *)def;
+    uint32 num;
+
+    OG_RETURN_IFERR(sql_bison_extra_parse_uint32(source, sys_def, &num));
+    if ((num & ~PAGE_PROTECT_CHECK_MAX) != 0) {
+        OG_THROW_ERROR(ERR_PARAMETER_OVER_RANGE, sys_def->param, (int64)PAGE_PROTECT_CHECK_MIN,
+            (int64)PAGE_PROTECT_CHECK_MAX);
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
 status_t sql_bison_extra_als_arch_lower_limit(SQL_BISON_VERIFY_ARGS)
 {
     uint32 num;

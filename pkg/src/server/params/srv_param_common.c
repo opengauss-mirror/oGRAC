@@ -1020,6 +1020,7 @@ status_t sql_bison_extra_parse_uint32(const bison_sys_param_value_t *source, knl
     uint32 *value)
 {
     bison_param_token_t token;
+    bool32 debug_mode = (def->action == ALTER_SYS_DEBUG_MODE);
 
     OG_RETURN_IFERR(sql_bison_extra_get_single_token(source, &token));
     cm_trim_text(&token.text);
@@ -1027,12 +1028,16 @@ status_t sql_bison_extra_parse_uint32(const bison_sys_param_value_t *source, knl
         OG_SRC_THROW_ERROR(source->loc, ERR_EMPTY_STRING_NOT_ALLOWED);
         return OG_ERROR;
     }
-    /* The native scanner returns only the leading minus for an unquoted negative value. */
-    if (token.type == BISON_PARAM_TOKEN_WORD && token.text.str[0] == '-') {
+    /* Native DEBUG MODE reads either unquoted sign as a separate token. */
+    if (token.type == BISON_PARAM_TOKEN_WORD &&
+        (token.text.str[0] == '-' || (debug_mode && token.text.str[0] == '+'))) {
         token.text.len = 1;
     }
     if (cm_text2uint32(&token.text, value) != OG_SUCCESS) {
-        cm_try_set_error_loc(source->loc);
+        /* DEBUG MODE reports the original conversion error without a token location. */
+        if (!debug_mode) {
+            cm_try_set_error_loc(source->loc);
+        }
         return OG_ERROR;
     }
     PRTS_RETURN_IFERR(snprintf_s(def->value, sizeof(def->value), sizeof(def->value) - 1,

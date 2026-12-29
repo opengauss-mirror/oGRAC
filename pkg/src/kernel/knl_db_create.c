@@ -577,6 +577,11 @@ static status_t dbc_save_data_file(knl_session_t *session)
     buf_ctrl_t *next = NULL;
 
     dbwr_context_t *dbwr = (dbwr_context_t *)cm_push(session->stack, sizeof(dbwr_context_t));
+    if (dbwr == NULL) {
+        OG_THROW_ERROR(ERR_STACK_OVERFLOW);
+        return OG_ERROR;
+    }
+    dbwr->verify_buf = (aligned_buf_t){ 0 };
     for (uint32 i = 0; i < OG_MAX_DATA_FILES; i++) {
         dbwr->datafiles[i] = OG_INVALID_HANDLE;
         dbwr->flags[i] = OG_FALSE;

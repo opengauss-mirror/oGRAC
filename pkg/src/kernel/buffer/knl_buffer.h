@@ -458,7 +458,8 @@ void buf_balance_set_list(buf_set_t *set);
 status_t buf_check_page_version(knl_session_t *session, buf_ctrl_t *ctrl);
 bool32 buf_check_resident_page_version(knl_session_t *session, page_id_t page_id);
 bool32 buf_check_resident_page_version_with_ctrl(knl_session_t *session, void *buf_ctrl, page_id_t page_id);
-void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page, const char *reason);
+void buf_verify_page_on_disk(knl_session_t *session, buf_ctrl_t *ctrl, page_head_t *page, int32 *datafiles,
+    char *read_buf, const char *reason);
 void buf_expire_datafile_pages(knl_session_t *session, uint32 file_id);
 status_t pcb_get_buf(knl_session_t *session, pcb_assist_t *pcb_assist);
 void pcb_release_buf(knl_session_t *session, pcb_assist_t *pcb_assist);

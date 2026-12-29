@@ -206,6 +206,7 @@ typedef struct st_dbwr_context {
     bool32 dbwr_trigger;
     cm_sem_t sem;
     int32 datafiles[OG_MAX_DATA_FILES];  // data file handles
+    aligned_buf_t verify_buf;
     bool32 flags[OG_MAX_DATA_FILES];
     ckpt_asyncio_ctx_t async_ctx;
     uint32 io_cnt;
