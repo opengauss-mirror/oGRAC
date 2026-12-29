@@ -131,6 +131,23 @@ do {                                                                            
     dest[len - 1] = '\0';                                                       \
 } while (0)
 
+/* In 1BETWEEN the B starts a keyword. Otherwise keep the original one-letter size suffix. */
+#define RETURN_SIZE_OR_INTEGER(size_token)                                      \
+do {                                                                            \
+    SET_YYLLOC();                                                               \
+    yyextra->is_hint_str = false;                                               \
+    int digits = (int)strspn(yytext, "0123456789");                             \
+    if (yyleng > digits + 1) {                                                  \
+        if (ScanKeywordLookup(yytext + digits, yyextra->keywordlist) >= 0) {    \
+            yyless(digits);                                                     \
+            return process_integer_literal(yytext, yylval, yyscanner);          \
+        }                                                                       \
+        yyless(digits + 1);                                                     \
+    }                                                                           \
+    FLEX_STACK_STRDUP(yylval->str, yytext);                                     \
+    return size_token;                                                          \
+} while (0)
+
 #define startlit()  ( yyextra->literallen = 0 )
 static status_t addlit(char *ytext, int yleng, core_yyscan_t yyscanner);
 static status_t addlitchar(unsigned char ychar, core_yyscan_t yyscanner);
@@ -1191,48 +1208,13 @@ other            .
                     yyextra->is_hint_str = false;
                     return FCONST;
                 }
-{size_b}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_B;
-                }
-{size_kb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_KB;
-                }
-{size_mb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_MB;
-                }
-{size_gb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_GB;
-                }
-{size_tb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_TB;
-                }
-{size_pb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_PB;
-                }
-{size_eb}            {
-                        SET_YYLLOC();
-                        FLEX_STACK_STRDUP(yylval->str, yytext);
-                        yyextra->is_hint_str = false;
-                        return SIZE_EB;
-                }
+{size_b}{ident_cont}*   { RETURN_SIZE_OR_INTEGER(SIZE_B); }
+{size_kb}{ident_cont}*  { RETURN_SIZE_OR_INTEGER(SIZE_KB); }
+{size_mb}{ident_cont}*  { RETURN_SIZE_OR_INTEGER(SIZE_MB); }
+{size_gb}{ident_cont}*  { RETURN_SIZE_OR_INTEGER(SIZE_GB); }
+{size_tb}{ident_cont}*  { RETURN_SIZE_OR_INTEGER(SIZE_TB); }
+{size_pb}{ident_cont}*  { RETURN_SIZE_OR_INTEGER(SIZE_PB); }
+{size_eb}               { RETURN_SIZE_OR_INTEGER(SIZE_EB); }
 
 {set_identifier} {
                     SET_YYLLOC();
