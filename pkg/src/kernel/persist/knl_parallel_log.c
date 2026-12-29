@@ -44,6 +44,7 @@ static void para_log_fix_curr_by_asn(knl_session_t *session, para_log_context_t 
 static void para_log_demote_extra_current(knl_session_t *session, para_log_context_t *ogx);
 static void para_log_rebuild_free_size(para_log_context_t *ogx);
 static uint32 para_log_rcy_current_idx(para_log_rcy_cursor_t *cur);
+static uint32 para_log_rcy_newest_current_slot(para_log_rcy_cursor_t *c);
 
 bool32 para_log_dual_cluster_enabled(knl_session_t *session)
 {
@@ -2233,6 +2234,8 @@ void para_log_recycle_file(knl_session_t *session, uint32 group_id, log_point_t 
 
     log_lock_logfile(session);
     uint32 file_id = ogx->active_file;
+    uint32 recycled_fid;
+    bool32 advanced;
     while (file_id != ogx->curr_file) {
         log_file_t *file;
 
@@ -2313,22 +2316,42 @@ void para_log_recycle_file(knl_session_t *session, uint32 group_id, log_point_t 
         cm_atomic_add(&ogx->free_size, (int64)log_file_freesize(file));
 
         CM_MFENCE;
-        file->ctrl->archived = OG_FALSE;
-        file->ctrl->status = LOG_FILE_INACTIVE;
+        recycled_fid = (uint32)file->ctrl->file_id;
 
-        para_log_wake_space_waiters(ogx);
+        /*
+         * Keep the slot ACTIVE until para_log_first is advanced and INACTIVE is
+         * durable. lgwr treats INACTIVE as reusable and does not take
+         * log_lock_logfile, so publishing first lets switch rewrite the slot
+         * while this save is still in flight.
+         */
         (void)para_log_get_next_file(session, ogx, &file_id, OG_FALSE, OG_FALSE);
-        if (!para_log_recycle_skip_idle(session, ogx, &file_id)) {
-            break;
+        advanced = para_log_recycle_skip_idle(session, ogx, &file_id);
+        if (advanced) {
+            ogx->active_file = (uint16)file_id;
+            dtc_my_ctrl(session)->para_log_first[group_id] = (uint32)file_id;
+            ogx->dfx.recycle_cnt++;
+            para_log_dfx_dump(session, ogx, "recycle");
         }
 
-        ogx->active_file = (uint16)file_id;
-        dtc_my_ctrl(session)->para_log_first[group_id] = (uint32)file_id;
-        ogx->dfx.recycle_cnt++;
-        para_log_dfx_dump(session, ogx, "recycle");
-        /* file_id is a group-local slot; db_save_log_ctrl needs the new active file's global logfile id. */
-        if (db_save_log_ctrl(session, ogx->files[file_id]->ctrl->file_id, session->kernel->id) != OG_SUCCESS) {
+        cm_latch_x(&file->latch, session->id, NULL);
+        file->ctrl->archived = OG_FALSE;
+        file->ctrl->status = LOG_FILE_INACTIVE;
+        /*
+         * One save is enough: db_save_log_ctrl writes the recycled file's ctrl
+         * page and, in cluster mode, the node ctrl that holds para_log_first.
+         * The new active slot is unchanged here, so its page does not need a
+         * second write. Saving only the new active page left the recycled slot
+         * ACTIVE on disk when the two files sat on different ctrl pages.
+         */
+        if (db_save_log_ctrl(session, recycled_fid, session->kernel->id) != OG_SUCCESS) {
+            cm_unlatch(&file->latch, NULL);
             CM_ABORT(0, "[LOG] ABORT INFO: save core control file failed when recycling para log file");
+        }
+        cm_unlatch(&file->latch, NULL);
+        para_log_wake_space_waiters(ogx);
+
+        if (!advanced) {
+            break;
         }
     }
 
@@ -3004,15 +3027,19 @@ static status_t para_log_switch_file(knl_session_t *session, para_log_context_t 
     if (para_log_dual_cluster_enabled(session) && flushed != OG_SUCCESS) {
         return OG_ERROR;
     }
+
+    log_file_t *next_file = para_log_checked_file(ogx, next);
+    cm_latch_x(&next_file->latch, session->id, NULL);
+    if (next_file->ctrl->status != LOG_FILE_INACTIVE && next_file->ctrl->status != LOG_FILE_UNUSED) {
+        cm_unlatch(&next_file->latch, NULL);
+        return OG_ERROR;
+    }
+
     curr_file->ctrl->status = LOG_FILE_ACTIVE;
     uint32 asn = curr_file->head.asn;
     uint32 rst_id = (curr_file->head.asn == resetlog.last_asn) ? (resetlog.rst_id) : curr_file->head.rst_id;
     ogx->curr_file = next;
 
-    log_file_t *next_file = para_log_checked_file(ogx, next);
-    if (para_log_dual_cluster_enabled(session)) {
-        cm_latch_x(&next_file->latch, session->id, NULL);
-    }
     next_file->arch_pos = 0;
     next_file->head.write_pos = CM_CALC_ALIGN(sizeof(log_file_head_t), next_file->ctrl->block_size);
     next_file->head.block_size = next_file->ctrl->block_size;
@@ -3046,8 +3073,8 @@ static status_t para_log_switch_file(knl_session_t *session, para_log_context_t 
         ogx->repl_tail.lrc = para_log_lrc_load_acquire(&ogx->last_flushed_lrc);
         ogx->repl_tail.flush_time = cm_monotonic_now();
         cm_spin_unlock(&ogx->repl_tail_lock);
-        cm_unlatch(&next_file->latch, NULL);
     }
+    cm_unlatch(&next_file->latch, NULL);
 
     dtc_my_ctrl(session)->para_log_last[ogx->thread_idx] = ogx->curr_file;
     (void)cm_atomic32_set(&ogx->ctrl_dirty, 1);
@@ -5651,6 +5678,10 @@ static void para_log_rcy_cursor_bind(para_log_rcy_cursor_t *cur, log_file_t *fil
         }
     }
 
+    if (!cur->arch_phase && file_idx == cur->curr_valid_slot) {
+        cur->curr_valid_end = cur->offset;
+    }
+
     if (cur->source_tail.enabled && !cur->arch_phase && file_idx == cur->source_tail.slot) {
         cur->source_tail.seen = OG_TRUE;
         cur->source_tail.end = cur->offset;
@@ -6106,6 +6137,13 @@ static bool32 para_log_rcy_try_extend_stale_wpos(para_log_rcy_cursor_t *cur)
     return OG_TRUE;
 }
 
+static inline void para_log_rcy_note_curr_end(para_log_rcy_cursor_t *cur, int64 end)
+{
+    if (!cur->arch_phase && cur->file_idx == cur->curr_valid_slot && end > cur->curr_valid_end) {
+        cur->curr_valid_end = end;
+    }
+}
+
 /* Last post-checkpoint group in scan order. This is the file recovery keeps writing. */
 static void para_log_rcy_note_tail(para_log_rcy_cursor_t *cur, const log_group_t *hdr, uint32 disk_size)
 {
@@ -6114,6 +6152,7 @@ static void para_log_rcy_note_tail(para_log_rcy_cursor_t *cur, const log_group_t
     if (hdr->lsn > cur->tail_max_lsn) {
         cur->tail_max_lsn = hdr->lsn;
     }
+    para_log_rcy_note_curr_end(cur, cur->tail_end);
 }
 
 /*
@@ -6125,13 +6164,13 @@ static void para_log_rcy_note_tail(para_log_rcy_cursor_t *cur, const log_group_t
  */
 static void para_log_rcy_note_ckpt_payload(para_log_rcy_cursor_t *cur, uint32 disk_size)
 {
-    int64 end;
+    int64 end = cur->offset + (int64)disk_size;
 
+    para_log_rcy_note_curr_end(cur, end);
     if (cur->tail_file != cur->file_idx) {
         return;
     }
 
-    end = cur->offset + (int64)disk_size;
     if (end > cur->tail_end) {
         cur->tail_end = end;
     }
@@ -6808,6 +6847,7 @@ static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, 
     cur->replay_limit = OG_INVALID_ID64;
     cur->rcy_lsn = rcy_lsn;
     cur->tail_file = OG_INVALID_ID32;
+    cur->curr_valid_slot = OG_INVALID_ID32;
     cur->cache_off = -1;
     cur->cache_file_idx = -1;
     cur->idx = NULL;
@@ -6891,6 +6931,8 @@ static status_t para_log_rcy_cursor_open(knl_session_t *session, uint8 node_id, 
         para_arch_detach_recovery(cur);
         return OG_ERROR;
     }
+
+    cur->curr_valid_slot = para_log_rcy_newest_current_slot(cur);
 
     if (para_log_dual_cluster_enabled(session) && DB_IS_PRIMARY(&session->kernel->db) && !cur->published_limit) {
         cur->source_tail.enabled = OG_TRUE;
@@ -7636,11 +7678,95 @@ static status_t para_log_rcy_source_clear_padding(para_log_rcy_cursor_t *cur, ui
     return status;
 }
 
+static bool32 para_log_rcy_head_ahead(const log_file_t *newer, const log_file_t *older)
+{
+    if (newer == NULL || older == NULL) {
+        return OG_FALSE;
+    }
+    if (newer->head.rst_id != older->head.rst_id) {
+        return (bool32)(newer->head.rst_id > older->head.rst_id);
+    }
+    return (bool32)(newer->head.asn > older->head.asn);
+}
+
+/* Newest CURRENT slot. A switch that allocated a higher ASN must stay the append target. */
+static uint32 para_log_rcy_newest_current_slot(para_log_rcy_cursor_t *c)
+{
+    uint32 i;
+    uint32 best = OG_INVALID_ID32;
+
+    for (i = 0; i < c->compact_count; i++) {
+        log_file_t *file;
+
+        if (!para_log_rcy_file_usable(c, i)) {
+            continue;
+        }
+        file = c->files[i];
+        if (file->ctrl->status != LOG_FILE_CURRENT) {
+            continue;
+        }
+        if (best == OG_INVALID_ID32 || para_log_rcy_head_ahead(file, c->files[best])) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+/*
+ * Truncate any torn/unscanned tail on the preserved CURRENT slot so post-recovery
+ * appends never land past a corrupt gap. When write_pos already matches the scanned
+ * valid end (e.g. a freshly switched empty slot), this is a no-op with zero I/O.
+ */
+static status_t para_log_rcy_truncate_curr_ahead(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *c,
+                                                 uint32 curr_slot)
+{
+    log_file_t *curr_file = c->files[curr_slot];
+    uint32 blk = (curr_file->ctrl->block_size != 0) ? curr_file->ctrl->block_size
+                                                    : ((c->blk_size != 0) ? c->blk_size : OG_DFLT_LOG_BLOCK_SIZE);
+    uint64 hdr = CM_CALC_ALIGN((uint64)sizeof(log_file_head_t), (uint64)blk);
+    int64 old_pos = (int64)curr_file->head.write_pos;
+    int64 new_pos;
+
+    if (c->curr_valid_slot != curr_slot || c->curr_valid_end <= 0) {
+        return OG_SUCCESS;
+    }
+    new_pos = (int64)CM_CALC_ALIGN((uint64)c->curr_valid_end, (uint64)blk);
+    if (new_pos < c->curr_valid_end) {
+        OG_LOG_RUN_ERR("[PARA RCY] truncate curr align dropped high bits node=%u group=%u valid_end=%lld new_pos=%lld",
+                       node_id, c->group_id, c->curr_valid_end, new_pos);
+        return OG_ERROR;
+    }
+    if (old_pos == new_pos) {
+        return OG_SUCCESS;
+    }
+    if (old_pos > new_pos) {
+        int64 zlen = old_pos - new_pos;
+        zlen = zlen - (zlen % (int64)blk);
+        OG_RETURN_IFERR(para_log_rcy_zero_range(curr_file, c->handles[curr_slot], new_pos, zlen, blk));
+    }
+
+    curr_file->head.write_pos = (uint64)new_pos;
+    if ((uint64)new_pos <= hdr) {
+        curr_file->head.first_lsn = 0;
+        curr_file->head.last_lsn = 0;
+        curr_file->head.rcy_off = 0;
+    } else if (curr_file->head.rcy_off > (uint64)new_pos) {
+        curr_file->head.rcy_off = (uint64)new_pos;
+    }
+
+    OG_RETURN_IFERR(para_log_rcy_save_head(session, curr_file, c->handles[curr_slot], node_id));
+    OG_LOG_RUN_INF("[PARA RCY] truncate curr ahead node=%u group=%u curr_slot=%u old_pos=%lld new_pos=%lld",
+                   node_id, c->group_id, curr_slot, old_pos, new_pos);
+    return OG_SUCCESS;
+}
+
 static status_t para_log_rcy_truncate_finish(knl_session_t *session, uint8 node_id, para_log_rcy_cursor_t *c,
                                              uint32 keep_file, int64 keep_end, int64 scan_end, uint32 scan_file,
                                              uint64 keep_max_lsn)
 {
     bool32 source_tail = OG_FALSE;
+    bool32 keep_curr_ahead = OG_FALSE;
+    uint32 curr_slot = OG_INVALID_ID32;
     if (c->source_tail.enabled && !c->source_tail.valid) {
         OG_LOG_RUN_ERR("[PARA RCY] refuse invalid source tail node=%u group=%u slot=%u",
                        node_id, c->group_id, c->source_tail.slot);
@@ -7765,19 +7891,45 @@ static status_t para_log_rcy_truncate_finish(knl_session_t *session, uint8 node_
             file->head.rcy_off = (uint64)new_pos;
         }
 
+        /*
+         * The tail slot is where the last replayed group landed. A durable switch can leave a
+         * newer CURRENT slot ahead of that tail with no post-checkpoint group yet. Rolling
+         * curr_file back onto the tail ACTIVE slot leaves the ring with a leftover CURRENT,
+         * and when two switches happened it leaves active==curr and no INACTIVE slot.
+         */
+        if (!source_tail) {
+            curr_slot = para_log_rcy_newest_current_slot(c);
+            if (curr_slot != OG_INVALID_ID32 && curr_slot != keep_file &&
+                file->ctrl->status != LOG_FILE_CURRENT &&
+                para_log_rcy_head_ahead(c->files[curr_slot], file)) {
+                keep_curr_ahead = OG_TRUE;
+            } else if (curr_slot == OG_INVALID_ID32 && file->ctrl->status != LOG_FILE_CURRENT) {
+                file->ctrl->status = LOG_FILE_CURRENT;
+            }
+        }
+
         if (para_log_rcy_save_head(session, file, c->handles[keep_file], node_id) != OG_SUCCESS) {
             return OG_ERROR;
         }
 
-        hdr_size = CM_CALC_ALIGN(sizeof(log_file_head_t), file->ctrl->block_size);
+        if (keep_curr_ahead) {
+            if (para_log_rcy_truncate_curr_ahead(session, node_id, c, curr_slot) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+        }
+
+        hdr_size = CM_CALC_ALIGN((uint64)sizeof(log_file_head_t), (uint64)blk);
         if (node_id == session->kernel->id && session->kernel->para_log_ctx[c->group_id] != NULL) {
             para_log_context_t *ogx = session->kernel->para_log_ctx[c->group_id];
-            ogx->curr_file = (uint16)keep_file;
-            ogx->file_write_pos = file->head.write_pos;
+            log_file_t *curr_file = keep_curr_ahead ? c->files[curr_slot] : file;
+            uint32 write_slot = keep_curr_ahead ? curr_slot : keep_file;
+
+            ogx->curr_file = (uint16)write_slot;
+            ogx->file_write_pos = curr_file->head.write_pos;
             ogx->head_buf_valid = OG_FALSE;
             ogx->head_flushed_wpos = 0;
-            if (para_log_wpos_bound_covers(ogx, file)) {
-                ogx->head_flushed_wpos = file->head.write_pos;
+            if (para_log_wpos_bound_covers(ogx, curr_file)) {
+                ogx->head_flushed_wpos = curr_file->head.write_pos;
             }
             if (para_log_file_slot_valid(ogx, keep_file)) {
                 if (keep_max_lsn > 0) {
@@ -7791,14 +7943,28 @@ static status_t para_log_rcy_truncate_finish(knl_session_t *session, uint8 node_
                     ogx->file_max_lsn[keep_file] = OG_INVALID_ID64;
                 }
             }
+            if (keep_curr_ahead && para_log_file_slot_valid(ogx, curr_slot)) {
+                uint32 curr_blk = (curr_file->ctrl->block_size != 0) ? curr_file->ctrl->block_size : blk;
+                if (curr_file->head.write_pos <= CM_CALC_ALIGN((uint64)sizeof(log_file_head_t), (uint64)curr_blk)) {
+                    ogx->file_max_lsn[curr_slot] = 0;
+                }
+            }
         }
 
-        dtc_get_ctrl(session, node_id)->para_log_last[c->group_id] = keep_file;
-        OG_LOG_RUN_INF("[PARA RCY] truncate node=%u group=%u keep_slot=%u write_pos=%llu keep_max_lsn=%llu",
-                       node_id, c->group_id, keep_file, file->head.write_pos, keep_max_lsn);
+        if (keep_curr_ahead) {
+            dtc_get_ctrl(session, node_id)->para_log_last[c->group_id] = curr_slot;
+            OG_LOG_RUN_INF("[PARA RCY] truncate keep current ahead node=%u group=%u tail_slot=%u curr_slot=%u "
+                           "tail_write_pos=%llu curr_write_pos=%llu keep_max_lsn=%llu",
+                           node_id, c->group_id, keep_file, curr_slot, file->head.write_pos,
+                           c->files[curr_slot]->head.write_pos, keep_max_lsn);
+        } else {
+            dtc_get_ctrl(session, node_id)->para_log_last[c->group_id] = keep_file;
+            OG_LOG_RUN_INF("[PARA RCY] truncate node=%u group=%u keep_slot=%u write_pos=%llu keep_max_lsn=%llu",
+                           node_id, c->group_id, keep_file, file->head.write_pos, keep_max_lsn);
+        }
     }
 
-    if (keep_file != OG_INVALID_ID32 && scan_file != OG_INVALID_ID32 && scan_file != keep_file) {
+    if (!keep_curr_ahead && keep_file != OG_INVALID_ID32 && scan_file != OG_INVALID_ID32 && scan_file != keep_file) {
         uint32 idx = keep_file;
         while (idx != c->last_idx) {
             CM_CYCLED_MOVE_NEXT(c->compact_count, idx);
@@ -7980,9 +8146,39 @@ status_t para_log_rcy_apply_reset(knl_session_t *session, uint8 node_id, uint64 
 
         for (i = 0; i < writers; i++) {
             para_log_context_t *para_ogx = session->kernel->para_log_ctx[i];
+            uint32 slot;
+            uint32 n;
 
             if (para_ogx == NULL) {
                 continue;
+            }
+
+            /*
+             * Local OPEN recycle clears the live head ASN and marks the slot
+             * INACTIVE, then recovery re-reads ctrl pages. If a recycled slot
+             * still comes back ACTIVE while its in-memory ASN is invalid,
+             * restore INACTIVE so switch reuses it and free_size counts it.
+             */
+            n = para_log_file_slot_count(para_ogx);
+            for (slot = 0; slot < n; slot++) {
+                log_file_t *file = para_ogx->files[slot];
+
+                if (file == NULL || file->ctrl == NULL || LOG_IS_DROPPED(file->ctrl->flg)) {
+                    continue;
+                }
+                if (file->head.asn != OG_INVALID_ASN || file->ctrl->status != LOG_FILE_ACTIVE) {
+                    continue;
+                }
+                if (slot == para_ogx->curr_file) {
+                    continue;
+                }
+
+                file->ctrl->status = LOG_FILE_INACTIVE;
+                OG_LOG_RUN_INF("[PARA LOG] apply reset restore recycled group=%u slot=%u file=%s -> INACTIVE",
+                               i, slot, file->ctrl->name);
+                if (db_save_log_ctrl(session, (uint32)file->ctrl->file_id, session->kernel->id) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
             }
 
             para_log_rebuild_free_size(para_ogx);

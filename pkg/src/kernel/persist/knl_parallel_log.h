@@ -520,6 +520,9 @@ typedef struct st_para_log_rcy_cursor {
     uint32 tail_file;
     int64 tail_end;
     uint64 tail_max_lsn;
+    /* Scanned valid end of the newest CURRENT slot when replay tail stays on an older ACTIVE slot. */
+    uint32 curr_valid_slot;
+    int64 curr_valid_end;
     /* Primary parallel replication only: CURRENT's physical tail, independent
      * of checkpoint filtering. Consumed only when no replay tail was found. */
     struct {
