@@ -13,6 +13,7 @@
 #include "ogsql_proj.h"
 #include "ogsql_select.h"
 #include "ogsql_mtrl.h"
+#include "ogsql_sort.h"
 #include "ogsql_winsort.h"
 #include "srv_instance.h"
 #include "ogsql_winsort_window.h"
@@ -1757,11 +1758,8 @@ status_t sql_get_winsort_value(sql_stmt_t *stmt, expr_node_t *node, variant_t *v
 
 status_t sql_fetch_winsort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan, bool32 *eof)
 {
-    if (mtrl_fetch_sort(&stmt->mtrl, &cursor->mtrl.cursor) != OG_SUCCESS) {
-        return OG_ERROR;
-    }
+    OG_RETURN_IFERR(sql_fetch_sort(stmt, cursor, plan, eof));
     cursor->mtrl.cursor.type = MTRL_CURSOR_WINSORT;
-    *eof = cursor->mtrl.cursor.eof;
     return OG_SUCCESS;
 }
 
@@ -1796,8 +1794,9 @@ static inline status_t sql_mtrl_winsort_pair(sql_stmt_t *stmt, mtrl_rowid_t *rs_
     sql_cursor_t *cursor = pair->cursor;
 
     OG_RETURN_IFERR(sql_push(stmt, OG_MAX_ROW_SIZE, (void **)&buffer));
-    if (sql_make_mtrl_winsort_row(stmt, plan->winsort_p.winsort->win_args, rs_rid, buffer,
-        cursor->mtrl.winsort_sort.buf) != OG_SUCCESS) {
+    if (sql_make_mtrl_winsort_key(stmt, plan->winsort_p.winsort->win_args, buffer,
+        cursor->mtrl.winsort_sort.buf) != OG_SUCCESS ||
+        sql_finish_sort_row(stmt, cursor, plan, buffer, *rs_rid) != OG_SUCCESS) {
         OGSQL_POP(stmt);
         return OG_ERROR;
     }

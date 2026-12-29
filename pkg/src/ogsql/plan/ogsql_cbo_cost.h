@@ -142,6 +142,7 @@ double sql_index_scan_cost(sql_stmt_t *stmt, cbo_index_choose_assist_t *ca, dc_e
 status_t compute_hist_factor_by_conds(sql_stmt_t *stmt, dc_entity_t *entity, galist_t *cond_cols,
     galist_t *conds, double *ff, cbo_stats_info_t* stats_info);
 double sql_seq_scan_cost(sql_stmt_t *stmt, plan_assist_t *pa, dc_entity_t *entity, sql_table_t *table);
+status_t sql_adjust_hash_build_scans(plan_assist_t *pa, sql_join_node_t *leaf, bool32 direct);
 double sql_sort_cost(sql_stmt_t *stmt, plan_assist_t *pa, sql_table_t *table, uint16 scan_flag);
 double sql_group_cost(sql_stmt_t *stmt, plan_assist_t *pa, sql_table_t *table, uint16 scan_flag);
 double sql_distinct_cost(sql_stmt_t *stmt, plan_assist_t *pa, sql_table_t *table, uint16 scan_flag);

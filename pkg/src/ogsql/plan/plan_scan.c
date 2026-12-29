@@ -584,7 +584,8 @@ static bool32 check_rowid_hint(sql_table_t *tbl)
 
 bool32 cbo_can_rowid_scan(plan_assist_t *pa, sql_table_t *table)
 {
-    if (pa->cond == NULL || !table->rowid_exists) {
+    /* A direct ROWID lookup follows the page without applying the explicit partition bounds. */
+    if (pa->cond == NULL || !table->rowid_exists || table->part_info.type != SPECIFY_PART_NONE) {
         return OG_FALSE;
     }
     if (!check_rowid_join_for_hash(pa, table->id)) {

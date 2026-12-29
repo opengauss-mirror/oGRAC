@@ -284,6 +284,10 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     const char          *keyword;
     void                *res;
     galist_t            *list;
+    struct {
+        galist_t *pairs;
+        galist_t *row;
+    } values_row;
     expr_tree_t         *expr;
     sql_table_t         *table;
     case_pair_t         *case_pair;
@@ -380,7 +384,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                RecoverStmt OgracStmt ShutdownStmt BuildStmt RepairStmt CheckPointStmt ValidateStmt SyncPointStmt PlAnonymousStmt
                LockTableStmt AlterSystemStmt AlterSessionStmt AlterSessionStmtValid XID LTID InternalReparseStmt pl_trigger_body pl_trigger_header
                trigger_event trigger_event_list
-%type <list>   ctext_expr_list ctext_row indirection opt_indirection values_clause insert_column_list when_expr_clause_list
+%type <values_row> ctext_expr_list
+%type <list>   values_row_start indirection opt_indirection values_clause insert_column_list when_expr_clause_list
                when_cond_clause_list func_name within_group_clause sort_clause opt_sort_clause sortby_list opt_partition_clause
                expr_list target_list opt_target_list opt_type_modifiers opt_float opt_array_bounds createseq_opts opt_createseq_opts alterseq_opts opt_alterseq_opts
                profile_limit_list ctrlfile_opts opt_ctrlfile_opts ctrlfile_file_list ctrlfile_files OptTableElementList column_attrs
@@ -1765,55 +1770,54 @@ insert_target:
     ;
 
 values_clause:
-            VALUES ctext_row
+            ctext_expr_list ')'
                 {
-                    galist_t *pairs = NULL;
-                    BISON_ABORT_IFERR(sql_create_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &pairs));
-                    column_value_pair_t *pair = NULL;
-                    galist_t *row = $2;
-                    for (uint32 i = 0; i < row->count; i++) {
-                        BISON_ABORT_IFERR(cm_galist_new(pairs, sizeof(column_value_pair_t),
-                            (pointer_t *)&pair));
-                        BISON_ABORT_IFERR(sql_create_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
-                            &pair->exprs));
-                        BISON_ABORT_IFERR(cm_galist_insert(pair->exprs, cm_galist_get(row, i)));
-                    }
-                    $$ = pairs;
-                }
-            | values_clause ',' ctext_row
-                {
-                    galist_t *pairs = $1;
-                    column_value_pair_t *pair = NULL;
-                    galist_t *row = $3;
-                    if (row->count != pairs->count) {
-                        OG_SRC_THROW_ERROR(@3.loc, ERR_SQL_SYNTAX_ERROR,
+                    galist_t *pairs = $1.pairs;
+                    galist_t *row = $1.row;
+                    bool32 first = (pairs == NULL);
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (first) {
+                        BISON_ABORT_IFERR(sql_create_list(stmt, &pairs));
+                    } else if (row->count != pairs->count) {
+                        OG_SRC_THROW_ERROR(@2.loc, ERR_SQL_SYNTAX_ERROR,
                             "number of arguments in expressions is not uniform");
                         YYABORT;
                     }
                     for (uint32 i = 0; i < row->count; i++) {
-                        pair = (column_value_pair_t*)cm_galist_get(pairs, i);
+                        column_value_pair_t *pair = NULL;
+                        if (first) {
+                            BISON_ABORT_IFERR(cm_galist_new(pairs, sizeof(column_value_pair_t), (pointer_t *)&pair));
+                            BISON_ABORT_IFERR(sql_create_list(stmt, &pair->exprs));
+                        } else {
+                            pair = (column_value_pair_t *)cm_galist_get(pairs, i);
+                        }
                         BISON_ABORT_IFERR(cm_galist_insert(pair->exprs, cm_galist_get(row, i)));
                     }
                     $$ = pairs;
                 }
         ;
 
-ctext_row: '(' ctext_expr_list ')'    { $$ = $2; }
-               ;
+values_row_start:
+            VALUES '('                  { $$ = NULL; }
+            | values_clause ',' '('     { $$ = $1; }
+        ;
 
 ctext_expr_list:
-            ctext_expr
+            values_row_start ctext_expr
                 {
-                    galist_t* row = NULL;
-                    BISON_ABORT_IFERR(sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &row));
-                    BISON_ABORT_IFERR(cm_galist_insert(row, $1));
-                    $$ = row;
+                    $$.pairs = $1;
+                    BISON_ABORT_IFERR(sql_create_temp_list(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &$$.row));
+                    BISON_ABORT_IFERR(cm_galist_insert($$.row, $2));
                 }
             | ctext_expr_list ',' ctext_expr
                 {
-                    galist_t* row = $1;
-                    BISON_ABORT_IFERR(cm_galist_insert(row, $3));
-                    $$ = row;
+                    if ($1.pairs != NULL && $1.row->count == $1.pairs->count) {
+                        OG_SRC_THROW_ERROR(@2.loc, ERR_SQL_SYNTAX_ERROR,
+                            "number of arguments in expressions is not uniform");
+                        YYABORT;
+                    }
+                    BISON_ABORT_IFERR(cm_galist_insert($1.row, $3));
+                    $$ = $1;
                 }
         ;
 

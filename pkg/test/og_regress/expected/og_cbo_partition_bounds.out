@@ -104,6 +104,68 @@ ID           rank
 65 rows fetched.
 
 SQL> 
+SQL> -- Resolve a nonconstant key at execution, including partitions after the first.
+SQL> analyze table cbo_part_bound_t compute statistics;
+
+Succeed.
+
+SQL> explain select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t));
+
+EXPLAIN PLAN OUTPUT
+----------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------
+| Id | Operation                           | Owner | Name             | Rows | Cost | StartCost | Bytes | Remark |
+------------------------------------------------------------------------------------------------------------------
+| 0  | SELECT STATEMENT                    |       |                  | 1    | 1    | 0         |       |        |
+| 1  |     TABLE ACCESS FULL Filter:[0,65) | SYS   | CBO_PART_BOUND_T | 1    | 1    | 0         |       |        |
+------------------------------------------------------------------------------------------------------------------
+
+6 rows fetched.
+
+SQL> select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t));
+
+ID
+------------
+64
+
+1 rows fetched.
+
+SQL> select id from cbo_part_bound_t partition for ((select min(id) from cbo_part_bound_t))
+  2 where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> select id from cbo_part_bound_t partition for ((select max(id) from cbo_part_bound_t))
+  2 where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+
+ID
+------------
+64
+
+1 rows fetched.
+
+SQL>
+SQL> -- A physical row address cannot override a named partition or subpartition.
+SQL> select id from cbo_part_bound_t partition (p1)
+  2 where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 64 limit 1);
+
+ID
+------------
+
+0 rows fetched.
+
+SQL> select id from cbo_part_bound_t subpartition (sp64)
+  2 where rowid = (select p.rowid from cbo_part_bound_t p where p.id = 1 limit 1);
+
+ID
+------------
+
+0 rows fetched.
+
+SQL>
 SQL> drop table cbo_part_bound_t;
 
 Succeed.

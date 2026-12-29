@@ -3024,12 +3024,36 @@ static status_t sql_create_grouped_join_tree_recuse(join_assist_t *ja, join_grou
     return OG_SUCCESS;
 }
 
-static status_t sql_complete_join_path(join_assist_t *ja, sql_join_node_t *jpath)
+/* Apply only the change in child costs. The chosen path already includes the original scans. */
+static void sql_update_join_scan_cost(sql_join_node_t *path, sql_join_node_t *build, cbo_cost_t left, cbo_cost_t right)
+{
+    double left_cost = path->left->cost.cost - left.cost;
+    double right_cost = path->right->cost.cost - right.cost;
+    double left_start = path->left->cost.startup_cost - left.startup_cost;
+    double right_start = path->right->cost.startup_cost - right.startup_cost;
+    if (left_cost == 0 && right_cost == 0 && left_start == 0 && right_start == 0) {
+        return;
+    }
+    if (build == path->left) {
+        left_start = left_cost;
+    } else if (build == path->right) {
+        right_start = right_cost;
+    } else if (IS_NL_OPER(path->oper) || path->oper == JOIN_OPER_NL_BATCH) {
+        right_cost *= sql_adjust_est_row(left.card);
+    }
+    path->cost.startup_cost = CBO_COST_SAFETY_RET(path->cost.startup_cost + left_start + right_start);
+    path->cost.cost = CBO_COST_SAFETY_RET(path->cost.cost + left_cost + right_cost);
+}
+
+static status_t sql_complete_join_path(join_assist_t *ja, sql_join_node_t *jpath, sql_join_node_t *hash_build)
 {
     jpath->plan_id_start = ja->pa->plan_count;
 
     if (jpath->type == JOIN_TYPE_NONE) {
         sql_table_t *table = TABLE_OF_JOIN_LEAF(jpath);
+        if (hash_build != NULL && table->type == NORMAL_TABLE) {
+            OG_RETURN_IFERR(sql_adjust_hash_build_scans(ja->pa, jpath, hash_build == jpath));
+        }
         sql_plan_assist_set_table(ja->pa, table);
         if (OG_IS_SUBSELECT_TABLE(table->type)) {
             table->cost = jpath->cost.cost;
@@ -3038,8 +3062,16 @@ static status_t sql_complete_join_path(join_assist_t *ja, sql_join_node_t *jpath
         return OG_SUCCESS;
     }
 
-    OG_RETURN_IFERR(sql_complete_join_path(ja, jpath->left));
-    OG_RETURN_IFERR(sql_complete_join_path(ja, jpath->right));
+    sql_join_node_t *build = NULL;
+    if (IS_HASH_OPER(jpath->oper) ||
+        (jpath->oper >= JOIN_OPER_HASH_SEMI && jpath->oper <= JOIN_OPER_HASH_RIGHT_ANTI_NA)) {
+        build = jpath->hash_left ? jpath->left : jpath->right;
+    }
+    cbo_cost_t left = jpath->left->cost;
+    cbo_cost_t right = jpath->right->cost;
+    OG_RETURN_IFERR(sql_complete_join_path(ja, jpath->left, build == jpath->left ? build : hash_build));
+    OG_RETURN_IFERR(sql_complete_join_path(ja, jpath->right, build == jpath->right ? build : hash_build));
+    sql_update_join_scan_cost(jpath, build, left, right);
 
     return OG_SUCCESS;
 }
@@ -3067,7 +3099,7 @@ static status_t sql_create_join_tree_new(join_assist_t *ja, sql_join_node_t **_o
 {
     OG_RETURN_IFERR(sql_group_dp_tables(ja));
     OG_RETURN_IFERR(sql_create_grouped_join_tree_recuse(ja, ja->root_grouped_table, _out_join_root));
-    OG_RETURN_IFERR(sql_complete_join_path(ja, *_out_join_root));
+    OG_RETURN_IFERR(sql_complete_join_path(ja, *_out_join_root, NULL));
     og_disable_index_distinct(*_out_join_root);
     return OG_SUCCESS;
 }

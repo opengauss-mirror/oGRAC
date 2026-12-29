@@ -1743,6 +1743,41 @@ ID
 2 rows fetched.
 
 SQL>
+SQL> -- The outer sort reverses the window order. Both operations must target the fetched base row.
+SQL> savepoint before_window_dml;
+
+Succeed.
+
+SQL> declare
+  2     cursor c is select id, row_number() over (order by id desc)
+  3         from bison_pl_cursor_attr_t order by id for update;
+  4     n int;
+  5     pos int;
+  6 begin
+  7     open c;
+  8     fetch c into n, pos;
+  9     update bison_pl_cursor_attr_t set note = to_char(pos) where current of c;
+ 10     fetch c into n, pos;
+ 11     delete from bison_pl_cursor_attr_t where current of c;
+ 12     close c;
+ 13 end;
+ 14 /
+
+PL/SQL procedure successfully completed.
+
+SQL> select id, note from bison_pl_cursor_attr_t order by id;
+
+ID           NOTE
+------------ --------------------
+1            2
+
+1 rows fetched.
+
+SQL> rollback to before_window_dml;
+
+Succeed.
+
+SQL>
 SQL> declare
   2     cursor c is select id from bison_pl_cursor_attr_t order by id desc for update;
   3     rc sys_refcursor;

@@ -30,6 +30,8 @@
 status_t sql_execute_query_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan);
 status_t sql_execute_select_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan);
 status_t sql_fetch_sort(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan, bool32 *eof);
+status_t sql_finish_sort_row(sql_stmt_t *stmt, sql_cursor_t *cursor, plan_node_t *plan, char *sort_buf,
+    mtrl_rowid_t rid);
 status_t sql_put_sort_row(sql_stmt_t *stmt, sql_cursor_t *cursor, bool32 *is_full);
 status_t sql_sort_mtrl_open_segment(sql_stmt_t *stmt, sql_cursor_t *cursor, mtrl_segment_type_t sort_type,
     galist_t *cmp_items);

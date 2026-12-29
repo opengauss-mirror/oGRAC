@@ -96,8 +96,7 @@ int32 sql_compare_data_ex(void *data1, uint16 size1, void *data2, uint16 size2, 
 #endif
 
 status_t sql_mtrl_merge_sort_insert(sql_stmt_t *stmt, sql_cursor_t *cursor, join_info_t *merge_join);
-status_t sql_make_mtrl_winsort_row(sql_stmt_t *stmt, winsort_args_t *args, mtrl_rowid_t *rid, char *buf,
-    char *pending_buf);
+status_t sql_make_mtrl_winsort_key(sql_stmt_t *stmt, winsort_args_t *args, char *buf, char *pending_buf);
 status_t sql_make_mtrl_table_rs_row(sql_stmt_t *stmt, sql_cursor_t *cursor, sql_table_cursor_t *table_curs,
     sql_table_t *table, char *buf, uint32 buf_size);
 

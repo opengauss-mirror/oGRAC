@@ -2927,7 +2927,8 @@ static status_t sql_try_get_result_from_cache(sql_stmt_t *stmt, sql_cursor_t *cu
     galist_t *cache = cursor->idx_func_cache;
     for (i = 0; i < cache->count; i++) {
         info = cm_galist_get(cache, i);
-        if (node == info->node) {
+        /* CONCATENATION can read the same expression from different index positions. */
+        if (node == info->node && info->index == tab_cursor->table->index) {
             break;
         }
     }
@@ -2954,16 +2955,20 @@ static status_t sql_cache_matched_info(sql_cursor_t *cursor, expr_node_t *node, 
 {
     galist_t *cache = cursor->idx_func_cache;
     idx_func_cache_t *info = NULL;
+    const knl_index_desc_t *index = cursor->tables[tab].table->index;
 
     for (uint32 i = 0; i < cache->count; i++) {
         info = cm_galist_get(cache, i);
         if (node == info->node) {
+            info->index = index;
+            info->col = col;
             return OG_SUCCESS;
         }
     }
 
     OG_RETURN_IFERR(vmc_alloc(&cursor->vmc, sizeof(idx_func_cache_t), (void **)&info));
     info->node = node;
+    info->index = index;
     info->tab = tab;
     info->col = col;
     return cm_galist_insert(cursor->idx_func_cache, (void *)info);
@@ -2997,14 +3002,14 @@ status_t sql_try_get_value_from_index(sql_stmt_t *stmt, expr_node_t *node, varia
     }
 
     tab_cursor = &cursor->tables[v_col.tab];
-    OG_RETURN_IFERR(sql_try_get_result_from_cache(stmt, cursor, tab_cursor, node, result, ready));
-    if (*ready) {
-        return OG_SUCCESS;
-    }
-
     table = tab_cursor->table;
     if (table == NULL || table->type != NORMAL_TABLE || table->index == NULL || !table->index->is_func ||
         !tab_cursor->knl_cur->index_only) {
+        return OG_SUCCESS;
+    }
+
+    OG_RETURN_IFERR(sql_try_get_result_from_cache(stmt, cursor, tab_cursor, node, result, ready));
+    if (*ready) {
         return OG_SUCCESS;
     }
 

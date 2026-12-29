@@ -700,8 +700,7 @@ static inline status_t sql_sql_exec_win_border_expr(sql_stmt_t *stmt, expr_tree_
     return OG_SUCCESS;
 }
 
-status_t sql_make_mtrl_winsort_row(sql_stmt_t *stmt, winsort_args_t *args, mtrl_rowid_t *rid, char *buf,
-    char *pending_buf)
+status_t sql_make_mtrl_winsort_key(sql_stmt_t *stmt, winsort_args_t *args, char *buf, char *pending_buf)
 {
     uint32 i;
     expr_tree_t *expr = NULL;
@@ -737,14 +736,6 @@ status_t sql_make_mtrl_winsort_row(sql_stmt_t *stmt, winsort_args_t *args, mtrl_
             }
         }
     }
-
-    if (ra.head->size + sizeof(mtrl_rowid_t) > OG_MAX_ROW_SIZE) {
-        OG_THROW_ERROR(ERR_EXCEED_MAX_ROW_SIZE, ra.head->size + sizeof(mtrl_rowid_t), OG_MAX_ROW_SIZE);
-        return OG_ERROR;
-    }
-
-    *(mtrl_rowid_t *)(buf + ra.head->size) = *rid;
-    ra.head->size += sizeof(mtrl_rowid_t);
 
     return OG_SUCCESS;
 }

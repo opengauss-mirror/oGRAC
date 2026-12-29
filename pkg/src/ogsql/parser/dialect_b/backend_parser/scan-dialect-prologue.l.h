@@ -43,8 +43,7 @@ const uint16 b_format_ScanKeywordTokens[] = {
 #define YY_USER_INIT                         \
     do                                       \
     {                                        \
-        if ( !yyg->yy_start )                \
-            yyg->yy_start = 1;               \
+        BEGIN(b_format);                     \
         if ( !yyin )                         \
             yyin = stdin;                    \
         if ( !yyout )                                                \

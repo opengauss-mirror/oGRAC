@@ -184,6 +184,15 @@ COMMENT_MINUS
 2 rows fetched.
 
 SQL>
+SQL> select abs(arg=>/* signed value */-13) as named_abs, abs(arg=>/**/+7) as empty_comment from sys_dummy;
+
+NAMED_ABS                                EMPTY_COMMENT
+---------------------------------------- ----------------------------------------
+13                                       7
+
+1 rows fetched.
+
+SQL>
 SQL> -- PL expressions also use the common scanner rules.
 SQL> set serveroutput on;
 
