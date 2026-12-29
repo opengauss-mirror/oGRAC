@@ -89,6 +89,22 @@ extern const text_t g_pipe_type_names[CS_TYPE_CEIL];
 typedef bool32 (*check_inst_alive_func)(uint32_t dst_id);
 typedef bool32 (*cs_stream_cancel_func)(void *arg);
 
+typedef enum en_cs_stream_end_stage {
+    CS_STREAM_STAGE_NONE = 0,
+    CS_STREAM_STAGE_DONE,
+    CS_STREAM_STAGE_CANCEL,
+    CS_STREAM_STAGE_SEND_ERROR,
+    CS_STREAM_STAGE_WAIT_ERROR,
+    CS_STREAM_STAGE_TIMEOUT
+} cs_stream_end_stage_t;
+
+/* Optional diagnostics for cancelable stream I/O; never used for flow control. */
+typedef struct st_cs_stream_io_stats {
+    uint32 sent_bytes;
+    uint32 wait_rounds;
+    cs_stream_end_stage_t end_stage;
+} cs_stream_io_stats_t;
+
 status_t cs_connect(const char *url, cs_pipe_t *pipe, const char *bind_host,
                     const char *server_path, const char *client_path);
 void     cs_disconnect(cs_pipe_t *pipe);
@@ -102,6 +118,11 @@ EXTER_ATTACK status_t cs_send_fixed_size(cs_pipe_t *pipe, char *buf, int32 size,
 EXTER_ATTACK status_t cs_write_stream(cs_pipe_t *pipe, const char *buf, uint32 size, int32 max_pkg_size);
 EXTER_ATTACK status_t cs_write_stream_timeout(cs_pipe_t *pipe, const char *buf, uint32 size, int32 max_pkg_size,
                                               uint32 timeout);
+/* Cancellation may leave a partial message: the caller must discard the connection on error.
+ * stats is optional and reports how far the send progressed when the call ends. */
+EXTER_ATTACK status_t cs_write_stream_cancelable(cs_pipe_t *pipe, const char *buf, uint32 size, uint32 timeout,
+                                                cs_stream_cancel_func cancel, void *cancel_arg,
+                                                cs_stream_io_stats_t *stats);
 EXTER_ATTACK status_t cs_read_stream(cs_pipe_t *pipe, char *buf, uint32 timeout, uint32 max_size, int32 *size);
 /* Exact read with a total timeout and cancellation checks during sliced waits. */
 EXTER_ATTACK status_t cs_read_stream_cancelable(cs_pipe_t *pipe, char *buf, uint32 timeout, uint32 max_size,

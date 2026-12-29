@@ -22,6 +22,8 @@ typedef status_t (*recv_timed_func_t)(void *link, char *buf, uint32 size, uint32
 typedef status_t (*send_timed_func_t)(void *link, const char *buf, uint32 size, uint32 timeout);
 typedef status_t (*wait_func_t)(void *link, uint32 wait_for, int32 timeout, bool32 *ready);
 
+#define CS_STREAM_CANCEL_WAIT_MS 50
+
 const text_t g_pipe_type_names[CS_TYPE_CEIL] = {
     { "UNKNOWN", 7 },
     { "TCP", 3 },
@@ -652,6 +654,94 @@ status_t cs_write_stream(cs_pipe_t *pipe, const char *buf, uint32 size, int32 ma
     return OG_SUCCESS;
 }
 
+status_t cs_write_stream_cancelable(cs_pipe_t *pipe, const char *buf, uint32 size, uint32 timeout,
+                                    cs_stream_cancel_func cancel, void *cancel_arg,
+                                    cs_stream_io_stats_t *stats)
+{
+    uint32 offset = 0;
+    status_t ret;
+    int64 deadline = cm_monotonic_now() + (int64)timeout * MICROSECS_PER_MILLISEC;
+    bool32 need_wait_before_send;
+
+    CM_POINTER2(pipe, buf);
+    need_wait_before_send = (bool32)(pipe->type == CS_TYPE_RSOCKET);
+    if (stats != NULL) {
+        stats->sent_bytes = 0;
+        stats->wait_rounds = 0;
+        stats->end_stage = CS_STREAM_STAGE_NONE;
+    }
+    while (offset < size) {
+        int32 sent = 0;
+        bool32 ready = OG_FALSE;
+        if (cancel != NULL && cancel(cancel_arg)) {
+            if (stats != NULL) {
+                stats->sent_bytes = offset;
+                stats->end_stage = CS_STREAM_STAGE_CANCEL;
+            }
+            return OG_ERROR;
+        }
+        int64 remaining = deadline - cm_monotonic_now();
+        if (remaining <= 0) {
+            if (stats != NULL) {
+                stats->sent_bytes = offset;
+                stats->end_stage = CS_STREAM_STAGE_TIMEOUT;
+            }
+            OG_THROW_ERROR(ERR_TCP_TIMEOUT, "send data");
+            return OG_ERROR;
+        }
+        if (need_wait_before_send) {
+            /* rsocket only checks peer closure in wait; mirror cs_rdma_send_timed. */
+            uint32 check_ms = (uint32)MIN((remaining + 999) / 1000, CS_STREAM_CANCEL_WAIT_MS);
+            if (stats != NULL) {
+                stats->wait_rounds++;
+            }
+            ret = VIO_WAIT(pipe, CS_WAIT_FOR_WRITE, check_ms, &ready);
+            if (ret != OG_SUCCESS) {
+                if (stats != NULL) {
+                    stats->sent_bytes = offset;
+                    stats->end_stage = CS_STREAM_STAGE_WAIT_ERROR;
+                }
+                return ret;
+            }
+            if (!ready) {
+                continue;
+            }
+        }
+        ret = VIO_SEND(pipe, buf + offset, size - offset, &sent);
+        if (ret != OG_SUCCESS) {
+            if (stats != NULL) {
+                stats->sent_bytes = offset;
+                stats->end_stage = CS_STREAM_STAGE_SEND_ERROR;
+            }
+            return ret;
+        }
+        offset += (uint32)sent;
+        if (offset == size) {
+            break;
+        }
+        if (need_wait_before_send) {
+            continue;
+        }
+        uint32 wait_ms = (uint32)MIN((remaining + 999) / 1000, CS_STREAM_CANCEL_WAIT_MS);
+        if (stats != NULL) {
+            stats->wait_rounds++;
+        }
+        ret = VIO_WAIT(pipe, CS_WAIT_FOR_WRITE, wait_ms, &ready);
+        if (ret != OG_SUCCESS) {
+            if (stats != NULL) {
+                stats->sent_bytes = offset;
+                stats->end_stage = CS_STREAM_STAGE_WAIT_ERROR;
+            }
+            return ret;
+        }
+    }
+    if (stats != NULL) {
+        stats->sent_bytes = offset;
+        stats->end_stage = CS_STREAM_STAGE_DONE;
+    }
+    return OG_SUCCESS;
+}
+
 status_t cs_write_stream_timeout(cs_pipe_t *pipe, const char *buf, uint32 size, int32 max_pkg_size, uint32 timeout)
 {
     int32 offset = 0;
@@ -678,7 +768,6 @@ status_t cs_write_stream_timeout(cs_pipe_t *pipe, const char *buf, uint32 size, 
     return OG_SUCCESS;
 }
 
-#define CS_STREAM_CANCEL_WAIT_MS 50
 static status_t cs_read_stream_core(cs_pipe_t *pipe, char *buf, uint32 timeout, uint32 max_size, int32 *size,
     cs_stream_cancel_func cancel, void *cancel_arg)
 {

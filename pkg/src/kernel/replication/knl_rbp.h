@@ -318,6 +318,8 @@ typedef struct st_rbp_context {
     uint32 dtc_rbp_fallback_reason;
     uint16 dtc_read_node_count;
     uint32 dtc_read_nodes[OG_MAX_INSTANCES];
+    /* Recovery owner only: keep READ_BEGIN's connection alive through READ_END. */
+    rbp_buf_manager_t *dtc_control_managers[OG_MAX_INSTANCES];
     log_point_t dtc_read_skip_points[OG_MAX_INSTANCES];
     log_point_t dtc_read_rcy_points[OG_MAX_INSTANCES];
     log_point_t dtc_read_lrp_points[OG_MAX_INSTANCES];
