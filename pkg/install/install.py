@@ -1691,21 +1691,21 @@ class Installer:
                     self.option = self.INS_PROGRAM
             # Get the kernel parameter
             elif key == "-Z":
-                _value = value.strip().split('=')
+                _value = value.strip().split('=', 1)
                 if len(_value) != 2:
-                    log("Warning: kernel parameter will not take effect reason is invalid parameter: " + value, True)
+                    log("Warning: kernel parameter will not take effect reason is invalid parameter.", True)
                     continue
                 self.ogracdConfigs[_value[0].strip().upper()] = _value[1].strip()
             elif key == "-C":
-                _value = value.strip().split('=')
+                _value = value.strip().split('=', 1)
                 if len(_value) != 2:
-                    log("Warning: cms parameter will not take effect reason is invalid parameter: " + value, True)
+                    log("Warning: cms parameter will not take effect reason is invalid parameter.", True)
                     continue
                 self.cmsConfigs[_value[0].strip().upper()] = _value[1].strip()
             elif key == "-G":
-                _value = value.strip().split('=')
+                _value = value.strip().split('=', 1)
                 if len(_value) != 2:
-                    log("Warning: gss parameter will not take effect reason is invalid parameter: " + value, True)
+                    log("Warning: gss parameter will not take effect reason is invalid parameter.", True)
                     continue
                 self.gssConfigs[_value[0].strip().upper()] = _value[1].strip()
             elif key == "-P":
