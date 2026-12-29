@@ -181,7 +181,8 @@ status_t dls_send_lock_msg(knl_session_t *session, drid_t *lock_id, uint32 dst_i
     return dls_send_msg(session, lock_id, dst_inst, cmd);
 }
 
-static status_t dls_process_unlock_table(knl_session_t *session, drid_t *lock_id, drc_lock_mode_e mode)
+static status_t dls_process_unlock_table(knl_session_t *session, drid_t *lock_id, drc_lock_mode_e mode,
+                                         uint64 req_version)
 {
     drc_local_latch *latch_stat;
     drc_local_lock_res_t *lock_res;
@@ -193,6 +194,14 @@ static status_t dls_process_unlock_table(knl_session_t *session, drid_t *lock_id
     dc_entry_t *entry;
     status_t status;
     uint32 timeout = session->kernel->attr.ddl_lock_timeout;
+
+    if (DRC_STOP_DLS_REQ_FOR_REFORMING(req_version, session, lock_id)) {
+        OG_LOG_RUN_ERR("[DLS]reforming, owner release table lock(%u/%u/%u/%u/%u) failed, "
+                       "req_version=%llu, cur_version=%llu",
+                       lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, req_version,
+                       DRC_GET_CURR_REFORM_VERSION);
+        return OG_ERROR;
+    }
 
     if (knl_open_dc_by_id(session, lock_id->uid, lock_id->id, &dc, OG_FALSE) != OG_SUCCESS) {
         // for table lock, master lock res not recycle, so master records grand_map is not correct,
@@ -226,6 +235,16 @@ static status_t dls_process_unlock_table(knl_session_t *session, drid_t *lock_id
         return status;
     }
 
+    if (DRC_STOP_DLS_REQ_FOR_REFORMING(req_version, session, lock_id)) {
+        unlock_table_local(session, entry, session->kernel->dtc_attr.inst_id, OG_FALSE);
+        dc_close(&dc);
+        OG_LOG_RUN_ERR("[DLS]reforming, owner release table lock(%u/%u/%u/%u/%u) failed after local wait, "
+                       "req_version=%llu, cur_version=%llu",
+                       lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, req_version,
+                       DRC_GET_CURR_REFORM_VERSION);
+        return OG_ERROR;
+    }
+
     lock_res = drc_get_local_resx_without_create(lock_id);
     // for table lock, master lock res not recycle, so master records grand_map is not correct,
     // would let table which is not owner to release lock
@@ -240,12 +259,22 @@ static status_t dls_process_unlock_table(knl_session_t *session, drid_t *lock_id
     lock_res->is_releasing = OG_TRUE;
     drc_get_local_latch_statx(lock_res, &latch_stat);
 
-    knl_panic(latch_stat->lock_mode != DRC_LOCK_NULL);
+    if (latch_stat->lock_mode == DRC_LOCK_NULL ||
+        (mode == DRC_LOCK_SHARE && latch_stat->lock_mode != DRC_LOCK_EXCLUSIVE)) {
+        OG_LOG_RUN_ERR("[DLS] release table lock(%u/%u/%u/%u/%u) failed, local mode:%d, request mode:%d, "
+                       "req_version=%llu, cur_version=%llu",
+                       lock_id->type, lock_id->uid, lock_id->id, lock_id->idx, lock_id->part, latch_stat->lock_mode,
+                       mode, req_version, DRC_GET_CURR_REFORM_VERSION);
+        lock_res->is_releasing = OG_FALSE;
+        drc_unlock_local_resx(lock_res);
+        unlock_table_local(session, entry, session->kernel->dtc_attr.inst_id, OG_FALSE);
+        dc_close(&dc);
+        return OG_ERROR;
+    }
     if (mode == DRC_LOCK_EXCLUSIVE) {
         latch_stat->lock_mode = DRC_LOCK_NULL;
     } else {
         knl_panic(mode == DRC_LOCK_SHARE);
-        knl_panic(latch_stat->lock_mode == DRC_LOCK_EXCLUSIVE);
         latch_stat->lock_mode = DRC_LOCK_SHARE;
     }
     lock_res->is_releasing = OG_FALSE;
@@ -338,7 +367,7 @@ static status_t dls_process_release_ownership(knl_session_t *session, drid_t *lo
     }
 
     if (lock_id->type == DR_TYPE_TABLE) {
-        status_t ret = dls_process_unlock_table(session, lock_id, mode);
+        status_t ret = dls_process_unlock_table(session, lock_id, mode, req_version);
         *failure = (ret == OG_SUCCESS) ? DLS_FAILURE_NONE : DLS_FAILURE_UNKNOWN;
         return ret;
     }
@@ -483,7 +512,7 @@ static status_t dls_process_try_release_ownership(knl_session_t *session, drid_t
     }
 
     if (lock_id->type == DR_TYPE_TABLE) {
-        return dls_process_unlock_table(session, lock_id, mode);
+        return dls_process_unlock_table(session, lock_id, mode, req_version);
     }
 
     lock_res = drc_get_local_resx(lock_id);
