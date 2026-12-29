@@ -290,6 +290,8 @@ void dtc_task_proc(thread_t *thread)
         }
         tms_update_monitor_end_time(monitor_handler);
     }
+
+    tms_unreg_monitor_event(monitor_handler);
 }
 
 status_t init_dtc_mq_instance(void)

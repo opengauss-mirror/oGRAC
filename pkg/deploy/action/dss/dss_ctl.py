@@ -449,8 +449,8 @@ class DssCtl:
 
         if dss_install_type != "reserve":
             self.prepare_dss_disk()
-            self.reghl_dss_disk()
             self.dss_cmd_add_vg()
+            self.reghl_dss_disk()
 
         LOG.info("===== install done =====")
 

@@ -766,20 +766,28 @@ status_t cms_exec_res_script(const char* script, const char* arg, uint32 timeout
 {
     CMS_LOG_TIMER("begin cms exec res script.");
     char cmd[CMS_CMD_BUFFER_SIZE] = {0};
+    const char *interpreter = "/bin/bash";
+    const char *suffix = NULL;
     *result = OG_ERROR;
     errno_t ret = EOK;
     if (cm_verify_file_host((char *)script) != OG_SUCCESS) {
         CMS_LOG_ERR("script host is invaild");
         return OG_ERROR;
     }
+
+    suffix = strrchr(script, '.');
+    if (suffix != NULL && strcmp(suffix, ".py") == 0) {
+        interpreter = "python3";
+    }
+
     if (strncmp(arg, "disable", CMS_MAX_FILE_NAME) == 0) {
         ret = sprintf_s(cmd, CMS_CMD_BUFFER_SIZE,
-            "echo 'script begin';timeout %.2f /bin/bash %s %s;echo $?;echo 'script end\n';",
-            (float)timeout_ms / CMS_TRANS_MS_TO_SECOND_FLOAT, script, arg);
+            "echo 'script begin';timeout %.2f %s %s %s;echo $?;echo 'script end\n';",
+            (float)timeout_ms / CMS_TRANS_MS_TO_SECOND_FLOAT, interpreter, script, arg);
     } else {
         ret = sprintf_s(cmd, CMS_CMD_BUFFER_SIZE,
-            "echo 'script begin';timeout %.2f /bin/bash %s %s %d;echo $?;echo 'script end\n';",
-            (float)timeout_ms / CMS_TRANS_MS_TO_SECOND_FLOAT, script, arg, (int32)g_cms_param->node_id);
+            "echo 'script begin';timeout %.2f %s %s %s %d;echo $?;echo 'script end\n';",
+            (float)timeout_ms / CMS_TRANS_MS_TO_SECOND_FLOAT, interpreter, script, arg, (int32)g_cms_param->node_id);
     }
     PRTS_RETURN_IFERR(ret);
     if (cm_check_shell_special_character(script) || cm_check_shell_special_character(arg)) {

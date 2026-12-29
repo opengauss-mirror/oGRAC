@@ -36,9 +36,9 @@
 
 extern char* scanstr(const char* s);
 
-extern char* downcase_truncate_identifier(const char* ident, int len, bool8 warn);
+extern void downcase_truncate_identifier(const char* ident, int len, bool8 warn, char* result);
 
-extern char* upcase_truncate_identifier(const char* ident, int len, bool8 warn);
+extern void upcase_truncate_identifier(const char* ident, int len, bool8 warn, char* result);
 
 extern void truncate_identifier(char* ident, int len, bool8 warn);
 

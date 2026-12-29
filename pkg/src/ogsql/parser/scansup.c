@@ -113,7 +113,7 @@ char* scanstr(const char* s)
  * downcase_truncate_identifier() --- do appropriate downcasing and
  * truncation of an unquoted identifier.  Optionally warn of truncation.
  *
- * Returns a palloc'd string containing the adjusted identifier.
+ * Writes the adjusted identifier to the caller-provided len + 1 byte buffer.
  *
  * Note: in some usages the passed string is not null-terminated.
  *
@@ -122,13 +122,11 @@ char* scanstr(const char* s)
  * support that.  If you want to implement it, you'll need to fix
  * SplitIdentifierString() in utils/adt/varlena.c.
  */
-char* downcase_truncate_identifier(const char* ident, int len, bool8 warn)
+void downcase_truncate_identifier(const char* ident, int len, bool8 warn, char* result)
 {
-    char* result = NULL;
     int i;
     bool8 enc_is_single_byte = OG_FALSE;
 
-    result = (char*)malloc(len + 1);
     enc_is_single_byte = OG_TRUE;
 
     /*
@@ -154,17 +152,13 @@ char* downcase_truncate_identifier(const char* ident, int len, bool8 warn)
 
     if (i > NAMEDATALEN)
         truncate_identifier(result, i, warn);
-
-    return result;
 }
 
-char* upcase_truncate_identifier(const char* ident, int len, bool8 warn)
+void upcase_truncate_identifier(const char* ident, int len, bool8 warn, char* result)
 {
-    char* result = NULL;
     int i;
     bool8 enc_is_single_byte = OG_FALSE;
 
-    result = (char*)malloc(len + 1);
     enc_is_single_byte = OG_TRUE;
 
     for (i = 0; i < len; i++) {
@@ -181,8 +175,6 @@ char* upcase_truncate_identifier(const char* ident, int len, bool8 warn)
 
     if (i > NAMEDATALEN)
         truncate_identifier(result, i, warn);
-
-    return result;
 }
 
 /*

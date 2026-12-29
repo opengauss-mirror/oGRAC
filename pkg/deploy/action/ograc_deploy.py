@@ -1170,6 +1170,13 @@ class OgracDeploy:
         if not self._stop_rbps_for_uninstall():
             return 1
 
+        if uninstall_type == "override" and not self._user_exists(self.ograc_user):
+            LOG.warning("User %s not found; clean rolled-back installation directly", self.ograc_user)
+            self._umount_fs()
+            self._cleanup_override()
+            LOG.info("uninstall completed successfully")
+            return 0
+
         for module in UNINSTALL_ORDER:
             LOG.info("Uninstalling %s", module)
             args = [uninstall_type]

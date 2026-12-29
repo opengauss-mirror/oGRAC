@@ -101,16 +101,21 @@ const uint16 ScanKeywordTokens[] = {
 #define ADVANCE_YYLLOC(delta) \
     update_current_location(yyextra, yylloc, (int64)yylloc->offset + (delta))
 
+#define FLEX_MEM_ALLOC(dest, size)                                              \
+do {                                                                            \
+    if (SECUREC_UNLIKELY(og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_context == NULL)) {    \
+        LEX_RETURN_IFERR(sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, \
+            size, (void **)&dest));                                              \
+    } else {                                                                    \
+        LEX_RETURN_IFERR(pl_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_context, \
+            size, (void **)&dest));                                              \
+    }                                                                           \
+} while (0)
+
 #define FLEX_MEM_STRDUP(dest, src)                                              \
 do {                                                                            \
     size_t len = strlen(src) + 1;                                               \
-    if (SECUREC_UNLIKELY(og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_context == NULL)) {    \
-        LEX_RETURN_IFERR(sql_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->context, \
-            len, (void **)&dest));                                               \
-    } else {                                                                    \
-        LEX_RETURN_IFERR(pl_alloc_mem(og_yyget_extra(yyscanner)->core_yy_extra.stmt->pl_context, \
-            len, (void **)&dest));                                               \
-    }                                                                           \
+    FLEX_MEM_ALLOC(dest, len);                                                  \
     errno_t ret = memcpy_s(dest, len, src, len - 1);                            \
     knl_securec_check(ret);                                                     \
     dest[len - 1] = '\0';                                                       \
@@ -905,7 +910,8 @@ other            .
                         yyerror("identifier is too long");
                         return 0;
                     }
-                    ident = downcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent);
+                    FLEX_MEM_ALLOC(ident, yyleng + 1);
+                    downcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent, ident);
                     yylval->str = ident;
                     yyextra->ident_quoted = false;
                     yyextra->is_hint_str = false;
@@ -1285,7 +1291,8 @@ other            .
                         yyerror("identifier is too long");
                         return 0;
                     }
-                    ident = upcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent);
+                    FLEX_MEM_ALLOC(ident, yyleng + 1);
+                    upcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent, ident);
                     /* Is it _charset? */
                     yylval->str = ident;
                     yyextra->ident_quoted = false;

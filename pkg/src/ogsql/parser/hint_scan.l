@@ -30,13 +30,18 @@
 
 #define YY_EXTRA_TYPE hint_yy_extra_type *
 
+#define FLEX_MEM_ALLOC(dest, size)                                              \
+do {                                                                            \
+    if (sql_alloc_mem(og_hint_yyget_extra(yyscanner)->stmt->context,            \
+        size, (void **)&dest) != OG_SUCCESS) {                                  \
+        return LEX_ERROR_TOKEN;                                                 \
+    }                                                                           \
+} while (0)
+
 #define FLEX_MEM_STRDUP(dest, src)                                              \
 do {                                                                            \
     size_t len = strlen(src) + 1;                                               \
-    if (sql_alloc_mem(og_hint_yyget_extra(yyscanner)->stmt->context,            \
-        len, (void **)&dest) != OG_SUCCESS) {                                   \
-        return LEX_ERROR_TOKEN;                                                 \
-    }                                                                           \
+    FLEX_MEM_ALLOC(dest, len);                                                  \
     errno_t ret = memcpy_s(dest, len, src, len - 1);                            \
     knl_securec_check(ret);                                                     \
     dest[len - 1] = '\0';                                                       \
@@ -449,7 +454,8 @@ xufailed		[uU]&
                     /* throw back all but the initial u/U */
                     yyless(1);
                     /* and treat it as {identifier} */
-                    ident = downcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent);
+                    FLEX_MEM_ALLOC(ident, yyleng + 1);
+                    downcase_truncate_identifier(yytext, yyleng, yyextra->warnOnTruncateIdent, ident);
                     yylval->str = ident;
                     yyextra->ident_quoted = false;
                     yyextra->is_hint_str = true;
@@ -465,7 +471,8 @@ xufailed		[uU]&
             }
             else
             {
-                ident = downcase_truncate_identifier(yytext, yyleng, true);
+                FLEX_MEM_ALLOC(ident, yyleng + 1);
+                downcase_truncate_identifier(yytext, yyleng, true, ident);
                 yylval->str = ident;
                 return IDENT;
             }
