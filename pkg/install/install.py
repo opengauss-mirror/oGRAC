@@ -1040,15 +1040,23 @@ class SslCertConstructor(object):
         except OSError as error:
             raise OSError("Failed to be opened: %s" % error)
 
-        start_str = "-----BEGIN RSA PRIVATE KEY-----"
-        end_str = "-----END RSA PRIVATE KEY-----"
-        proc_type = "Proc-Type: 4,ENCRYPTED"
-        if not content.startswith(start_str):
-            raise ValueError("Content not starts with '%s'" % start_str)
-        elif not content.endswith(end_str):
-            raise ValueError("Content not ends with '%s'" % end_str)
-        elif proc_type not in content:
-            raise ValueError("Proc-Type in content is wrong.")
+        supported_formats = (
+            ("-----BEGIN RSA PRIVATE KEY-----",
+             "-----END RSA PRIVATE KEY-----", "Proc-Type: 4,ENCRYPTED"),
+            ("-----BEGIN ENCRYPTED PRIVATE KEY-----",
+             "-----END ENCRYPTED PRIVATE KEY-----", None),
+        )
+        for start_str, end_str, proc_type in supported_formats:
+            if not content.startswith(start_str):
+                continue
+            if not content.endswith(end_str):
+                raise ValueError("Content not ends with '%s'" % end_str)
+            if proc_type is not None and proc_type not in content:
+                raise ValueError("Proc-Type in content is wrong.")
+            return
+
+        start_str = supported_formats[0][0]
+        raise ValueError("Content not starts with '%s'" % start_str)
 
     def _generate_root_cert(self):
         """
@@ -2929,10 +2937,7 @@ class Installer:
         # 2. Modify ogracd.ini by sql
         # Set _FACTOR_KEY and LOCAL_KEY
         skip_execute_sql = True
-        if self.option == self.INS_ALL:
-            key_, work_key = self.get_ogencrypt_keys(skip_execute_sql)
-        else:
-            key_, work_key = self.get_ogencrypt_keys_and_file()
+        key_, work_key = self.get_ogencrypt_keys_and_file()
         # Get the value of SSL_KEY_PASSWORD from ini and
         # OGSQL_SSL_KEY_PASSWD from env and set SSL_KEY_PASSWORD into ini
         cipher = self.encrypt_ssl_key_passwd(key_, work_key,
@@ -3719,12 +3724,19 @@ class Installer:
     def get_ogencrypt_keys_and_file(self):
         """Set the config about _FACTOR_KEY and LOCAL_KEY."""
         log("Generate encrypted keys.")
-        f_factor1 = os.path.join(self.data, "dbs", "ograc_key1")
-        f_factor2 = os.path.join(self.data, "dbs", "ograc_key2")
+        uid = pwd.getpwnam(self.user).pw_uid
+        gid = grp.getgrnam(self.group).gr_gid
+        factor_dir = os.path.join(self.data, "dbs")
+        if not os.path.exists(factor_dir):
+            os.makedirs(factor_dir, CommonValue.KEY_DIRECTORY_PERMISSION)
+            if os.getuid() == 0:
+                os.chown(factor_dir, uid, gid)
+        f_factor1 = os.path.join(factor_dir, "ograc_key1")
+        f_factor2 = os.path.join(factor_dir, "ograc_key2")
 
         # Generate Key and WorkKey
         #   This command will encrypt _FACTOR_KEY and write it into f_factor1.
-        if g_opts.install_user_privilege == "withoutroot":
+        if os.getuid() != 0:
             cmd = "%s/bin/ogencrypt -g -o '%s' " % (self.installPath, f_factor1)
         else:
             cmd = ("su - '%s' -c \"source ~/.bashrc && %s/bin/ogencrypt -g -o '%s' \""
@@ -3742,8 +3754,6 @@ class Installer:
         work_key = lines[1].split(":")[1].strip()
 
         # Change own to user
-        uid = pwd.getpwnam(self.user).pw_uid
-        gid = grp.getgrnam(self.group).gr_gid
         os.chown(f_factor1, uid, gid)
         # Change mode to 600
         os.chmod(f_factor1, CommonValue.KEY_FILE_PERMISSION)
@@ -3802,8 +3812,6 @@ class Installer:
             ssl_map["SSL_KEY_PASSWORD"] = cipher
         if work_key:
             ssl_map["LOCAL_KEY"] = work_key
-        if factor_key:
-            self.factor_key = factor_key
         self.clean_old_conf(list(ssl_map.keys()), ograc_conf_file)
         self.clean_old_conf(["SSL_CA"], ograc_conf_file)
         self.set_new_conf(ssl_map, ograc_conf_file)
