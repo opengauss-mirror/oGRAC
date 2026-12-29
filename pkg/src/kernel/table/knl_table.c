@@ -8236,43 +8236,46 @@ static status_t db_set_column_update_info(knl_session_t *session, void *stmt, ui
     return OG_SUCCESS;
 }
 
-static status_t db_set_column_default_entity(knl_session_t *session, void *stmt, uint32 old_col_count,
-                                             uint32 deleted_cols, knl_cursor_t *cursor)
+typedef struct st_add_column_assist {
+    void *stmt;
+    uint32 old_col_count;
+    uint32 deleted_cols;
+    uint32 check_count;
+    void **checks;
+} add_column_assist_t;
+
+static status_t db_set_column_default_entity(knl_session_t *session, add_column_assist_t *assist, knl_cursor_t *cursor)
 {
     for (;;) {
-        if (knl_fetch(session, cursor) != OG_SUCCESS) {
-            lob_clean_all_default_segments(session, cursor->dc_entity, old_col_count);
-            return OG_ERROR;
-        }
-
+        OG_RETURN_IFERR(knl_fetch(session, cursor));
         if (cursor->eof) {
-            break;
+            return OG_SUCCESS;
         }
 
-        if (db_set_column_update_info(session, stmt, old_col_count, deleted_cols, cursor) != OG_SUCCESS) {
-            lob_clean_all_default_segments(session, cursor->dc_entity, old_col_count);
-            return OG_ERROR;
+        if (cursor->action == CURSOR_ACTION_UPDATE) {
+            OG_RETURN_IFERR(db_set_column_update_info(session, assist->stmt, assist->old_col_count,
+                assist->deleted_cols, cursor));
         }
 
-        if (knl_internal_update(session, cursor) != OG_SUCCESS) {
-            lob_clean_all_default_segments(session, cursor->dc_entity, old_col_count);
-            return OG_ERROR;
+        // Check the actual values before writing the row. Columns without a backfill read as NULL.
+        for (uint32 i = 0; i < assist->check_count; i++) {
+            OG_RETURN_IFERR(knl_verify_check_condition(assist->stmt, cursor, assist->checks[i]));
+        }
+
+        if (cursor->action == CURSOR_ACTION_UPDATE) {
+            OG_RETURN_IFERR(knl_internal_update(session, cursor));
         }
     }
-
-    return OG_SUCCESS;
 }
 
-static status_t db_try_set_column_default(knl_session_t *session, knl_dictionary_t *dc, void *stmt,
-                                          uint32 old_col_count, uint32 deleted_cols, knl_cursor_t *cursor)
+static status_t db_try_set_column_default(knl_session_t *session, knl_dictionary_t *dc, add_column_assist_t *assist,
+                                          knl_cursor_t *cursor)
 {
     table_part_t *table_part = NULL;
     table_t *table = (table_t *)cursor->table;
 
     if (!IS_PART_TABLE(table)) {
-        if (db_set_column_default_entity(session, stmt, old_col_count, deleted_cols, cursor) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
+        return db_set_column_default_entity(session, assist, cursor);
     } else {
         for (uint32 i = 0; i < table->part_table->desc.partcnt; i++) {
             cursor->part_loc.part_no = i;
@@ -8287,9 +8290,7 @@ static status_t db_try_set_column_default(knl_session_t *session, knl_dictionary
                     return OG_ERROR;
                 }
 
-                if (db_set_column_default_entity(session, stmt, old_col_count, deleted_cols, cursor) != OG_SUCCESS) {
-                    return OG_ERROR;
-                }
+                OG_RETURN_IFERR(db_set_column_default_entity(session, assist, cursor));
 
                 continue;
             }
@@ -8300,10 +8301,7 @@ static status_t db_try_set_column_default(knl_session_t *session, knl_dictionary
                     return OG_ERROR;
                 }
 
-                if (db_set_column_default_entity(session, stmt, old_col_count, deleted_cols,
-                    cursor) != OG_SUCCESS) {
-                    return OG_ERROR;
-                }
+                OG_RETURN_IFERR(db_set_column_default_entity(session, assist, cursor));
             }
         }
     }
@@ -8311,23 +8309,56 @@ static status_t db_try_set_column_default(knl_session_t *session, knl_dictionary
     return OG_SUCCESS;
 }
 
-static status_t db_set_column_default(knl_session_t *session, void *stmt, knl_dictionary_t *dc)
+static status_t db_collect_add_column_checks(knl_session_t *session, galist_t *columns, add_column_assist_t *assist)
+{
+    for (uint32 i = 0; i < columns->count; i++) {
+        knl_alt_column_prop_t *prop = cm_galist_get(columns, i);
+        for (uint32 j = 0; j < prop->constraints.count; j++) {
+            knl_constraint_def_t *cons = cm_galist_get(&prop->constraints, j);
+            if (cons->type != CONS_TYPE_CHECK || !cons->cons_state.is_validate) {
+                continue;
+            }
+
+            // Each new column can have one inline CHECK.
+            if (assist->checks == NULL) {
+                assist->checks = (void **)cm_push(session->stack, columns->count * sizeof(void *));
+                if (assist->checks == NULL) {
+                    OG_THROW_ERROR(ERR_STACK_OVERFLOW);
+                    return OG_ERROR;
+                }
+            }
+            assist->checks[assist->check_count++] = cons->check.cond;
+            break;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t db_set_column_default(knl_session_t *session, void *stmt, knl_dictionary_t *dc, galist_t *columns,
+                                      bool32 update_default)
 {
     knl_cursor_t *cursor = NULL;
     knl_dictionary_t new_dc;
-    knl_column_t *column = NULL;
-    uint32 deleted_cols = 0;
-    uint32 old_col_count = knl_get_column_count(dc->handle);
+    add_column_assist_t assist = { 0 };
+    status_t status;
+
+    CM_SAVE_STACK(session->stack);
+    status = db_collect_add_column_checks(session, columns, &assist);
+    if (status != OG_SUCCESS || (!update_default && assist.check_count == 0)) {
+        CM_RESTORE_STACK(session->stack);
+        return status;
+    }
 
     if (dc_open_table_private(session, dc->uid, dc->oid, &new_dc) != OG_SUCCESS) {
+        CM_RESTORE_STACK(session->stack);
         return OG_ERROR;
     }
 
-    CM_SAVE_STACK(session->stack);
+    assist.stmt = stmt;
+    assist.old_col_count = knl_get_column_count(dc->handle);
     cursor = knl_push_cursor(session);
-
     cursor->scan_mode = SCAN_MODE_TABLE_FULL;
-    cursor->action = CURSOR_ACTION_UPDATE;
+    cursor->action = update_default ? CURSOR_ACTION_UPDATE : CURSOR_ACTION_SELECT;
 
     if (knl_open_cursor(session, cursor, &new_dc) != OG_SUCCESS) {
         dc_close_table_private(&new_dc);
@@ -8335,27 +8366,24 @@ static status_t db_set_column_default(knl_session_t *session, void *stmt, knl_di
         return OG_ERROR;
     }
 
-    cursor->update_info.data = (char *)cm_push(session->stack, OG_MAX_ROW_SIZE);
-    dc_entity_t *entity = DC_ENTITY(&new_dc);
-
-    for (uint32 i = 0; i < old_col_count; i++) {
-        column = dc_get_column(entity, i);
-        if (KNL_COLUMN_IS_DELETED(column)) {
-            cursor->update_info.columns[deleted_cols++] = (uint16)i;
+    if (update_default) {
+        cursor->update_info.data = (char *)cm_push(session->stack, OG_MAX_ROW_SIZE);
+        dc_entity_t *entity = DC_ENTITY(&new_dc);
+        for (uint32 i = 0; i < assist.old_col_count; i++) {
+            if (KNL_COLUMN_IS_DELETED(dc_get_column(entity, i))) {
+                cursor->update_info.columns[assist.deleted_cols++] = (uint16)i;
+            }
         }
     }
 
-    if (db_try_set_column_default(session, &new_dc, stmt, old_col_count, deleted_cols, cursor) != OG_SUCCESS) {
-        knl_close_cursor(session, cursor);
-        CM_RESTORE_STACK(session->stack);
-        dc_close_table_private(&new_dc);
-        return OG_ERROR;
+    status = db_try_set_column_default(session, &new_dc, &assist, cursor);
+    if (status != OG_SUCCESS && update_default) {
+        lob_clean_all_default_segments(session, cursor->dc_entity, assist.old_col_count);
     }
-
     knl_close_cursor(session, cursor);
     CM_RESTORE_STACK(session->stack);
     dc_close_table_private(&new_dc);
-    return OG_SUCCESS;
+    return status;
 }
 
 static status_t db_update_table_desc(knl_session_t *session, knl_table_desc_t *desc, bool32 change_column_count,
@@ -9547,11 +9575,7 @@ status_t db_altable_add_column(knl_session_t *session, knl_dictionary_t *dc, voi
         CM_RESTORE_STACK(session->stack);
     }
 
-    if (update_default) {
-        if (db_set_column_default(session, stmt, dc) != OG_SUCCESS) {
-            return OG_ERROR;
-        }
-    }
+    OG_RETURN_IFERR(db_set_column_default(session, stmt, dc, &def->column_defs, update_default));
 
     if (db_altable_create_inline_constraints(session, dc, &def->column_defs, OG_FALSE) != OG_SUCCESS) {
         return OG_ERROR;
