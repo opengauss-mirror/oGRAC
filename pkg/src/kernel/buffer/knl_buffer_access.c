@@ -26,6 +26,7 @@
 #include "cm_ub_fault.h"
 #include "ub_pool_lifecycle.h"
 #include "knl_recovery.h"
+#include "knl_ckpt.h"
 
 static inline void buf_free_iocb(knl_aio_iocbs_t *buf_iocbs, buf_iocb_t *buf_iocb);
 
@@ -2694,6 +2695,12 @@ buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool3
 
         if (!ctrl->is_marked) {
             break;
+        }
+
+        /* Exclusive transfer is waiting for ckpt IO. Notify the running flush;
+         * ckpt decides whether this flush is still rate-limited. */
+        if (DB_IS_CLUSTER(session)) {
+            session->kernel->ckpt_ctx.dcs_urgent_flush = OG_TRUE;
         }
 
         buf_unlatch_page(session, ctrl);
