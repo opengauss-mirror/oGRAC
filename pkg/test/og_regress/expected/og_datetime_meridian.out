@@ -1,0 +1,159 @@
+
+
+SQL> select to_date('January 15, 1989, 11:00 PM', 'Month dd, YYYY, HH:MI AM') as afternoon from sys_dummy;
+
+AFTERNOON
+----------------------
+1989-01-15 23:00:00
+
+1 rows fetched.
+
+SQL> select to_timestamp('January 15, 1989, 11:00 PM', 'Month dd, YYYY, HH:MI AM') as ts_pm from sys_dummy;
+
+TS_PM
+--------------------------------
+1989-01-15 23:00:00.000000
+
+1 rows fetched.
+
+SQL> select to_date('January 15, 1989, 11:00 AM', 'Month dd, YYYY, HH:MI PM') as morning from sys_dummy;
+
+MORNING
+----------------------
+1989-01-15 11:00:00
+
+1 rows fetched.
+
+SQL> select to_date('January 15, 1989, 11:59 P.M.', 'Month dd, YYYY, HH:MI A.M.') as dotted from sys_dummy;
+
+DOTTED
+----------------------
+1989-01-15 23:59:00
+
+1 rows fetched.
+
+SQL> select to_date('February 20, 1990, 12:30 PM', 'Month dd, YYYY, HH:MI AM', 'NLS_DATE_LANGUAGE = English') as noon;
+
+NOON
+----------------------
+1990-02-20 12:30:00
+
+1 rows fetched.
+
+SQL> select to_date('January 15, 1989, 11:00 PM', 'Month dd, YYYY, HH:MI PM') as same_pm from sys_dummy;
+
+SAME_PM
+----------------------
+1989-01-15 23:00:00
+
+1 rows fetched.
+
+SQL> select to_char(to_date('January 15, 1989, 11:00 PM', 'Month dd, YYYY, HH:MI PM'), 'HH:MI AM') as formatted;
+
+FORMATTED
+---------
+11:00 PM
+
+1 rows fetched.
+
+SQL> select to_date('1989-01-15 12:30 AM','YYYY-MM-DD HH:MI PM') as midnight from sys_dummy;
+
+MIDNIGHT
+----------------------
+1989-01-15 00:30:00
+
+1 rows fetched.
+
+SQL> select to_timestamp('1989-01-15 12:00 p.m.', 'YYYY-MM-DD HH12:MI A.M.') as ts_noon from sys_dummy;
+
+TS_NOON
+--------------------------------
+1989-01-15 12:00:00.000000
+
+1 rows fetched.
+
+SQL> select to_timestamp('1989-01-15 a.m. 12:05', 'YYYY-MM-DD P.M. HH:MI') as ts_first from sys_dummy;
+
+TS_FIRST
+--------------------------------
+1989-01-15 00:05:00.000000
+
+1 rows fetched.
+
+SQL> select to_date('Mar 05 2024 07:15 pm', 'Mon DD YYYY HH:MI A.M.', 'NLS_DATE_LANGUAGE=English') as english_pm;
+
+ENGLISH_PM
+----------------------
+2024-03-05 19:15:00
+
+1 rows fetched.
+
+SQL> select to_date('Mar 05 2024 07:15 A.M.', 'Mon DD YYYY HH:MI P.M.', 'NLS_DATE_LANGUAGE=''American''') as american_am;
+
+AMERICAN_AM
+----------------------
+2024-03-05 07:15:00
+
+1 rows fetched.
+
+SQL> select to_timestamp('07:15 am 2024-03-05', 'HH:MI PM YYYY-MM-DD', 'NLS_DATE_LANGUAGE=English') as ts_english;
+
+TS_ENGLISH
+--------------------------------
+2024-03-05 07:15:00.000000
+
+1 rows fetched.
+
+SQL> select to_timestamp('2024-03-05 11:23:45.123456 PM','YYYY-MM-DD HH:MI:SS.FF6 AM','NLS_DATE_LANGUAGE=American') as ts_pm;
+
+TS_PM
+--------------------------------
+2024-03-05 23:23:45.123456
+
+1 rows fetched.
+
+SQL> select to_date('1989-01-15 12:00', 'YYYY-MM-DD HH:MI AM') as no_marker from sys_dummy;
+
+NO_MARKER
+----------------------
+1989-01-15 12:00:00
+
+1 rows fetched.
+
+SQL> select to_date('19890115 12 ' || v, 'YYYYMMDD HH AM') as mix from (select 'AM' v from sys_dummy union all select 'PM' from sys_dummy) t order by 1;
+
+MIX
+----------------------
+1989-01-15 00:00:00
+1989-01-15 12:00:00
+
+2 rows fetched.
+
+SQL> select to_date('1989-01-15 00:30 PM','YYYY-MM-DD HH:MI AM'); --error
+
+OG-00146, [1:16]HOUR should be from 1 to 12
+SQL> select to_date('1989-01-15 11:00 PM','YYYY-MM-DD HH:MI'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_date('1989-01-15 03:00 XM','YYYY-MM-DD HH:MI AM'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_timestamp('1989-01-15 03:00 P.M','YYYY-MM-DD HH:MI A.M.'); --error
+
+OG-00105, [1:21]Invalid format of datetime
+SQL> select to_date('1989-01-15 03:00 P.M.','YYYY-MM-DD HH:MI AM'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_date('1989-01-15 03:00 P.M.','YYYY-MM-DD HH:MI A.M.','NLS_DATE_LANGUAGE=English'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_date('1989-01-15 03:00 AM','YYYY-MM-DD HH:MI AM PM'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_date('1989-01-15 03:00 PM','YYYY-MM-DD HH24:MI AM'); --error
+
+OG-00105, [1:16]Invalid format of datetime
+SQL> select to_timestamp('1989-01-15 03:00','YYYY-MM-DD HH24:MI PM'); --error
+
+OG-00105, [1:21]Invalid format of datetime
+SQL>

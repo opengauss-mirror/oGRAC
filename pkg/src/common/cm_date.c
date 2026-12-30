@@ -97,8 +97,10 @@ typedef enum g_date_time_mask {
     MASK_USEC = 0x0000040,
     MASK_TZ_HOUR = 0x0000080,
     MASK_TZ_MINUTE = 0x0000100,
-    MASK_AM_PM = 0x0000200,
+    MASK_AM = 0x0000200,
     MASK_DOW = 0x0000400,
+    MASK_PM = 0x0000800,
+    MASK_HOUR24_OR_MERIDIAN = 0x0001000,
 } date_time_mask_t;
 
 static format_item_t g_formats[] = {
@@ -1809,6 +1811,15 @@ static inline void cm_init_nls_params(date_nls_params_t *params)
 static const text_t g_nls_language   = { .len = 17, .str = (char *)"NLS_DATE_LANGUAGE" };
 static const text_t g_nls_territory   = { .len = 13, .str = (char *)"NLS_TERRITORY" };
 
+static status_t cm_parse_date_language(text_t *language)
+{
+    cm_trim_text(language);
+    if (CM_IS_ENCLOSED_WITH_CHAR(language, '\'')) {
+        CM_REMOVE_ENCLOSED_CHAR(language);
+    }
+    return language->len == 0 ? OG_ERROR : OG_SUCCESS;
+}
+
 /* Validate the language even when the timestamp mask contains only numeric fields. */
 static status_t cm_parse_timestamp_nls(const text_t *nls_text, date_nls_params_t *params)
 {
@@ -1821,10 +1832,7 @@ static status_t cm_parse_timestamp_nls(const text_t *nls_text, date_nls_params_t
     if (language.len == 0 || (!is_date_language && !cm_text_equal_ins(&key, &g_nlsparam_items[NLS_LANGUAGE].key))) {
         return OG_ERROR;
     }
-    cm_trim_text(&language);
-    if (CM_IS_ENCLOSED_WITH_CHAR(&language, '\'')) {
-        CM_REMOVE_ENCLOSED_CHAR(&language);
-    }
+    OG_RETURN_IFERR(cm_parse_date_language(&language));
     if (!cm_text_equal_ins(&language, &g_nls_american) && !cm_text_equal_ins(&language, &g_nls_english)) {
         return OG_ERROR;
     }
@@ -1850,6 +1858,7 @@ static status_t cm_parse_nls_params(const text_t *nls_text, date_nls_params_t *p
         }
         
         if (cm_text_equal_ins(&key, &g_nls_language)) {
+            OG_RETURN_IFERR(cm_parse_date_language(&value));
             params->language = value;
             params->is_set = 1;
         } else if (cm_text_equal_ins(&key, &g_nls_territory)) {
@@ -2148,26 +2157,13 @@ static inline status_t cm_get_date_item(text_t *date_text,
             if (date_text->len < fmt_item->name.len) {
                 return OG_ERROR;
             }
-            text_t input_part = { .str = date_text->str, .len = fmt_item->name.len };
-
-            if (!cm_text_equal_ins(&input_part, &fmt_item->name)) {
+            /* The input chooses AM or PM. The format determines the rest of the marker. */
+            char meridian = UPPER(CM_TEXT_BEGIN(date_text));
+            if ((meridian != 'A' && meridian != 'P') ||
+                cm_strcmpni(date_text->str + 1, fmt_item->name.str + 1, fmt_item->name.len - 1) != 0) {
                 return OG_ERROR;
             }
-
-            bool32 is_pm = (fmt_item->id == FMT_PM ||
-                            fmt_item->id == FMT_P_M ||
-                            fmt_item->id == FMT_PM_DOT ||
-                            fmt_item->id == FMT_PM_INDICATOR);
-            
-            if ((*mask & MASK_HOUR) != 0) {
-                if (date->hour == HOUR_12) {
-                    date->hour = is_pm ? HOUR_12 : HOUR_0; // 12AM→0, 12PM→12
-                } else if (is_pm) {
-                    date->hour += HOUR_12; // 1-11PM→13-23
-                }
-            }
-
-            *mask |= MASK_AM_PM;
+            *mask |= (meridian == 'P') ? MASK_PM : MASK_AM;
             CM_REMOVE_FIRST_N(date_text, fmt_item->name.len);
             break;
         }
@@ -2355,8 +2351,8 @@ static status_t cm_text2date_detail(const text_t *text, const text_t *fmt,
 {
     format_item_t *fmt_item = NULL;
     format_item_t local_item;
-    bool32 plain_meridian = datetype == OG_TYPE_TIMESTAMP && nls_params != NULL &&
-        cm_text_equal_ins(&nls_params->language, &g_nls_english);
+    bool32 plain_meridian = (datetype == OG_TYPE_DATE || datetype == OG_TYPE_TIMESTAMP) &&
+        nls_params != NULL && cm_text_equal_ins(&nls_params->language, &g_nls_english);
     uint32 mask;
     text_t fmt_text;
     text_t date_text;
@@ -2381,13 +2377,18 @@ static status_t cm_text2date_detail(const text_t *text, const text_t *fmt,
             return OG_ERROR;
         }
 
+        /* Reject duplicate markers and HH24 with a marker, even when the last field is omitted. */
+        bool32 is_meridian = fmt_item->id == FMT_AM_INDICATOR || fmt_item->id == FMT_PM_INDICATOR;
+        if (is_meridian || fmt_item->id == FMT_HOUR_OF_DAY24) {
+            OG_RETURN_IFERR(cm_verify_mask(&mask, MASK_HOUR24_OR_MERIDIAN));
+        }
         cm_trim_text(&date_text);
         if (CM_IS_EMPTY(&date_text)) {
             break;
         }
 
         /* English uses AM/PM for both masks. American keeps the mask's punctuation. */
-        if (plain_meridian && (fmt_item->id == FMT_AM_INDICATOR || fmt_item->id == FMT_PM_INDICATOR)) {
+        if (plain_meridian && is_meridian) {
             local_item = *fmt_item;
             cm_str2text(fmt_item->id == FMT_AM_INDICATOR ? "AM" : "PM", &local_item.name);
             fmt_item = &local_item;
@@ -2402,6 +2403,10 @@ static status_t cm_text2date_detail(const text_t *text, const text_t *fmt,
         return OG_ERROR;
     }
 
+    /* A meridian can precede the hour in the format model. */
+    if ((mask & MASK_HOUR) != 0 && (mask & (MASK_AM | MASK_PM)) != 0) {
+        datetime->hour = datetime->hour % HOUR_12 + ((mask & MASK_PM) != 0 ? HOUR_12 : HOUR_0);
+    }
     return OG_SUCCESS;
 }
 
