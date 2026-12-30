@@ -1823,9 +1823,17 @@ static status_t db_build_restore(knl_session_t *session, knl_build_def_t *def)
     def->param_ctrl.base_lsn = OG_INVALID_LSN;
     OG_LOG_RUN_INF("[DB] build restore start, clustered:%u, node_id:%u", DB_ATTR_CLUSTER(session),
         session->kernel->id);
+    bool32 para_full = para_log_dual_cluster_enabled(session) && !def->param_ctrl.is_increment &&
+        !def->param_ctrl.is_repair && !cm_dbs_is_enable_dbs();
+    if (para_full) {
+        bak->allow_fresh_build = OG_TRUE;
+    }
     do {
         cm_reset_error();
         status = bak_build_restore(session, &def->param_ctrl);
+        if (para_full) {
+            bak->allow_fresh_build = OG_FALSE;
+        }
         cm_sleep(1000);
     } while (db_build_need_retry(session, status));
 

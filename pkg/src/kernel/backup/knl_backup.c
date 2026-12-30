@@ -964,6 +964,9 @@ static status_t bak_write_file(knl_session_t *session, uint32 curr_file)
 
         knl_panic(send_buf->offset == 0);
         knl_panic(send_buf->buf_size > 0);
+        if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
+            OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
+        }
         if (bak_write_data(ogx, send_buf->buf, send_buf->buf_size) != OG_SUCCESS) {
             return OG_ERROR;
         }
@@ -4115,6 +4118,11 @@ void bak_read_proc(thread_t *thread)
             break;
         }
 
+        if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak) &&
+            bak_para_check_membership(session, OG_FALSE) != OG_SUCCESS) {
+            bak->failed = OG_TRUE;
+            break;
+        }
         if (dtc_bak_set_lrp_point(session) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("[BACKUP] get node ctrl for lrp point failed!");
             bak->failed = OG_TRUE;

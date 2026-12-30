@@ -862,6 +862,30 @@ static status_t rst_build_keyfile(knl_session_t *session, bak_head_t *head, int3
     return OG_SUCCESS;
 }
 
+/* The primary cannot send layout bytes until we ACK. During formatting
+ * a readable TCP connection can only signal an error packet or disconnect. */
+static status_t rst_para_wait_layout(knl_session_t *session, bak_t *bak)
+{
+    cs_pipe_t *pipe = bak->remote.pipe;
+    while (!__atomic_load_n(&bak->redo_layout_restore_ready, __ATOMIC_ACQUIRE)) {
+        OG_RETURN_IFERR(bak_check_session_status(session));
+        struct pollfd fd = {pipe->link.tcp.sock, POLLIN, 0};
+        int32 rc = cs_tcp_poll(&fd, 1, 100);
+        if (rc < 0) {
+            OG_THROW_ERROR(ERR_PEER_CLOSED, "BUILD");
+            return OG_ERROR;
+        }
+        if (rc > 0) {
+            uint32 size = 0;
+            bool32 end = OG_FALSE;
+            OG_RETURN_IFERR(rst_agent_read_head(bak, BAK_PKG_DATA, &size, &end));
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "unexpected data before redo layout ACK");
+            return OG_ERROR;
+        }
+    }
+    return bak_check_session_status(session);
+}
+
 static status_t rst_build_head(knl_session_t *session)
 {
     bak_context_t *ctx = &session->kernel->backup_ctx;
@@ -894,11 +918,13 @@ static status_t rst_build_head(knl_session_t *session)
     if (restore_redo_layout) {
         /* The file writer must finish creating/extending the original groups
          * before the HEAD reader restores their verified prefixes. */
-        while (!__atomic_load_n(&bak->redo_layout_restore_ready, __ATOMIC_ACQUIRE)) {
-            if (bak->failed || bak_check_session_status(session) != OG_SUCCESS) {
-                return OG_ERROR;
+        if (para_log_dual_cluster_enabled(session) && bak->remote.pipe->type == CS_TYPE_TCP) {
+            OG_RETURN_IFERR(rst_para_wait_layout(session, bak));
+        } else {
+            while (!__atomic_load_n(&bak->redo_layout_restore_ready, __ATOMIC_ACQUIRE)) {
+                OG_RETURN_IFERR(bak_check_session_status(session));
+                cm_sleep(1);
             }
-            cm_sleep(1);
         }
         OG_LOG_RUN_INF("[BUILD TRACE] rst_build_head: layout restore ready, send head ack");
         if (bak_agent_send_pkg(bak, BAK_PKG_ACK) != OG_SUCCESS) {
@@ -1245,6 +1271,38 @@ static bool32 rst_datafile_not_changed(knl_instance_t *kernel, datafile_ctrl_t *
 }
 
 
+/* Both images use db_init's cluster layout. The node control pages precede the
+ * per-source redo arrays and the datafile segment follows all reserved arrays. */
+static bool32 rst_para_build_files_match(knl_session_t *session, ctrl_page_t *incoming)
+{
+    knl_instance_t *kernel = session->kernel;
+    database_t *db = &kernel->db;
+    core_ctrl_t *core = (core_ctrl_t *)incoming[CORE_CTRL_PAGE_ID].buf;
+    if (core->dbid != db->ctrl.core.dbid || core->node_count != db->ctrl.core.node_count ||
+        core->node_count == 0 || core->node_count > OG_MAX_INSTANCES ||
+        core->para_log_groups != db->ctrl.core.para_log_groups) {
+        OG_LOG_RUN_ERR("[BUILD PARA] database or redo layout changed since checkpoint");
+        return OG_FALSE;
+    }
+    for (uint32 id = 0; id < core->node_count; id++) {
+        for (uint32 i = 0; i < OG_MAX_LOG_FILES; i++) {
+            log_file_ctrl_t *old_log = (log_file_ctrl_t *)db_get_log_ctrl_item(db->ctrl.pages, i,
+                sizeof(log_file_ctrl_t), db->ctrl.log_segment, id);
+            log_file_ctrl_t *new_log = (log_file_ctrl_t *)db_get_log_ctrl_item(incoming, i,
+                sizeof(log_file_ctrl_t), db->ctrl.log_segment, id);
+            if (!rst_logfile_not_changed(kernel, old_log, new_log)) {
+                return OG_FALSE;
+            }
+            if (!LOG_IS_DROPPED(old_log->flg) && (old_log->size != new_log->size ||
+                old_log->block_size != new_log->block_size || old_log->group_id != new_log->group_id)) {
+                OG_LOG_RUN_ERR("[BUILD PARA] source %u slot %u redo size, block size or group changed", id, i);
+                return OG_FALSE;
+            }
+        }
+    }
+    return OG_TRUE;
+}
+
 bool32 rst_db_files_not_changed(knl_session_t *session, ctrl_page_t *new_ctrl)
 {
     knl_instance_t *kernel = session->kernel;
@@ -1256,19 +1314,27 @@ bool32 rst_db_files_not_changed(knl_session_t *session, ctrl_page_t *new_ctrl)
     uint32 count;
     uint32 i;
 
-    for (i = 0; i < OG_MAX_LOG_FILES; i++) {
-        log_new = (log_file_ctrl_t *)db_get_ctrl_item(new_ctrl, i, sizeof(log_file_ctrl_t), offset);
-        log_old = MY_LOGFILE_SET(session)->items[i].ctrl;
-        if (rst_logfile_not_changed(kernel, log_old, log_new) != OG_TRUE) {
+    if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(&kernel->backup_ctx.bak) &&
+        !BAK_IS_DBSOTR(&kernel->backup_ctx.bak)) {
+        if (!rst_para_build_files_match(session, new_ctrl)) {
             return OG_FALSE;
         }
+        offset = kernel->db.ctrl.datafile_segment;
+    } else {
+        for (i = 0; i < OG_MAX_LOG_FILES; i++) {
+            log_new = (log_file_ctrl_t *)db_get_ctrl_item(new_ctrl, i, sizeof(log_file_ctrl_t), offset);
+            log_old = MY_LOGFILE_SET(session)->items[i].ctrl;
+            if (rst_logfile_not_changed(kernel, log_old, log_new) != OG_TRUE) {
+                return OG_FALSE;
+            }
+        }
+
+        count = CTRL_MAX_BUF_SIZE / sizeof(log_file_ctrl_t);
+        offset = offset + (OG_MAX_LOG_FILES - 1) / count + 1;
+
+        count = CTRL_MAX_BUF_SIZE / sizeof(space_ctrl_t);
+        offset = offset + (OG_MAX_SPACES - 1) / count + 1;
     }
-
-    count = CTRL_MAX_BUF_SIZE / sizeof(log_file_ctrl_t);
-    offset = offset + (OG_MAX_LOG_FILES - 1) / count + 1;
-
-    count = CTRL_MAX_BUF_SIZE / sizeof(space_ctrl_t);
-    offset = offset + (OG_MAX_SPACES - 1) / count + 1;
 
     for (i = 0; i < OG_MAX_DATA_FILES; i++) {
         df_new = (datafile_ctrl_t *)db_get_ctrl_item(new_ctrl, i, sizeof(datafile_ctrl_t), offset);
@@ -1364,6 +1430,42 @@ static status_t rst_load_ctrlfile(knl_session_t *session)
     return OG_SUCCESS;
 }
 
+/* A new NOMOUNT process has lost the in-memory extension flags. Resume skips
+ * rst_create_datafiles, so verify the existing targets before dispatching pages. */
+static status_t rst_para_resume_datafiles(knl_session_t *session, bak_t *bak)
+{
+    for (uint32 i = 0; i < OG_MAX_DATA_FILES; i++) {
+        datafile_t *df = &session->kernel->db.datafiles[i];
+        if (!df->ctrl->used || !DATAFILE_IS_ONLINE(df)) {
+            continue;
+        }
+        int32 handle = OG_INVALID_HANDLE;
+        OG_RETURN_IFERR(cm_open_device(df->ctrl->name, df->ctrl->type, knl_io_flag(session), &handle));
+        int64 size = cm_device_size(df->ctrl->type, handle);
+        cm_close_device(df->ctrl->type, &handle);
+        if (size < 0) {
+            OG_LOG_RUN_ERR("[BUILD PARA] failed to query resume datafile %u size, keeping breakpoint", i);
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "cannot determine standby datafile size at resume");
+            return OG_ERROR;
+        }
+        if (size < df->ctrl->size) {
+            OG_LOG_RUN_ERR("[BUILD PARA] resume datafile %u size %lld, required %lld", i,
+                (long long)size, (long long)df->ctrl->size);
+            /* Earlier files will not be resent on resume. Discard the track
+             * while the full BUILD is still active, before bak_build_end. */
+            if (rst_delete_track_file(session, bak, OG_FALSE) != OG_SUCCESS) {
+                OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "incomplete standby datafile, cannot remove track file");
+                return OG_ERROR;
+            }
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build",
+                "incomplete standby datafile, track file removed. Verify target files and rerun BUILD STANDBY DATABASE");
+            return OG_ERROR;
+        }
+        bak->extended[i] = 1;
+    }
+    return OG_SUCCESS;
+}
+
 static status_t rst_check_ctrl_file(knl_session_t *session)
 {
     bak_context_t *ogx = &session->kernel->backup_ctx;
@@ -1376,8 +1478,14 @@ static status_t rst_check_ctrl_file(knl_session_t *session)
     }
 
     OG_LOG_RUN_INF("[BUILD] start read ctrl file");
-    if (rst_read_data(ogx, bak->ctrl_data_buf, CTRL_MAX_PAGES(session) * OG_DFLT_CTRL_BLOCK_SIZE,
-                      &read_size, &read_end, 0) != OG_SUCCESS) {
+    bool32 para_resume = para_log_dual_cluster_enabled(session) && !BAK_IS_DBSOTR(bak);
+    int32 ctrl_size = CTRL_MAX_PAGES(session) * OG_DFLT_CTRL_BLOCK_SIZE;
+    OG_RETURN_IFERR(rst_read_data(ogx, bak->ctrl_data_buf, ctrl_size, &read_size, &read_end, 0));
+    /* FILE_END can terminate a successful read before the complete image.
+     * Do not treat a partial image as a change to the local file layout. */
+    if (para_resume && read_size != ctrl_size) {
+        OG_LOG_RUN_ERR("[BUILD PARA] incomplete resume control file, received %d, expected %d", read_size, ctrl_size);
+        OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "incomplete control file at resume");
         return OG_ERROR;
     }
     OG_LOG_RUN_INF("[BUILD] ctrl file read_size : %u", read_size);
@@ -1401,11 +1509,16 @@ static status_t rst_check_ctrl_file(knl_session_t *session)
             return OG_ERROR;
         }
 
-        OG_THROW_ERROR(ERR_INVALID_OPERATION, ": primary's log/data amount/name has changed");
+        if (para_resume) {
+            OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "database or file layout changed, verify and rerun full BUILD");
+        } else {
+            OG_THROW_ERROR(ERR_INVALID_OPERATION, ": primary's log/data amount/name has changed");
+        }
         return OG_ERROR;
     }
     OG_LOG_RUN_INF("[BUILD] check file amount/name successfully");
-    if (para_log_dual_cluster_enabled(session) && !BAK_IS_DBSOTR(bak)) {
+    if (para_resume) {
+        OG_RETURN_IFERR(rst_para_resume_datafiles(session, bak));
         OG_RETURN_IFERR(rst_reset_para_build_archives(session));
     }
     bak->ctrlfile_completed = OG_TRUE;
@@ -1512,6 +1625,26 @@ static status_t bak_obtain_build_progress(bak_t *bak, bak_process_t *proc, const
     return OG_SUCCESS;
 }
 
+/* Only a newly requested full BUILD may replace a pre-existing expired
+ * breakpoint. Never turn a transport retry into a fresh full copy. */
+static void bak_report_removed_breakpoint(bak_t *bak)
+{
+    bak->need_retry = OG_FALSE;
+    const char *reason = bak->error_info.err_code == ERR_BACKUP_TIMEOUT ?
+        "resume timed out" : "resume start times differ";
+    if (bak->allow_fresh_build && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak) && !bak->build_stopped) {
+        OG_LOG_RUN_WAR("[BUILD PARA] %s, stale track file removed, restarting requested full BUILD", reason);
+        bak->need_retry = OG_TRUE;
+        return;
+    }
+    char message[OG_MESSAGE_BUFFER_SIZE];
+    int32 len = snprintf_s(message, sizeof(message), sizeof(message) - 1,
+        "%s, track file removed. Verify target files and rerun BUILD STANDBY DATABASE", reason);
+    knl_securec_check_ss(len);
+    cm_reset_error();
+    OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", message);
+}
+
 static bool32 bak_build_breakpoint_rejected(int32 err_code)
 {
     return err_code == ERR_BACKUP_TIMEOUT || err_code == ERR_BUILD_BREAKPOINT_EXPIRED;
@@ -1586,6 +1719,9 @@ static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, ba
             if (rst_delete_track_file(session, bak, OG_FALSE) == OG_SUCCESS) {
                 OG_LOG_RUN_INF("[BUILD] primary rejected build breakpoint, track file removed; "
                                "check restored files before starting a new full build");
+                if (para_log_dual_cluster_enabled(session)) {
+                    bak_report_removed_breakpoint(bak);
+                }
             } else {
                 OG_LOG_RUN_ERR("[BUILD] primary rejected build breakpoint, failed to remove track file");
             }
@@ -1606,6 +1742,10 @@ static status_t bak_agent_send_build_ctrl(knl_session_t *session, bak_t *bak, ba
                 return OG_ERROR;
             }
 
+            if (para_log_dual_cluster_enabled(session)) {
+                bak_report_removed_breakpoint(bak);
+                return OG_ERROR;
+            }
             OG_THROW_ERROR(ERR_INVALID_OPERATION,
                 "primary has restart or timeout, only non-breakpoint building is allowed");
             return OG_ERROR;
@@ -1819,6 +1959,11 @@ static status_t bak_build_from_remote(knl_session_t *session)
         } else if (!bak->need_retry) {
             OG_LOG_RUN_INF("[RESTORE] restore failed, no more retry");
             (void)bak_agent_send_pkg(bak, BAK_PKG_ACK);
+            /* A failed cleanup ACK must not turn a terminal restore error
+             * into a reconnect, especially after removing the track file. */
+            if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
+                bak->need_retry = OG_FALSE;
+            }
         }
         return OG_ERROR;
     }
@@ -2170,7 +2315,10 @@ status_t bak_build_backup(knl_session_t *session, cs_pipe_t *pipe, cs_packet_t *
         return OG_ERROR;
     }
 
-    if (bak_set_break_point_params(session, ogx, &build_progress) != OG_SUCCESS) {
+    /* bak_end clears is_building before the final error is sent. */
+    bool32 para_full = para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak);
+    if (bak_set_break_point_params(session, ogx, &build_progress) != OG_SUCCESS ||
+        (para_full && bak_para_check_membership(session, bak->is_first_link) != OG_SUCCESS)) {
         bak_unset_build_running(session, ogx);
         bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
         return OG_ERROR;
@@ -2202,6 +2350,13 @@ status_t bak_build_backup(knl_session_t *session, cs_pipe_t *pipe, cs_packet_t *
     }
 
     if (status != OG_SUCCESS) {
+        /* bak_end wraps errors from the read thread in ERR_BACKUP_RESTORE.
+         * Preserve terminal cancellation on the wire, unlike a link retry. */
+        if (para_full && bak->error_info.err_code == ERR_BUILD_CANCELLED) {
+            bak->need_retry = OG_FALSE;
+            cm_reset_error();
+            cm_set_error((char *)__FILE__, (uint32)__LINE__, ERR_BUILD_CANCELLED, "%s", bak->error_info.err_msg);
+        }
         bak_send_error(bak, pipe, (int32)cm_atomic_get(&session->kernel->attr.repl_pkg_size));
     }
 
@@ -2270,6 +2425,9 @@ status_t bak_send_stream_data(knl_session_t *session, bak_t *bak, bak_assignment
         send_size = stream->data_size[stream->fid];
         send_buf = stream->bufs[stream->fid].aligned_buf;
         if (send_size > 0) {
+            if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) && !BAK_IS_DBSOTR(bak)) {
+                OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
+            }
             start = g_timer()->now;
             if (bak_agent_write(bak, send_buf, send_size) != OG_SUCCESS) {
                 return OG_ERROR;

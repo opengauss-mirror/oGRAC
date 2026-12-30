@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "knl_backup_module.h"
+#include "knl_parallel_log.h"
 #include "knl_database.h"
 #include "bak_common.h"
 #include "bak_restore.h"
@@ -2207,7 +2208,10 @@ void bak_end(knl_session_t *session, bool32 restore)
         bak->failed = OG_TRUE;
     }
 
-    if (bak->failed && !bak->need_retry) {
+    if (bak->failed && bak->need_retry && bak->is_building && para_log_dual_cluster_enabled(session)) {
+        /* Preserve the retry checkpoint. An interrupted attempt did not reach BACKUP_END. */
+        OG_LOG_RUN_INF("[BUILD] %s interrupted, retry pending", restore ? "restore" : "backup");
+    } else if (bak->failed && !bak->need_retry) {
         bak_set_fail_error(error_info, restore ? "restore" : "backup");
         OG_LOG_RUN_ERR("[%s] %s failed", restore ? "RESTORE" : "BACKUP", restore ? "restore" : "backup");
     } else {

@@ -62,7 +62,10 @@ static status_t log_init_build_file(knl_session_t *session, log_file_ctrl_t *fil
         status = cm_prealloc_device(file->type, handle, 0, file->size);
     }
     for (int64 offset = 0; status == OG_SUCCESS && offset < file->size;) {
-        if (session->canceled || session->killed) {
+        /* The BUILD reader may already have lost the coordinator while this
+         * writer is formatting a large file. Let the normal rollback run. */
+        if (session->kernel->backup_ctx.bak.failed || session->kernel->backup_ctx.bak.build_stopped ||
+            session->canceled || session->killed) {
             OG_THROW_ERROR(ERR_OPERATION_CANCELED);
             status = OG_ERROR;
             break;
@@ -147,6 +150,11 @@ status_t log_build_files_for_build(knl_session_t *session, log_file_ctrl_t **fil
     if (status == OG_SUCCESS) {
         knl_securec_check(memset_sp(buffer.aligned_buf, OG_XPURPOSE_BUFFER_SIZE, 0, OG_XPURPOSE_BUFFER_SIZE));
         for (uint32 i = 0; i < count && status == OG_SUCCESS; i++) {
+            if (session->kernel->backup_ctx.bak.failed || session->kernel->backup_ctx.bak.build_stopped) {
+                OG_THROW_ERROR(ERR_OPERATION_CANCELED);
+                status = OG_ERROR;
+                break;
+            }
             if (files[i] != NULL) {
                 status = log_init_build_file(session, files[i], &created[i], buffer.aligned_buf);
             }
