@@ -132,6 +132,54 @@ PAREN_COMPARISON
 
 1 rows fetched.
 
+SQL> select count(*) as nested_cmp from sys_dummy where ((1+2)*2) > 5;
+
+NESTED_CMP
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as nested_miss from sys_dummy where ((1+2)*2) > 6;
+
+NESTED_MISS
+--------------------
+0
+
+1 rows fetched.
+
+SQL> select count(*) as nested_precedence from sys_dummy where (((1+2)*2+3*4)) = 18;
+
+NESTED_PRECEDENCE
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as nested_product from sys_dummy where (((1+2)*2+3)*4) = 36;
+
+NESTED_PRODUCT
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as nested_subquery from sys_dummy where (((select count(*) from sys_dummy) + (select count(*) from sys_dummy))*2) > 3;
+
+NESTED_SUBQUERY
+--------------------
+1
+
+1 rows fetched.
+
+SQL> select count(*) as nested_predicate from bison_paren_t where ((length(a)+1)*2) between 13 and 15;
+
+NESTED_PREDICATE
+--------------------
+1
+
+1 rows fetched.
+
 SQL> drop table bison_paren_t;
 
 Succeed.

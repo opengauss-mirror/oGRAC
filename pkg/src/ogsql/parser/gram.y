@@ -439,7 +439,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <trim_list> trim_list trim_args
 %type <extract_list> extract_list
 %type <expr> expr_with_select expr_list_with_select expr_list_with_select_row implicit_row parenthesized_bare_expr
-             parenthesized_oper_expr opt_escape expr_list_with_paren hierarchical_unary_expr
+             parenthesized_oper_expr parenthesized_binary_expr opt_escape expr_list_with_paren hierarchical_unary_expr
              func_expr_windowless column_default_expr opt_column_on_update
 %type <join_node> using_clause from_list comma_join_list table_ref joined_table from_clause
 %type <join_type> join_type
@@ -3756,7 +3756,13 @@ parenthesized_bare_expr:
 
 parenthesized_oper_expr:
             parenthesized_bare_expr                      { $$ = $1; }
-            /* Keep continuations here so normal operator precedence can reduce the left expression. */
+            | parenthesized_binary_expr                  { $$ = $1; }
+        ;
+
+/* Rewrap only expressions with a binary operator. Bare groups already reduce
+ * through '(' cond_node ')' and would introduce a reduce/reduce conflict. */
+parenthesized_binary_expr:
+            '(' parenthesized_binary_expr ')'            { $$ = $2; }
             | parenthesized_oper_expr '+' a_expr
                 {
                     $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_ADD, @2.loc);
