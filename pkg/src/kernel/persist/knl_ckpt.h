@@ -47,6 +47,7 @@ extern "C" {
 #define CKPT_LATCH_WAIT    30
 #define CKPT_LATCH_TIMEOUT 3
 #define CKPT_URGENT_IO_CAPACITY 128
+#define CKPT_URGENT_WAIT_MS 1000
 #define CKPT_PAGE_CLEAN_RATIO(session)  ((session)->kernel->attr.page_clean_ratio)
 #define CKPT_IS_TRIGGER(mode) ((mode) == CKPT_TRIGGER_INC || (mode) == CKPT_TRIGGER_FULL || \
                                (mode) == CKPT_TRIGGER_CLEAN || (mode) == CKPT_TRIGGER_FULL_STANDBY)
@@ -319,7 +320,7 @@ typedef struct st_ckpt_ctx {
     volatile bool8 ckpt_blocked;    // to block the checkpoint temporarily.
     bool8 page_cleanning;
     volatile bool8 para_hold_rcy;   // rcy stays until replayed pages are durable
-    volatile bool8 dcs_urgent_flush; /* DCS waits for marked pages while ckpt is rate-limited */
+    volatile bool8 dcs_urgent_flush; /* exclusive transfer waited long enough on marked pages */
     volatile uint32 disable_cnt;
     spinlock_t disable_lock;
     volatile bool32 ckpt_enable_update_point;
