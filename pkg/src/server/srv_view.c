@@ -3001,7 +3001,9 @@ static void vw_managed_standby_fill_fixed(knl_handle_t session, uint32 idx, mana
 
     if (idx == 0) { /* MRP: the log replayer */
         row->name = "MRP";
-        if (se->kernel->lrpl_ctx.thread.closed) {
+        /* A never-started LRPL has a zeroed thread object, including closed. */
+        if (se->kernel->lrpl_ctx.thread.closed ||
+            (para_log_dual_cluster_enabled(se) && se->kernel->lrpl_ctx.thread.entry == NULL)) {
             PRTS_RETVOID_IFERR(snprintf_s(row->status, OG_DYNVIEW_NORMAL_LEN,
                 OG_DYNVIEW_NORMAL_LEN - 1, "%s", "UNUSED"));
             row->rst_id = OG_INVALID_ASN;
@@ -3336,6 +3338,7 @@ static bool32 vw_para_sync_row(knl_session_t *session, knl_cursor_t *cursor, ha_
             int32 length = snprintf_s(row->status, sizeof(row->status), sizeof(row->status) - 1,
                 "%s S%u/L%u", !found ? selected.status : stat.repair_reason != PARA_REPL_REPAIR_NONE ? "NEED_REPAIR" :
                 !stat.connected ? "DISCONNECTED" : !stat.initialized ? "INITIALIZING" :
+                selected.parallel.apply_wait ? "APPLY_WAIT" :
                 stat.backlog_bytes == 0 ? "STREAMING" : "CATCHING_UP",
                 stat.source, stat.lane);
             knl_securec_check_ss(length);

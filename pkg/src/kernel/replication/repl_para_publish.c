@@ -156,14 +156,16 @@ status_t para_repl_refresh_peer_state(knl_session_t *session)
             para_repl_cache_publication(session, snapshot, build);
             log_point_t applied = {0};
             lrpl_read_dtc_curr_point(session, node, &applied);
-            __atomic_store_n(&ctx->para_applied_lsn[node], applied.lsn, __ATOMIC_RELEASE);
             dtc_node_ctrl_t control;
             if (redo_mailbox_read_node(session, node, &control) == OG_SUCCESS) {
                 __atomic_store_n(&ctx->para_checkpoint_lsn[node], control.rcy_point.lsn, __ATOMIC_RELEASE);
                 /* On a receiving node that does not own replay, the persisted
                  * checkpoint is a conservative, cluster-visible applied cut. */
-                __atomic_store_n(&ctx->para_applied_lsn[node], MAX(applied.lsn, control.rcy_point.lsn), __ATOMIC_RELEASE);
+                applied.lsn = MAX(applied.lsn, control.rcy_point.lsn);
             }
+            /* Do not expose the follower's raw local point while reading its
+             * checkpoint. A transient regression would reset the apply watch. */
+            __atomic_store_n(&ctx->para_applied_lsn[node], applied.lsn, __ATOMIC_RELEASE);
             cuts[node] = (para_repl_source_cut_t){snapshot->final_point.lfn,
                 (snapshot->flags & REDO_MB_CERTIFICATE) ? snapshot->frontier_lsn : 0,
                 (snapshot->flags & REDO_MB_FINAL) != 0};

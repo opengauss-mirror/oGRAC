@@ -168,6 +168,32 @@ typedef struct st_para_repl_sample {
     para_repl_progress_t lanes[CPU_SEG_MAX_NUM];
 } para_repl_sample_t;
 
+typedef struct st_para_apply_watch {
+    uint64 applied;
+    date_t since;
+    date_t sampled;
+} para_apply_watch_t;
+
+/* Only report an observed gap. A follower may report checkpoint progress instead of live replay. */
+static void para_repl_watch_apply(para_apply_watch_t *watch, uint64 applied, uint64 complete, date_t now)
+{
+    if (applied >= complete || complete == OG_INVALID_ID64) {
+        watch->since = 0;
+    } else if (watch->since == 0 || watch->applied != applied ||
+        now - watch->sampled > 3 * PARA_REPL_HEARTBEAT_US) {
+        watch->since = now;
+    }
+    watch->sampled = now;
+    watch->applied = applied;
+}
+
+static bool32 para_repl_apply_wait(const para_apply_watch_t *watch, uint64 applied, uint64 complete)
+{
+    return watch->since != 0 && complete != OG_INVALID_ID64 && applied == watch->applied && applied < complete &&
+        watch->sampled - watch->since >= 60 * MICROSECS_PER_SECOND &&
+        cm_monotonic_now() - watch->sampled <= 3 * PARA_REPL_HEARTBEAT_US;
+}
+
 typedef struct st_para_repl_send_group {
     spinlock_t lock;
     lsnd_t *sender;
@@ -186,6 +212,7 @@ typedef struct st_para_repl_send_group {
     para_repl_sample_t *history;
     uint64 samples;
     date_t last_sample;
+    para_apply_watch_t apply_watch;
     para_repl_progress_t flush_anchor[CPU_SEG_MAX_NUM], replay_anchor[CPU_SEG_MAX_NUM];
     uint64 peer_complete_frontier;
     date_t recovery_retry;
@@ -227,6 +254,7 @@ typedef struct st_para_repl_observation {
 } para_repl_observation_t;
 
 typedef struct st_para_repl_recv_group {
+    para_apply_watch_t apply_watch;
     para_repl_observation_t observations[CPU_SEG_MAX_NUM]; /* mgr->lock; diagnostics only */
     para_repl_pos_t received[CPU_SEG_MAX_NUM]; /* mgr->lock; observation only, never an ACK/replay certificate */
     para_repl_identity_t identity;
@@ -438,9 +466,9 @@ static void para_repl_sample_progress(para_repl_send_group_t *group)
     cm_spin_unlock(&group->lock);
 }
 
-/* All timestamps originate on the primary's monotonic clock. Unlike request
- * latency, this measures source flush-time distance to an acknowledged/applied
- * progress sample. History exhaustion is unknown, never a fabricated zero. */
+/* Measure from the latest observation of a covered tail, not its original
+ * flush time. Otherwise the first write after hours of idle time counts the
+ * entire idle interval as lag. A missing baseline remains unknown. */
 static void para_repl_progress_lag(para_repl_send_group_t *group, uint32 lane,
     int64 *flush, int64 *replay, uint64 *age)
 {
@@ -455,22 +483,27 @@ static void para_repl_progress_lag(para_repl_send_group_t *group, uint32 lane,
     if (para_repl_cut_covered(group->layout, lane, &group->peer_end[lane], &tail->position)) {
         *flush = 0;
         group->flush_anchor[lane] = *tail;
+        group->flush_anchor[lane].flush_time = latest->observed;
     }
     if (tail->lsn != 0 && group->applied_lsn >= tail->lsn) {
         *replay = 0;
         group->replay_anchor[lane] = *tail;
+        group->replay_anchor[lane].flush_time = latest->observed;
     }
     for (uint64 n = 0; n < MIN(group->samples, PARA_REPL_LAG_SAMPLES) && (*flush < 0 || *replay < 0); n++) {
-        const para_repl_progress_t *point = &group->history[(group->samples - 1 - n) % PARA_REPL_LAG_SAMPLES].lanes[lane];
-        if (point->flush_time == 0 || tail->flush_time < point->flush_time) continue;
-        int64 lag = (tail->flush_time - point->flush_time) / MICROSECS_PER_MILLISEC;
-        if (para_repl_cut_covered(group->layout, lane, &group->peer_end[lane], &point->position)) {
-            if (*flush < 0) *flush = lag;
-            if (point->flush_time > group->flush_anchor[lane].flush_time) group->flush_anchor[lane] = *point;
+        const para_repl_sample_t *sample = &group->history[(group->samples - 1 - n) % PARA_REPL_LAG_SAMPLES];
+        const para_repl_progress_t *point = &sample->lanes[lane];
+        if (point->flush_time == 0 || tail->flush_time < sample->observed) continue;
+        int64 lag = (tail->flush_time - sample->observed) / MICROSECS_PER_MILLISEC;
+        if (*flush < 0 && para_repl_cut_covered(group->layout, lane, &group->peer_end[lane], &point->position)) {
+            *flush = lag;
+            group->flush_anchor[lane] = *point;
+            group->flush_anchor[lane].flush_time = sample->observed;
         }
-        if (point->lsn != 0 && group->applied_lsn >= point->lsn) {
-            if (*replay < 0) *replay = lag;
-            if (point->flush_time > group->replay_anchor[lane].flush_time) group->replay_anchor[lane] = *point;
+        if (*replay < 0 && point->lsn != 0 && group->applied_lsn >= point->lsn) {
+            *replay = lag;
+            group->replay_anchor[lane] = *point;
+            group->replay_anchor[lane].flush_time = sample->observed;
         }
     }
     para_repl_progress_t *f = &group->flush_anchor[lane], *r = &group->replay_anchor[lane];
@@ -734,6 +767,7 @@ const char *para_repl_summary_status(const para_repl_summary_t *summary)
     if (summary->bound_channels == 0) return "DISCONNECTED";
     if (!summary->connected) return "CONNECTED";
     if (summary->ready_lanes != summary->lanes) return "INITIALIZING";
+    if (summary->apply_wait) return "APPLY_WAIT";
     if (!summary->sending) return "RECEIVING";
     return summary->caught_up_lanes == summary->lanes ? "STREAMING" : "CATCHING_UP";
 }
@@ -753,6 +787,7 @@ bool32 para_repl_sender_summary(lsnd_t *sender, para_repl_summary_t *summary)
     summary->channels = group->identity.channel_count;
     summary->certified_lsn = group->certified_lsn;
     summary->complete_lsn = group->peer_complete_frontier;
+    summary->apply_wait = para_repl_apply_wait(&group->apply_watch, group->applied_lsn, summary->complete_lsn);
     summary->needs_repair = __atomic_load_n(&sender->para_needs_repair, __ATOMIC_ACQUIRE);
     uint64 queried = 0;
     if (!group->reconnecting && !group->stopping) {
@@ -809,6 +844,8 @@ bool32 para_repl_receiver_summary(knl_session_t *session, uint32 source, para_re
     summary->complete_lsn = __atomic_load_n(&ctx->para_complete_frontier, __ATOMIC_ACQUIRE);
     if (group != NULL) {
         summary->channels = group->identity.channel_count;
+        summary->apply_wait = para_repl_apply_wait(&group->apply_watch,
+            __atomic_load_n(&ctx->para_applied_lsn[source], __ATOMIC_ACQUIRE), summary->complete_lsn);
         summary->bound_channels = group->closing ? 0 : group->ready_count;
         summary->connected = summary->channels != 0 && summary->bound_channels == summary->channels &&
             group->assigned_lanes == para_repl_all_lanes(summary->lanes);
@@ -949,6 +986,7 @@ static void para_repl_reset_group(para_repl_send_group_t *group)
     group->barrier_acked = 0;
     group->samples = 0;
     group->last_sample = 0;
+    group->apply_watch = (para_apply_watch_t){0};
     knl_securec_check(memset_sp(group->flush_anchor, sizeof(group->flush_anchor), 0, sizeof(group->flush_anchor)));
     knl_securec_check(memset_sp(group->replay_anchor, sizeof(group->replay_anchor), 0, sizeof(group->replay_anchor)));
     knl_securec_check(memset_sp(group->source_problem, sizeof(group->source_problem), 0, sizeof(group->source_problem)));
@@ -2336,6 +2374,11 @@ bool32 para_repl_sender_poll(lsnd_t *sender, para_repl_ack_wait_t *wait)
         group->peer_complete_frontier = resp->receiver_complete_frontier;
         group->applied_lsn = MAX(group->applied_lsn, resp->applied_lsn);
         group->checkpoint_lsn = MAX(group->checkpoint_lsn, resp->checkpoint_lsn);
+        /* A local sampling tick does not prove the standby has replied. */
+        if (channel->id == 0 && resp->data_ready && resp->channels_ready) {
+            para_repl_watch_apply(&group->apply_watch, group->applied_lsn,
+                group->peer_complete_frontier, cm_monotonic_now());
+        }
         if (resp->result == PARA_REPL_RETRY && resp->request.operation == PARA_REPL_DATA) {
             /* Later queued ranges depend on this frame. Re-QUERY the entire
              * group instead of accepting a hole or replaying speculative ends. */
@@ -3039,6 +3082,7 @@ static status_t para_repl_bind_receiver(para_repl_receiver_t *slot, const para_r
                 group->publish_failures = 0;
             }
             group->identity = *id;
+            group->apply_watch = (para_apply_watch_t){0};
             knl_securec_check(memset_sp(group->received, sizeof(group->received), 0, sizeof(group->received)));
             knl_securec_check(memset_sp(group->observations, sizeof(group->observations), 0, sizeof(group->observations)));
             group->closing = OG_FALSE;
@@ -3760,6 +3804,10 @@ static status_t para_repl_receiver_run(lrcv_context_t *receiver)
         lrcv_mgr_t *mgr = &receiver->session->kernel->lrcv_mgr;
         cm_spin_lock(&mgr->lock, NULL);
         io->response.body.bound_count = slot->group->ready_count;
+        if (slot->identity.channel_id == 0) {
+            para_repl_watch_apply(&slot->group->apply_watch, io->response.body.applied_lsn,
+                io->response.body.receiver_complete_frontier, cm_monotonic_now());
+        }
         io->response.body.channels_ready = !slot->group->closing &&
             slot->group->ready_count == slot->group->identity.channel_count &&
             slot->group->assigned_lanes == para_repl_all_lanes(slot->group->identity.lane_count);

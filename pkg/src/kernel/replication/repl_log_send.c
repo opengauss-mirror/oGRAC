@@ -5528,6 +5528,12 @@ static void lsnd_set_sync_info(knl_session_t *session, lsnd_t *lsnd, sync_info_t
         lsnd_set_lag_info(lsnd, sync_info, lfn);
     }
 
+    /* BUILD uses its own connection, including while the redo destination is deferred. */
+    if (sync_info->parallel.enabled) {
+        bak_t *bak = &session->kernel->backup_ctx.bak;
+        is_building = bak->is_building && !bak->restore && bak->peer_host[0] != '\0' &&
+            strncmp(bak->peer_host, sync_info->peer_host, OG_HOST_NAME_BUFFER_SIZE) == 0;
+    }
     err = strncpy_s(sync_info->peer_building, sizeof(sync_info->peer_building), is_building ? "TRUE" : "FALSE",
                     OG_MAX_BOOL_STRLEN);
     knl_securec_check(err);
