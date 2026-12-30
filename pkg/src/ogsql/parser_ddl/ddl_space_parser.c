@@ -268,6 +268,14 @@ status_t sql_parse_autoextend_clause_core(device_type_t type, sql_stmt_t *stmt, 
     return OG_SUCCESS;
 }
 
+status_t sql_verify_datafile_compress(bool32 compress, source_location_t loc)
+{
+    if (compress) {
+        OG_SRC_THROW_ERROR_EX(loc, ERR_SQL_SYNTAX_ERROR, "not allowed build compress datafile in cluster mode");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
 
 status_t sql_parse_datafile(sql_stmt_t *stmt, knl_device_def_t *dev_def, word_t *word, bool32 *isRelative)
 {
@@ -302,13 +310,7 @@ status_t sql_parse_datafile(sql_stmt_t *stmt, knl_device_def_t *dev_def, word_t 
     }
 
     OG_RETURN_IFERR(lex_try_fetch(lex, "COMPRESS", &dev_def->compress));
-    
-    // not allowed COMPRESS datafile for now
-    if (dev_def->compress) {
-        OG_SRC_THROW_ERROR_EX(word->text.loc, ERR_SQL_SYNTAX_ERROR,
-                              "not allowed build compress datafile in cluster mode");
-        return OG_ERROR;
-    }
+    OG_RETURN_IFERR(sql_verify_datafile_compress(dev_def->compress, word->text.loc));
 
     /*
      * read the next word.

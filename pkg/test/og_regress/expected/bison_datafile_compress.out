@@ -1,0 +1,80 @@
+
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL> create tablespace df_base datafile 'df_base.dbf' size 8M;
+
+Succeed.
+
+SQL> create tablespace df_comp datafile 'df_comp.dbf' size 8M compress autoextend on next 4M;
+
+OG-00601, [1:36]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL> alter tablespace df_base add datafile 'df_add.dbf' size 8M compress;
+
+OG-00601, [1:39]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL>
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL> create tablespace df_comp datafile 'df_comp.dbf' size 8M compress autoextend on next 4M;
+
+OG-00601, [1:36]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL> alter tablespace df_base add datafile 'df_add.dbf' size 8M compress;
+
+OG-00601, [1:39]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL> create tablespace df_comp
+  2 datafile 'df_comp.dbf' size 8M reuse compress autoextend off;
+
+OG-00601, [2:10]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL> alter tablespace df_base add datafile 'df_add.dbf' size 8M, 'df_second.dbf' size 8M compress;
+
+OG-00601, [1:61]Sql syntax error: not allowed build compress datafile in cluster mode
+SQL> select count(*) as files_after_reject from adm_data_files where tablespace_name in ('DF_BASE','DF_COMP');
+
+FILES_AFTER_REJECT
+--------------------
+1
+
+1 rows fetched.
+
+SQL>
+SQL> create tablespace df_comp datafile 'df_comp.dbf' size 8M autoextend on next 4M maxsize 32M;
+
+Succeed.
+
+SQL> alter tablespace df_base add datafile 'df_add.dbf' size 8M autoextend off;
+
+Succeed.
+
+SQL> select count(*) as files_after_add from adm_data_files where tablespace_name in ('DF_BASE','DF_COMP');
+
+FILES_AFTER_ADD
+--------------------
+3
+
+1 rows fetched.
+
+SQL> select count(*) as extend_ok from adm_data_files where tablespace_name='DF_COMP' and increment_by=4194304 and maxbytes=33554432;
+
+EXTEND_OK
+--------------------
+1
+
+1 rows fetched.
+
+SQL> drop tablespace df_comp including contents and datafiles;
+
+Succeed.
+
+SQL> drop tablespace df_base including contents and datafiles;
+
+Succeed.
+
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

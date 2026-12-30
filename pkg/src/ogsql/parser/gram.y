@@ -419,6 +419,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                 opt_cascade opt_purge opt_temporary opt_public opt_force partition_or_subpartition
                 opt_reuse opt_all_in_memory opt_encrypted ignore_nulls opt_orajoin on_or_off opt_undo opt_or_replace opt_signed
                 opt_revoke_cascade opt_with_read_only alter_trigger_enable opt_package_body opt_type_body opt_type_force
+                opt_datafile_compress
 %type <winsort_args> over_clause window_specification
 %type <windowing_args> opt_frame_clause frame_extent
 %type <boolean> frame_is_range
@@ -477,7 +478,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <ival64> wait_integer wait_seconds
 %type <ival64> auto_increment_start
 %type <uval64> Uint64Only
-%type <dev_def> logfile datafile ctrlfile_file
+%type <dev_def> logfile datafile_spec datafile ctrlfile_file
 %type <inode> instance_node
 %type <interval_info> interval_type
 %type <str> pl_parameter_name
@@ -10638,6 +10639,11 @@ opt_reuse:
             | /* EMPTY */                                           { $$ = false; }
         ;
 
+opt_datafile_compress:
+            COMPRESS                                                { $$ = true; }
+            | /* EMPTY */                                           { $$ = false; }
+        ;
+
 next_size:
             NEXT num_size
                 {
@@ -10661,63 +10667,43 @@ max_size:
             | /* EMPTY */                                           { $$ = 0; }
         ;
 
+datafile_spec:
+            SCONST SIZE num_size opt_reuse opt_datafile_compress
+                {
+                    knl_device_def_t *dev_def = NULL;
+                    int64 max_filesize = (int64)g_instance->kernel.attr.page_size * OG_MAX_DATAFILE_PAGES;
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (sql_alloc_mem(stmt->context, sizeof(knl_device_def_t), (void **)&dev_def) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("alloc mem failed.");
+                    }
+                    const text_t name = { $1, strlen($1) };
+                    if (sql_copy_file_name(stmt->context, (text_t *)&name, &dev_def->name) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("copy file name failed.");
+                    }
+                    dev_def->size = $3;
+                    if (dev_def->size < OG_MIN_USER_DATAFILE_SIZE || dev_def->size > max_filesize) {
+                        parser_yyerror("invalid datafile size.");
+                    }
+                    dev_def->compress = $5;
+                    BISON_ABORT_IFERR(sql_verify_datafile_compress(dev_def->compress, @1.loc));
+                    $$ = dev_def;
+                }
+        ;
+
 datafile:
-            SCONST SIZE num_size opt_reuse
+            datafile_spec
+            | datafile_spec AUTOEXTEND OFF
                 {
-                    knl_device_def_t *dev_def = NULL;
-                    int64 max_filesize = (int64)g_instance->kernel.attr.page_size * OG_MAX_DATAFILE_PAGES;
-                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(knl_device_def_t), (void **)&dev_def) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed.");
-                    }
-                    const text_t name = { $1, strlen($1) };
-                    if (sql_copy_file_name(stmt->context, (text_t *)&name, &dev_def->name) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("copy file name failed.");
-                    }
-                    dev_def->size = $3;
-                    if (dev_def->size < OG_MIN_USER_DATAFILE_SIZE || dev_def->size > max_filesize) {
-                        parser_yyerror("invalid datafile size.");
-                    }
-                    $$ = dev_def;
+                    $1->autoextend.enabled = OG_FALSE;
+                    $$ = $1;
                 }
-            | SCONST SIZE num_size opt_reuse AUTOEXTEND OFF
+            | datafile_spec AUTOEXTEND ON next_size max_size
                 {
-                    knl_device_def_t *dev_def = NULL;
+                    knl_device_def_t *dev_def = $1;
                     int64 max_filesize = (int64)g_instance->kernel.attr.page_size * OG_MAX_DATAFILE_PAGES;
-                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(knl_device_def_t), (void **)&dev_def) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed.");
-                    }
-                    const text_t name = { $1, strlen($1) };
-                    if (sql_copy_file_name(stmt->context, (text_t *)&name, &dev_def->name) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("copy file name failed.");
-                    }
-                    dev_def->size = $3;
-                    if (dev_def->size < OG_MIN_USER_DATAFILE_SIZE || dev_def->size > max_filesize) {
-                        parser_yyerror("invalid datafile size.");
-                    }
-                    dev_def->autoextend.enabled = OG_FALSE;
-                    $$ = dev_def;
-                }
-            | SCONST SIZE num_size opt_reuse AUTOEXTEND ON next_size max_size
-                {
-                    knl_device_def_t *dev_def = NULL;
-                    int64 max_filesize = (int64)g_instance->kernel.attr.page_size * OG_MAX_DATAFILE_PAGES;
-                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-                    if (sql_alloc_mem(stmt->context, sizeof(knl_device_def_t), (void **)&dev_def) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("alloc mem failed.");
-                    }
-                    const text_t name = { $1, strlen($1) };
-                    if (sql_copy_file_name(stmt->context, (text_t *)&name, &dev_def->name) != OG_SUCCESS) {
-                        parser_abort_or_yyerror("copy file name failed.");
-                    }
-                    dev_def->size = $3;
-                    if (dev_def->size < OG_MIN_USER_DATAFILE_SIZE || dev_def->size > max_filesize) {
-                        parser_yyerror("invalid datafile size.");
-                    }
                     dev_def->autoextend.enabled = OG_TRUE;
-                    dev_def->autoextend.nextsize = $7;
-                    dev_def->autoextend.maxsize = $8;
+                    dev_def->autoextend.nextsize = $4;
+                    dev_def->autoextend.maxsize = $5;
                     if (dev_def->autoextend.maxsize > max_filesize) {
                         parser_yyerror("invalid datafile autoextend max size.");
                     }
