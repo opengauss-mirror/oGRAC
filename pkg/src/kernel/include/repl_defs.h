@@ -248,6 +248,7 @@ typedef struct st_knl_validate {
 /* Source/destination summary. Physical positions remain in DV_PARA_REPL_LANES. */
 typedef struct st_para_repl_summary {
     bool32 enabled, sending, connected, synchronous, needs_repair, final;
+    bool32 apply_wait; /* Observed progress only. Never an ACK or a repair decision. */
     uint32 source, destination, active_destination, peer_node;
     uint32 lanes, channels, bound_channels, ready_lanes, caught_up_lanes;
     uint64 certified_lsn, complete_lsn;

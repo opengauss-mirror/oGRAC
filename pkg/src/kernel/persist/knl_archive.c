@@ -4425,12 +4425,6 @@ char *arch_get_sync_status(knl_session_t *session, uint32 id, arch_attr_t *arch_
         }
 
         if (arch_attr->enable) {
-            if (db->ctrl.core.protect_mode == MAXIMUM_PERFORMANCE ||
-                (DB_IS_PRIMARY(db) && arch_attr->net_mode != LOG_NET_TRANS_MODE_SYNC)) {
-                *sync_type = ARCH_DEST_UNKNOWN;
-                return "CHECK CONFIGURATION";
-            }
-
             if (para_log_dual_cluster_enabled(session) && DB_IS_PRIMARY(db)) {
                 char *status = "CHECK NETWORK";
                 *sync_type = ARCH_DEST_NO_SYNCHRONIZED;
@@ -4442,15 +4436,27 @@ char *arch_get_sync_status(knl_session_t *session, uint32 id, arch_attr_t *arch_
                     if (!para_repl_sender_summary(proc, &summary)) continue;
                     if (summary.needs_repair) status = "NEED REPAIR";
                     else if (summary.connected && summary.ready_lanes == summary.lanes) {
-                        if (summary.caught_up_lanes == summary.lanes && summary.synchronous) {
+                        /* Point-in-time durable coverage, independent of commit protection. */
+                        bool32 performance = db->ctrl.core.protect_mode == MAXIMUM_PERFORMANCE;
+                        if (!performance && arch_attr->net_mode != LOG_NET_TRANS_MODE_SYNC) {
+                            *sync_type = ARCH_DEST_UNKNOWN;
+                            status = "CHECK CONFIGURATION";
+                        } else if (summary.lanes != 0 && summary.caught_up_lanes == summary.lanes &&
+                            (performance || summary.synchronous)) {
                             *sync_type = ARCH_DEST_SYNCHRONIZED;
-                            status = "OK";
+                            status = performance ? "CAUGHT UP" : "OK";
                         } else status = "CATCHING UP";
                     }
                     break;
                 }
                 cm_unlatch(&lsnd_ctx->latch, NULL);
                 return status;
+            }
+
+            if (db->ctrl.core.protect_mode == MAXIMUM_PERFORMANCE ||
+                (DB_IS_PRIMARY(db) && arch_attr->net_mode != LOG_NET_TRANS_MODE_SYNC)) {
+                *sync_type = ARCH_DEST_UNKNOWN;
+                return "CHECK CONFIGURATION";
             }
 
             for (i = 0; i < OG_MAX_PHYSICAL_STANDBY; i++) {
