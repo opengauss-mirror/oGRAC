@@ -1416,7 +1416,10 @@ static status_t rst_save_pages(knl_session_t *session, bak_process_t *ogx, page_
         ogx->assign_ctrl.fill_offset = (uint64)offset + DEFAULT_PAGE_SIZE(session) * page_count;
     }
 
-    if (BAK_IS_FULL_BUILDING(bak)) {
+    /* Stream workers finish out of order, including during disconnect cleanup.
+     * Only the stream reader can publish a safe file boundary for parallel redo. */
+    if (BAK_IS_FULL_BUILDING(bak) &&
+        !(para_log_dual_cluster_enabled(session) && bak_paral_task_enable(session))) {
         build_progress->stage = bak->progress.stage;
         build_progress->file_id = df->ctrl->id;
         build_progress->data_offset = (uint64)offset + DEFAULT_PAGE_SIZE(session) * page_count;
@@ -1528,6 +1531,9 @@ static void rst_build_wait_write_datafile(knl_session_t *session, bak_t *bak, bo
         }
     }
 
+    if (para_log_dual_cluster_enabled(session) && bak_paral_task_enable(session)) {
+        return; /* rst_stream_read_file records the actual file id before dispatch. */
+    }
     bak->progress.build_progress.stage = bak->progress.stage;
     bak->progress.build_progress.curr_file_index = bak->curr_file_index;
     bak->progress.build_progress.data_offset = DEFAULT_PAGE_SIZE(session);
@@ -1573,6 +1579,10 @@ status_t rst_restore_datafile(knl_session_t *session, bak_t *bak, bak_process_t 
         rst_assist.page_count = rst_calc_ordered_pages(buf + data_offset, (uint32)ogx->read_size - data_offset,
             DEFAULT_PAGE_SIZE(session));
         while (bak->extended[rst_assist.page_id.file] == 0) {
+            if (para_log_dual_cluster_enabled(session) && BAK_IS_FULL_BUILDING(bak) &&
+                (bak->failed || bak->build_stopped || session->killed || session->canceled)) {
+                return OG_ERROR;
+            }
             OG_LOG_RUN_WAR("[RESTORE] page_file %u has not been extend.", rst_assist.page_id.file);
             cm_sleep(BAK_WAIT_FILE_EXTEND_MS);
         }
@@ -3125,11 +3135,15 @@ status_t rst_stream_read_file(knl_session_t *session)
         return OG_ERROR;
     }
     if (type == BACKUP_DATA_FILE && BAK_IS_FULL_BUILDING(bak)) {
-        // parallel restore procs update the break-point track file on every data page
-        // write, make sure it exists before they start (first link creates it, breakpoint
-        // build keeps the existing progress file)
+        /* The previous file has drained. Retry the current file from its first
+         * data page, never from the offset of an arbitrary completed worker. */
         build_progress_t *build_progress = &bak->progress.build_progress;
-        build_progress->stage = bak->progress.stage;
+        if (para_log_dual_cluster_enabled(session)) {
+            build_progress->file_id = file_id;
+            build_progress->stage = BACKUP_DATA_STAGE;
+        } else {
+            build_progress->stage = bak->progress.stage;
+        }
         build_progress->curr_file_index = bak->curr_file_index;
         build_progress->data_offset = DEFAULT_PAGE_SIZE(session);
         if (rst_update_track_file(session, bak, bak->is_first_link) != OG_SUCCESS) {

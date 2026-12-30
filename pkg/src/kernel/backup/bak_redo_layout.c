@@ -34,6 +34,7 @@
 #include "repl_para_channel.h"
 #include "knl_para_archive.h"
 #include "knl_redo_source.h"
+#include "rc_reform.h"
 
 #define BUILD_REDO_MAGIC 0x52444c31U
 #define BUILD_REDO_ARCHIVE_ID OG_INVALID_ID32
@@ -578,20 +579,39 @@ static status_t build_redo_send_node(knl_session_t *session, uint32 id, build_re
     return OG_SUCCESS;
 }
 
+/* Before the head ACK the standby can spend minutes formatting redo. The
+ * normal send-buffer checks cannot run while both workers are waiting. */
+static status_t build_para_wait_layout_ack(knl_session_t *session)
+{
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    cs_pipe_t *pipe = bak->remote.pipe;
+    while (pipe->type == CS_TYPE_TCP) {
+        OG_RETURN_IFERR(bak_check_session_status(session));
+        OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
+        struct pollfd fd = {pipe->link.tcp.sock, POLLIN, 0};
+        if (cs_tcp_poll(&fd, 1, 500) != 0) {
+            break; /* The normal reader handles ACK, EOF and transport errors. */
+        }
+    }
+    OG_RETURN_IFERR(bak_agent_wait_pkg(bak, BAK_PKG_ACK));
+    return bak_para_check_membership(session, OG_FALSE);
+}
+
 status_t bak_send_redo_layout(knl_session_t *session)
 {
     if (!build_redo_enabled(session)) {
         return OG_SUCCESS;
     }
     /* Do not sample layout while the receiver is still creating its groups. */
-    OG_RETURN_IFERR(bak_agent_wait_pkg(&session->kernel->backup_ctx.bak, BAK_PKG_ACK));
     if (para_log_dual_cluster_enabled(session)) {
+        OG_RETURN_IFERR(build_para_wait_layout_ack(session));
         status_t status = build_para_send(session);
         if (status != OG_SUCCESS && cm_get_error_code() == 0) {
             OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "parallel redo manifest/body transfer failed");
         }
         return status;
     }
+    OG_RETURN_IFERR(bak_agent_wait_pkg(&session->kernel->backup_ctx.bak, BAK_PKG_ACK));
     core_ctrl_t *core = &session->kernel->db.ctrl.core;
     build_redo_header_t header = {BUILD_REDO_MAGIC, core->dbid, core->node_count, core->resetlogs.rst_id,
         (uint64)cm_now()};
@@ -1011,14 +1031,40 @@ static bool32 build_para_valid_view(const build_para_view_t *view, uint32 nodes)
         view->bitmap != all && (view->bitmap & ~all) == 0;
 }
 
-static status_t build_para_check_view(knl_session_t *session, const build_para_view_t *view)
+/* An absent source at admission is supported. Losing or rejoining a source
+ * after the backup checkpoint invalidates the original set of control points.
+ * A reconnect must check the original generation, not adopt the new one. */
+status_t bak_para_check_membership(knl_session_t *session, bool32 capture)
 {
-    uint64 bitmap, version;
-    if (view->version != 0 && (!DB_IS_PRIMARY(&session->kernel->db) ||
-        !lsnd_para_primary_view(session, &bitmap, &version) ||
-        bitmap != view->bitmap || version != view->version)) {
-        OG_THROW_ERROR(ERR_BACKUP_RESTORE, "build", "primary membership changed during offline redo capture");
+    bak_t *bak = &session->kernel->backup_ctx.bak;
+    uint64 bitmap = 0;
+    uint64 version = 0;
+    if (capture) {
+        bak->build_bitmap = 0;
+        bak->build_version = 0;
+    }
+    if (!DB_IS_PRIMARY(&session->kernel->db) && bak->build_bitmap == 0) {
+        return OG_SUCCESS; /* Cascading standby uses its upstream view. */
+    }
+    /* The role can move without a membership change. Unlike rc_is_master(),
+     * do not wait for a new election while holding the BUILD send buffer. */
+    uint8 master_id = DB_CLUSTER_NO_CMS ? 0 : g_rc_ctx->info.master_id;
+    bool32 master = master_id != OG_INVALID_ID8 && master_id == g_rc_ctx->self_id;
+    if (!master || !DB_IS_PRIMARY(&session->kernel->db) || !lsnd_para_primary_view(session, &bitmap, &version) ||
+        (!capture && (bitmap != bak->build_bitmap || version != bak->build_version))) {
+        OG_LOG_RUN_ERR("[BUILD PARA] primary view invalid: master %u, bitmap %llu -> %llu, version %llu -> %llu", master,
+            (unsigned long long)bak->build_bitmap, (unsigned long long)bitmap,
+            (unsigned long long)bak->build_version, (unsigned long long)version);
+        /* A topology change invalidates the checkpoint. Return the existing
+         * cancellation code so the receiver discards only this failed BUILD. */
+        cm_set_error((char *)__FILE__, (uint32)__LINE__, ERR_BUILD_CANCELLED,
+            "primary reformer or membership changed or unstable, restart full BUILD after reform");
+        bak_set_error(&bak->error_info);
         return OG_ERROR;
+    }
+    if (capture) {
+        bak->build_bitmap = bitmap;
+        bak->build_version = version;
     }
     return OG_SUCCESS;
 }
@@ -1314,11 +1360,21 @@ static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *
     dtc_node_ctrl_t node;
     bool32 offline = build_para_final(view, id);
     if (offline) {
-        OG_RETURN_IFERR(build_para_check_view(session, view));
+        OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
         OG_RETURN_IFERR(redo_mailbox_read_node(session, id, &node));
         OG_RETURN_IFERR(para_repl_frozen_build_snapshot(session, layout, node.redo_build_last_lfn,
             &node.redo_build_end.lsn));
-        OG_RETURN_IFERR(build_para_check_view(session, view));
+        OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
+        /* Recovery can checkpoint an idle source past its last physical group.
+         * Credit only the checkpoint covered by both the copied data and the
+         * frozen source. Never advance a file end or use the required LRP as proof. */
+        uint64 base = session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_rcy_point[id].lsn;
+        if (base != OG_INVALID_ID64 && node.rcy_point.lsn != OG_INVALID_ID64 &&
+            node.redo_build_end.lsn != 0 && node.redo_build_end.lsn < base && base <= node.rcy_point.lsn) {
+            OG_LOG_RUN_INF("[BUILD PARA] offline source %u physical cut %llu covered by checkpoint %llu",
+                id, (unsigned long long)node.redo_build_end.lsn, (unsigned long long)base);
+            node.redo_build_end.lsn = base;
+        }
     } else {
         OG_RETURN_IFERR(dtc_bak_get_para_build_ctrl(session, id, &node));
     }
@@ -1328,6 +1384,9 @@ static status_t build_para_manifest(knl_session_t *session, para_repl_layout_t *
     manifest->source_tag = view->version == 0 ? 0 : id + 1;
     if (node.log_hwm != layout->file_hwm || manifest->cut == 0 || manifest->cut == OG_INVALID_ID64 ||
         manifest->cut < session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_lrp_point[id].lsn) {
+        OG_LOG_RUN_ERR("[BUILD PARA] invalid source %u hwm %u/%u cut %llu required %llu", id,
+            node.log_hwm, layout->file_hwm, (unsigned long long)manifest->cut,
+            (unsigned long long)session->kernel->backup_ctx.bak.record.ctrlinfo.dtc_lrp_point[id].lsn);
         return OG_ERROR;
     }
     /* maximum is also the existence marker for a lane: a nonzero value means
@@ -1432,9 +1491,9 @@ static status_t build_para_send(knl_session_t *session)
         core->resetlogs.rst_id, (uint64)cm_now()};
     build_para_view_t view = {0};
     if (DB_IS_PRIMARY(&session->kernel->db) && header.nodes > 1) {
-        build_para_view_t current = {0};
-        if (lsnd_para_primary_view(session, &current.bitmap, &current.version) &&
-            build_para_valid_view(&current, header.nodes)) {
+        bak_t *bak = &session->kernel->backup_ctx.bak;
+        build_para_view_t current = {.bitmap = bak->build_bitmap, .version = bak->build_version};
+        if (build_para_valid_view(&current, header.nodes)) {
             view = current;
             header.magic = BUILD_PARA_FINAL_MAGIC;
             OG_LOG_RUN_INF("[BUILD PARA] offline capture view=%llu online=%llu", view.version, view.bitmap);
@@ -1466,7 +1525,7 @@ static status_t build_para_send(knl_session_t *session)
             status = build_redo_send(session, &manifest, sizeof(manifest));
         }
         for (uint32 n = 0; n < manifest.count && status == OG_SUCCESS; n++) {
-            status = build_para_check_view(session, &view);
+            status = bak_para_check_membership(session, OG_FALSE);
             if (status == OG_SUCCESS) {
                 status = build_para_send_file(session, layout, &files[n]);
             }
@@ -1487,10 +1546,10 @@ static status_t build_para_send(knl_session_t *session)
         return OG_ERROR;
     }
     if (view.version != 0) {
-        OG_RETURN_IFERR(build_para_check_view(session, &view));
+        OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
         OG_RETURN_IFERR(build_redo_send(session, &view, sizeof(view)));
-        OG_RETURN_IFERR(build_para_check_view(session, &view));
     }
+    OG_RETURN_IFERR(bak_para_check_membership(session, OG_FALSE));
     return build_redo_send(session, &header, sizeof(header));
 }
 

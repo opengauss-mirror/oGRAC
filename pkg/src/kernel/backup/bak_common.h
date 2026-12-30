@@ -732,6 +732,10 @@ typedef struct st_bak {
     // for dtc
     uint32 inst_id;
     bak_reform_check_t reform_check;
+    /* Primary membership at full BUILD admission. Retained across transport retries. */
+    uint64 build_bitmap;
+    uint64 build_version;
+    bool32 allow_fresh_build; /* first attempt of an explicit parallel full BUILD only */
     uint64 target_bits;
     int32 extended[OG_MAX_DATA_FILES];
 

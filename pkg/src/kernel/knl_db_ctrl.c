@@ -711,9 +711,9 @@ static status_t db_save_core_ctrl_internal(knl_session_t *session, bool32 failov
     knl_instance_t *kernel = (knl_instance_t *)session->kernel;
     database_t *db = &kernel->db;
     uint32 i;
-    // standby follower in promote don't need save core ctrl
-    if (DB_IS_CLUSTER(session) && !DB_IS_PRIMARY(db) && !rc_is_master() && g_standby_will_promote)
-    {
+    /* BUILD resume saves the standby control file before reform is initialized.
+     * Only promotion needs to distinguish the master from a follower. */
+    if (DB_IS_CLUSTER(session) && !DB_IS_PRIMARY(db) && g_standby_will_promote && !rc_is_master()) {
         return OG_SUCCESS;
     }
 
