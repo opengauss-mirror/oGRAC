@@ -1308,6 +1308,40 @@ SQL> update bison_t1 set a = 3, b = 3 where a = 1;
 2 rows affected.
 
 SQL> 
+SQL> drop table if exists bison_default_expr_t;
+
+Succeed.
+
+SQL> create table bison_default_expr_t(id int, c int default 1);
+
+Succeed.
+
+SQL> insert into bison_default_expr_t values (1, 9), (2, 9);
+
+2 rows affected.
+
+SQL> update bison_default_expr_t set c = default+1 where id = 1;
+
+1 rows affected.
+
+SQL> update bison_default_expr_t set c = default where id = 2;
+
+1 rows affected.
+
+SQL> select id, c from bison_default_expr_t order by id;
+
+ID           C
+------------ ------------
+1            2
+2            1
+
+2 rows fetched.
+
+SQL> drop table bison_default_expr_t;
+
+Succeed.
+
+SQL>
 SQL> drop table bison_t2;
 
 Succeed.

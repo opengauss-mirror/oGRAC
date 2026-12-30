@@ -399,6 +399,14 @@ insert into bison_t1 values (1,1), (2,2);
 update bison_t1 set a = 1 where b = 2;
 update bison_t1 set a = 3, b = 3 where a = 1;
 
+drop table if exists bison_default_expr_t;
+create table bison_default_expr_t(id int, c int default 1);
+insert into bison_default_expr_t values (1, 9), (2, 9);
+update bison_default_expr_t set c = default+1 where id = 1;
+update bison_default_expr_t set c = default where id = 2;
+select id, c from bison_default_expr_t order by id;
+drop table bison_default_expr_t;
+
 drop table bison_t2;
 create table bison_t2 (c int, d int);
 insert into bison_t2 values (1,1), (2,2);
