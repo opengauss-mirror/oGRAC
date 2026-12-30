@@ -1,0 +1,154 @@
+SQL> alter system set use_bison_parser = true scope = memory;
+
+Succeed.
+
+SQL>
+SQL> -- Unquoted PL object names follow the built-in keyword and datatype rules.
+SQL> create or replace function NOWAIT() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function OF() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function OFFLINE() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function PRIVILEGES() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function PUBLIC() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function RAW() return int as begin return 1; end;
+  2 /
+
+OG-00601, [1:28]Sql syntax error: invalid variant/object name was found
+SQL> create or replace procedure sys.nOwAiT() as begin null; end;
+  2 /
+
+OG-00601, [1:33]Sql syntax error: invalid variant/object name was found
+SQL> create or replace function "NOWAIT"() return int as begin return 1; end;
+  2 /
+
+Succeed.
+
+SQL> select "NOWAIT"() from sys_dummy;
+
+"NOWAIT"()
+------------
+1
+
+1 rows fetched.
+
+SQL> drop function "NOWAIT";
+
+Succeed.
+
+SQL>
+SQL> -- ONLY is a valid name, including in queries with a row limit and a DELETE alias.
+SQL> create table bison_kw_only (only int, payload raw(8));
+
+Succeed.
+
+SQL> insert into bison_kw_only (only) values (1);
+
+1 rows affected.
+
+SQL> select only from bison_kw_only order by only;
+
+ONLY
+------------
+1
+
+1 rows fetched.
+
+SQL> update bison_kw_only set only = 2;
+
+1 rows affected.
+
+SQL> select t.only from bison_kw_only t order by only fetch first 1 row only;
+
+ONLY
+------------
+2
+
+1 rows fetched.
+
+SQL> delete from bison_kw_only only where only.only = 2;
+
+1 rows affected.
+
+SQL> select only from bison_kw_only order by only;
+
+ONLY
+------------
+
+0 rows fetched.
+
+SQL> drop table bison_kw_only purge;
+
+Succeed.
+
+SQL>
+SQL> alter system set local_temporary_table_enabled = true scope = memory;
+
+Succeed.
+
+SQL> create temporary table #bison_kw_only (only int);
+
+Succeed.
+
+SQL> insert into #bison_kw_only values (1);
+
+1 rows affected.
+
+SQL> select only from #bison_kw_only order by only;
+
+ONLY
+------------
+1
+
+1 rows fetched.
+
+SQL> update #bison_kw_only set only = 2;
+
+1 rows affected.
+
+SQL> select only from #bison_kw_only order by only;
+
+ONLY
+------------
+2
+
+1 rows fetched.
+
+SQL> delete from #bison_kw_only where only = 2;
+
+1 rows affected.
+
+SQL> select only from #bison_kw_only order by only;
+
+ONLY
+------------
+
+0 rows fetched.
+
+SQL> drop table #bison_kw_only;
+
+Succeed.
+
+SQL> alter system set local_temporary_table_enabled = false scope = memory;
+
+Succeed.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope = memory;
+
+Succeed.
+
+SQL>

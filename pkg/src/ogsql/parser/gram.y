@@ -147,8 +147,7 @@ static void bison_report_invalid_table_alias(core_yyscan_t yyscanner, lex_locati
     lex_location_t next_loc);
 static status_t bison_create_delete_target_table(sql_stmt_t *stmt, char *name, galist_t *indirection,
     sql_table_t **table);
-static status_t bison_create_delete_object(sql_stmt_t *stmt, sql_table_t *table, bool32 only,
-    source_location_t only_loc, del_object_t **delete_obj);
+static status_t bison_create_delete_object(sql_stmt_t *stmt, sql_table_t *table, del_object_t **delete_obj);
 static void fix_type_for_select_node(expr_tree_t *expr, select_type_t type);
 static void fix_type_for_compare_expr_list(expr_tree_t *expr);
 static status_t convert_expr_tree_to_galist(sql_stmt_t *stmt, expr_tree_t *expr, galist_t **list);
@@ -415,7 +414,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 %type <parse_col> columnDef
 %type <parse_cons> TableConstraint ConstraintElem
 %type <table_element> TableElement
-%type <boolean> opt_ignore opt_varying opt_charbyte sub_type format_json json_on_error_or_null jsonb_table opt_found_rows opt_authid opt_delete_only opt_long_raw
+%type <boolean> opt_ignore opt_varying opt_charbyte sub_type format_json json_on_error_or_null jsonb_table opt_found_rows opt_authid opt_long_raw
                 opt_distinct unpivot_include_or_exclude_nulls opt_nocycle opt_all opt_all_distinct opt_if_exists opt_drop_behavior
                 opt_cascade opt_purge opt_temporary opt_public opt_force partition_or_subpartition
                 opt_reuse opt_all_in_memory opt_encrypted ignore_nulls opt_orajoin on_or_off opt_undo opt_or_replace opt_signed
@@ -506,6 +505,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
             subpartitions_num partitions_num external_table func_arg_with_default func_arg
 %type <keyword> unreserved_keyword
 %type <keyword> col_name_keyword reserved_keyword case_bad_expr_start case_bad_cond_keyword
+%type <str> pl_decl_name_part
 %type <str> ColId pl_object_name_part type_function_name alias_without_as target_alias_keyword param_name hint_string character character_national charset_collate_name opt_purge_partition
             opt_separator substr_func extract_arg alias_clause ColLabel UserId database_name plain_database_name user_password
             altsession_set_key alter_system_param_name alter_session_extra_token
@@ -4139,12 +4139,12 @@ delete_target_list:
     ;
 
 delete_target:
-        delete_target_name opt_delete_only
+        delete_target_name
         {
             sql_table_t *table = $1;
             del_object_t *delete_obj = NULL;
             sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
-            if (bison_create_delete_object(stmt, table, $2, @2.loc, &delete_obj) != OG_SUCCESS) {
+            if (bison_create_delete_object(stmt, table, &delete_obj) != OG_SUCCESS) {
                 parser_abort_or_yyerror("create delete object failed");
             }
             $$ = delete_obj;
@@ -4192,11 +4192,6 @@ delete_target_base:
             }
             $$ = table;
         }
-    ;
-
-opt_delete_only:
-        ONLY                                            { $$ = true; }
-        | /* EMPTY */                                   { $$ = false; }
     ;
 
 /*****************************************************************************
@@ -8477,21 +8472,40 @@ pl_object_name_part:
                 }
         ;
 
-pl_object_name:
+/* ColId also admits keywords which cannot name a PL object. Check each
+ * unquoted component without restricting the target table of a trigger. */
+pl_decl_name_part:
             pl_object_name_part
+                {
+                    if (!pl_bison_object_name_is_quoted(&og_yyget_extra(yyscanner)->raw_parse, @1.offset)) {
+                        word_t word = { 0 };
+                        word.type = WORD_TYPE_VARIANT;
+                        cm_str2text($1, &word.text.value);
+                        BISON_ABORT_IFERR(lex_match_builtin_keyword(&word));
+                        if (!IS_VARIANT(&word)) {
+                            OG_SRC_THROW_ERROR(@1.loc, ERR_SQL_SYNTAX_ERROR, "invalid variant/object name was found");
+                            YYABORT;
+                        }
+                    }
+                    $$ = $1;
+                }
+        ;
+
+pl_object_name:
+            pl_decl_name_part
                 {
                     if (pl_bison_make_object_name(yyscanner, NULL, $1, -1, @1.offset, @1.loc, &$$) != OG_SUCCESS) {
                         parser_abort_or_yyerror("prepare PLSQL object name failed");
                     }
                 }
-            | pl_object_name_part '.' pl_object_name_part
+            | pl_decl_name_part '.' pl_decl_name_part
                 {
                     if (pl_bison_make_object_name(yyscanner, $1, $3, @1.offset, @3.offset, @1.loc,
                         &$$) != OG_SUCCESS) {
                         parser_abort_or_yyerror("prepare qualified PLSQL object name failed");
                     }
                 }
-            | pl_object_name_part '.' pl_object_name_part '.' pl_extra_object_name_parts
+            | pl_decl_name_part '.' pl_decl_name_part '.' pl_extra_object_name_parts
                 {
                     base_yy_extra_type *extra = og_yyget_extra(yyscanner);
                     int object_name_end = extra->raw_parse.pl_object_name_end;
@@ -8505,7 +8519,7 @@ pl_object_name:
         ;
 
 pl_extra_object_name_parts:
-            pl_object_name_part
+            pl_decl_name_part
                 {
                     base_yy_extra_type *extra = og_yyget_extra(yyscanner);
                     if (pl_bison_object_name_end(yyscanner, @1.offset,
@@ -8514,7 +8528,7 @@ pl_extra_object_name_parts:
                     }
                     $$ = 3;
                 }
-            | pl_extra_object_name_parts '.' pl_object_name_part
+            | pl_extra_object_name_parts '.' pl_decl_name_part
                 {
                     base_yy_extra_type *extra = og_yyget_extra(yyscanner);
                     if ($1 >= MAX_EXTRA_TEXTS) {
@@ -18368,6 +18382,7 @@ snapshot_alias_keyword:
             | OGRAC
             | OFFLINE
             | OIDS
+            | ONLY
             | OPERATIONS
             | OPERATOR
             | OPTIMIZATION
@@ -18832,7 +18847,6 @@ reserved_keyword:
             | NULL_P
             | ON
             | ONLINE
-            | ONLY
             | OR
             | ORDER
             | PERFORMANCE
@@ -19124,23 +19138,10 @@ static status_t bison_create_delete_target_table(sql_stmt_t *stmt, char *name, g
     return OG_SUCCESS;
 }
 
-static status_t bison_create_delete_object(sql_stmt_t *stmt, sql_table_t *table, bool32 only,
-    source_location_t only_loc, del_object_t **delete_obj)
+static status_t bison_create_delete_object(sql_stmt_t *stmt, sql_table_t *table, del_object_t **delete_obj)
 {
     del_object_t *object = NULL;
     OG_RETURN_IFERR(sql_alloc_mem(stmt->context, sizeof(del_object_t), (void **)&object));
-
-    if (only) {
-        if (table->alias.len > 0) {
-            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "invalid delete target");
-            return OG_ERROR;
-        }
-        sql_text_t only_alias = { 0 };
-        only_alias.value.str = (char *)"ONLY";
-        only_alias.value.len = 4;
-        only_alias.loc = only_loc;
-        OG_RETURN_IFERR(sql_copy_name_loc(stmt->context, &only_alias, &table->alias));
-    }
 
     object->user = table->user;
     object->name = (table->alias.len > 0) ? table->alias : table->name;
