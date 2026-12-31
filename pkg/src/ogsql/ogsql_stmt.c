@@ -422,6 +422,7 @@ static void sql_free_trigger_list(sql_stmt_t *stmt)
 void sql_release_resource(sql_stmt_t *stmt, bool32 is_force)
 {
     stmt->quantified_subqueries = NULL;
+    stmt->into_values = NULL;
     sql_dec_ctx_ref(stmt, stmt->context);
     sql_free_trigger_list(stmt);
     sql_free_pl_ref_dc(stmt);

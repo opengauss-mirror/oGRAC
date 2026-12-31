@@ -326,6 +326,7 @@ typedef struct st_sql_stmt {
     ogx_stat_t *stat;
     slowsql_stat_t slowsql_stat;
     void *into;
+    variant_t *into_values; // first row of a parameterized PL SELECT INTO
     vm_lob_id_t *vm_lob_ids;
     galist_t *outlines; // record applied outlines
     pvm_context_t vm_ctx;

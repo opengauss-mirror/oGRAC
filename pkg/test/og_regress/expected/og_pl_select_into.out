@@ -1,0 +1,97 @@
+SQL> alter system set use_bison_parser = true scope=memory;
+
+Succeed.
+
+SQL> set serveroutput on;
+
+ON
+SQL>
+SQL> -- All branches read the value from the start of the current statement.
+SQL> declare
+  2     v clob := 'abc';
+  3 begin
+  4     select * into v from (select v||'1234' from sys_dummy union select v||'1234' from sys_dummy);
+  5     dbe_output.print_line(v);
+  6     select * into v from (select v||'1234' from sys_dummy union select v||'1234' from sys_dummy);
+  7     dbe_output.print_line(v);
+  8     select * into v from
+  9         ((select v||'1234' from sys_dummy union select v||'1234' from sys_dummy)
+ 10          union
+ 11          (select v||'1234' from sys_dummy union select v||'1234' from sys_dummy));
+ 12     dbe_output.print_line(v);
+ 13 end;
+ 14 /
+
+abc1234
+abc12341234
+abc123412341234
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> -- A real second row must not disappear after the first assignment.
+SQL> declare
+  2     v int := 1;
+  3 begin
+  4     select * into v from (select v from sys_dummy union select v+1 from sys_dummy);
+  5 end;
+  6 /
+
+OG-00932, [4:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[4:5] OG-00915, More than one return value of SELECT INTO, EXECUTE IMMEDIATE, or a cursor was assigned to a common variable.
+
+SQL>
+SQL> declare
+  2     v int := 1;
+  3 begin
+  4     select * into v from (select v+1 from sys_dummy union all select v+1 from sys_dummy);
+  5 end;
+  6 /
+
+OG-00932, [4:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[4:5] OG-00915, More than one return value of SELECT INTO, EXECUTE IMMEDIATE, or a cursor was assigned to a common variable.
+
+SQL>
+SQL> -- Later columns and dynamic bind arguments must also see the original values.
+SQL> declare
+  2     a int := 1;
+  3     b int := 2;
+  4 begin
+  5     select b,a into a,b from sys_dummy;
+  6     dbe_output.print_line(a||','||b);
+  7     execute immediate 'select * from (select :x+1 from sys_dummy union select :y+1 from sys_dummy)'
+  8         into a using a,a;
+  9     dbe_output.print_line(a);
+ 10 end;
+ 11 /
+
+2,1
+3
+
+PL/SQL procedure successfully completed.
+
+SQL>
+SQL> -- A record is assigned only once. An empty result must still raise NO_DATA_FOUND.
+SQL> declare
+  2     type rec is record (x int, y varchar2(30));
+  3     r rec;
+  4 begin
+  5     r.x := 1;
+  6     r.y := 'xyz';
+  7     select * into r from
+  8         (select r.x+1,r.y||'!' from sys_dummy union select r.x+1,r.y||'!' from sys_dummy);
+  9     dbe_output.print_line(r.x||','||r.y);
+ 10     select r.x+1 into r.x from sys_dummy where 1=0;
+ 11 end;
+ 12 /
+
+2,xyz!
+OG-00932, [10:5] PL/SQL(SYS.ANONYMOUS BLOCK) terminated with execute errors
+[10:5] OG-00906, In PL/SQL, running SELECT INTO or EXECUTE IMMEDIATE INTO to grant values to variables had no data found.
+
+SQL>
+SQL> alter system set use_bison_parser = false scope=memory;
+
+Succeed.
+
+SQL>

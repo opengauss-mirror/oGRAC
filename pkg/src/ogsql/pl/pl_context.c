@@ -218,6 +218,18 @@ status_t pl_send_row_begin(sql_stmt_t *stmt, uint32 column_count)
         exec = (pl_executor_t *)parent->pl_exec;
     }
 
+    // SQL parameters can reference the INTO targets. Do not overwrite them while projecting the
+    // remaining columns or fetching a second row for the exact-fetch check.
+    if (stmt->context->type == OGSQL_TYPE_SELECT && pl_into->prefetch_rows == INTO_VALUES_PREFETCH_COUNT &&
+        !pl_into->is_bulk && stmt->context->params != NULL && stmt->context->params->count > 0 &&
+        stmt->batch_rows == 0) {
+        if (column_count != stmt->context->rs_columns->count) {
+            OG_THROW_ERROR(ERR_RESULT_NOT_MATCH);
+            return OG_ERROR;
+        }
+        return vmc_alloc_mem(&stmt->vmc, sizeof(variant_t) * column_count, (void **)&stmt->into_values);
+    }
+
     switch ((plv_into_type_t)pl_into->into_type) {
         case INTO_AS_COLL:
             if (pl_send_begin_extend_coll(stmt, exec, pl_into, column_count) != OG_SUCCESS) {
@@ -274,8 +286,36 @@ status_t pl_send_row_end(sql_stmt_t *stmt, bool32 *is_full)
     return OG_SUCCESS;
 }
 
+static void *pl_alloc_into_value(var_malloc_handle_t *handle, uint32 size)
+{
+    void *buf = NULL;
+    return vmc_alloc(handle, size, &buf) == OG_SUCCESS ? buf : NULL;
+}
+
+static status_t pl_save_into_value(sql_stmt_t *stmt, variant_t *value)
+{
+    // A second row only contributes to the row count. The caller reports TOO_MANY_ROWS.
+    OG_RETSUC_IFTRUE(stmt->batch_rows != 0);
+    variant_t *dst = &stmt->into_values[stmt->ra.col_id];
+    if (value->is_null) {
+        dst->ctrl = value->ctrl;
+        return OG_SUCCESS;
+    }
+    if (value->type == OG_TYPE_ARRAY) {
+        *dst = *value;
+        OG_RETURN_IFERR(sql_get_array_vm_lob(stmt, &value->v_array.value, &dst->v_array.value.vm_lob));
+        dst->v_array.value.type = OG_LOB_FROM_VMPOOL;
+        return OG_SUCCESS;
+    }
+    return var_deep_copy(value, dst, pl_alloc_into_value, (var_malloc_handle_t *)&stmt->vmc);
+}
+
 static status_t pl_column2var(sql_stmt_t *stmt, variant_t *right)
 {
+    if (stmt->into_values != NULL) {
+        return pl_save_into_value(stmt, right);
+    }
+
     pl_into_t *pl_into = (pl_into_t *)stmt->into;
     pl_executor_t *exec = (pl_executor_t *)stmt->pl_exec;
 
@@ -316,6 +356,17 @@ static status_t pl_column2var(sql_stmt_t *stmt, variant_t *right)
     }
     OGSQL_RESTORE_STACK(stmt);
     return status;
+}
+
+status_t pl_assign_into_row(sql_stmt_t *stmt)
+{
+    variant_t *values = stmt->into_values;
+    stmt->into_values = NULL;
+    for (uint32 i = 0; i < stmt->context->rs_columns->count; i++) {
+        stmt->ra.col_id = i;
+        OG_RETURN_IFERR(pl_column2var(stmt, &values[i]));
+    }
+    return OG_SUCCESS;
 }
 
 status_t pl_send_row_entire(sql_stmt_t *stmt, char *row, bool32 *is_full)
