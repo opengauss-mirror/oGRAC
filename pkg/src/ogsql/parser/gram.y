@@ -1828,7 +1828,7 @@ ctext_expr_list:
         ;
 
 ctext_expr:
-            a_expr    { $$ = $1; }
+            c_expr    { $$ = $1; }
             | DEFAULT
                 {
                     expr_tree_t *expr = NULL;
@@ -1837,6 +1837,104 @@ ctext_expr:
                         parser_abort_or_yyerror("init DEFAULT reserved expr failed");
                     }
                     $$ = expr;
+                }
+            | ctext_expr TYPECAST Typename
+                {
+                    expr_tree_t *expr = NULL;
+                    if (sql_create_cast_convert_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt,
+                        &expr, $1, $3, "cast", @1.loc) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("create cast func expr failed");
+                    }
+                    $$ = expr;
+                }
+            | '+' ctext_expr %prec UMINUS
+                {
+                    $$ = $2;
+                }
+            | '-' ctext_expr %prec UMINUS
+                {
+                    expr_tree_t *expr = NULL;
+                    if (sql_create_negative_expr(og_yyget_extra(yyscanner)->core_yy_extra.stmt, &expr, $2->root, @1.loc) != OG_SUCCESS) {
+                        parser_abort_or_yyerror("create negative expr failed");
+                    }
+                    $$ = expr;
+                }
+            | ctext_expr '+' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_ADD, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '-' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_SUB, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '*' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_MUL, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '/' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_DIV, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '%' ctext_expr
+                {
+                    $$ = bison_make_pl_cursor_attr_or_mod_expr(yyscanner, $1, $3, @1.loc, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create pl attr or mod expr failed");
+                    }
+                }
+            | ctext_expr '|' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_BITOR, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr OPER_CAT ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_CAT, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '&' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_BITAND, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr '^' ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_BITXOR, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr OPER_LSHIFT ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_LSHIFT, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
+                }
+            | ctext_expr OPER_RSHIFT ctext_expr
+                {
+                    $$ = bison_make_oper_expr(yyscanner, $1, $3, EXPR_NODE_RSHIFT, @2.loc);
+                    if ($$ == NULL) {
+                        parser_abort_or_yyerror("create operator expr failed");
+                    }
                 }
         ;
 
