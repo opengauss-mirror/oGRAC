@@ -333,8 +333,9 @@ typedef status_t(*knl_func_idx_exec_t)(knl_handle_t session, knl_handle_t knl_cu
                                        void *expr, variant_t *result, bool32 is_new);
 typedef status_t (*knl_func_idx_init_t)(knl_handle_t session, knl_handle_t cursor);
 typedef void (*knl_func_idx_free_t)(knl_handle_t session);
-typedef status_t (*knl_parse_check_from_text_t)(knl_handle_t handle, text_t *cond_text,
-                                                knl_handle_t entity, memory_context_t *mem, void **cond_tree);
+struct st_check_cons;
+typedef status_t (*knl_parse_check_from_text_t)(knl_handle_t handle, struct st_check_cons *check,
+    knl_handle_t entity, memory_context_t *mem);
 typedef status_t (*knl_parse_default_from_text_t)(knl_handle_t handle, knl_handle_t entity,
     knl_handle_t column, memory_context_t *mem, void **expr_tree, void **expr_update_tree, text_t parse_text);
 typedef status_t (*knl_verify_default_from_text_t)(knl_handle_t handle, knl_handle_t column, text_t parse_text);

@@ -2223,15 +2223,27 @@ static void dc_load_index_segment(knl_session_t *session, index_t *index, knl_in
     }
 }
 
+/* Function index columns are named SYS_NC<virtual id>$_<argument id>. */
+status_t dc_get_index_arg_id(const knl_column_t *column, uint16 *col_id)
+{
+    text_t name;
+    text_t left;
+    text_t right;
+
+    cm_str2text(column->name, &name);
+    if (!cm_split_rtext(&name, '_', 0, &left, &right)) {
+        OG_THROW_ERROR(ERR_INVALID_DC, column->name);
+        return OG_ERROR;
+    }
+    return cm_text2uint16(&right, col_id);
+}
+
 static status_t dc_convert_icol_desc(knl_session_t *session, dc_entity_t *entity, uint32 icol_pos,
     index_t *index)
 {
     knl_icol_info_t *icol_info;
     knl_column_t *idx_column;
-    uint32 col_id = 0;
-    text_t vcol_name;
-    text_t left;
-    text_t right;
+    uint16 col_id;
     errno_t ret;
 
     icol_info = (knl_icol_info_t *)(index->desc.columns_info + icol_pos);
@@ -2240,9 +2252,7 @@ static status_t dc_convert_icol_desc(knl_session_t *session, dc_entity_t *entity
     icol_info->size = idx_column->size;
 
     if (idx_column->id >= DC_VIRTUAL_COL_START) {
-        cm_str2text(idx_column->name, &vcol_name);
-        (void)cm_split_rtext(&vcol_name, '_', 0, &left, &right);
-        (void)cm_text2int(&right, (int32 *)&col_id);
+        OG_RETURN_IFERR(dc_get_index_arg_id(idx_column, &col_id));
 
         knl_panic_log(col_id < entity->column_count, "current col_id is more than column_count, panic info: "
                       "table %s index %s col_id %u column_count %u", entity->table.desc.name, index->desc.name,
@@ -2259,7 +2269,7 @@ static status_t dc_convert_icol_desc(knl_session_t *session, dc_entity_t *entity
             sizeof(uint16) * icol_info->arg_count);
         knl_securec_check(ret);
 
-        icol_info->arg_cols[0] = (uint16)col_id;
+        icol_info->arg_cols[0] = col_id;
 
         icol_info->is_func = OG_TRUE;
         icol_info->is_dsc = dc_get_index_col_dir(index->desc.col_dirs[icol_pos]) == SORT_MODE_DESC;
@@ -2859,8 +2869,8 @@ static status_t dc_convert_consdef_not_reference(knl_session_t *session, knl_cur
     }
     check->cons_state = cons_state;
     
-    if (g_knl_callback.parse_check_from_text((knl_handle_t)session, &check->check_text,
-        (knl_handle_t)entity, entity->memory, (void **)&check->condition) != OG_SUCCESS) {
+    if (g_knl_callback.parse_check_from_text((knl_handle_t)session, check, (knl_handle_t)entity,
+        entity->memory) != OG_SUCCESS) {
         if (!entity->entry->recycled) {
             return OG_ERROR;
         }

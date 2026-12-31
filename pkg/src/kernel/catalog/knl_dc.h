@@ -694,6 +694,7 @@ status_t dc_prepare_load_columns(knl_session_t *session, dc_entity_t *entity);
 status_t dc_load_core_table(knl_session_t *session, uint32 oid);
 status_t dc_convert_view_desc(knl_session_t *session, knl_cursor_t *cursor, knl_view_t *view, dc_entity_t *entity);
 knl_column_t *dc_get_column(const dc_entity_t *entity, uint16 id);
+status_t dc_get_index_arg_id(const knl_column_t *column, uint16 *col_id);
 void dc_create_column_index(dc_entity_t *entity);
 void dc_create_column_index(dc_entity_t *entity);
 void dc_convert_table_part_desc(knl_cursor_t *cursor, knl_table_part_desc_t *desc);
