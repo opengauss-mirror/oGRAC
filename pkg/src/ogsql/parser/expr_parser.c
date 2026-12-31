@@ -2585,6 +2585,7 @@ static status_t sql_word2column(sql_stmt_t *stmt, expr_tree_t *expr, word_t *wor
         return OG_ERROR;
     }
 
+    node->ident_quoted = IS_DQ_STRING(word->ex_count == 0 ? word->type : word->ex_words[word->ex_count - 1].type);
     return lex_try_fetch_subscript(lex, &node->word.column.ss_start, &node->word.column.ss_end);
 }
 
@@ -3814,6 +3815,10 @@ static status_t sql_set_columnref_indirection(sql_stmt_t *stmt, expr_tree_t *exp
         expr->star_loc.begin = last_node->star_loc.begin;
         expr->star_loc.end = last_node->star_loc.end;
     }
+    if (list_count > 0) {
+        expr_tree_t *last_name = (expr_tree_t *)cm_galist_get(list, list_count - 1);
+        node->ident_quoted = last_name->root->ident_quoted;
+    }
     switch (list_count) {
         case 0:
             var->column.name.value.str = (char *)val;
@@ -4184,6 +4189,7 @@ static status_t sql_build_columnref_expr(sql_stmt_t *stmt, expr_tree_t **expr, c
     }
 
     var_word_t *var = &node->word;
+    node->ident_quoted = arg->quoted;
     if (list == NULL) {
         if (nameable_reserved_keyword) {
             node->value.v_res.res_id = word.id;

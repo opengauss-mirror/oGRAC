@@ -2192,6 +2192,82 @@ static inline void sql_restore_session(session_t *session, sql_stmt_t *curr_stmt
     session->lex = lex;
 }
 
+/* The catalog keeps the original SQL spelling and the resolved column ids.
+ * A CHECK can refer to both A and "a", so decide whether to fold the expression
+ * as a whole. Never change the case policy for the caller's SQL. */
+typedef struct st_catalog_columns {
+    text_t names[OG_MAX_CHECK_COLUMNS];
+    uint32 count;
+    uint32 exact;
+    uint32 folded;
+    bool32 restore;
+} catalog_columns_t;
+
+static status_t sql_match_catalog_column(visit_assist_t *va, expr_node_t **node)
+{
+    if ((*node)->type != EXPR_NODE_COLUMN && (*node)->type != EXPR_NODE_DIRECT_COLUMN) {
+        return OG_SUCCESS;
+    }
+
+    catalog_columns_t *cols = (catalog_columns_t *)va->param0;
+    text_t *name = &(*node)->word.column.name.value;
+    uint32 exact = 0;
+    uint32 folded = 0;
+    for (uint32 i = 0; i < cols->count; i++) {
+        bool32 same = cm_text_equal(&cols->names[i], name);
+        if (same) {
+            exact = 1U << i;
+        }
+        if ((*node)->ident_quoted ? same : cm_text_equal_ins2(&cols->names[i], name)) {
+            if (cols->restore) {
+                *name = cols->names[i];
+                return OG_SUCCESS;
+            }
+            folded = 1U << i;
+        }
+    }
+    /* Each bit represents one catalog column. An unmatched name disqualifies that spelling. */
+    cols->exact |= exact == 0 ? OG_INVALID_ID32 : exact;
+    cols->folded |= folded == 0 ? OG_INVALID_ID32 : folded;
+    return OG_SUCCESS;
+}
+
+static status_t sql_restore_catalog_columns(sql_stmt_t *stmt, knl_handle_t entity, const uint16 *ids, uint32 count,
+    cond_tree_t *cond, expr_tree_t *expr)
+{
+    catalog_columns_t cols = { 0 };
+    visit_assist_t va;
+    if (count == 0 || count > OG_MAX_CHECK_COLUMNS) {
+        return OG_SUCCESS;
+    }
+    cols.count = count;
+    for (uint32 i = 0; i < count; i++) {
+        if (ids[i] >= knl_get_column_count(entity)) {
+            return OG_SUCCESS;
+        }
+        knl_column_t *col = knl_get_column(entity, ids[i]);
+        if (col == NULL || KNL_COLUMN_IS_DELETED(col)) {
+            return OG_SUCCESS;
+        }
+        cm_str2text(col->name, &cols.names[i]);
+    }
+
+    sql_init_visit_assist(&va, stmt, NULL);
+    va.param0 = &cols;
+    uint32 all = (1U << count) - 1;
+    if (cond != NULL) {
+        OG_RETURN_IFERR(visit_cond_node(&va, cond->root, sql_match_catalog_column));
+    } else {
+        OG_RETURN_IFERR(visit_expr_tree(&va, expr, sql_match_catalog_column));
+    }
+    if (cols.exact == all || cols.folded != all) {
+        return OG_SUCCESS;
+    }
+    cols.restore = OG_TRUE;
+    return cond != NULL ? visit_cond_node(&va, cond->root, sql_match_catalog_column) :
+                          visit_expr_tree(&va, expr, sql_match_catalog_column);
+}
+
 status_t sql_parse_default_from_text(knl_handle_t handle, knl_handle_t dc_entity, knl_handle_t column,
     memory_context_t *memory, void **expr_tree, void **expr_update_tree, text_t parse_text)
 {
@@ -2222,6 +2298,12 @@ status_t sql_parse_default_from_text(knl_handle_t handle, knl_handle_t dc_entity
         parse_expr_stmt->context->type = OGSQL_TYPE_CREATE_EXPR_FROM_TEXT;
         OG_BREAK_IF_ERROR(sql_create_expr_tree_from_text(parse_expr_stmt, col_info, &expr_tree_src,
             &expr_update_src, parse_text));
+
+        if (KNL_COLUMN_IS_VIRTUAL(col_info) && !IS_CASE_INSENSITIVE) {
+            uint16 arg_id;
+            OG_BREAK_IF_ERROR(dc_get_index_arg_id(col_info, &arg_id));
+            OG_BREAK_IF_ERROR(sql_restore_catalog_columns(parse_expr_stmt, dc_entity, &arg_id, 1, NULL, expr_tree_src));
+        }
 
         (void)sql_switch_schema_by_uid(parse_expr_stmt, ((dc_entity_t *)dc_entity)->entry->uid, &schema);
         sql_verifier_t verif = { 0 };
@@ -2353,8 +2435,8 @@ static status_t sql_create_cond_tree_from_text(sql_stmt_t *stmt, text_t *text, c
     return OG_SUCCESS;
 }
 
-status_t sql_parse_check_from_text(knl_handle_t handle, text_t *cond_text, knl_handle_t entity,
-    memory_context_t *memory, void **cond_tree)
+status_t sql_parse_check_from_text(knl_handle_t handle, struct st_check_cons *check, knl_handle_t entity,
+    memory_context_t *memory)
 {
     status_t status = OG_ERROR;
     session_t *session = (session_t *)handle;
@@ -2363,7 +2445,7 @@ status_t sql_parse_check_from_text(knl_handle_t handle, text_t *cond_text, knl_h
     lex_t *save_lex = session->lex;
     cond_tree_t *cond_tree_src = NULL;
     saved_schema_t schema;
-    *cond_tree = NULL;
+    check->condition = NULL;
 
     if (sql_prepare_new_stmt(session) != OG_SUCCESS) {
         sql_restore_session(session, save_stmt, save_unnamed_stmt, save_lex);
@@ -2374,9 +2456,14 @@ status_t sql_parse_check_from_text(knl_handle_t handle, text_t *cond_text, knl_h
     do {
         /* create a check cond tree */
         parse_cond_stmt->context->type = OGSQL_TYPE_CREATE_CHECK_FROM_TEXT;
-        OG_BREAK_IF_ERROR(sql_create_cond_tree_from_text(parse_cond_stmt, cond_text, &cond_tree_src));
+        OG_BREAK_IF_ERROR(sql_create_cond_tree_from_text(parse_cond_stmt, &check->check_text, &cond_tree_src));
 
-        /* verfiy the check cond tree */
+        if (!IS_CASE_INSENSITIVE) {
+            OG_BREAK_IF_ERROR(sql_restore_catalog_columns(parse_cond_stmt, entity, check->cols, check->col_count,
+                cond_tree_src, NULL));
+        }
+
+        /* verify the check cond tree */
         sql_verifier_t verif = { 0 };
         verif.context = parse_cond_stmt->context;
         verif.context->type = OGSQL_TYPE_CREATE_CHECK_FROM_TEXT;
@@ -2391,7 +2478,7 @@ status_t sql_parse_check_from_text(knl_handle_t handle, text_t *cond_text, knl_h
         status = sql_verify_cond(&verif, cond_tree_src);
         sql_restore_schema(parse_cond_stmt, &schema);
         OG_BREAK_IF_ERROR(status);
-        status = sql_clone_cond_tree(memory, cond_tree_src, (cond_tree_t **)cond_tree, sql_alloc_mem_from_dc);
+        status = sql_clone_cond_tree(memory, cond_tree_src, (cond_tree_t **)&check->condition, sql_alloc_mem_from_dc);
     } while (0);
 
     /* deeply copy this cond tree */

@@ -1,0 +1,106 @@
+
+
+SQL> -- Run on the same instance after restarting with UPPER_CASE_TABLE_NAMES=FALSE.
+SQL> SELECT CAST(RUNTIME_VALUE AS VARCHAR(5)) AS FLAG FROM DV_PARAMETERS WHERE NAME='UPPER_CASE_TABLE_NAMES';
+
+FLAG
+-----
+FALSE
+
+1 rows fetched.
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER=TRUE SCOPE=MEMORY;
+
+Succeed.
+
+SQL> DROP TABLE IF EXISTS CC_DROP_T PURGE;
+
+Succeed.
+
+SQL> SELECT * FROM CC_DROP_T;
+
+OG-00843, [1:15]The table or view SYS.CC_DROP_T does not exist.
+SQL> INSERT INTO CC_PAIR_T VALUES (2,1);
+
+1 rows affected.
+
+SQL> INSERT INTO CC_PAIR_T VALUES (1,2);
+
+OG-01127, Check constraint violated
+SQL> SELECT A,"a" FROM CC_PAIR_T;
+
+A            a
+------------ ------------
+2            1
+
+1 rows fetched.
+
+SQL> INSERT INTO CC_IDX_T VALUES (1,2,8);
+
+1 rows affected.
+
+SQL> INSERT INTO CC_IDX_T VALUES (2,-2,9);
+
+OG-00729, Unique constraint violated, index CC_ABS_U, duplicate key 2
+SQL> SELECT * FROM CC_IDX_T;
+
+X            A            a
+------------ ------------ ------------
+1            2            8
+
+1 rows fetched.
+
+SQL> INSERT INTO CC_STRICT_T VALUES (-2,1);
+
+1 rows affected.
+
+SQL> INSERT INTO CC_STRICT_T VALUES (-1,2);
+
+OG-01127, Check constraint violated
+SQL> SELECT a FROM CC_STRICT_T;
+
+OG-00601, [1:8]Sql syntax error: invalid column name 'a'
+SQL> SELECT A FROM CC_STRICT_T;
+
+A
+------------
+-2
+
+1 rows fetched.
+
+SQL> DROP TABLE CC_PAIR_T PURGE;
+
+Succeed.
+
+SQL> DROP TABLE CC_IDX_T PURGE;
+
+Succeed.
+
+SQL> DROP TABLE CC_STRICT_T PURGE;
+
+Succeed.
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER=FALSE SCOPE=MEMORY;
+
+Succeed.
+
+SQL> INSERT INTO CC_NATIVE_T VALUES (1,-1);
+
+1 rows affected.
+
+SQL> INSERT INTO CC_NATIVE_T VALUES (-1,1);
+
+OG-01127, Check constraint violated
+SQL> SELECT A,"a" FROM CC_NATIVE_T;
+
+A            a
+------------ ------------
+1            -1
+
+1 rows fetched.
+
+SQL> DROP TABLE CC_NATIVE_T PURGE;
+
+Succeed.
+
+SQL>

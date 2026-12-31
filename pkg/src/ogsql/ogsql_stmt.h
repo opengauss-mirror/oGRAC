@@ -699,8 +699,8 @@ status_t sql_row_put_array(sql_stmt_t *stmt, row_assist_t *ra, var_array_t *v);
 status_t sql_var_as_array(sql_stmt_t *stmt, variant_t *v, typmode_t *mode);
 status_t var_get_value_in_row(variant_t *var, char *buf, uint32 size, uint16 *len);
 status_t add_to_trans_table_list(sql_stmt_t *stmt);
-status_t sql_parse_check_from_text(knl_handle_t handle, text_t *cond_text, knl_handle_t entity,
-    memory_context_t *memory, void **cond_tree);
+status_t sql_parse_check_from_text(knl_handle_t handle, struct st_check_cons *check, knl_handle_t entity,
+    memory_context_t *memory);
 status_t sql_parse_default_from_text(knl_handle_t handle, knl_handle_t dc_entity, knl_handle_t column,
     memory_context_t *memory, void **expr_tree, void **expr_update_tree, text_t parse_text);
 status_t sql_verify_default_from_text(knl_handle_t handle, knl_handle_t column_handle, text_t parse_text);

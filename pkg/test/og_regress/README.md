@@ -52,6 +52,10 @@ test: og_having
 并与同名 expected 文件比对；它不加入默认调度，也不在线修改这个重启生效参数。
 两份 SQL 都会在用例内切换 `USE_BISON_PARSER`，结束后设回 FALSE；请勿在共享业务实例上运行。
 
+在同一个隔离实例上分两步验证已有约束和函数索引的列名绑定。先用 `UPPER_CASE_TABLE_NAMES=TRUE` 启动并运行
+`bison_catalog_case_prepare`，保留表和索引。停库后将参数改为 `FALSE`，重启并运行 `bison_catalog_case_reload`。
+分别比对对应的 expected 文件。第二步会清理测试表。两步都将 `USE_BISON_PARSER` 恢复为 FALSE，不加入默认调度。
+
 ## Smoke 用例集
 
 冒烟用例集定义在 `og_schedule_smoke`，从全量回归（og_schedule_part1/part2）中精简而来，

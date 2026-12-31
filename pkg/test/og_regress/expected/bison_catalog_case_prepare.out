@@ -1,0 +1,44 @@
+
+
+SQL> -- On an isolated instance, run this phase before restarting with UPPER_CASE_TABLE_NAMES=FALSE.
+SQL> SELECT CAST(RUNTIME_VALUE AS VARCHAR(5)) AS FLAG FROM DV_PARAMETERS WHERE NAME='UPPER_CASE_TABLE_NAMES';
+
+FLAG
+-----
+TRUE
+
+1 rows fetched.
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER=TRUE SCOPE=MEMORY;
+
+Succeed.
+
+SQL> CREATE TABLE CC_DROP_T (a INT CHECK (a > 0));
+
+Succeed.
+
+SQL> CREATE TABLE CC_PAIR_T (a INT, "a" INT, CHECK (a > "a"));
+
+Succeed.
+
+SQL> CREATE TABLE CC_IDX_T (x INT, a INT, "a" INT);
+
+Succeed.
+
+SQL> CREATE UNIQUE INDEX CC_ABS_U ON CC_IDX_T (ABS(a));
+
+Succeed.
+
+SQL> CREATE TABLE CC_STRICT_T (a INT, b INT, CHECK (ABS(a) > b AND b > 0));
+
+Succeed.
+
+SQL> ALTER SYSTEM SET USE_BISON_PARSER=FALSE SCOPE=MEMORY;
+
+Succeed.
+
+SQL> CREATE TABLE CC_NATIVE_T (a INT, "a" INT, CHECK (a > 0));
+
+Succeed.
+
+SQL>
