@@ -469,7 +469,7 @@ EXTER_ATTACK status_t buf_claim_shmem_ctrl2hot(knl_session_t *session, page_id_t
 EXTER_ATTACK status_t buf_invalidate_page_with_version(knl_session_t *session, page_id_t page_id, uint64 req_version);
 EXTER_ATTACK status_t buf_invalidate_page_owner(knl_session_t *session, page_id_t page_id, uint64 req_version);
 bool32 buf_clean_edp(knl_session_t *session, edp_page_info_t page);
-buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool32 check_io);
+buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool32 check_io, bool32 notify_urgent);
 buf_ctrl_t *buf_try_latch_ckpt_page(knl_session_t *session, page_id_t page_id, bool32 *latched);
 void buf_unlatch_page(knl_session_t *session, buf_ctrl_t *ctrl);
 void buf_dec_ref(knl_session_t *session, buf_ctrl_t *ctrl);

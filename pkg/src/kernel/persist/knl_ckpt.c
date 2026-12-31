@@ -4103,13 +4103,26 @@ static inline status_t ckpt_flush(knl_session_t *session, ckpt_context_t *ogx, u
 static inline void ckpt_delay(knl_session_t *session, uint32 ckpt_io_capacity)
 {
     ckpt_context_t *ogx = &session->kernel->ckpt_ctx;
+    uint32 waited = 0;
 
     /* max capacity, skip sleep */
     if (ogx->group[ogx->fid].count == ckpt_io_capacity) {
         return;
     }
 
-    cm_sleep(1000); /* 1000ms */
+    /* Normal capacity keeps the original 1000ms sleep. */
+    if (ckpt_io_capacity >= CKPT_URGENT_IO_CAPACITY) {
+        cm_sleep(1000); /* 1000ms */
+        return;
+    }
+
+    while (waited < 1000) {
+        if (ogx->dcs_urgent_flush) {
+            return;
+        }
+        cm_sleep(100);
+        waited += 100;
+    }
 }
 
 static uint32 ckpt_get_dirty_ratio(knl_session_t *session)
@@ -4192,6 +4205,7 @@ static status_t ckpt_flush_pages(knl_session_t *session)
     ckpt_group_t *group = &ogx->group[ogx->fid];
 
     if (group->count == 0) {
+        ogx->dcs_urgent_flush = OG_FALSE;
         return OG_SUCCESS;
     }
 
@@ -4201,6 +4215,7 @@ static status_t ckpt_flush_pages(knl_session_t *session)
         ogx->stat.disk_writes += group->count;
         (void)cm_gettimeofday(&tv_end);
         ogx->stat.disk_write_time += (uint64)TIMEVAL_DIFF_US(&tv_begin, &tv_end);
+        ogx->dcs_urgent_flush = OG_FALSE;
         return ret;
     }
 
@@ -4209,7 +4224,17 @@ static status_t ckpt_flush_pages(knl_session_t *session)
 
     begin = 0;
     while (begin < group->count) {
-        end = MIN(begin + ckpt_io_capacity, group->count);
+        uint32 flush_capacity = ckpt_io_capacity;
+        /* Accelerate only when this flush is still rate-limited. Live parameter
+         * may already be restored while the in-progress flush still uses 1. */
+        bool32 urgent_flush = (ogx->dcs_urgent_flush &&
+                               flush_capacity < CKPT_URGENT_IO_CAPACITY &&
+                               flush_capacity < group->count);
+        if (urgent_flush) {
+            flush_capacity = group->count;
+        }
+
+        end = MIN(begin + flush_capacity, group->count);
 
         ctrl_border = group->items[end - 1].ctrl; // if compressed, taking all the group
         if (page_compress(session, ctrl_border->page_id)) {
@@ -4219,16 +4244,20 @@ static status_t ckpt_flush_pages(knl_session_t *session)
 
         (void)cm_gettimeofday(&tv_begin);
         if (ckpt_flush(session, ogx, begin, end) != OG_SUCCESS) {
+            ogx->dcs_urgent_flush = OG_FALSE;
             return OG_ERROR;
         }
 
         (void)cm_gettimeofday(&tv_end);
         ogx->stat.disk_writes += end - begin;
         ogx->stat.disk_write_time += (uint64)TIMEVAL_DIFF_US(&tv_begin, &tv_end);
-        ckpt_delay(session, ckpt_io_capacity);
+        if (!urgent_flush) {
+            ckpt_delay(session, flush_capacity);
+        }
 
         begin  = end;
     }
+    ogx->dcs_urgent_flush = OG_FALSE;
 
     /* check */
 #ifdef LOG_DIAG

@@ -85,7 +85,7 @@ status_t dtc_gbp_drop_local_leftover(knl_session_t *session, page_id_t page_id)
         return OG_SUCCESS;
     }
 
-    ctrl = buf_try_latchx_page(session, page_id, OG_FALSE);
+    ctrl = buf_try_latchx_page(session, page_id, OG_FALSE, OG_FALSE);
     if (ctrl == NULL) {
         buf_expire_page(session, page_id);
         return OG_SUCCESS;

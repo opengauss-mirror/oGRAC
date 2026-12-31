@@ -1316,7 +1316,8 @@ static status_t dcs_read_local_page4transfer(knl_session_t *session, msg_page_re
 {
     buf_ctrl_t *ctrl;
 
-    ctrl = buf_try_latchx_page(session, page_req->page_id, (page_req->req_mode == DRC_LOCK_EXCLUSIVE));
+    bool32 exclusive = (page_req->req_mode == DRC_LOCK_EXCLUSIVE);
+    ctrl = buf_try_latchx_page(session, page_req->page_id, exclusive, exclusive);
     if (ctrl == NULL) {
         OG_LOG_DEBUG_WAR("[DCS][%u-%u][buf_read_local_page_for_transfer]: not found in memory", page_req->page_id.file,
                          page_req->page_id.page);

@@ -26,6 +26,7 @@
 #include "cm_ub_fault.h"
 #include "ub_pool_lifecycle.h"
 #include "knl_recovery.h"
+#include "knl_ckpt.h"
 
 static inline void buf_free_iocb(knl_aio_iocbs_t *buf_iocbs, buf_iocb_t *buf_iocb);
 
@@ -2402,7 +2403,7 @@ status_t buf_claim_shmem_ctrl2hot(knl_session_t *session, page_id_t page_id, uin
 
 status_t buf_invalidate_page_with_version(knl_session_t *session, page_id_t page_id, uint64 req_version)
 {
-    buf_ctrl_t *ctrl = buf_try_latchx_page(session, page_id, OG_TRUE);
+    buf_ctrl_t *ctrl = buf_try_latchx_page(session, page_id, OG_TRUE, OG_FALSE);
     if (ctrl == NULL) {
         OG_LOG_DEBUG_WAR("[buffer][%u-%u][buf_invalidate_page]: not found in memory", page_id.file, page_id.page);
         return OG_SUCCESS;
@@ -2443,7 +2444,7 @@ status_t buf_invalidate_page_with_version(knl_session_t *session, page_id_t page
 
 status_t buf_invalidate_page(knl_session_t *session, page_id_t page_id)
 {
-    buf_ctrl_t *ctrl = buf_try_latchx_page(session, page_id, OG_TRUE);
+    buf_ctrl_t *ctrl = buf_try_latchx_page(session, page_id, OG_TRUE, OG_FALSE);
     if (ctrl == NULL) {
         OG_LOG_DEBUG_WAR("[buffer][%u-%u][buf_invalidate_page]: not found in memory", page_id.file, page_id.page);
         return OG_SUCCESS;
@@ -2487,7 +2488,7 @@ status_t buf_invalidate_page_owner(knl_session_t *session, page_id_t page_id, ui
     }
     cm_spin_unlock(&bucket->lock);
 
-    ctrl = buf_try_latchx_page(session, page_id, OG_TRUE);
+    ctrl = buf_try_latchx_page(session, page_id, OG_TRUE, OG_FALSE);
     if (ctrl == NULL) {
         OG_LOG_DEBUG_INF("[buffer][%u-%u][buf_invalidate_page_owner]: not found in memory", page_id.file, page_id.page);
         return OG_SUCCESS;
@@ -2652,10 +2653,11 @@ buf_ctrl_t *buf_try_latch_ckpt_page(knl_session_t *session, page_id_t page_id, b
 
 /* This function is only used to latch a page and modify its memory state, not to modify page content.
    for buf_clean_edp and dcs_ckpt_remote_edp_parepare, will try to use ckpt_try_latch */
-buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool32 check_io)
+buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool32 check_io, bool32 notify_urgent)
 {
     buf_ctrl_t *ctrl = NULL;
     knl_buf_wait_t temp_stat;
+    date_t wait_begin = 0;
 
     knl_panic(!IS_INVALID_PAGID(page_id));
 
@@ -2694,6 +2696,18 @@ buf_ctrl_t *buf_try_latchx_page(knl_session_t *session, page_id_t page_id, bool3
 
         if (!ctrl->is_marked) {
             break;
+        }
+
+        /* Only exclusive cross-node transfer notifies ckpt, and only after this
+         * wait has lasted long enough. Other marked-page waits keep retrying
+         * without setting dcs_urgent_flush. */
+        if (notify_urgent && DB_IS_CLUSTER(session)) {
+            if (wait_begin == 0) {
+                wait_begin = KNL_NOW(session);
+            } else if ((uint64)(KNL_NOW(session) - wait_begin) >=
+                       ((uint64)CKPT_URGENT_WAIT_MS * (uint64)MICROSECS_PER_MILLISEC)) {
+                session->kernel->ckpt_ctx.dcs_urgent_flush = OG_TRUE;
+            }
         }
 
         buf_unlatch_page(session, ctrl);
