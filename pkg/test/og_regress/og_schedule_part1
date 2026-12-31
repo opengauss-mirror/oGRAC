@@ -100,6 +100,7 @@ test: bison_parser_ddl
 test: bison_list_partition_values
 test: bison_purge_partition
 test: bison_purge_tablespace
+test: bison_datafile_compress
 test: bison_parser_stack
 test: bison_index_errors
 test: bison_indexcluster_limit

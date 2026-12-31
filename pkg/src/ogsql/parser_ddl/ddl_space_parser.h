@@ -66,6 +66,7 @@ typedef struct alterts_opt {
     };
 } alterts_opt;
 
+status_t sql_verify_datafile_compress(bool32 compress, source_location_t loc);
 status_t sql_parse_datafile(sql_stmt_t *stmt, knl_device_def_t *dev_def, word_t *word, bool32 *isRelative);
 status_t sql_parse_autoextend_clause_core(device_type_t type, sql_stmt_t *stmt, knl_autoextend_def_t *autoextend_def,
     word_t *next_word);
